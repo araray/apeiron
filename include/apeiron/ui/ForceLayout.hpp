@@ -1,0 +1,174 @@
+// ============================================================================
+// Apeiron — ForceLayout (Fruchterman-Reingold Graph Layout)
+// ============================================================================
+//
+// Computes 2D positions for graph nodes using the Fruchterman-Reingold
+// force-directed algorithm. The algorithm models nodes as charged particles
+// (repulsion) connected by springs (attraction along edges), then iteratively
+// converges to an energy-minimized layout.
+//
+// Algorithm:
+//   1. Initialize positions (random uniform, or caller-supplied seed).
+//   2. For each iteration:
+//      a. Repulsive forces: all node pairs push apart: f_rep = k²/d
+//      b. Attractive forces: edge endpoints pull together: f_att = d²/k
+//      c. Displacements clamped to temperature (simulated annealing).
+//      d. Positions clamped to canvas bounds.
+//      e. Temperature cools linearly toward zero.
+//   3. Final positions lie within [0, width] × [0, height].
+//
+// Complexity: O(N² + E) per iteration (adequate for N ≤ ~5000).
+// For larger graphs, consider Barnes-Hut O(N log N) approximation
+// (not implemented here — future extension).
+//
+// Reference:
+//   Fruchterman, T.M.J. & Reingold, E.M. (1991). "Graph Drawing by
+//   Force-Directed Placement." Software—Practice & Experience, 21(11).
+//
+// Thread safety:
+//   NOT thread-safe. External synchronization required.
+//
+// ============================================================================
+
+#pragma once
+
+#include "apeiron/core/Graph.hpp"
+
+#include <cstdint>
+#include <random>
+#include <vector>
+
+namespace apeiron::ui {
+
+// ---- Layout parameters -----------------------------------------------------
+
+/// Configuration for the Fruchterman-Reingold layout algorithm.
+struct ForceLayoutParams {
+    float width         = 200.0f;  ///< Canvas width (logical units)
+    float height        = 200.0f;  ///< Canvas height (logical units)
+    uint32_t iterations = 100;     ///< Number of cooling iterations
+    float initial_temp  = 0.0f;    ///< Initial temperature (0 = auto: √(W²+H²)/10)
+    float min_temp      = 0.1f;    ///< Minimum temperature (stop condition)
+    float gravity       = 1.0f;    ///< Center gravity strength (prevents drift)
+    float repulsion_k   = 0.0f;    ///< Repulsion constant k (0 = auto: √(area/N))
+    uint64_t seed       = 42;      ///< RNG seed for reproducible layouts
+};
+
+// ---- Node position ---------------------------------------------------------
+
+/// 2D position of a graph node in the layout.
+struct NodePos {
+    float x = 0.0f;
+    float y = 0.0f;
+};
+
+// ---- ForceLayout -----------------------------------------------------------
+
+/// Fruchterman-Reingold force-directed layout engine.
+///
+/// Usage:
+/// @code
+///   apeiron::core::Graph g(10);
+///   // ... add edges ...
+///   ForceLayout layout;
+///   layout.compute(g);  // Run all iterations
+///   auto pos = layout.positions();  // Get result
+/// @endcode
+class ForceLayout {
+public:
+    ForceLayout() = default;
+
+    /// Construct with custom parameters.
+    explicit ForceLayout(ForceLayoutParams params);
+
+    // -- Configuration --------------------------------------------------------
+
+    /// Set layout parameters. Takes effect on next compute() call.
+    void set_params(ForceLayoutParams params) { params_ = params; }
+
+    /// Get current parameters.
+    [[nodiscard]] const ForceLayoutParams& params() const noexcept {
+        return params_;
+    }
+
+    // -- Computation ----------------------------------------------------------
+
+    /// Run the full layout algorithm on the given graph.
+    /// After this call, positions() returns the computed layout.
+    void compute(const core::Graph& graph);
+
+    /// Initialize positions for the given graph (random placement).
+    /// Call this before step() for incremental iteration.
+    void init(const core::Graph& graph);
+
+    /// Run a single iteration of the force simulation.
+    /// Returns the current temperature (cooling progress indicator).
+    /// Call init() first, then call step() repeatedly.
+    float step();
+
+    /// Run up to `n` iterations. Returns iterations actually performed
+    /// (may be less if temperature reached min_temp).
+    uint32_t step_n(uint32_t n);
+
+    // -- Results --------------------------------------------------------------
+
+    /// Get computed positions. Valid after compute() or init()+step().
+    [[nodiscard]] const std::vector<NodePos>& positions() const noexcept {
+        return pos_;
+    }
+
+    /// Get a mutable reference to positions (for external seeding).
+    [[nodiscard]] std::vector<NodePos>& positions_mut() noexcept {
+        return pos_;
+    }
+
+    /// Current temperature (cooling state).
+    [[nodiscard]] float temperature() const noexcept { return temp_; }
+
+    /// Current iteration count.
+    [[nodiscard]] uint32_t iteration() const noexcept { return iteration_; }
+
+    /// Compute the total energy of the system (sum of all forces).
+    /// Useful for convergence monitoring.
+    [[nodiscard]] float total_energy() const;
+
+    // -- Utility --------------------------------------------------------------
+
+    /// Normalize positions to fill [margin, width-margin] × [margin, height-margin].
+    /// Useful after layout to map to pixel coordinates.
+    void normalize(float margin = 5.0f);
+
+    /// Map layout positions to integer pixel coordinates, clamped to
+    /// [0, canvas_w) × [0, canvas_h). Applies normalize() first.
+    [[nodiscard]] std::vector<std::pair<uint32_t, uint32_t>>
+    to_pixels(uint32_t canvas_w, uint32_t canvas_h, float margin = 5.0f) const;
+
+private:
+    ForceLayoutParams params_;
+    const core::Graph* graph_ = nullptr;
+
+    std::vector<NodePos> pos_;        ///< Current node positions
+    std::vector<NodePos> disp_;       ///< Per-node displacement accumulators
+
+    float temp_      = 0.0f;          ///< Current temperature
+    float k_         = 1.0f;          ///< Optimal spring length
+    float k_sq_      = 1.0f;          ///< k² (cached for repulsion)
+    uint32_t iteration_ = 0;
+    float cool_rate_  = 0.0f;         ///< Temperature decrement per iteration
+
+    std::mt19937 rng_;
+
+    /// Compute repulsive forces between all node pairs.
+    void apply_repulsion();
+
+    /// Compute attractive forces along edges.
+    void apply_attraction();
+
+    /// Apply center gravity to prevent drift.
+    void apply_gravity();
+
+    /// Apply displacements with temperature clamping and boundary enforcement.
+    void apply_displacements();
+};
+
+} // namespace apeiron::ui

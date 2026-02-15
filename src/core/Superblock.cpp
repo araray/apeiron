@@ -28,8 +28,11 @@ const char* validate_superblock(const Superblock& sb) noexcept {
     if (sb.dense_arrays_offset < sb.registry_offset + sb.registry_size) {
         return "Dense arrays offset overlaps registry region";
     }
-    if (sb.blob_heap_offset < sb.dense_arrays_offset + sb.dense_arrays_size) {
-        return "Blob heap offset overlaps dense arrays region";
+    if (sb.graph_offset < sb.dense_arrays_offset + sb.dense_arrays_size) {
+        return "Graph region offset overlaps dense arrays region";
+    }
+    if (sb.blob_heap_offset < sb.graph_offset + sb.graph_size) {
+        return "Blob heap offset overlaps graph region";
     }
     if (sb.blob_heap_used > sb.blob_heap_size) {
         return "Blob heap used exceeds capacity";
@@ -77,17 +80,23 @@ void init_superblock(Superblock& sb, uint64_t capacity, std::size_t total_size) 
 
     // Region 3: Dense component arrays.
     // We reserve a large chunk; individual arrays are sub-allocated from here.
-    // For now, we give 70% of remaining space to dense arrays,
-    // and 30% to the blob heap. This ratio can be made configurable later.
+    // Split: 50% dense arrays, 20% graph (HNSW + adjacency), 30% blob heap.
     std::size_t remaining = (total_size > offset) ? (total_size - offset) : 0;
-    std::size_t dense_size = align_up((remaining * 70) / 100, kCacheLineSize);
-    std::size_t blob_size  = align_up(remaining - dense_size, kCacheLineSize);
+    std::size_t dense_size = align_up((remaining * 50) / 100, kCacheLineSize);
+    std::size_t graph_size = align_up((remaining * 20) / 100, kCacheLineSize);
+    std::size_t blob_size  = align_up(remaining - dense_size - graph_size, kCacheLineSize);
 
     sb.dense_arrays_offset = offset;
     sb.dense_arrays_size   = dense_size;
     offset += dense_size;
 
-    // Region 4: Blob heap (append-only text storage).
+    // Region 4: Graph region (HNSW neighbor lists + adjacency data).
+    sb.graph_offset = offset;
+    sb.graph_size   = graph_size;
+    sb.graph_used   = 0;
+    offset += graph_size;
+
+    // Region 5: Blob heap (append-only text storage).
     sb.blob_heap_offset = offset;
     sb.blob_heap_size   = blob_size;
     sb.blob_heap_used   = 0;

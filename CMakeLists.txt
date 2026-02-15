@@ -135,7 +135,25 @@ add_library(apeiron_core STATIC
     src/core/HyperArena.cpp
     src/core/EntityManager.cpp
     src/core/ComponentRegistry.cpp
+    src/core/SimdVec.cpp
+    src/core/HNSWIndex.cpp
+    src/core/Graph.cpp
+
+    # Phase 2: Dynamics (systems)
+    src/systems/PhysarumSolver.cpp
+    src/systems/CannistraciHebb.cpp
 )
+
+# Apply SIMD flags to hot-path sources (not globally, to avoid issues with
+# code that doesn't expect wider registers / alignment changes).
+if(APEIRON_SIMD_FLAGS)
+    set_source_files_properties(
+        src/core/SimdVec.cpp
+        src/core/HNSWIndex.cpp
+        PROPERTIES COMPILE_OPTIONS "${APEIRON_SIMD_FLAGS}"
+    )
+    message(STATUS "SIMD flags applied to SimdVec.cpp, HNSWIndex.cpp: ${APEIRON_SIMD_FLAGS}")
+endif()
 
 target_include_directories(apeiron_core PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -205,6 +223,11 @@ if(BUILD_TESTING)
         tests/test_entity_manager.cpp
         tests/test_component_registry.cpp
         tests/test_hyper_arena.cpp
+        tests/test_simd_vec.cpp
+        tests/test_hnsw_index.cpp
+        tests/test_graph.cpp
+        tests/test_physarum.cpp
+        tests/test_cannistraci_hebb.cpp
     )
 
     target_link_libraries(apeiron_tests PRIVATE
@@ -230,9 +253,19 @@ message(STATUS "SIMD flags:   ${APEIRON_SIMD_FLAGS}")
 message(STATUS "Platform:     ${CMAKE_SYSTEM_NAME}")
 message(STATUS "Testing:      ${BUILD_TESTING}")
 message(STATUS "")
-message(STATUS "Phase 1a: Core Substrate")
+message(STATUS "Phase 1a: Core Substrate ✓")
 message(STATUS "  - Platform MemoryMap abstraction")
 message(STATUS "  - HyperArena (memory-mapped file engine)")
 message(STATUS "  - EntityManager (bitmask allocation)")
 message(STATUS "  - ComponentRegistry (dynamic SoA columns)")
+message(STATUS "")
+message(STATUS "Phase 1b: Vector Index ✓")
+message(STATUS "  - SIMD distance kernels (${APEIRON_SIMD_FLAGS})")
+message(STATUS "  - HNSW nearest-neighbor index")
+message(STATUS "  - Graph region persistence")
+message(STATUS "")
+message(STATUS "Phase 2: Dynamics (Brain) ✓")
+message(STATUS "  - Graph adjacency structure")
+message(STATUS "  - Physarum flux solver (bio-mimetic pathfinding)")
+message(STATUS "  - Cannistraci-Hebb link prediction (epitopological engine)")
 message(STATUS "")

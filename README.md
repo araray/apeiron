@@ -12,9 +12,31 @@ Apeiron is a from-scratch, topology-aware knowledge engine built in modern C++23
 
 ---
 
-## Current Status: Phase 1a — Core Substrate
+## Current Status: Phase 2 — Dynamics (The Brain) ✅
 
-The foundational memory-mapped arena and ECS infrastructure:
+The autopoietic systems that give Apeiron its "living" quality:
+
+### Phase 2: Dynamics (new)
+
+| Component | Status | Description |
+|-----------|--------|-------------|
+| `Graph` | ✅ | Weighted adjacency structure with edge types (Original, HNSW, Hallucinated, Physarum) |
+| `PhysarumSolver` | ✅ | Bio-mimetic pathfinding via Physarum polycephalum flux dynamics |
+| `CannistraciHebbSystem` | ✅ | CH3-L3 epitopological link prediction — proposes latent edges |
+| Graph Tests | ✅ | 27 tests — nodes, edges, neighbors, common neighbors, entity mapping |
+| Physarum Tests | ✅ | 17 tests — chain/diamond/grid paths, pressure fields, multi-source |
+| CH Tests | ✅ | 21 tests — CH scores, proposals, insertion, closed-loop integration |
+
+### Phase 1b: HNSW + SIMD
+
+| Component | Status | Description |
+|-----------|--------|-------------|
+| `SimdVec` | ✅ | AVX2+FMA / NEON / scalar distance kernels (L2, cosine, IP) |
+| `HNSWIndex` | ✅ | Multi-layer skip-list graph stored in mmap'd arena |
+| HNSW Tests | ✅ | 23 tests — recall, persistence, level distribution, edge cases |
+| SIMD Tests | ✅ | 30 tests — correctness vs naïve, all metrics, all dimensions |
+
+### Phase 1a: Core Substrate
 
 | Component | Status | Description |
 |-----------|--------|-------------|
@@ -24,31 +46,46 @@ The foundational memory-mapped arena and ECS infrastructure:
 | `ComponentRegistry` | ✅ | Dynamic SoA column registration and access |
 | `HyperArena` | ✅ | Top-level arena manager (ties everything together) |
 | `Components` | ✅ | VectorComponent, TopologyComponent, AutomataState, TextRef |
-| `aprn` CLI | ✅ | `init` and `info` commands |
-| Test suite | ✅ | 52 tests, all passing |
+| `aprn` CLI | ✅ | `init`, `info`, `index`, `query` commands |
+| Test suite | ✅ | **169 Apeiron tests** + 204 confy-cpp tests, all passing |
 
 ---
 
 ## Architecture
 
 ```
-┌──────────────────────────────────────────────┐
-│                  HyperArena                  │
-│  ┌────────┐ ┌──────────────┐ ┌───────────┐  │
-│  │ Entity │ │  Component   │ │   Blob    │  │
-│  │Manager │ │  Registry    │ │   Heap    │  │
-│  └───┬────┘ └──────┬───────┘ └─────┬─────┘  │
-│      │             │               │         │
-│  ┌───┴─────────────┴───────────────┴─────┐   │
-│  │        Memory-Mapped Arena File       │   │
-│  │  [Superblock | Bitmask | Registry |   │   │
-│  │   Dense Arrays | Blob Heap ]          │   │
-│  └───────────────────────────────────────┘   │
-│                     │                        │
-│  ┌──────────────────┴────────────────────┐   │
-│  │     Platform MemoryMap (mmap/Win32)   │   │
-│  └───────────────────────────────────────┘   │
-└──────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────┐
+│                    SYSTEMS (Phase 2: Dynamics)                   │
+│  ┌───────────────┐  ┌───────────────────┐  ┌────────────────┐   │
+│  │   Physarum     │  │  Cannistraci-Hebb │  │     (TDA       │   │
+│  │   Solver       │  │  Link Predictor   │  │     Mapper)    │   │
+│  │  Bio-mimetic   │  │  Epitopological   │  │   Phase 3+     │   │
+│  │  pathfinding   │  │  learning         │  │                │   │
+│  └───────┬───────┘  └────────┬──────────┘  └───────┬────────┘   │
+│          └──────────────┬────┴──────────────────────┘            │
+│                         │                                         │
+│  ┌──────────────────────┴──────────────────────────────────────┐ │
+│  │                      Graph (Adjacency)                      │ │
+│  │       Weighted edges · Edge types · Common neighbors        │ │
+│  └──────────────────────┬──────────────────────────────────────┘ │
+├──────────────────────────┼───────────────────────────────────────┤
+│                    SUBSTRATE (Phase 1)                            │
+│  ┌────────┐ ┌──────────────┐ ┌─────────┐ ┌──────────────────┐   │
+│  │ Entity │ │  Component   │ │  Blob   │ │   HNSW Index     │   │
+│  │Manager │ │  Registry    │ │  Heap   │ │  ┌────────────┐  │   │
+│  └───┬────┘ └──────┬───────┘ └────┬────┘ │  │SIMD Kernels│  │   │
+│      │             │              │       │  │AVX2|NEON|  │  │   │
+│      │             │              │       │  │  Scalar    │  │   │
+│      │             │              │       │  └────────────┘  │   │
+│  ┌───┴─────────────┴──────────────┴───────┴──────────────────┐   │
+│  │             Memory-Mapped Arena File                       │   │
+│  │  [Superblock | Bitmask | Registry |                        │   │
+│  │   Dense Arrays | Graph Region | Blob Heap ]                │   │
+│  └──────────────────────┬─────────────────────────────────────┘   │
+│  ┌──────────────────────┴─────────────────────────────────────┐   │
+│  │          Platform MemoryMap (mmap / Win32)                 │   │
+│  └────────────────────────────────────────────────────────────┘   │
+└──────────────────────────────────────────────────────────────────┘
 ```
 
 **Key design principles:**
@@ -79,9 +116,13 @@ cmake --build build -j$(nproc)
 # Test
 ctest --test-dir build --output-on-failure
 
-# CLI
+# CLI — arena management
 ./build/bin/aprn init my_knowledge.aprn
 ./build/bin/aprn info my_knowledge.aprn
+
+# CLI — vector indexing & search (Phase 1b)
+./build/bin/aprn index my_knowledge.aprn vectors.bin
+./build/bin/aprn query my_knowledge.aprn query.bin -k 10
 ```
 
 ### Build Script
@@ -110,7 +151,7 @@ All fetched automatically via CMake FetchContent:
 | Phase | Name | Scope | Status |
 |-------|------|-------|--------|
 | **1a** | Core Substrate | Arena, entities, components, blob heap | ✅ Done |
-| **1b** | Vector Index | HNSW implementation on SoA arrays | 🔜 Next |
+| **1b** | Vector Index | HNSW + SIMD distance kernels on SoA arrays | ✅ Complete |
 | **1c** | Python Bindings | Zero-copy numpy views via buffer protocol | Planned |
 | **2** | Dynamics | TDA Mapper, CH automata, Physarum solver | Planned |
 | **3** | Experience | FTXUI/Notcurses TUI, Braille canvas | Planned |

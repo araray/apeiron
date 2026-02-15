@@ -51,12 +51,17 @@ struct alignas(64) Superblock {
     uint64_t dense_arrays_offset;  ///< Byte offset of the dense component arrays
     uint64_t dense_arrays_size;    ///< Total size allocated for dense arrays
 
+    uint64_t graph_offset;         ///< Byte offset of the graph region (HNSW + adjacency)
+    uint64_t graph_size;           ///< Total capacity of the graph region
+    uint64_t graph_used;           ///< Bytes currently consumed in graph region
+
     uint64_t blob_heap_offset;     ///< Byte offset of the blob heap
     uint64_t blob_heap_size;       ///< Total capacity of the blob heap
     uint64_t blob_heap_used;       ///< Bytes currently consumed in blob heap
 
     // ---- Reserved (padding to fill 4096 bytes) ----------------------------
-    uint8_t reserved[4096 - 16 - 24 - 72]; // 72 = 9 * 8 bytes for offsets
+    // 16 (ident) + 24 (entity) + 96 (regions: 12 * 8) = 136
+    uint8_t reserved[4096 - 16 - 24 - 96];
 };
 
 static_assert(sizeof(Superblock) == 4096,

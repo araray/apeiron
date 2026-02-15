@@ -86,6 +86,9 @@ HyperArena::HyperArena(const ArenaOptions& opts) {
 
     // Blob heap
     blob_base_ = base + sb_->blob_heap_offset;
+
+    // Graph region (HNSW + adjacency)
+    graph_base_ = base + sb_->graph_offset;
 }
 
 // ---- Blob heap ------------------------------------------------------------

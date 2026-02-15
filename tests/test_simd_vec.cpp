@@ -1,0 +1,331 @@
+// ============================================================================
+// Apeiron — SIMD Vector Distance Kernel Tests
+// ============================================================================
+
+#include "apeiron/core/SimdVec.hpp"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <numeric>
+#include <random>
+#include <vector>
+
+using namespace apeiron::core::simd;
+
+// ---- Helpers --------------------------------------------------------------
+
+/// Generate a vector of n random floats in [-1, 1].
+static std::vector<float> random_vec(std::size_t n, uint64_t seed = 42) {
+    std::mt19937_64 rng(seed);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> v(n);
+    for (auto& x : v) x = dist(rng);
+    return v;
+}
+
+/// Naive scalar dot product for reference.
+static float naive_dot(const float* a, const float* b, std::size_t dim) {
+    double sum = 0.0; // double for precision comparison
+    for (std::size_t i = 0; i < dim; ++i) {
+        sum += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+    }
+    return static_cast<float>(sum);
+}
+
+/// Naive scalar L2 squared distance for reference.
+static float naive_l2_sq(const float* a, const float* b, std::size_t dim) {
+    double sum = 0.0;
+    for (std::size_t i = 0; i < dim; ++i) {
+        double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+        sum += d * d;
+    }
+    return static_cast<float>(sum);
+}
+
+/// Naive cosine distance for reference.
+static float naive_cosine(const float* a, const float* b, std::size_t dim) {
+    double ab = 0.0, aa = 0.0, bb = 0.0;
+    for (std::size_t i = 0; i < dim; ++i) {
+        ab += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+        aa += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+        bb += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+    }
+    double denom = std::sqrt(aa * bb);
+    if (denom < 1e-30) return 1.0f;
+    double cos_sim = ab / denom;
+    cos_sim = std::max(-1.0, std::min(1.0, cos_sim));
+    return static_cast<float>(1.0 - cos_sim);
+}
+
+// ============================================================================
+// Backend identification
+// ============================================================================
+
+TEST(SimdVec, BackendIdentification) {
+    const char* backend = simd_backend();
+    EXPECT_NE(backend, nullptr);
+    // Must be one of the known backends
+    EXPECT_TRUE(
+        std::string(backend) == "AVX2+FMA" ||
+        std::string(backend) == "NEON" ||
+        std::string(backend) == "Scalar"
+    ) << "Unknown backend: " << backend;
+}
+
+// ============================================================================
+// Dot Product
+// ============================================================================
+
+TEST(SimdVec, DotProduct_ZeroVectors) {
+    std::vector<float> a(128, 0.0f);
+    std::vector<float> b(128, 0.0f);
+    EXPECT_FLOAT_EQ(dot_product(a.data(), b.data(), 128), 0.0f);
+}
+
+TEST(SimdVec, DotProduct_IdenticalVectors) {
+    std::vector<float> a = {1.0f, 2.0f, 3.0f, 4.0f};
+    float expected = 1.0f + 4.0f + 9.0f + 16.0f; // 30.0
+    EXPECT_FLOAT_EQ(dot_product(a.data(), a.data(), 4), expected);
+}
+
+TEST(SimdVec, DotProduct_OrthogonalVectors) {
+    std::vector<float> a = {1.0f, 0.0f, 0.0f, 0.0f};
+    std::vector<float> b = {0.0f, 1.0f, 0.0f, 0.0f};
+    EXPECT_FLOAT_EQ(dot_product(a.data(), b.data(), 4), 0.0f);
+}
+
+TEST(SimdVec, DotProduct_SmallDimensions) {
+    // Test with dim=1, 2, 3, 5, 7 (non-SIMD-aligned sizes)
+    for (std::size_t dim : {1, 2, 3, 5, 7}) {
+        auto a = random_vec(dim, 100 + dim);
+        auto b = random_vec(dim, 200 + dim);
+        float expected = naive_dot(a.data(), b.data(), dim);
+        float actual = dot_product(a.data(), b.data(), dim);
+        EXPECT_NEAR(actual, expected, std::abs(expected) * 1e-5f + 1e-6f)
+            << "dim=" << dim;
+    }
+}
+
+TEST(SimdVec, DotProduct_LargeDimension_1536) {
+    auto a = random_vec(1536, 42);
+    auto b = random_vec(1536, 43);
+    float expected = naive_dot(a.data(), b.data(), 1536);
+    float actual = dot_product(a.data(), b.data(), 1536);
+    EXPECT_NEAR(actual, expected, std::abs(expected) * 1e-4f + 1e-5f);
+}
+
+TEST(SimdVec, DotProduct_NonAlignedDimensions) {
+    // Test dims that are not multiples of 8 (AVX2) or 4 (NEON)
+    for (std::size_t dim : {9, 15, 17, 31, 33, 63, 65, 127, 129}) {
+        auto a = random_vec(dim, dim * 7);
+        auto b = random_vec(dim, dim * 13);
+        float expected = naive_dot(a.data(), b.data(), dim);
+        float actual = dot_product(a.data(), b.data(), dim);
+        EXPECT_NEAR(actual, expected, std::abs(expected) * 1e-4f + 1e-5f)
+            << "dim=" << dim;
+    }
+}
+
+// ============================================================================
+// L2 Squared Distance
+// ============================================================================
+
+TEST(SimdVec, L2Sq_ZeroDistance) {
+    auto a = random_vec(256, 77);
+    EXPECT_FLOAT_EQ(distance_l2_sq(a.data(), a.data(), 256), 0.0f);
+}
+
+TEST(SimdVec, L2Sq_KnownDistance) {
+    std::vector<float> a = {0.0f, 0.0f, 0.0f};
+    std::vector<float> b = {3.0f, 4.0f, 0.0f};
+    EXPECT_FLOAT_EQ(distance_l2_sq(a.data(), b.data(), 3), 25.0f);
+}
+
+TEST(SimdVec, L2Sq_Symmetric) {
+    auto a = random_vec(384, 10);
+    auto b = random_vec(384, 20);
+    float d_ab = distance_l2_sq(a.data(), b.data(), 384);
+    float d_ba = distance_l2_sq(b.data(), a.data(), 384);
+    EXPECT_FLOAT_EQ(d_ab, d_ba);
+}
+
+TEST(SimdVec, L2Sq_NonNegative) {
+    auto a = random_vec(512, 30);
+    auto b = random_vec(512, 40);
+    EXPECT_GE(distance_l2_sq(a.data(), b.data(), 512), 0.0f);
+}
+
+TEST(SimdVec, L2Sq_MatchesNaive_1536) {
+    auto a = random_vec(1536, 50);
+    auto b = random_vec(1536, 60);
+    float expected = naive_l2_sq(a.data(), b.data(), 1536);
+    float actual = distance_l2_sq(a.data(), b.data(), 1536);
+    EXPECT_NEAR(actual, expected, std::abs(expected) * 1e-4f + 1e-5f);
+}
+
+TEST(SimdVec, L2Sq_SmallDimensions) {
+    for (std::size_t dim : {1, 2, 3, 5, 7, 11}) {
+        auto a = random_vec(dim, 300 + dim);
+        auto b = random_vec(dim, 400 + dim);
+        float expected = naive_l2_sq(a.data(), b.data(), dim);
+        float actual = distance_l2_sq(a.data(), b.data(), dim);
+        EXPECT_NEAR(actual, expected, std::abs(expected) * 1e-5f + 1e-6f)
+            << "dim=" << dim;
+    }
+}
+
+// ============================================================================
+// Cosine Distance
+// ============================================================================
+
+TEST(SimdVec, Cosine_IdenticalVectors) {
+    auto a = random_vec(128, 55);
+    // Cosine distance of a vector with itself = 0
+    EXPECT_NEAR(distance_cosine(a.data(), a.data(), 128), 0.0f, 1e-5f);
+}
+
+TEST(SimdVec, Cosine_OppositeVectors) {
+    auto a = random_vec(64, 66);
+    std::vector<float> neg_a(64);
+    for (std::size_t i = 0; i < 64; ++i) neg_a[i] = -a[i];
+    // Cosine distance of a vector with its negation = 2
+    EXPECT_NEAR(distance_cosine(a.data(), neg_a.data(), 64), 2.0f, 1e-5f);
+}
+
+TEST(SimdVec, Cosine_OrthogonalVectors) {
+    std::vector<float> a = {1.0f, 0.0f};
+    std::vector<float> b = {0.0f, 1.0f};
+    // Cosine distance of orthogonal vectors = 1
+    EXPECT_NEAR(distance_cosine(a.data(), b.data(), 2), 1.0f, 1e-5f);
+}
+
+TEST(SimdVec, Cosine_ZeroVector) {
+    std::vector<float> zero(128, 0.0f);
+    auto a = random_vec(128, 77);
+    // Zero vector → cosine distance = 1 (treated as orthogonal)
+    EXPECT_FLOAT_EQ(distance_cosine(a.data(), zero.data(), 128), 1.0f);
+}
+
+TEST(SimdVec, Cosine_Symmetric) {
+    auto a = random_vec(768, 88);
+    auto b = random_vec(768, 99);
+    float d_ab = distance_cosine(a.data(), b.data(), 768);
+    float d_ba = distance_cosine(b.data(), a.data(), 768);
+    EXPECT_NEAR(d_ab, d_ba, 1e-6f);
+}
+
+TEST(SimdVec, Cosine_InRange) {
+    auto a = random_vec(1536, 110);
+    auto b = random_vec(1536, 120);
+    float d = distance_cosine(a.data(), b.data(), 1536);
+    EXPECT_GE(d, 0.0f);
+    EXPECT_LE(d, 2.0f);
+}
+
+TEST(SimdVec, Cosine_MatchesNaive_1536) {
+    auto a = random_vec(1536, 130);
+    auto b = random_vec(1536, 140);
+    float expected = naive_cosine(a.data(), b.data(), 1536);
+    float actual = distance_cosine(a.data(), b.data(), 1536);
+    EXPECT_NEAR(actual, expected, 1e-4f);
+}
+
+// ============================================================================
+// Inner Product Distance
+// ============================================================================
+
+TEST(SimdVec, IP_NegatedDot) {
+    auto a = random_vec(256, 150);
+    auto b = random_vec(256, 160);
+    float dp = dot_product(a.data(), b.data(), 256);
+    float ip = distance_ip(a.data(), b.data(), 256);
+    EXPECT_FLOAT_EQ(ip, -dp);
+}
+
+// ============================================================================
+// Norm
+// ============================================================================
+
+TEST(SimdVec, NormSq_KnownVector) {
+    std::vector<float> a = {3.0f, 4.0f};
+    EXPECT_FLOAT_EQ(norm_sq(a.data(), 2), 25.0f);
+}
+
+TEST(SimdVec, NormSq_ZeroVector) {
+    std::vector<float> a(128, 0.0f);
+    EXPECT_FLOAT_EQ(norm_sq(a.data(), 128), 0.0f);
+}
+
+TEST(SimdVec, NormSq_UnitVector) {
+    std::vector<float> a(512, 0.0f);
+    a[0] = 1.0f;
+    EXPECT_FLOAT_EQ(norm_sq(a.data(), 512), 1.0f);
+}
+
+// ============================================================================
+// Normalize
+// ============================================================================
+
+TEST(SimdVec, Normalize_UnitLength) {
+    auto a = random_vec(384, 170);
+    float orig_norm = normalize(a.data(), 384);
+    EXPECT_GT(orig_norm, 0.0f);
+    float new_norm_sq = norm_sq(a.data(), 384);
+    EXPECT_NEAR(new_norm_sq, 1.0f, 1e-4f);
+}
+
+TEST(SimdVec, Normalize_ZeroVector_Unchanged) {
+    std::vector<float> a(64, 0.0f);
+    float result = normalize(a.data(), 64);
+    EXPECT_FLOAT_EQ(result, 0.0f);
+    for (auto v : a) {
+        EXPECT_FLOAT_EQ(v, 0.0f);
+    }
+}
+
+TEST(SimdVec, Normalize_PreservesDirection) {
+    auto a = random_vec(128, 180);
+    auto original = a;
+    normalize(a.data(), 128);
+
+    // After normalization, direction should be the same:
+    // a_normalized should be proportional to original
+    float ratio = original[0] != 0.0f ? a[0] / original[0] : 0.0f;
+    for (std::size_t i = 1; i < 128; ++i) {
+        if (std::abs(original[i]) > 1e-6f) {
+            float r = a[i] / original[i];
+            EXPECT_NEAR(r, ratio, 1e-4f) << "index=" << i;
+        }
+    }
+}
+
+// ============================================================================
+// Distance dispatcher
+// ============================================================================
+
+TEST(SimdVec, DistanceDispatcher_L2) {
+    auto a = random_vec(64, 190);
+    auto b = random_vec(64, 200);
+    EXPECT_FLOAT_EQ(
+        distance(a.data(), b.data(), 64, Metric::L2),
+        distance_l2_sq(a.data(), b.data(), 64));
+}
+
+TEST(SimdVec, DistanceDispatcher_Cosine) {
+    auto a = random_vec(64, 210);
+    auto b = random_vec(64, 220);
+    EXPECT_FLOAT_EQ(
+        distance(a.data(), b.data(), 64, Metric::Cosine),
+        distance_cosine(a.data(), b.data(), 64));
+}
+
+TEST(SimdVec, DistanceDispatcher_IP) {
+    auto a = random_vec(64, 230);
+    auto b = random_vec(64, 240);
+    EXPECT_FLOAT_EQ(
+        distance(a.data(), b.data(), 64, Metric::IP),
+        distance_ip(a.data(), b.data(), 64));
+}

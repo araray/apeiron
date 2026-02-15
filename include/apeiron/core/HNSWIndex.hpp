@@ -1,0 +1,294 @@
+// ============================================================================
+// Apeiron — HNSW Index (Hierarchical Navigable Small World)
+// ============================================================================
+//
+// Implements approximate nearest-neighbor search directly on top of the
+// memory-mapped arena. The HNSW graph is stored in the arena's graph
+// region so it persists across process restarts.
+//
+// Design:
+//   - Uses compact uint32_t internal node IDs (decoupled from EntityId).
+//   - Layer-0 neighbors stored inline in fixed-size node entries.
+//   - Upper-layer neighbors stored in a variable-size pool.
+//   - All state is in the mmap'd graph region — no heap allocations for
+//     the persistent graph structure.
+//
+// Graph Region Layout:
+//   [HNSWHeader: 256 bytes]
+//   [Node entries: max_nodes * node_entry_size bytes]
+//   [Upper-layer pool: remaining space]
+//
+// References:
+//   Malkov & Yashunin, "Efficient and robust approximate nearest neighbor
+//   search using Hierarchical Navigable Small World graphs", 2018.
+//   https://arxiv.org/abs/1603.09320
+//
+// ============================================================================
+
+#pragma once
+
+#include "apeiron/core/SimdVec.hpp"
+#include "apeiron/core/Types.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <optional>
+#include <random>
+#include <span>
+#include <utility>
+#include <vector>
+
+namespace apeiron::core {
+
+// Forward declaration
+class HyperArena;
+
+// ---- HNSW Configuration ---------------------------------------------------
+
+/// Parameters for the HNSW index.
+struct HNSWConfig {
+    uint16_t    M               = 16;    ///< Max connections per upper layer
+    uint16_t    ef_construction = 200;   ///< Build-time beam width
+    uint16_t    ef_search       = 50;    ///< Query-time beam width
+    uint8_t     max_layers      = 6;     ///< Maximum number of layers
+    uint32_t    dim             = 1536;  ///< Embedding dimension
+    simd::Metric metric         = simd::Metric::Cosine; ///< Distance metric
+
+    /// M0 = 2*M (connections at layer 0). Computed, not configurable directly.
+    [[nodiscard]] uint16_t M0() const noexcept { return static_cast<uint16_t>(2 * M); }
+
+    /// Level generation multiplier: 1/ln(M).
+    [[nodiscard]] float mL() const noexcept {
+        return 1.0f / std::log(static_cast<float>(M));
+    }
+};
+
+// ---- On-disk structures ---------------------------------------------------
+
+/// Magic bytes for the HNSW header: 'H', 'N', 'S', 'W'
+inline constexpr uint32_t kHNSWMagic = 0x57534E48; // "HNSW" in little-endian
+
+/// Sentinel for "no node".
+inline constexpr uint32_t kInvalidNode = std::numeric_limits<uint32_t>::max();
+
+/// On-disk header at the start of the graph region (256 bytes).
+struct alignas(64) HNSWHeader {
+    uint32_t magic;              ///< Must equal kHNSWMagic
+    uint32_t max_nodes;          ///< Maximum capacity of the index
+    uint32_t node_count;         ///< Current number of indexed nodes
+    uint32_t entry_point;        ///< Node ID of the top entry point (kInvalidNode if empty)
+
+    uint8_t  current_max_layer;  ///< Highest layer with any node
+    uint8_t  max_layers;         ///< Configured max layers
+    uint16_t M;                  ///< Max connections per upper layer
+    uint16_t M0;                 ///< Max connections for layer 0 (= 2*M)
+    uint16_t ef_construction;    ///< Build-time beam width
+
+    uint16_t ef_search;          ///< Query-time beam width
+    uint16_t _pad1;
+    uint32_t dim;                ///< Embedding dimension
+
+    uint8_t  metric;             ///< 0=L2, 1=Cosine, 2=IP
+    uint8_t  _pad2[3];
+    float    mL;                 ///< Level multiplier = 1/ln(M)
+    uint32_t upper_pool_used;    ///< Bytes consumed in the upper-layer pool
+
+    // Pad to 256 bytes
+    uint8_t  reserved[256 - 48];
+};
+
+static_assert(sizeof(HNSWHeader) == 256, "HNSWHeader must be exactly 256 bytes");
+
+/// On-disk per-node metadata (precedes inline layer-0 neighbors).
+/// Total entry size = sizeof(HNSWNodeMeta) + M0 * sizeof(uint32_t).
+struct HNSWNodeMeta {
+    uint64_t entity_id;          ///< The ECS entity this node represents
+    uint32_t upper_offset;       ///< Byte offset into upper pool (0 if level==0)
+    uint8_t  level;              ///< Highest layer this node is on
+    uint8_t  layer0_count;       ///< Current number of layer-0 neighbors
+    uint8_t  _pad[2];
+};
+
+static_assert(sizeof(HNSWNodeMeta) == 16, "HNSWNodeMeta must be 16 bytes");
+
+// ---- Search result --------------------------------------------------------
+
+/// A single search result: entity ID + distance to query.
+struct SearchResult {
+    EntityId entity_id;
+    float    distance;
+
+    bool operator<(const SearchResult& rhs) const noexcept {
+        return distance < rhs.distance;
+    }
+};
+
+// ---- HNSW Index -----------------------------------------------------------
+
+/// The HNSW nearest-neighbor index.
+///
+/// Operates directly on the memory-mapped graph region of a HyperArena.
+/// The index is initialized from an existing graph region or set up fresh
+/// in a newly created arena.
+///
+/// Thread safety: NOT thread-safe. External synchronization required for
+/// concurrent insert/query operations. Concurrent reads (queries) are safe
+/// if no writes are happening.
+class HNSWIndex {
+public:
+    /// Attach to or initialize the HNSW index in the given arena.
+    ///
+    /// @param arena       The arena owning the graph region.
+    /// @param config      HNSW parameters (used only for fresh initialization).
+    /// @param get_vector  Callback to retrieve the embedding for an entity.
+    ///                    Must return a pointer to `dim` contiguous floats.
+    ///                    The pointer must remain valid during the call.
+    HNSWIndex(
+        HyperArena& arena,
+        const HNSWConfig& config,
+        std::function<const float*(EntityId)> get_vector
+    );
+
+    /// Non-copyable, movable.
+    HNSWIndex(const HNSWIndex&) = delete;
+    HNSWIndex& operator=(const HNSWIndex&) = delete;
+    HNSWIndex(HNSWIndex&&) noexcept = default;
+    HNSWIndex& operator=(HNSWIndex&&) noexcept = default;
+
+    ~HNSWIndex() = default;
+
+    // -- Insertion -----------------------------------------------------------
+
+    /// Insert an entity into the HNSW index.
+    ///
+    /// The entity must already have a VectorComponent (the get_vector callback
+    /// must return a valid pointer for it).
+    ///
+    /// @param eid The entity to insert.
+    /// @returns The internal node ID, or std::nullopt if the index is full.
+    [[nodiscard]] std::optional<uint32_t> insert(EntityId eid);
+
+    // -- Search -------------------------------------------------------------
+
+    /// Find the k nearest neighbors to a query vector.
+    ///
+    /// @param query Pointer to `dim` floats (the query embedding).
+    /// @param k     Number of neighbors to return.
+    /// @param ef    Search beam width (0 = use default ef_search).
+    /// @returns Up to k results, sorted by ascending distance.
+    [[nodiscard]] std::vector<SearchResult> search(
+        const float* query, std::size_t k, std::size_t ef = 0) const;
+
+    // -- Accessors ----------------------------------------------------------
+
+    /// Number of nodes currently in the index.
+    [[nodiscard]] uint32_t node_count() const noexcept;
+
+    /// Maximum capacity (nodes).
+    [[nodiscard]] uint32_t max_nodes() const noexcept;
+
+    /// The current highest layer.
+    [[nodiscard]] uint8_t current_max_layer() const noexcept;
+
+    /// The configured embedding dimension.
+    [[nodiscard]] uint32_t dim() const noexcept;
+
+    /// The configured distance metric.
+    [[nodiscard]] simd::Metric metric() const noexcept;
+
+    /// Get the EntityId for an internal node ID.
+    [[nodiscard]] EntityId node_entity(uint32_t node_id) const;
+
+    /// Get the entry point node ID (kInvalidNode if empty).
+    [[nodiscard]] uint32_t entry_point() const noexcept;
+
+    /// Get the node's max layer.
+    [[nodiscard]] uint8_t node_level(uint32_t node_id) const;
+
+    /// Set ef_search parameter for future queries.
+    void set_ef_search(uint16_t ef) noexcept;
+
+    /// Seed the random number generator (for reproducible testing).
+    void seed(uint64_t s) { rng_.seed(s); }
+
+private:
+    // -- Internal types -----------------------------------------------------
+
+    /// Internal candidate: node ID + distance.
+    struct Candidate {
+        uint32_t node_id;
+        float    dist;
+        bool operator>(const Candidate& rhs) const noexcept { return dist > rhs.dist; }
+        bool operator<(const Candidate& rhs) const noexcept { return dist < rhs.dist; }
+    };
+
+    // -- Graph region pointers (into mmap) ----------------------------------
+
+    HNSWHeader*   header_     = nullptr;  ///< Start of graph region
+    std::byte*    nodes_base_ = nullptr;  ///< Start of node entries
+    std::byte*    upper_base_ = nullptr;  ///< Start of upper-layer pool
+    std::size_t   upper_capacity_ = 0;    ///< Total bytes for upper pool
+
+    std::size_t   node_entry_size_ = 0;   ///< Bytes per node entry (meta + M0 neighbors)
+
+    // -- Vector accessor ----------------------------------------------------
+
+    std::function<const float*(EntityId)> get_vector_;
+
+    // -- RNG ----------------------------------------------------------------
+
+    mutable std::mt19937_64 rng_;
+
+    // -- Node entry accessors -----------------------------------------------
+
+    /// Get pointer to the HNSWNodeMeta for a node.
+    [[nodiscard]] HNSWNodeMeta* node_meta(uint32_t node_id);
+    [[nodiscard]] const HNSWNodeMeta* node_meta(uint32_t node_id) const;
+
+    /// Get pointer to the layer-0 neighbor array for a node.
+    [[nodiscard]] uint32_t* layer0_neighbors(uint32_t node_id);
+    [[nodiscard]] const uint32_t* layer0_neighbors(uint32_t node_id) const;
+
+    /// Get neighbor count and pointer for an upper layer.
+    /// @returns {count, pointer_to_neighbor_ids}, or {0, nullptr} if not on that layer.
+    [[nodiscard]] std::pair<uint8_t, const uint32_t*>
+    upper_neighbors(uint32_t node_id, uint8_t layer) const;
+
+    /// Get mutable upper neighbor array.
+    [[nodiscard]] std::pair<uint8_t&, uint32_t*>
+    upper_neighbors_mut(uint32_t node_id, uint8_t layer);
+
+    /// Allocate upper layer storage for a node being inserted at the given level.
+    /// @returns Byte offset into the upper pool.
+    [[nodiscard]] uint32_t alloc_upper(uint8_t level);
+
+    // -- HNSW algorithms ----------------------------------------------------
+
+    /// Generate a random level for a new node.
+    [[nodiscard]] uint8_t random_level();
+
+    /// Compute distance between query vector and a node's vector.
+    [[nodiscard]] float compute_distance(const float* query, uint32_t node_id) const;
+
+    /// Search a single layer for nearest neighbors (greedy beam search).
+    /// Returns up to `ef` nearest candidates.
+    [[nodiscard]] std::vector<Candidate> search_layer(
+        const float* query,
+        const std::vector<Candidate>& entry_points,
+        std::size_t ef,
+        uint8_t layer) const;
+
+    /// Select the best M neighbors from candidates (simple strategy).
+    [[nodiscard]] std::vector<Candidate> select_neighbors(
+        const std::vector<Candidate>& candidates, std::size_t M_max) const;
+
+    /// Add a bidirectional link between two nodes at the given layer.
+    void connect(uint32_t from, uint32_t to, float dist, uint8_t layer);
+
+    /// Get all neighbors of a node at a given layer.
+    [[nodiscard]] std::vector<uint32_t> get_neighbors(uint32_t node_id, uint8_t layer) const;
+};
+
+} // namespace apeiron::core

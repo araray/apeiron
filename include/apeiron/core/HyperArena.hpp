@@ -90,6 +90,21 @@ public:
     /// Read a string from the blob heap.
     [[nodiscard]] std::string_view blob_read_string(uint64_t offset, uint32_t length) const;
 
+    // -- Graph region -------------------------------------------------------
+
+    /// Raw pointer to the graph region (HNSW + adjacency).
+    [[nodiscard]] std::byte*       graph_base()       { return graph_base_; }
+    [[nodiscard]] const std::byte* graph_base() const { return graph_base_; }
+
+    /// Total capacity of the graph region in bytes.
+    [[nodiscard]] std::size_t graph_capacity() const { return static_cast<std::size_t>(sb_->graph_size); }
+
+    /// Currently used bytes in the graph region.
+    [[nodiscard]] std::size_t graph_used() const { return static_cast<std::size_t>(sb_->graph_used); }
+
+    /// Set the used bytes in the graph region (called by HNSWIndex during init).
+    void set_graph_used(std::size_t used) { sb_->graph_used = static_cast<uint64_t>(used); }
+
     // -- Persistence --------------------------------------------------------
 
     /// Flush all dirty pages to disk.
@@ -108,7 +123,8 @@ private:
     std::unique_ptr<ComponentRegistry> components_;
 
     // Cached pointers into the mapped region
-    std::byte* blob_base_ = nullptr;
+    std::byte* blob_base_  = nullptr;
+    std::byte* graph_base_ = nullptr;
 };
 
 } // namespace apeiron::core

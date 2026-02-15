@@ -17,6 +17,13 @@
 #include "apeiron/core/EntityManager.hpp"
 #include "apeiron/core/ComponentRegistry.hpp"
 #include "apeiron/core/HyperArena.hpp"
+#include "apeiron/core/SimdVec.hpp"
+#include "apeiron/core/HNSWIndex.hpp"
+#include "apeiron/core/Graph.hpp"
 
 // Components
 #include "apeiron/components/Components.hpp"
+
+// Systems (Phase 2: Dynamics)
+#include "apeiron/systems/PhysarumSolver.hpp"
+#include "apeiron/systems/CannistraciHebb.hpp"

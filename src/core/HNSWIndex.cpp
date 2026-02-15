@@ -1,0 +1,595 @@
+// ============================================================================
+// Apeiron — HNSW Index Implementation
+// ============================================================================
+//
+// Implements the HNSW insertion and search algorithms from:
+//   Malkov & Yashunin, "Efficient and robust approximate nearest neighbor
+//   search using Hierarchical Navigable Small World graphs", 2018.
+//
+// Key implementation details:
+//   - Graph connectivity stored in memory-mapped arena (persistent).
+//   - Layer-0 neighbors are inline in fixed-size node entries.
+//   - Upper-layer neighbors are allocated from a pool at the end of the
+//     graph region.
+//   - Simple neighbor selection (truncated sorted list, not the heuristic
+//     variant). The heuristic variant can be added in Phase 2 if needed.
+//
+// ============================================================================
+
+#include "apeiron/core/HNSWIndex.hpp"
+#include "apeiron/core/HyperArena.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <queue>
+#include <stdexcept>
+#include <unordered_set>
+
+namespace apeiron::core {
+
+// ============================================================================
+// Construction
+// ============================================================================
+
+HNSWIndex::HNSWIndex(
+    HyperArena& arena,
+    const HNSWConfig& config,
+    std::function<const float*(EntityId)> get_vector)
+    : get_vector_(std::move(get_vector))
+    , rng_(std::random_device{}())
+{
+    std::byte* base = arena.graph_base();
+    std::size_t capacity = arena.graph_capacity();
+
+    if (capacity < sizeof(HNSWHeader) + 64) {
+        throw std::runtime_error("Graph region too small for HNSW index");
+    }
+
+    header_ = reinterpret_cast<HNSWHeader*>(base);
+
+    bool is_new = (header_->magic != kHNSWMagic);
+
+    if (is_new) {
+        // ---- Initialize fresh HNSW header ----
+        std::memset(header_, 0, sizeof(HNSWHeader));
+        header_->magic             = kHNSWMagic;
+        header_->entry_point       = kInvalidNode;
+        header_->current_max_layer = 0;
+        header_->max_layers        = config.max_layers;
+        header_->M                 = config.M;
+        header_->M0                = config.M0();
+        header_->ef_construction   = config.ef_construction;
+        header_->ef_search         = config.ef_search;
+        header_->dim               = config.dim;
+        header_->metric            = static_cast<uint8_t>(config.metric);
+        header_->mL                = config.mL();
+        header_->node_count        = 0;
+        header_->upper_pool_used   = 0;
+
+        // Compute max_nodes from available space.
+        // Layout: header | node_entries | upper_pool
+        // node_entry_size = sizeof(HNSWNodeMeta) + M0 * sizeof(uint32_t)
+        node_entry_size_ = sizeof(HNSWNodeMeta)
+                         + static_cast<std::size_t>(header_->M0) * sizeof(uint32_t);
+
+        // Reserve 20% of post-header space for upper pool
+        std::size_t usable = capacity - sizeof(HNSWHeader);
+        std::size_t nodes_budget = (usable * 80) / 100;
+
+        uint32_t max_n = static_cast<uint32_t>(nodes_budget / node_entry_size_);
+        if (max_n == 0) {
+            throw std::runtime_error("Graph region too small to hold any HNSW nodes");
+        }
+
+        header_->max_nodes = max_n;
+
+        // Set pointers
+        nodes_base_    = base + sizeof(HNSWHeader);
+        upper_base_    = nodes_base_ + static_cast<std::size_t>(max_n) * node_entry_size_;
+        upper_capacity_ = capacity - static_cast<std::size_t>(
+            upper_base_ - base);
+
+        // Zero the node entries
+        std::memset(nodes_base_, 0,
+                    static_cast<std::size_t>(max_n) * node_entry_size_);
+
+        // Record used graph space
+        arena.set_graph_used(capacity);
+    } else {
+        // ---- Reopen existing HNSW index ----
+        if (header_->magic != kHNSWMagic) {
+            throw std::runtime_error("Invalid HNSW magic in graph region");
+        }
+
+        node_entry_size_ = sizeof(HNSWNodeMeta)
+                         + static_cast<std::size_t>(header_->M0) * sizeof(uint32_t);
+
+        nodes_base_ = base + sizeof(HNSWHeader);
+        upper_base_ = nodes_base_
+                    + static_cast<std::size_t>(header_->max_nodes) * node_entry_size_;
+        upper_capacity_ = capacity - static_cast<std::size_t>(
+            upper_base_ - base);
+    }
+}
+
+// ============================================================================
+// Accessors
+// ============================================================================
+
+uint32_t HNSWIndex::node_count()         const noexcept { return header_->node_count; }
+uint32_t HNSWIndex::max_nodes()          const noexcept { return header_->max_nodes; }
+uint8_t  HNSWIndex::current_max_layer()  const noexcept { return header_->current_max_layer; }
+uint32_t HNSWIndex::dim()                const noexcept { return header_->dim; }
+uint32_t HNSWIndex::entry_point()        const noexcept { return header_->entry_point; }
+void     HNSWIndex::set_ef_search(uint16_t ef) noexcept { header_->ef_search = ef; }
+
+simd::Metric HNSWIndex::metric() const noexcept {
+    return static_cast<simd::Metric>(header_->metric);
+}
+
+EntityId HNSWIndex::node_entity(uint32_t node_id) const {
+    return node_meta(node_id)->entity_id;
+}
+
+uint8_t HNSWIndex::node_level(uint32_t node_id) const {
+    return node_meta(node_id)->level;
+}
+
+// ============================================================================
+// Node entry accessors
+// ============================================================================
+
+HNSWNodeMeta* HNSWIndex::node_meta(uint32_t node_id) {
+    return reinterpret_cast<HNSWNodeMeta*>(
+        nodes_base_ + static_cast<std::size_t>(node_id) * node_entry_size_);
+}
+
+const HNSWNodeMeta* HNSWIndex::node_meta(uint32_t node_id) const {
+    return reinterpret_cast<const HNSWNodeMeta*>(
+        nodes_base_ + static_cast<std::size_t>(node_id) * node_entry_size_);
+}
+
+uint32_t* HNSWIndex::layer0_neighbors(uint32_t node_id) {
+    auto* meta = node_meta(node_id);
+    return reinterpret_cast<uint32_t*>(
+        reinterpret_cast<std::byte*>(meta) + sizeof(HNSWNodeMeta));
+}
+
+const uint32_t* HNSWIndex::layer0_neighbors(uint32_t node_id) const {
+    auto* meta = node_meta(node_id);
+    return reinterpret_cast<const uint32_t*>(
+        reinterpret_cast<const std::byte*>(meta) + sizeof(HNSWNodeMeta));
+}
+
+// ---- Upper layer storage --------------------------------------------------
+//
+// Upper pool entries for a node on level L (L > 0):
+//   [uint8_t counts[L]]     — neighbor count per layer (layer 1..L)
+//   [padding to 4-byte boundary]
+//   [uint32_t neighbors[L * M]] — packed neighbors for layers 1..L
+//
+// The per-node upper_offset points to the start of the counts array.
+
+static std::size_t upper_block_size(uint8_t level, uint16_t M) {
+    // counts: level bytes, padded up to multiple of 4
+    std::size_t counts_size = (static_cast<std::size_t>(level) + 3) & ~3u;
+    std::size_t neighbors_size = static_cast<std::size_t>(level) * M * sizeof(uint32_t);
+    return counts_size + neighbors_size;
+}
+
+uint32_t HNSWIndex::alloc_upper(uint8_t level) {
+    std::size_t block_size = upper_block_size(level, header_->M);
+    uint32_t offset = header_->upper_pool_used;
+
+    if (static_cast<std::size_t>(offset) + block_size > upper_capacity_) {
+        throw std::runtime_error("HNSW upper layer pool exhausted");
+    }
+
+    // Zero the new block
+    std::memset(upper_base_ + offset, 0, block_size);
+    header_->upper_pool_used += static_cast<uint32_t>(block_size);
+
+    return offset;
+}
+
+std::pair<uint8_t, const uint32_t*>
+HNSWIndex::upper_neighbors(uint32_t node_id, uint8_t layer) const {
+    const auto* meta = node_meta(node_id);
+    if (layer == 0 || layer > meta->level) {
+        return {0, nullptr};
+    }
+
+    auto* block_base = upper_base_ + meta->upper_offset;
+    uint8_t level = meta->level;
+
+    // counts array: level bytes, layer index = (layer - 1)
+    const uint8_t* counts = reinterpret_cast<const uint8_t*>(block_base);
+    uint8_t count = counts[layer - 1];
+
+    // neighbors start after padded counts
+    std::size_t counts_padded = (static_cast<std::size_t>(level) + 3) & ~3u;
+    const auto* all_neighbors = reinterpret_cast<const uint32_t*>(
+        block_base + counts_padded);
+
+    // Offset for this layer: sum of M slots for layers 1..(layer-1)
+    std::size_t slot_offset = static_cast<std::size_t>(layer - 1) * header_->M;
+    return {count, all_neighbors + slot_offset};
+}
+
+std::pair<uint8_t&, uint32_t*>
+HNSWIndex::upper_neighbors_mut(uint32_t node_id, uint8_t layer) {
+    auto* meta = node_meta(node_id);
+    auto* block_base = upper_base_ + meta->upper_offset;
+    uint8_t level = meta->level;
+
+    uint8_t* counts = reinterpret_cast<uint8_t*>(block_base);
+    std::size_t counts_padded = (static_cast<std::size_t>(level) + 3) & ~3u;
+    auto* all_neighbors = reinterpret_cast<uint32_t*>(
+        block_base + counts_padded);
+
+    std::size_t slot_offset = static_cast<std::size_t>(layer - 1) * header_->M;
+    return {counts[layer - 1], all_neighbors + slot_offset};
+}
+
+// ============================================================================
+// HNSW Algorithms
+// ============================================================================
+
+// ---- Random level generation (geometric distribution) ---------------------
+
+uint8_t HNSWIndex::random_level() {
+    std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+    float r = dist(rng_);
+    // Avoid log(0): clamp r to a minimum positive value
+    if (r < 1e-9f) r = 1e-9f;
+
+    int level = static_cast<int>(-std::log(r) * header_->mL);
+    return static_cast<uint8_t>(
+        std::min(level, static_cast<int>(header_->max_layers - 1)));
+}
+
+// ---- Distance computation -------------------------------------------------
+
+float HNSWIndex::compute_distance(const float* query, uint32_t node_id) const {
+    EntityId eid = node_meta(node_id)->entity_id;
+    const float* vec = get_vector_(eid);
+    if (!vec) {
+        return std::numeric_limits<float>::max();
+    }
+    return simd::distance(query, vec, header_->dim, metric());
+}
+
+// ---- Get all neighbors at a layer -----------------------------------------
+
+std::vector<uint32_t> HNSWIndex::get_neighbors(uint32_t node_id, uint8_t layer) const {
+    if (layer == 0) {
+        const auto* meta = node_meta(node_id);
+        const auto* nbrs = layer0_neighbors(node_id);
+        return {nbrs, nbrs + meta->layer0_count};
+    } else {
+        auto [count, ptr] = upper_neighbors(node_id, layer);
+        if (!ptr) return {};
+        return {ptr, ptr + count};
+    }
+}
+
+// ---- Search layer (Algorithm 2 from HNSW paper) ---------------------------
+//
+// Performs a greedy beam search on a single layer.
+// Returns up to `ef` nearest candidates found.
+
+std::vector<HNSWIndex::Candidate> HNSWIndex::search_layer(
+    const float* query,
+    const std::vector<Candidate>& entry_points,
+    std::size_t ef,
+    uint8_t layer) const
+{
+    // Min-heap for candidates to visit (closest first)
+    auto cmp_min = [](const Candidate& a, const Candidate& b) { return a.dist > b.dist; };
+    std::priority_queue<Candidate, std::vector<Candidate>, decltype(cmp_min)>
+        candidates(cmp_min);
+
+    // Max-heap for the result set (farthest first, for easy pruning)
+    auto cmp_max = [](const Candidate& a, const Candidate& b) { return a.dist < b.dist; };
+    std::priority_queue<Candidate, std::vector<Candidate>, decltype(cmp_max)>
+        result(cmp_max);
+
+    // Visited set
+    std::unordered_set<uint32_t> visited;
+
+    // Initialize with entry points
+    for (const auto& ep : entry_points) {
+        candidates.push(ep);
+        result.push(ep);
+        visited.insert(ep.node_id);
+    }
+
+    while (!candidates.empty()) {
+        Candidate c = candidates.top();
+        candidates.pop();
+
+        // If the closest candidate is farther than the farthest result, stop
+        float farthest = result.top().dist;
+        if (c.dist > farthest) {
+            break;
+        }
+
+        // Expand neighbors
+        auto nbrs = get_neighbors(c.node_id, layer);
+        for (uint32_t nbr_id : nbrs) {
+            if (nbr_id == kInvalidNode) continue;
+            if (visited.count(nbr_id)) continue;
+            visited.insert(nbr_id);
+
+            float d = compute_distance(query, nbr_id);
+
+            if (d < result.top().dist || result.size() < ef) {
+                candidates.push({nbr_id, d});
+                result.push({nbr_id, d});
+
+                if (result.size() > ef) {
+                    result.pop(); // Remove the farthest
+                }
+            }
+        }
+    }
+
+    // Extract results
+    std::vector<Candidate> out;
+    out.reserve(result.size());
+    while (!result.empty()) {
+        out.push_back(result.top());
+        result.pop();
+    }
+    // Sort by ascending distance
+    std::sort(out.begin(), out.end(),
+              [](const Candidate& a, const Candidate& b) { return a.dist < b.dist; });
+    return out;
+}
+
+// ---- Neighbor selection (simple: keep M closest) --------------------------
+
+std::vector<HNSWIndex::Candidate> HNSWIndex::select_neighbors(
+    const std::vector<Candidate>& candidates, std::size_t M_max) const
+{
+    // Already sorted by distance (ascending) — just truncate.
+    if (candidates.size() <= M_max) {
+        return candidates;
+    }
+    return {candidates.begin(), candidates.begin() + static_cast<std::ptrdiff_t>(M_max)};
+}
+
+// ---- Connect two nodes bidirectionally ------------------------------------
+
+void HNSWIndex::connect(uint32_t from, uint32_t to, float dist, uint8_t layer) {
+    auto add_link = [this](uint32_t src, uint32_t dst, float d, uint8_t l) {
+        if (l == 0) {
+            auto* meta = node_meta(src);
+            auto* nbrs = layer0_neighbors(src);
+            uint8_t& count = meta->layer0_count;
+
+            // Check if already connected
+            for (uint8_t i = 0; i < count; ++i) {
+                if (nbrs[i] == dst) return;
+            }
+
+            if (count < header_->M0) {
+                // Space available — just append
+                nbrs[count] = dst;
+                ++count;
+            } else {
+                // Full — find the farthest neighbor and replace if new is closer
+                float max_dist = 0.0f;
+                uint8_t max_idx = 0;
+                EntityId src_eid = meta->entity_id;
+                const float* src_vec = get_vector_(src_eid);
+
+                for (uint8_t i = 0; i < count; ++i) {
+                    float nd = compute_distance(src_vec, nbrs[i]);
+                    if (nd > max_dist) {
+                        max_dist = nd;
+                        max_idx = i;
+                    }
+                }
+                if (d < max_dist) {
+                    nbrs[max_idx] = dst;
+                }
+            }
+        } else {
+            auto [count_ref, nbrs] = upper_neighbors_mut(src, l);
+            uint8_t count = count_ref;
+
+            // Check if already connected
+            for (uint8_t i = 0; i < count; ++i) {
+                if (nbrs[i] == dst) return;
+            }
+
+            if (count < header_->M) {
+                nbrs[count] = dst;
+                count_ref = count + 1;
+            } else {
+                // Full — replace farthest
+                float max_dist = 0.0f;
+                uint8_t max_idx = 0;
+                EntityId src_eid = node_meta(src)->entity_id;
+                const float* src_vec = get_vector_(src_eid);
+
+                for (uint8_t i = 0; i < count; ++i) {
+                    float nd = compute_distance(src_vec, nbrs[i]);
+                    if (nd > max_dist) {
+                        max_dist = nd;
+                        max_idx = i;
+                    }
+                }
+                if (d < max_dist) {
+                    nbrs[max_idx] = dst;
+                }
+            }
+        }
+    };
+
+    add_link(from, to, dist, layer);
+    add_link(to, from, dist, layer);
+}
+
+// ============================================================================
+// Insertion (Algorithm 1 from HNSW paper)
+// ============================================================================
+
+std::optional<uint32_t> HNSWIndex::insert(EntityId eid) {
+    if (header_->node_count >= header_->max_nodes) {
+        return std::nullopt; // Index full
+    }
+
+    // Verify we can get the vector
+    const float* vec = get_vector_(eid);
+    if (!vec) {
+        return std::nullopt;
+    }
+
+    // Assign a new node ID
+    uint32_t new_id = header_->node_count;
+
+    // Generate random level
+    uint8_t new_level = random_level();
+
+    // Initialize the node
+    auto* meta = node_meta(new_id);
+    meta->entity_id   = eid;
+    meta->level        = new_level;
+    meta->layer0_count = 0;
+    meta->upper_offset = 0;
+
+    // Allocate upper layer storage if needed
+    if (new_level > 0) {
+        meta->upper_offset = alloc_upper(new_level);
+    }
+
+    // Increment count now (so the node is "live" for distance computations)
+    header_->node_count = new_id + 1;
+
+    // ---- If this is the first node, just set it as entry point ----
+    if (new_id == 0) {
+        header_->entry_point = 0;
+        header_->current_max_layer = new_level;
+        return new_id;
+    }
+
+    // ---- Phase 1: Greedy search from top layer to (new_level + 1) ----
+    uint32_t ep = header_->entry_point;
+    float ep_dist = compute_distance(vec, ep);
+
+    for (int lc = static_cast<int>(header_->current_max_layer);
+         lc > static_cast<int>(new_level); --lc)
+    {
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            auto nbrs = get_neighbors(ep, static_cast<uint8_t>(lc));
+            for (uint32_t nbr_id : nbrs) {
+                if (nbr_id == kInvalidNode) continue;
+                float d = compute_distance(vec, nbr_id);
+                if (d < ep_dist) {
+                    ep = nbr_id;
+                    ep_dist = d;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // ---- Phase 2: Insert at layers min(new_level, current_max_layer) down to 0 ----
+    uint8_t insert_start = std::min(new_level, header_->current_max_layer);
+
+    std::vector<Candidate> ep_set = {{ep, ep_dist}};
+
+    for (int lc = static_cast<int>(insert_start); lc >= 0; --lc) {
+        uint8_t layer = static_cast<uint8_t>(lc);
+        std::size_t ef = header_->ef_construction;
+
+        // Search this layer
+        auto candidates = search_layer(vec, ep_set, ef, layer);
+
+        // Select neighbors
+        std::size_t M_max = (layer == 0) ? header_->M0 : header_->M;
+        auto selected = select_neighbors(candidates, M_max);
+
+        // Connect new node to selected neighbors
+        for (const auto& s : selected) {
+            connect(new_id, s.node_id, s.dist, layer);
+        }
+
+        // Use the closest found as entry point for the next layer down
+        if (!candidates.empty()) {
+            ep_set = {candidates.front()};
+        }
+    }
+
+    // ---- Update entry point if new node is on a higher layer ----
+    if (new_level > header_->current_max_layer) {
+        header_->entry_point = new_id;
+        header_->current_max_layer = new_level;
+    }
+
+    return new_id;
+}
+
+// ============================================================================
+// Search (Algorithm 5 from HNSW paper — multi-layer search)
+// ============================================================================
+
+std::vector<SearchResult> HNSWIndex::search(
+    const float* query, std::size_t k, std::size_t ef) const
+{
+    if (header_->node_count == 0) {
+        return {};
+    }
+
+    if (ef == 0) {
+        ef = header_->ef_search;
+    }
+    // ef must be at least k
+    ef = std::max(ef, k);
+
+    // Start at the entry point
+    uint32_t ep = header_->entry_point;
+    float ep_dist = compute_distance(query, ep);
+
+    // Phase 1: Greedy search from top layer down to layer 1
+    for (int lc = static_cast<int>(header_->current_max_layer); lc > 0; --lc) {
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            auto nbrs = get_neighbors(ep, static_cast<uint8_t>(lc));
+            for (uint32_t nbr_id : nbrs) {
+                if (nbr_id == kInvalidNode) continue;
+                float d = compute_distance(query, nbr_id);
+                if (d < ep_dist) {
+                    ep = nbr_id;
+                    ep_dist = d;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // Phase 2: Search layer 0 with beam width ef
+    std::vector<Candidate> ep_set = {{ep, ep_dist}};
+    auto candidates = search_layer(query, ep_set, ef, 0);
+
+    // Take top k
+    std::size_t result_count = std::min(k, candidates.size());
+    std::vector<SearchResult> results;
+    results.reserve(result_count);
+
+    for (std::size_t i = 0; i < result_count; ++i) {
+        results.push_back({
+            node_meta(candidates[i].node_id)->entity_id,
+            candidates[i].dist
+        });
+    }
+
+    return results;
+}
+
+} // namespace apeiron::core
