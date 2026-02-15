@@ -1,0 +1,238 @@
+# ============================================================================
+# Apeiron — An Autopoietic Architecture for Semantic Data Discovery
+# ============================================================================
+#
+# Phase 1a: Core Substrate (Memory & Entity Management)
+#
+# Requirements:
+#   - C++23 compiler (GCC 13+, Clang 17+, MSVC 2022 17.7+, Apple Clang 16+)
+#   - CMake 3.25+
+#
+# Platforms: Linux, macOS, Windows  |  Architectures: x86_64, ARM64
+#
+# Usage:
+#   cmake -B build -DCMAKE_BUILD_TYPE=Release
+#   cmake --build build -j
+#   ctest --test-dir build --output-on-failure
+#
+# ============================================================================
+
+cmake_minimum_required(VERSION 3.25)
+
+project(apeiron
+    VERSION 0.1.0
+    DESCRIPTION "Autopoietic engine for semantic data discovery"
+    LANGUAGES CXX
+)
+
+# ============================================================================
+# Global Settings
+# ============================================================================
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# Build type default
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type" FORCE)
+    set_property(CACHE CMAKE_BUILD_TYPE PROPERTY STRINGS
+        "Debug" "Release" "RelWithDebInfo" "MinSizeRel")
+endif()
+
+# ============================================================================
+# Compiler Checks & Flags
+# ============================================================================
+
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    if(CMAKE_CXX_COMPILER_VERSION VERSION_LESS 13)
+        message(FATAL_ERROR "GCC 13+ required for C++23 support (found ${CMAKE_CXX_COMPILER_VERSION})")
+    endif()
+    add_compile_options(-Wall -Wextra -Wpedantic -Werror=return-type -Wconversion -Wsign-conversion)
+elseif(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    if(CMAKE_CXX_COMPILER_VERSION VERSION_LESS 17)
+        message(FATAL_ERROR "Clang 17+ required for C++23 support (found ${CMAKE_CXX_COMPILER_VERSION})")
+    endif()
+    add_compile_options(-Wall -Wextra -Wpedantic -Werror=return-type -Wconversion -Wsign-conversion)
+elseif(CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
+    if(CMAKE_CXX_COMPILER_VERSION VERSION_LESS 16)
+        message(FATAL_ERROR "Apple Clang 16+ required (found ${CMAKE_CXX_COMPILER_VERSION})")
+    endif()
+    add_compile_options(-Wall -Wextra -Wpedantic -Werror=return-type -Wconversion -Wsign-conversion)
+elseif(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    if(MSVC_VERSION LESS 1937)
+        message(FATAL_ERROR "MSVC 2022 17.7+ required (found ${MSVC_VERSION})")
+    endif()
+    add_compile_options(/W4 /permissive- /Zc:__cplusplus)
+endif()
+
+# ============================================================================
+# Architecture & SIMD Detection
+# ============================================================================
+
+include(CheckCXXCompilerFlag)
+
+# Detect architecture
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
+    set(APEIRON_ARCH "x86_64")
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|ARM64|arm64")
+    set(APEIRON_ARCH "arm64")
+else()
+    set(APEIRON_ARCH "generic")
+    message(WARNING "Unknown architecture: ${CMAKE_SYSTEM_PROCESSOR} — SIMD disabled")
+endif()
+
+# SIMD compile flags (applied to hot-path sources only, not globally)
+set(APEIRON_SIMD_FLAGS "")
+if(APEIRON_ARCH STREQUAL "x86_64")
+    if(NOT MSVC)
+        check_cxx_compiler_flag("-mavx2" HAVE_AVX2)
+        check_cxx_compiler_flag("-mfma" HAVE_FMA)
+        if(HAVE_AVX2)
+            list(APPEND APEIRON_SIMD_FLAGS "-mavx2")
+        endif()
+        if(HAVE_FMA)
+            list(APPEND APEIRON_SIMD_FLAGS "-mfma")
+        endif()
+    else()
+        # MSVC: AVX2 via /arch:AVX2
+        check_cxx_compiler_flag("/arch:AVX2" HAVE_AVX2)
+        if(HAVE_AVX2)
+            list(APPEND APEIRON_SIMD_FLAGS "/arch:AVX2")
+        endif()
+    endif()
+elseif(APEIRON_ARCH STREQUAL "arm64")
+    # NEON is baseline on ARM64 — no extra flags needed
+    set(HAVE_NEON TRUE)
+endif()
+
+# ============================================================================
+# Dependencies
+# ============================================================================
+
+include(FetchContent)
+
+# --- confy-cpp: Configuration management ---
+FetchContent_Declare(
+    confy
+    GIT_REPOSITORY https://github.com/araray/confy-cpp.git
+    GIT_TAG        main
+    GIT_SHALLOW    TRUE
+)
+FetchContent_MakeAvailable(confy)
+
+# ============================================================================
+# Library: libapeiron
+# ============================================================================
+
+add_library(apeiron_core STATIC
+    # Platform abstraction
+    src/platform/MemoryMap.cpp
+
+    # Core substrate
+    src/core/Superblock.cpp
+    src/core/HyperArena.cpp
+    src/core/EntityManager.cpp
+    src/core/ComponentRegistry.cpp
+)
+
+target_include_directories(apeiron_core PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>
+)
+
+target_link_libraries(apeiron_core PUBLIC
+    confy
+)
+
+# Platform-specific link dependencies
+if(WIN32)
+    # Nothing extra — Win32 APIs are always available
+elseif(APPLE)
+    # mmap is in libc on macOS
+else()
+    # Linux: may need -lrt for shm_open (we use file-backed mmap, but just in case)
+    target_link_libraries(apeiron_core PRIVATE
+        $<$<PLATFORM_ID:Linux>:rt>
+    )
+endif()
+
+# Compile definitions for platform/arch
+target_compile_definitions(apeiron_core PUBLIC
+    APEIRON_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+    APEIRON_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+    APEIRON_VERSION_PATCH=${PROJECT_VERSION_PATCH}
+    $<$<STREQUAL:${APEIRON_ARCH},x86_64>:APEIRON_ARCH_X86_64>
+    $<$<STREQUAL:${APEIRON_ARCH},arm64>:APEIRON_ARCH_ARM64>
+    $<$<BOOL:${HAVE_AVX2}>:APEIRON_HAS_AVX2>
+    $<$<BOOL:${HAVE_NEON}>:APEIRON_HAS_NEON>
+)
+
+# ============================================================================
+# CLI: aprn executable (stub for now)
+# ============================================================================
+
+add_executable(aprn src/main.cpp)
+target_link_libraries(aprn PRIVATE apeiron_core)
+set_target_properties(aprn PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
+# ============================================================================
+# Tests
+# ============================================================================
+
+include(CTest)
+if(BUILD_TESTING)
+    find_package(GTest QUIET)
+    if(NOT GTest_FOUND)
+        message(STATUS "GoogleTest not found, fetching from source...")
+        FetchContent_Declare(
+            googletest
+            GIT_REPOSITORY https://github.com/google/googletest.git
+            GIT_TAG        v1.14.0
+            GIT_SHALLOW    TRUE
+        )
+        set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+        FetchContent_MakeAvailable(googletest)
+    endif()
+
+    add_executable(apeiron_tests
+        tests/test_main.cpp
+        tests/test_memory_map.cpp
+        tests/test_superblock.cpp
+        tests/test_entity_manager.cpp
+        tests/test_component_registry.cpp
+        tests/test_hyper_arena.cpp
+    )
+
+    target_link_libraries(apeiron_tests PRIVATE
+        apeiron_core
+        GTest::gtest_main
+    )
+
+    include(GoogleTest)
+    gtest_discover_tests(apeiron_tests)
+endif()
+
+# ============================================================================
+# Status Summary
+# ============================================================================
+
+message(STATUS "")
+message(STATUS "=== Apeiron Build Configuration ===")
+message(STATUS "Version:      ${PROJECT_VERSION}")
+message(STATUS "Build type:   ${CMAKE_BUILD_TYPE}")
+message(STATUS "C++ compiler: ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}")
+message(STATUS "Architecture: ${APEIRON_ARCH}")
+message(STATUS "SIMD flags:   ${APEIRON_SIMD_FLAGS}")
+message(STATUS "Platform:     ${CMAKE_SYSTEM_NAME}")
+message(STATUS "Testing:      ${BUILD_TESTING}")
+message(STATUS "")
+message(STATUS "Phase 1a: Core Substrate")
+message(STATUS "  - Platform MemoryMap abstraction")
+message(STATUS "  - HyperArena (memory-mapped file engine)")
+message(STATUS "  - EntityManager (bitmask allocation)")
+message(STATUS "  - ComponentRegistry (dynamic SoA columns)")
+message(STATUS "")

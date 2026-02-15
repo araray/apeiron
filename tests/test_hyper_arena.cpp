@@ -1,0 +1,252 @@
+// ============================================================================
+// Apeiron — HyperArena Integration Tests
+// ============================================================================
+
+#include "apeiron/core/HyperArena.hpp"
+#include "apeiron/components/Components.hpp"
+#include "test_helpers.hpp"
+
+#include <gtest/gtest.h>
+
+#include <cstring>
+#include <string>
+
+using namespace apeiron;
+using namespace apeiron::core;
+using namespace apeiron::components;
+using namespace apeiron::test;
+
+// ---- Arena creation -------------------------------------------------------
+
+TEST(HyperArena, CreateNewArena) {
+    TempFile tmp;
+
+    HyperArena arena(ArenaOptions{
+        .path = tmp.path(),
+        .size_mb = 4,
+        .entity_capacity = 512,
+    });
+
+    const auto& sb = arena.superblock();
+    EXPECT_EQ(sb.magic, kArenaMagic);
+    EXPECT_EQ(sb.version, kArenaVersion);
+    EXPECT_EQ(sb.entity_capacity, 512u);
+    EXPECT_EQ(sb.entity_count, 0u);
+    EXPECT_EQ(arena.entities().count(), 0u);
+    EXPECT_EQ(arena.components().registered_count(), 0u);
+}
+
+TEST(HyperArena, ReopenExistingArena) {
+    TempFile tmp;
+
+    // Create and populate
+    {
+        HyperArena arena(ArenaOptions{
+            .path = tmp.path(),
+            .size_mb = 4,
+            .entity_capacity = 256,
+        });
+
+        auto eid = arena.entities().allocate();
+        ASSERT_TRUE(eid.has_value());
+        arena.flush();
+    }
+
+    // Reopen
+    {
+        HyperArena arena(ArenaOptions{
+            .path = tmp.path(),
+            .size_mb = 4,
+            .entity_capacity = 256,
+            .create_if_missing = false,
+        });
+
+        EXPECT_EQ(arena.entities().count(), 1u);
+        EXPECT_TRUE(arena.entities().is_alive(0));
+    }
+}
+
+TEST(HyperArena, RejectsCorruptFile) {
+    TempFile tmp;
+
+    // Create a valid arena then corrupt it
+    {
+        HyperArena arena(ArenaOptions{
+            .path = tmp.path(),
+            .size_mb = 1,
+            .entity_capacity = 64,
+        });
+        arena.flush();
+    }
+
+    // Corrupt the magic bytes
+    {
+        apeiron::platform::MemoryMap mmap(apeiron::platform::MapOptions{
+            .path = tmp.path(),
+            .size = 0,
+            .access = apeiron::platform::MapAccess::ReadWrite,
+            .create_if_missing = false,
+        });
+        auto* sb = static_cast<Superblock*>(mmap.data());
+        sb->magic = 0xBADBAD;
+        mmap.flush();
+    }
+
+    // Should throw on reopen
+    EXPECT_THROW(
+        HyperArena(ArenaOptions{
+            .path = tmp.path(),
+            .size_mb = 1,
+            .entity_capacity = 64,
+            .create_if_missing = false,
+        }),
+        std::runtime_error
+    );
+}
+
+// ---- Blob heap ------------------------------------------------------------
+
+TEST(HyperArena, BlobAppendAndRead) {
+    TempFile tmp;
+
+    HyperArena arena(ArenaOptions{
+        .path = tmp.path(),
+        .size_mb = 4,
+        .entity_capacity = 64,
+    });
+
+    std::string text1 = "Hello, Apeiron!";
+    std::string text2 = "The topology of knowledge.";
+
+    auto off1 = arena.blob_append(text1);
+    auto off2 = arena.blob_append(text2);
+
+    ASSERT_TRUE(off1.has_value());
+    ASSERT_TRUE(off2.has_value());
+
+    auto result1 = arena.blob_read_string(*off1, static_cast<uint32_t>(text1.size()));
+    auto result2 = arena.blob_read_string(*off2, static_cast<uint32_t>(text2.size()));
+
+    EXPECT_EQ(result1, text1);
+    EXPECT_EQ(result2, text2);
+}
+
+TEST(HyperArena, BlobPersistsAcrossReopen) {
+    TempFile tmp;
+    std::string text = "Persistent knowledge";
+    uint64_t offset = 0;
+    uint32_t len = static_cast<uint32_t>(text.size());
+
+    {
+        HyperArena arena(ArenaOptions{
+            .path = tmp.path(),
+            .size_mb = 4,
+            .entity_capacity = 64,
+        });
+
+        auto off = arena.blob_append(text);
+        ASSERT_TRUE(off.has_value());
+        offset = *off;
+        arena.flush();
+    }
+
+    {
+        HyperArena arena(ArenaOptions{
+            .path = tmp.path(),
+            .size_mb = 4,
+            .entity_capacity = 64,
+            .create_if_missing = false,
+        });
+
+        auto result = arena.blob_read_string(offset, len);
+        EXPECT_EQ(result, text);
+    }
+}
+
+TEST(HyperArena, BlobReadOutOfBoundsReturnsEmpty) {
+    TempFile tmp;
+
+    HyperArena arena(ArenaOptions{
+        .path = tmp.path(),
+        .size_mb = 1,
+        .entity_capacity = 64,
+    });
+
+    auto span = arena.blob_read(999999, 10);
+    EXPECT_TRUE(span.empty());
+
+    auto sv = arena.blob_read_string(999999, 10);
+    EXPECT_TRUE(sv.empty());
+}
+
+// ---- End-to-end: entity + component + blob --------------------------------
+
+TEST(HyperArena, EndToEndEntityComponentBlob) {
+    TempFile tmp;
+
+    HyperArena arena(ArenaOptions{
+        .path = tmp.path(),
+        .size_mb = 8,
+        .entity_capacity = 256,
+    });
+
+    // Register components
+    auto topo_id = arena.components().register_component<TopologyComponent>("Topology");
+    auto text_id = arena.components().register_component<TextRef>("TextRef");
+    ASSERT_TRUE(topo_id.has_value());
+    ASSERT_TRUE(text_id.has_value());
+
+    // Create an entity
+    auto eid = arena.entities().allocate();
+    ASSERT_TRUE(eid.has_value());
+
+    // Store text in blob heap
+    std::string doc_text = "Sheaf cohomology detects global inconsistencies.";
+    auto blob_off = arena.blob_append(doc_text);
+    ASSERT_TRUE(blob_off.has_value());
+
+    // Set TextRef component to point to the blob
+    auto* tref = arena.components().get<TextRef>(*text_id, *eid);
+    tref->offset = *blob_off;
+    tref->length = static_cast<uint32_t>(doc_text.size());
+
+    // Set topology
+    auto* topo = arena.components().get<TopologyComponent>(*topo_id, *eid);
+    topo->cluster_id = 3;
+    topo->centrality = 0.87f;
+    topo->persistence = 0.42f;
+
+    // Verify everything reads back correctly
+    EXPECT_TRUE(arena.entities().is_alive(*eid));
+    EXPECT_EQ(arena.entities().count(), 1u);
+
+    const auto* tref_r = arena.components().get<TextRef>(*text_id, *eid);
+    auto text_back = arena.blob_read_string(tref_r->offset, tref_r->length);
+    EXPECT_EQ(text_back, doc_text);
+
+    const auto* topo_r = arena.components().get<TopologyComponent>(*topo_id, *eid);
+    EXPECT_EQ(topo_r->cluster_id, 3u);
+    EXPECT_FLOAT_EQ(topo_r->centrality, 0.87f);
+
+    // Destroy entity
+    arena.entities().destroy(*eid);
+    EXPECT_FALSE(arena.entities().is_alive(*eid));
+    EXPECT_EQ(arena.entities().count(), 0u);
+}
+
+// ---- Size validation ------------------------------------------------------
+
+TEST(HyperArena, RejectsTooSmallArena) {
+    TempFile tmp;
+
+    // Entity capacity 1M with 1 MiB total is impossibly small
+    // because bitmask alone would be 128K
+    EXPECT_THROW(
+        HyperArena(ArenaOptions{
+            .path = tmp.path(),
+            .size_mb = 1,
+            .entity_capacity = 10'000'000,
+        }),
+        std::invalid_argument
+    );
+}

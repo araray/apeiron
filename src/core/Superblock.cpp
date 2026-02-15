@@ -1,0 +1,96 @@
+// ============================================================================
+// Apeiron — Superblock Implementation
+// ============================================================================
+
+#include "apeiron/core/Superblock.hpp"
+
+#include <chrono>
+#include <cstring>
+
+namespace apeiron::core {
+
+const char* validate_superblock(const Superblock& sb) noexcept {
+    if (sb.magic != kArenaMagic) {
+        return "Invalid magic bytes (expected 'APRN')";
+    }
+    if (sb.version != kArenaVersion) {
+        return "Unsupported arena version";
+    }
+    if (sb.entity_capacity == 0) {
+        return "Entity capacity must be > 0";
+    }
+    if (sb.bitmask_offset < sizeof(Superblock)) {
+        return "Bitmask offset overlaps superblock";
+    }
+    if (sb.registry_offset < sb.bitmask_offset + sb.bitmask_size) {
+        return "Registry offset overlaps bitmask region";
+    }
+    if (sb.dense_arrays_offset < sb.registry_offset + sb.registry_size) {
+        return "Dense arrays offset overlaps registry region";
+    }
+    if (sb.blob_heap_offset < sb.dense_arrays_offset + sb.dense_arrays_size) {
+        return "Blob heap offset overlaps dense arrays region";
+    }
+    if (sb.blob_heap_used > sb.blob_heap_size) {
+        return "Blob heap used exceeds capacity";
+    }
+    return nullptr; // Valid
+}
+
+void init_superblock(Superblock& sb, uint64_t capacity, std::size_t total_size) {
+    // Zero the entire superblock first
+    std::memset(&sb, 0, sizeof(Superblock));
+
+    sb.magic   = kArenaMagic;
+    sb.version = kArenaVersion;
+
+    // Creation timestamp
+    auto now = std::chrono::system_clock::now();
+    sb.creation_timestamp = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(
+            now.time_since_epoch()
+        ).count()
+    );
+
+    sb.entity_capacity = capacity;
+    sb.entity_count    = 0;
+    sb.free_list_head  = kInvalidEntity;
+
+    // ---- Compute region layout ----
+    // All offsets are aligned to kCacheLineSize (64 bytes).
+
+    // Region 1: Entity bitmask — 1 bit per entity, packed into bytes.
+    std::size_t offset = align_up(sizeof(Superblock), kCacheLineSize);
+    std::size_t bitmask_bytes = align_up((capacity + 7) / 8, kCacheLineSize);
+    sb.bitmask_offset = offset;
+    sb.bitmask_size   = bitmask_bytes;
+    offset += bitmask_bytes;
+
+    // Region 2: Component registry metadata.
+    // Fixed-size table of kMaxComponentTypes entries.
+    // Each entry: 64 bytes (component name, element size, array offset, etc.)
+    std::size_t registry_bytes = align_up(
+        static_cast<std::size_t>(kMaxComponentTypes) * 64, kCacheLineSize);
+    sb.registry_offset = offset;
+    sb.registry_size   = registry_bytes;
+    offset += registry_bytes;
+
+    // Region 3: Dense component arrays.
+    // We reserve a large chunk; individual arrays are sub-allocated from here.
+    // For now, we give 70% of remaining space to dense arrays,
+    // and 30% to the blob heap. This ratio can be made configurable later.
+    std::size_t remaining = (total_size > offset) ? (total_size - offset) : 0;
+    std::size_t dense_size = align_up((remaining * 70) / 100, kCacheLineSize);
+    std::size_t blob_size  = align_up(remaining - dense_size, kCacheLineSize);
+
+    sb.dense_arrays_offset = offset;
+    sb.dense_arrays_size   = dense_size;
+    offset += dense_size;
+
+    // Region 4: Blob heap (append-only text storage).
+    sb.blob_heap_offset = offset;
+    sb.blob_heap_size   = blob_size;
+    sb.blob_heap_used   = 0;
+}
+
+} // namespace apeiron::core

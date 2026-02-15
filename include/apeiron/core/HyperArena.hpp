@@ -1,0 +1,114 @@
+// ============================================================================
+// Apeiron — HyperArena (Top-Level Arena Manager)
+// ============================================================================
+//
+// The HyperArena is the central data store for Apeiron. It:
+//   1. Opens (or creates) a memory-mapped arena file.
+//   2. Initializes or validates the Superblock.
+//   3. Provides access to the EntityManager and ComponentRegistry.
+//   4. Manages the blob heap for variable-length text storage.
+//
+// Usage:
+//   ArenaOptions opts { .path = "knowledge.aprn", .size_mb = 256, .entity_capacity = 1'000'000 };
+//   HyperArena arena(opts);
+//   auto eid = arena.entities().allocate();
+//   auto comp_id = arena.components().register_component<VectorComponent>("Vector");
+//   auto* vec = arena.components().get<VectorComponent>(comp_id, *eid);
+//
+// ============================================================================
+
+#pragma once
+
+#include "apeiron/core/ComponentRegistry.hpp"
+#include "apeiron/core/EntityManager.hpp"
+#include "apeiron/core/Superblock.hpp"
+#include "apeiron/core/Types.hpp"
+#include "apeiron/platform/MemoryMap.hpp"
+
+#include <cstddef>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+
+namespace apeiron::core {
+
+/// Configuration for creating/opening an arena.
+struct ArenaOptions {
+    std::filesystem::path path;                          ///< File path
+    std::size_t           size_mb = 256;                 ///< Total file size in MiB
+    uint64_t              entity_capacity = kDefaultEntityCapacity; ///< Max entities
+    bool                  create_if_missing = true;      ///< Create file if absent
+    bool                  read_only = false;              ///< Open read-only
+};
+
+/// The top-level arena manager. Owns the MemoryMap and provides
+/// EntityManager and ComponentRegistry access.
+class HyperArena {
+public:
+    /// Open or create an arena file.
+    /// @throws std::system_error on mmap failure.
+    /// @throws std::runtime_error if existing file has invalid superblock.
+    explicit HyperArena(const ArenaOptions& opts);
+
+    /// Non-copyable, movable.
+    HyperArena(const HyperArena&) = delete;
+    HyperArena& operator=(const HyperArena&) = delete;
+    HyperArena(HyperArena&&) noexcept = default;
+    HyperArena& operator=(HyperArena&&) noexcept = default;
+
+    ~HyperArena() = default;
+
+    // -- Sub-system access --------------------------------------------------
+
+    /// Access the entity manager (allocation, destruction, queries).
+    [[nodiscard]] EntityManager&       entities()       { return *entities_; }
+    [[nodiscard]] const EntityManager& entities() const { return *entities_; }
+
+    /// Access the component registry (register types, get data pointers).
+    [[nodiscard]] ComponentRegistry&       components()       { return *components_; }
+    [[nodiscard]] const ComponentRegistry& components() const { return *components_; }
+
+    /// Access the superblock (metadata).
+    [[nodiscard]] const Superblock& superblock() const { return *sb_; }
+
+    // -- Blob heap ----------------------------------------------------------
+
+    /// Append variable-length data to the blob heap.
+    /// @returns Offset within the blob heap, or std::nullopt if heap is full.
+    [[nodiscard]] std::optional<uint64_t> blob_append(std::span<const std::byte> data);
+
+    /// Convenience overload for string data.
+    [[nodiscard]] std::optional<uint64_t> blob_append(std::string_view text);
+
+    /// Read data from the blob heap.
+    /// @returns Span of bytes at the given offset and length.
+    [[nodiscard]] std::span<const std::byte> blob_read(uint64_t offset, uint32_t length) const;
+
+    /// Read a string from the blob heap.
+    [[nodiscard]] std::string_view blob_read_string(uint64_t offset, uint32_t length) const;
+
+    // -- Persistence --------------------------------------------------------
+
+    /// Flush all dirty pages to disk.
+    void flush(bool async = false) { mmap_.flush(async); }
+
+    /// Path of the arena file.
+    [[nodiscard]] const std::filesystem::path& path() const { return mmap_.path(); }
+
+    /// Total mapped size in bytes.
+    [[nodiscard]] std::size_t mapped_size() const { return mmap_.size(); }
+
+private:
+    platform::MemoryMap               mmap_;
+    Superblock*                       sb_ = nullptr;
+    std::unique_ptr<EntityManager>    entities_;
+    std::unique_ptr<ComponentRegistry> components_;
+
+    // Cached pointers into the mapped region
+    std::byte* blob_base_ = nullptr;
+};
+
+} // namespace apeiron::core

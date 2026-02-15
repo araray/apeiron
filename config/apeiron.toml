@@ -1,0 +1,30 @@
+# Apeiron Default Configuration
+# Override with environment variables prefixed with APRN_
+# e.g., APRN_ARENA_SIZE_MB=512
+
+[arena]
+size_mb = 256
+entity_capacity = 1048576    # 1M entities
+
+[embedding]
+dimension = 1536             # OpenAI ada-002 default
+
+[hnsw]
+M = 16                       # Max connections per layer
+ef_construction = 200        # Build-time beam width
+ef_search = 50               # Query-time beam width
+max_layers = 6
+
+[physarum]
+iterations = 100
+decay_rate = 0.5
+adaptation_step = 0.1
+
+[automata]
+ch_threshold = 0.3           # Minimum CH-score to hallucinate a link
+scan_interval_ms = 1000      # Background scan interval
+
+[tui]
+braille_enabled = true
+color_mode = "truecolor"     # "truecolor", "256", "basic"
+refresh_rate_ms = 16          # ~60 FPS
