@@ -18,6 +18,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -33,12 +34,14 @@ void print_version() {
 void print_usage() {
     print_version();
     std::cout << "\nUsage:\n"
-              << "  aprn init  <path>                    Create a new arena file\n"
-              << "  aprn info  <path>                    Show arena metadata\n"
-              << "  aprn index <path> <vectors.bin>      Index vectors from binary file\n"
-              << "  aprn query <path> <vector.bin> [-k N] Search for nearest neighbors\n"
-              << "  aprn --version                       Show version\n"
-              << "  aprn --help                          Show this help\n"
+              << "  aprn init   <path>                    Create a new arena file\n"
+              << "  aprn info   <path>                    Show arena metadata\n"
+              << "  aprn index  <path> <vectors.bin>      Index vectors from binary file\n"
+              << "  aprn query  <path> <vector.bin> [-k N] Search for nearest neighbors\n"
+              << "  aprn tui    [<path>]                  Launch interactive TUI dashboard\n"
+              << "  aprn render [<path>] [-w W] [-h H]    Render graph to Braille (stdout)\n"
+              << "  aprn --version                        Show version\n"
+              << "  aprn --help                           Show this help\n"
               << "\n"
               << "Vector file format (binary, little-endian):\n"
               << "  uint32_t count          Number of vectors\n"
@@ -311,6 +314,90 @@ int cmd_query(const std::string& arena_path, const std::string& query_path, int 
     }
 }
 
+/// Build a demo graph for `tui` / `render` when no arena is provided.
+/// Creates a small-world-ish graph for demonstration purposes.
+apeiron::core::Graph build_demo_graph(uint32_t n = 30) {
+    apeiron::core::Graph g(n);
+    // Ring backbone
+    for (uint32_t i = 0; i < n; i++) {
+        g.add_edge(i, (i + 1) % n);
+    }
+    // Short-range connections (small-world)
+    for (uint32_t i = 0; i < n; i++) {
+        if (i + 2 < n) g.add_edge(i, i + 2, 0.5f);
+    }
+    // A few long-range connections
+    if (n > 10) {
+        g.add_edge(0, n / 3, 0.3f, 1.0f, apeiron::core::EdgeType::Hallucinated);
+        g.add_edge(n / 3, 2 * n / 3, 0.3f, 1.0f, apeiron::core::EdgeType::Hallucinated);
+        g.add_edge(0, 2 * n / 3, 0.2f, 1.0f, apeiron::core::EdgeType::Physarum);
+    }
+    return g;
+}
+
+int cmd_tui([[maybe_unused]] int argc, [[maybe_unused]] char* argv[]) {
+    // Optional arena path argument (unused for now — demo graph)
+    std::cout << "Launching Apeiron TUI...\n";
+
+    auto graph = build_demo_graph(30);
+    std::vector<uint32_t> communities;
+    communities.reserve(graph.num_nodes());
+    for (uint32_t i = 0; i < graph.num_nodes(); i++) {
+        communities.push_back(i / 10); // 3 communities
+    }
+
+    apeiron::ui::TuiApp app;
+    app.set_graph(graph);
+    app.set_communities(std::move(communities));
+    app.set_command_handler([](const std::string& cmd) -> std::string {
+        if (cmd == "help") {
+            return "Commands: help, stats, quit";
+        }
+        if (cmd == "stats") {
+            return "Demo graph — use 'aprn tui <arena>' for real data";
+        }
+        return "Unknown command: " + cmd + " (try 'help')";
+    });
+
+    try {
+        app.run();
+    } catch (const std::exception& e) {
+        std::cerr << "TUI error: " << e.what() << "\n";
+        return 1;
+    }
+    return 0;
+}
+
+int cmd_render(int argc, char* argv[]) {
+    uint32_t canvas_w = 160;
+    uint32_t canvas_h = 80;
+    bool use_color = true;
+
+    // Parse optional flags
+    for (int i = 2; i < argc; i++) {
+        std::string arg = argv[i];
+        if ((arg == "-w" || arg == "--width") && i + 1 < argc) {
+            canvas_w = static_cast<uint32_t>(std::atoi(argv[++i]));
+        } else if ((arg == "-h" || arg == "--height") && i + 1 < argc) {
+            canvas_h = static_cast<uint32_t>(std::atoi(argv[++i]));
+        } else if (arg == "--no-color") {
+            use_color = false;
+        }
+    }
+
+    auto graph = build_demo_graph(30);
+    std::vector<uint32_t> communities;
+    communities.reserve(graph.num_nodes());
+    for (uint32_t i = 0; i < graph.num_nodes(); i++) {
+        communities.push_back(i / 10);
+    }
+
+    auto output = apeiron::ui::render_graph(graph, canvas_w, canvas_h,
+                                             communities, use_color);
+    std::cout << output << "\n";
+    return 0;
+}
+
 } // anonymous namespace
 
 int main(int argc, char* argv[]) {
@@ -362,6 +449,12 @@ int main(int argc, char* argv[]) {
             }
         }
         return cmd_query(argv[2], argv[3], k);
+    }
+    if (cmd == "tui") {
+        return cmd_tui(argc, argv);
+    }
+    if (cmd == "render") {
+        return cmd_render(argc, argv);
     }
 
     std::cerr << "Unknown command: " << cmd << "\n";

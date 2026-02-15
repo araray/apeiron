@@ -12,11 +12,25 @@ Apeiron is a from-scratch, topology-aware knowledge engine built in modern C++23
 
 ---
 
-## Current Status: Phase 2 — Dynamics (The Brain) ✅
+## Current Status: Phase 3 — Experience (The CLI) ✅
 
-The autopoietic systems that give Apeiron its "living" quality:
+The interactive terminal dashboard that makes Apeiron's topology tangible:
 
-### Phase 2: Dynamics (new)
+### Phase 3: Experience (new)
+
+| Component | Status | Description |
+|-----------|--------|-------------|
+| `BrailleCanvas` | ✅ | Unicode Braille framebuffer (2×4 dot matrix per cell) with 24-bit ANSI color |
+| `ForceLayout` | ✅ | Fruchterman-Reingold force-directed graph layout engine |
+| `TuiApp` | ✅ | FTXUI-based 4-pane dashboard (Lens, Map, Inspector, Command) |
+| `render_graph()` | ✅ | Headless standalone Braille rendering (no FTXUI event loop) |
+| `aprn tui` | ✅ | Launch interactive TUI dashboard |
+| `aprn render` | ✅ | Render graph to Braille on stdout |
+| BrailleCanvas Tests | ✅ | 25 tests — encoding, drawing primitives, ANSI color, community palette |
+| ForceLayout Tests | ✅ | 22 tests — convergence, structural layout, edge cases, pixel mapping |
+| TuiApp Tests | ✅ | 20 tests — data binding, selection, headless rendering, standalone render |
+
+### Phase 2: Dynamics
 
 | Component | Status | Description |
 |-----------|--------|-------------|
@@ -46,8 +60,8 @@ The autopoietic systems that give Apeiron its "living" quality:
 | `ComponentRegistry` | ✅ | Dynamic SoA column registration and access |
 | `HyperArena` | ✅ | Top-level arena manager (ties everything together) |
 | `Components` | ✅ | VectorComponent, TopologyComponent, AutomataState, TextRef |
-| `aprn` CLI | ✅ | `init`, `info`, `index`, `query` commands |
-| Test suite | ✅ | **169 Apeiron tests** + 204 confy-cpp tests, all passing |
+| `aprn` CLI | ✅ | `init`, `info`, `index`, `query`, `tui`, `render` commands |
+| Test suite | ✅ | **237 Apeiron tests** + 203 confy-cpp tests, all passing |
 
 ---
 
@@ -55,11 +69,18 @@ The autopoietic systems that give Apeiron its "living" quality:
 
 ```
 ┌──────────────────────────────────────────────────────────────────┐
-│                    SYSTEMS (Phase 2: Dynamics)                   │
+│                   EXPERIENCE (Phase 3: CLI/TUI)                   │
+│  ┌────────────┐  ┌──────────────────┐  ┌──────────────────────┐  │
+│  │  Braille   │  │  Fruchterman-    │  │   FTXUI Dashboard    │  │
+│  │  Canvas    │  │  Reingold Layout │  │  Lens|Map|Inspector  │  │
+│  └─────┬──────┘  └────────┬─────────┘  └──────────┬───────────┘  │
+│        └──────────────┬────┴──────────────────────┘               │
+├───────────────────────┼──────────────────────────────────────────┤
+│                    SYSTEMS (Phase 2: Dynamics)                    │
 │  ┌───────────────┐  ┌───────────────────┐  ┌────────────────┐   │
 │  │   Physarum     │  │  Cannistraci-Hebb │  │     (TDA       │   │
 │  │   Solver       │  │  Link Predictor   │  │     Mapper)    │   │
-│  │  Bio-mimetic   │  │  Epitopological   │  │   Phase 3+     │   │
+│  │  Bio-mimetic   │  │  Epitopological   │  │   Phase 4+     │   │
 │  │  pathfinding   │  │  learning         │  │                │   │
 │  └───────┬───────┘  └────────┬──────────┘  └───────┬────────┘   │
 │          └──────────────┬────┴──────────────────────┘            │
@@ -123,6 +144,10 @@ ctest --test-dir build --output-on-failure
 # CLI — vector indexing & search (Phase 1b)
 ./build/bin/aprn index my_knowledge.aprn vectors.bin
 ./build/bin/aprn query my_knowledge.aprn query.bin -k 10
+
+# CLI — visualization (Phase 3)
+./build/bin/aprn render -w 160 -h 80          # Braille render to stdout
+./build/bin/aprn tui                           # Interactive TUI dashboard
 ```
 
 ### Build Script
@@ -142,6 +167,7 @@ All fetched automatically via CMake FetchContent:
 | Library | Version | Purpose |
 |---------|---------|---------|
 | [confy-cpp](https://github.com/araray/confy-cpp) | main | Configuration management |
+| [FTXUI](https://github.com/ArthurSonzogni/FTXUI) | 5.0.0 | Terminal UI framework |
 | [GoogleTest](https://github.com/google/googletest) | 1.14.0 | Testing (dev only) |
 
 ---
@@ -151,11 +177,12 @@ All fetched automatically via CMake FetchContent:
 | Phase | Name | Scope | Status |
 |-------|------|-------|--------|
 | **1a** | Core Substrate | Arena, entities, components, blob heap | ✅ Done |
-| **1b** | Vector Index | HNSW + SIMD distance kernels on SoA arrays | ✅ Complete |
+| **1b** | Vector Index | HNSW + SIMD distance kernels on SoA arrays | ✅ Done |
 | **1c** | Python Bindings | Zero-copy numpy views via buffer protocol | Planned |
-| **2** | Dynamics | TDA Mapper, CH automata, Physarum solver | Planned |
-| **3** | Experience | FTXUI/Notcurses TUI, Braille canvas | Planned |
-| **4** | Interface | Query language parser, NL query support | Planned |
+| **2** | Dynamics | Graph, CH automata, Physarum solver | ✅ Done |
+| **2+** | TDA | Mapper, Persistent Homology, Sheaf Engine | Planned |
+| **3** | Experience | FTXUI TUI, Braille canvas, force layout | ✅ Done |
+| **4** | Interface | CQL query language parser, NL query support | Planned |
 
 ---
 

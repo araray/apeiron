@@ -122,6 +122,17 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(confy)
 
+# --- FTXUI: Terminal User Interface library (Phase 3) ---
+FetchContent_Declare(
+    ftxui
+    GIT_REPOSITORY https://github.com/ArthurSonzogni/FTXUI.git
+    GIT_TAG        v5.0.0
+    GIT_SHALLOW    TRUE
+)
+set(FTXUI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(FTXUI_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(ftxui)
+
 # ============================================================================
 # Library: libapeiron
 # ============================================================================
@@ -142,6 +153,11 @@ add_library(apeiron_core STATIC
     # Phase 2: Dynamics (systems)
     src/systems/PhysarumSolver.cpp
     src/systems/CannistraciHebb.cpp
+
+    # Phase 3: Experience (UI)
+    src/ui/BrailleCanvas.cpp
+    src/ui/ForceLayout.cpp
+    src/ui/TuiApp.cpp
 )
 
 # Apply SIMD flags to hot-path sources (not globally, to avoid issues with
@@ -162,6 +178,9 @@ target_include_directories(apeiron_core PUBLIC
 
 target_link_libraries(apeiron_core PUBLIC
     confy
+    ftxui::screen
+    ftxui::dom
+    ftxui::component
 )
 
 # Platform-specific link dependencies
@@ -228,6 +247,9 @@ if(BUILD_TESTING)
         tests/test_graph.cpp
         tests/test_physarum.cpp
         tests/test_cannistraci_hebb.cpp
+        tests/test_braille_canvas.cpp
+        tests/test_force_layout.cpp
+        tests/test_tui_app.cpp
     )
 
     target_link_libraries(apeiron_tests PRIVATE
@@ -268,4 +290,9 @@ message(STATUS "Phase 2: Dynamics (Brain) ✓")
 message(STATUS "  - Graph adjacency structure")
 message(STATUS "  - Physarum flux solver (bio-mimetic pathfinding)")
 message(STATUS "  - Cannistraci-Hebb link prediction (epitopological engine)")
+message(STATUS "")
+message(STATUS "Phase 3: Experience (CLI) ✓")
+message(STATUS "  - Braille canvas rasterizer")
+message(STATUS "  - Fruchterman-Reingold force layout")
+message(STATUS "  - FTXUI split-pane dashboard")
 message(STATUS "")

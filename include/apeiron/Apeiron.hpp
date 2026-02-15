@@ -27,3 +27,8 @@
 // Systems (Phase 2: Dynamics)
 #include "apeiron/systems/PhysarumSolver.hpp"
 #include "apeiron/systems/CannistraciHebb.hpp"
+
+// UI (Phase 3: Experience)
+#include "apeiron/ui/BrailleCanvas.hpp"
+#include "apeiron/ui/ForceLayout.hpp"
+#include "apeiron/ui/TuiApp.hpp"

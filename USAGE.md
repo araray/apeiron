@@ -86,6 +86,36 @@ Query 0 (182.6 µs, k=5):
   [4] entity=97   dist=0.679557
 ```
 
+### Interactive TUI Dashboard (Phase 3)
+
+```bash
+aprn tui [<arena>]
+```
+
+Launch the interactive 4-pane terminal dashboard. Without an arena argument, a demo graph is rendered. The TUI features:
+
+- **Lens pane** (left): Layout parameter sliders (iterations, gravity), relayout button, graph stats
+- **Map pane** (center): Real-time Braille canvas graph visualization via FTXUI
+- **Inspector pane** (right): Node details, degree, community, hallucinated links
+- **Command pane** (bottom): REPL for commands (`help`, `stats`)
+
+**Navigation:** Arrow keys ← → cycle through nodes, `q` quits, `Enter` runs commands.
+
+### Headless Braille Render (Phase 3)
+
+```bash
+aprn render [-w WIDTH] [-h HEIGHT] [--no-color]
+```
+
+Render a graph to Unicode Braille characters on stdout. Useful for scripting, piping to files, or terminals without FTXUI support.
+
+**Example:**
+```bash
+$ aprn render -w 80 -h 40 --no-color
+⠀⠀⡏⠙⡻⠛⠭⠿⣫⣍⣉⠉⣉⣭⣛⡩⠭⠝⠛⠛⠉⠉...
+⠀⠀⡗⠉⠀⠀⠀⠀⠀⠀⠈⠹⡫⡀⠀⠀⠀⠀⠀⠀⠀...
+```
+
 ---
 
 ## Library API (C++)
@@ -416,4 +446,102 @@ auto result = solver.solve(graph, source, sink);
 
 // 4. The new edges change neighborhood structure → next CH round
 //    finds different candidates. The system is self-improving.
+```
+
+---
+
+## Phase 3: Experience API
+
+### BrailleCanvas (Terminal Pixel Rasterizer)
+
+```cpp
+#include "apeiron/ui/BrailleCanvas.hpp"
+using namespace apeiron::ui;
+
+// Create a 160×100 pixel canvas (80×25 character cells)
+BrailleCanvas canvas(160, 100);
+
+// Draw primitives
+canvas.set(10, 20, colors::kRed);           // Single pixel
+canvas.draw_line(0, 0, 100, 50, colors::kGreen);  // Bresenham
+canvas.draw_circle(80, 50, 20, colors::kBlue);    // Midpoint circle
+canvas.fill_circle(80, 50, 10, colors::kCyan);    // Filled disk
+canvas.draw_marker(40, 40, colors::kYellow);       // Fill entire Braille cell
+
+// Render to string
+std::cout << canvas.render_utf8(true);  // true = ANSI 24-bit color
+
+// Cell-level access (for FTXUI integration)
+char32_t ch = canvas.cell_char(0, 0);   // Braille codepoint
+Color c = canvas.cell_color(0, 0);       // Cell foreground color
+
+// Community color palette (golden-ratio hue walk)
+Color c0 = community_color(0);  // Distinct color per community ID
+Color c1 = community_color(1);
+```
+
+### ForceLayout (Fruchterman-Reingold)
+
+```cpp
+#include "apeiron/ui/ForceLayout.hpp"
+using namespace apeiron::ui;
+
+// Configure layout
+ForceLayoutParams params;
+params.width = 200.0f;
+params.height = 200.0f;
+params.iterations = 100;
+params.seed = 42;        // Deterministic output
+params.gravity = 1.0f;   // Center gravity
+
+// Full computation
+ForceLayout layout(params);
+layout.compute(graph);
+auto& pos = layout.positions();  // vector<NodePos>
+
+// Incremental iteration
+layout.init(graph);
+while (layout.temperature() > 0.1f) {
+    float temp = layout.step();
+}
+
+// Map to pixel coordinates
+auto pixels = layout.to_pixels(160, 100, 5.0f);  // (canvas_w, canvas_h, margin)
+// pixels[i] = {uint32_t x, uint32_t y}
+```
+
+### TuiApp (Interactive Dashboard)
+
+```cpp
+#include "apeiron/ui/TuiApp.hpp"
+using namespace apeiron::ui;
+
+TuiApp app;
+app.set_graph(graph);
+app.set_communities({0, 0, 1, 1, 2, 2});  // Color nodes by cluster
+
+// Custom command handler
+app.set_command_handler([](const std::string& cmd) -> std::string {
+    if (cmd == "help") return "Commands: help, search <term>";
+    return "Unknown: " + cmd;
+});
+
+// Custom node info resolver (for Inspector pane)
+app.set_node_info_resolver([](uint32_t id) -> NodeInfo {
+    NodeInfo info;
+    info.node_id = id;
+    info.label = "Document #" + std::to_string(id);
+    return info;
+});
+
+// Launch interactive TUI (blocks until quit)
+app.run();
+
+// Headless rendering (no FTXUI event loop)
+std::string frame = app.render_frame(80, 25);  // char columns × char rows
+std::cout << frame;
+
+// Standalone rendering (no TuiApp needed)
+std::string output = render_graph(graph, 160, 100, communities, true);
+std::cout << output;
 ```

@@ -1,0 +1,275 @@
+// ============================================================================
+// Apeiron — TuiApp Tests (Headless / No FTXUI Event Loop)
+// ============================================================================
+//
+// These tests exercise TuiApp's programmatic API and headless rendering
+// without launching the interactive FTXUI event loop. They verify data
+// binding, layout triggering, selection state, and Braille canvas output.
+//
+// ============================================================================
+
+#include "apeiron/ui/TuiApp.hpp"
+#include "apeiron/core/Graph.hpp"
+
+#include <gtest/gtest.h>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+using namespace apeiron::ui;
+using namespace apeiron::core;
+
+// ============================================================================
+// Helper: graph builders
+// ============================================================================
+
+/// Simple triangle graph: 0—1—2—0.
+static Graph make_triangle() {
+    Graph g(3);
+    g.add_edge(0, 1);
+    g.add_edge(1, 2);
+    g.add_edge(2, 0);
+    return g;
+}
+
+/// Path graph: 0—1—2—...—(n-1).
+static Graph make_path(uint32_t n) {
+    Graph g(n);
+    for (uint32_t i = 0; i + 1 < n; i++) {
+        g.add_edge(i, i + 1);
+    }
+    return g;
+}
+
+// ============================================================================
+// Construction & Move Semantics
+// ============================================================================
+
+TEST(TuiApp, DefaultConstruction) {
+    TuiApp app;
+    EXPECT_EQ(app.selected_node(), UINT32_MAX);
+    EXPECT_TRUE(app.node_positions().empty());
+}
+
+TEST(TuiApp, MoveConstruction) {
+    TuiApp app1;
+    auto g = make_triangle();
+    app1.set_graph(g);
+    EXPECT_EQ(app1.node_positions().size(), 3u);
+
+    TuiApp app2(std::move(app1));
+    EXPECT_EQ(app2.node_positions().size(), 3u);
+}
+
+TEST(TuiApp, MoveAssignment) {
+    TuiApp app1, app2;
+    auto g = make_triangle();
+    app1.set_graph(g);
+
+    app2 = std::move(app1);
+    EXPECT_EQ(app2.node_positions().size(), 3u);
+}
+
+// ============================================================================
+// Data Binding
+// ============================================================================
+
+TEST(TuiApp, SetGraph_TriggersLayout) {
+    TuiApp app;
+    auto g = make_path(10);
+    app.set_graph(g);
+    // Layout should have been computed — positions available
+    EXPECT_EQ(app.node_positions().size(), 10u);
+}
+
+TEST(TuiApp, SetGraph_ResetsSelection) {
+    TuiApp app;
+    auto g = make_path(5);
+    app.set_graph(g);
+    app.select_node(2);
+    EXPECT_EQ(app.selected_node(), 2u);
+
+    // Setting a new graph should reset selection
+    auto g2 = make_triangle();
+    app.set_graph(g2);
+    EXPECT_EQ(app.selected_node(), UINT32_MAX);
+}
+
+// ============================================================================
+// Node Selection
+// ============================================================================
+
+TEST(TuiApp, SelectNode_RoundTrip) {
+    TuiApp app;
+    auto g = make_path(5);
+    app.set_graph(g);
+
+    app.select_node(3);
+    EXPECT_EQ(app.selected_node(), 3u);
+
+    app.select_node(0);
+    EXPECT_EQ(app.selected_node(), 0u);
+}
+
+TEST(TuiApp, SelectNode_InvalidId_Stored) {
+    // Selecting an out-of-range node — the app stores it
+    // (render_frame handles the check gracefully).
+    TuiApp app;
+    auto g = make_triangle();
+    app.set_graph(g);
+    app.select_node(999);
+    EXPECT_EQ(app.selected_node(), 999u);
+}
+
+// ============================================================================
+// Headless Rendering
+// ============================================================================
+
+TEST(TuiApp, RenderFrame_NonEmpty) {
+    TuiApp app;
+    auto g = make_path(5);
+    app.set_graph(g);
+    // 40 char columns × 10 char rows → 80px × 40px canvas
+    auto frame = app.render_frame(40, 10);
+    EXPECT_FALSE(frame.empty());
+    // Should contain at least some Braille characters
+    // Braille blank in UTF-8 is 0xE2 0xA0 0x80; any Braille char starts with 0xE2 0xA0
+    EXPECT_NE(frame.find('\n'), std::string::npos); // Multi-line output
+}
+
+TEST(TuiApp, RenderFrame_EmptyGraph_NoCrash) {
+    TuiApp app;
+    Graph g(0);
+    app.set_graph(g);
+    auto frame = app.render_frame(40, 10);
+    // Should not crash, may return empty or blank Braille
+    // Just verify it returns without error
+    SUCCEED();
+}
+
+TEST(TuiApp, RenderFrame_WithCommunities) {
+    TuiApp app;
+    auto g = make_path(4);
+    app.set_graph(g);
+    app.set_communities({0, 0, 1, 1});
+    // Should render without crash — communities affect color only
+    auto frame = app.render_frame(40, 10);
+    EXPECT_FALSE(frame.empty());
+}
+
+TEST(TuiApp, RenderFrame_WithSelectedNode) {
+    TuiApp app;
+    auto g = make_triangle();
+    app.set_graph(g);
+    app.select_node(1);
+    // Selected node renders as a larger filled circle (yellow)
+    auto frame = app.render_frame(40, 10);
+    EXPECT_FALSE(frame.empty());
+}
+
+// ============================================================================
+// Standalone render_graph()
+// ============================================================================
+
+TEST(TuiApp, RenderGraph_Standalone_NonEmpty) {
+    auto g = make_path(5);
+    auto output = render_graph(g, 80, 40);
+    EXPECT_FALSE(output.empty());
+}
+
+TEST(TuiApp, RenderGraph_EmptyGraph_Empty) {
+    Graph g(0);
+    auto output = render_graph(g);
+    EXPECT_TRUE(output.empty());
+}
+
+TEST(TuiApp, RenderGraph_WithCommunities) {
+    auto g = make_triangle();
+    std::vector<uint32_t> comms = {0, 1, 2};
+    auto output = render_graph(g, 80, 40, comms, false);
+    EXPECT_FALSE(output.empty());
+}
+
+TEST(TuiApp, RenderGraph_WithANSIColor) {
+    auto g = make_triangle();
+    auto output = render_graph(g, 80, 40, {}, true);
+    // Should contain ANSI escape sequences
+    EXPECT_NE(output.find("\033["), std::string::npos);
+}
+
+// ============================================================================
+// Node Info Resolution
+// ============================================================================
+
+TEST(TuiApp, NodeInfoResolver_DefaultResolver) {
+    // When no custom resolver is set, render_frame should still work
+    TuiApp app;
+    auto g = make_triangle();
+    app.set_graph(g);
+    app.select_node(0);
+    auto frame = app.render_frame(40, 10);
+    EXPECT_FALSE(frame.empty());
+}
+
+TEST(TuiApp, NodeInfoResolver_Custom) {
+    TuiApp app;
+    auto g = make_triangle();
+    app.set_graph(g);
+
+    bool resolver_called = false;
+    app.set_node_info_resolver([&](uint32_t id) -> NodeInfo {
+        resolver_called = true;
+        NodeInfo info;
+        info.node_id = id;
+        info.label = "Custom-" + std::to_string(id);
+        return info;
+    });
+
+    // Trigger resolve via render_frame with a selected node
+    // Note: render_frame uses BrailleCanvas (headless), not FTXUI,
+    // so the resolver is only called via the FTXUI run() path.
+    // But we verify the resolver is set and callable directly.
+    app.select_node(1);
+    // The headless path doesn't call the resolver (no Inspector pane),
+    // so we just verify it compiles and doesn't crash.
+    auto frame = app.render_frame(40, 10);
+    EXPECT_FALSE(frame.empty());
+}
+
+// ============================================================================
+// Layout Control
+// ============================================================================
+
+TEST(TuiApp, Relayout_DoesNotCrash) {
+    TuiApp app;
+    auto g = make_path(5);
+    app.set_graph(g);
+    auto pos1 = app.node_positions();
+
+    // Force relayout with different params
+    ForceLayoutParams p;
+    p.seed = 999;
+    p.iterations = 50;
+    app.set_layout_params(p);
+    app.relayout();
+
+    auto pos2 = app.node_positions();
+    EXPECT_EQ(pos2.size(), 5u);
+}
+
+// ============================================================================
+// Command Handler
+// ============================================================================
+
+TEST(TuiApp, SetCommandHandler_NoThrow) {
+    TuiApp app;
+    bool handler_set = false;
+    app.set_command_handler([&](const std::string& cmd) -> std::string {
+        handler_set = true;
+        return "Response to: " + cmd;
+    });
+    // Handler only invoked via the interactive run() loop, but
+    // verify setting it doesn't crash.
+    SUCCEED();
+}

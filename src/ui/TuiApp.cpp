@@ -387,8 +387,8 @@ void TuiApp::run() {
         });
 
         // --- Lens pane ---
-        auto lens_pane = vbox({
-            text("◆ LENS") | bold | color(Color::Cyan),
+        auto lens_pane = vbox(
+            text("◆ LENS") | bold | color(ftxui::Color::Cyan),
             separator(),
             lens_container->Render(),
             separator(),
@@ -397,12 +397,12 @@ void TuiApp::run() {
             text("Edges: " + std::to_string(
                 impl_->graph ? impl_->graph->num_edges() / 2 : 0)),
             text("Temp:  " + std::to_string(
-                static_cast<int>(impl_->layout.temperature()))),
-        }) | border | size(WIDTH, EQUAL, 22);
+                static_cast<int>(impl_->layout.temperature())))
+        ) | border | size(WIDTH, EQUAL, 22);
 
         // --- Inspector pane ---
         Elements inspector_lines;
-        inspector_lines.push_back(text("◆ INSPECTOR") | bold | color(Color::Cyan));
+        inspector_lines.push_back(text("◆ INSPECTOR") | bold | color(ftxui::Color::Cyan));
         inspector_lines.push_back(separator());
 
         if (impl_->selected != UINT32_MAX && impl_->graph &&
@@ -417,7 +417,7 @@ void TuiApp::run() {
                 inspector_lines.push_back(separator());
                 inspector_lines.push_back(
                     text("CH Links: " + std::to_string(info.hallucinated_links.size()))
-                    | color(Color::BlueLight));
+                    | color(ftxui::Color::BlueLight));
                 for (auto hl : info.hallucinated_links) {
                     inspector_lines.push_back(
                         text("  → " + std::to_string(hl)));
@@ -433,31 +433,31 @@ void TuiApp::run() {
 
         // --- Command pane ---
         Elements cmd_lines;
-        cmd_lines.push_back(text("◆ COMMAND") | bold | color(Color::Cyan));
+        cmd_lines.push_back(text("◆ COMMAND") | bold | color(ftxui::Color::Cyan));
         // Show recent history (last 4 lines)
         const auto& hist = impl_->command_history;
         size_t start = hist.size() > 4 ? hist.size() - 4 : 0;
         for (size_t i = start; i < hist.size(); i++) {
             cmd_lines.push_back(text(hist[i]) | dim);
         }
-        cmd_lines.push_back(hbox({
+        cmd_lines.push_back(hbox(
             text("> "),
-            cmd_component->Render(),
-        }));
+            cmd_component->Render()
+        ));
 
         auto command_pane = vbox(std::move(cmd_lines))
             | border | size(HEIGHT, EQUAL, 6);
 
         // --- Compose dashboard ---
-        return vbox({
-            hbox({
+        return vbox(
+            hbox(
                 lens_pane,
                 map_element | flex | border,
-                inspector_pane,
-            }) | flex,
+                inspector_pane
+            ) | flex,
             command_pane,
-            text(" q:quit  ←→:select  Enter:run command ") | dim | center,
-        });
+            text(" q:quit  ←→:select  Enter:run command ") | dim | center
+        );
     });
 
     screen.Loop(renderer);
