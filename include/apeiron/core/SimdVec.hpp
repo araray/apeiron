@@ -59,6 +59,10 @@ enum class Metric : uint8_t {
 /// @returns Squared Euclidean distance (always >= 0).
 [[nodiscard]] float distance_l2_sq(const float* a, const float* b, std::size_t dim) noexcept;
 
+/// Compute L2 (Euclidean) distance: sqrt(sum((a[i] - b[i])^2)).
+/// @returns Euclidean distance (always >= 0).
+[[nodiscard]] float distance_l2(const float* a, const float* b, std::size_t dim) noexcept;
+
 /// Compute cosine distance: 1 - cosine_similarity(a, b).
 /// @returns Value in [0, 2]. Returns 1.0 if either vector is zero-norm.
 [[nodiscard]] float distance_cosine(const float* a, const float* b, std::size_t dim) noexcept;
