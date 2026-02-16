@@ -1,0 +1,171 @@
+// ============================================================================
+// Apeiron — TDA Mapper Algorithm
+// ============================================================================
+//
+// Implements the Mapper algorithm (Singh, Mémoli, Carlsson, 2007) for
+// Topological Data Analysis. Mapper produces a Reeb graph approximation
+// that reveals the global "shape" of high-dimensional data in a
+// comprehensible graph structure.
+//
+// Algorithm pipeline:
+//   1. **Lens/Filter:** Apply a function f: nodes → ℝ^d that projects
+//      high-dimensional data to a low-dimensional filter space.
+//   2. **Cover:** Cover the range of f with overlapping open sets
+//      (intervals in 1D, hypercubes in higher dimensions).
+//   3. **Cluster:** For each cover element, take the preimage nodes and
+//      cluster them using DBSCAN in the original metric space.
+//   4. **Nerve:** Build the Reeb graph by creating one node per cluster
+//      and connecting nodes that share at least one data point
+//      (from the overlapping regions of the cover).
+//
+// The output Reeb graph captures the topological skeleton of the data:
+//   - Connected components = major themes/clusters
+//   - Loops = circular relationships or redundant pathways
+//   - Flares = branching specializations
+//   - Bridge nodes = critical connectors between otherwise separate groups
+//
+// Built-in lens functions:
+//   - Degree centrality: f(v) = degree(v) / max_degree
+//   - Eccentricity: f(v) = max shortest-path distance from v
+//   - Component density: f(v) = local edge density
+//   - Custom: any user-provided std::function<float(uint32_t)>
+//
+// Spec reference: Implementation plan §2.2.2, Spec §2.2.2
+//
+// Thread safety: NOT thread-safe. Stateless between compute() calls.
+//
+// ============================================================================
+
+#pragma once
+
+#include "apeiron/core/Graph.hpp"
+#include "apeiron/systems/DBSCAN.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace apeiron::systems {
+
+// ---- Configuration --------------------------------------------------------
+
+/// Mapper algorithm hyperparameters.
+struct MapperConfig {
+    /// Number of intervals covering the lens range.
+    /// Higher values give finer resolution but more Reeb nodes.
+    uint32_t num_intervals = 10;
+
+    /// Overlap ratio between adjacent intervals, in [0, 1).
+    /// Higher overlap captures more cross-interval structure but
+    /// increases computation. Typical values: 0.25–0.5.
+    float overlap = 0.3f;
+
+    /// DBSCAN configuration for clustering within each cover interval.
+    DBSCANConfig dbscan = {.epsilon = 0.0f, .min_points = 2};
+};
+
+// ---- Lens functions -------------------------------------------------------
+
+/// A lens/filter function mapping a node ID to a scalar value.
+using LensFunction = std::function<float(uint32_t node_id)>;
+
+/// Built-in lens: degree centrality (degree / max_degree).
+/// Returns values in [0, 1] for normalized centrality.
+[[nodiscard]] LensFunction make_degree_lens(const core::Graph& graph);
+
+/// Built-in lens: graph eccentricity via BFS.
+/// Returns max shortest-path distance from each node (BFS-based).
+/// Expensive for large graphs: O(N * (N + E)).
+[[nodiscard]] LensFunction make_eccentricity_lens(const core::Graph& graph);
+
+/// Built-in lens: local edge density.
+/// Returns the ratio of actual edges among a node's neighbors to
+/// the maximum possible (degree*(degree-1)/2 for undirected).
+[[nodiscard]] LensFunction make_density_lens(const core::Graph& graph);
+
+/// Built-in lens: component membership index.
+/// Returns a unique ID per connected component, normalized to [0, 1].
+[[nodiscard]] LensFunction make_component_lens(const core::Graph& graph);
+
+// ---- Mapper result --------------------------------------------------------
+
+/// A single node in the Reeb graph, representing a cluster from one
+/// cover interval.
+struct ReebNode {
+    uint32_t id;                        ///< Reeb node ID (0-indexed)
+    uint32_t interval_index;            ///< Which cover interval it belongs to
+    std::vector<uint32_t> members;      ///< Original graph node IDs in this cluster
+    float interval_center;              ///< Center of the cover interval
+};
+
+/// Output of the Mapper algorithm.
+struct MapperResult {
+    /// The output Reeb graph (skeleton of the data topology).
+    /// Reeb node IDs correspond to indices in `nodes`.
+    core::Graph reeb_graph;
+
+    /// Detailed information for each Reeb node.
+    std::vector<ReebNode> nodes;
+
+    /// Mapping from original graph node → set of Reeb node IDs it belongs to.
+    /// A data point in an overlap region will appear in multiple Reeb nodes.
+    std::vector<std::vector<uint32_t>> node_to_reeb;
+
+    /// The computed lens values for each original graph node.
+    std::vector<float> lens_values;
+
+    /// Cover interval boundaries: intervals[i] = {low, high}.
+    std::vector<std::pair<float, float>> intervals;
+};
+
+// ---- Mapper class ---------------------------------------------------------
+
+/// TDA Mapper: computes a Reeb graph approximation of the input graph's
+/// topology through a user-specified lens function.
+///
+/// Example usage:
+/// ```cpp
+/// core::Graph g(100);
+/// // ... build graph ...
+///
+/// Mapper mapper({.num_intervals = 15, .overlap = 0.4f,
+///                .dbscan = {.epsilon = 0.0f, .min_points = 3}});
+///
+/// auto lens = make_degree_lens(g);
+/// auto result = mapper.compute(g, lens);
+///
+/// // result.reeb_graph is the topological skeleton
+/// // result.nodes[i].members gives the original nodes in each Reeb cluster
+/// ```
+class Mapper {
+public:
+    /// Construct with the given configuration.
+    explicit Mapper(const MapperConfig& config = {});
+
+    /// Compute the Mapper on the graph using the given lens function.
+    ///
+    /// @param graph  Input graph.
+    /// @param lens   Lens function mapping node IDs to scalar filter values.
+    /// @return       MapperResult containing the Reeb graph and metadata.
+    [[nodiscard]] MapperResult compute(
+        const core::Graph& graph,
+        LensFunction lens) const;
+
+    /// Get the current configuration.
+    [[nodiscard]] const MapperConfig& config() const noexcept { return config_; }
+
+private:
+    MapperConfig config_;
+
+    /// Build overlapping cover intervals for the given range [min_val, max_val].
+    [[nodiscard]] std::vector<std::pair<float, float>> build_cover(
+        float min_val, float max_val) const;
+
+    /// Find all nodes whose lens value falls within the given interval.
+    [[nodiscard]] std::vector<uint32_t> preimage(
+        const std::vector<float>& lens_values,
+        float low, float high) const;
+};
+
+} // namespace apeiron::systems
