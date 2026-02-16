@@ -12,192 +12,198 @@ namespace apeiron::core {
 
 // ---- Construction -----------------------------------------------------------
 
-Graph::Graph(uint32_t num_nodes)
-    : adj_(num_nodes) {}
+Graph::Graph(uint32_t num_nodes) : adj_(num_nodes) {}
 
 // ---- Node management --------------------------------------------------------
 
 uint32_t Graph::add_node() {
-    auto id = static_cast<uint32_t>(adj_.size());
-    adj_.emplace_back();
-    return id;
+  auto id = static_cast<uint32_t>(adj_.size());
+  adj_.emplace_back();
+  return id;
 }
 
 void Graph::ensure_nodes(uint32_t n) {
-    if (n > adj_.size()) {
-        adj_.resize(n);
-    }
+  if (n > adj_.size()) {
+    adj_.resize(n);
+  }
 }
 
 // ---- Edge find helper -------------------------------------------------------
 
-auto Graph::find_edge(uint32_t u, uint32_t v) -> std::vector<HalfEdge>::iterator {
-    return std::find_if(adj_[u].begin(), adj_[u].end(),
-                        [v](const HalfEdge& e) { return e.target == v; });
+auto Graph::find_edge(uint32_t u,
+                      uint32_t v) -> std::vector<HalfEdge>::iterator {
+  return std::find_if(adj_[u].begin(), adj_[u].end(),
+                      [v](const HalfEdge &e) { return e.target == v; });
 }
 
-auto Graph::find_edge(uint32_t u, uint32_t v) const -> std::vector<HalfEdge>::const_iterator {
-    return std::find_if(adj_[u].begin(), adj_[u].end(),
-                        [v](const HalfEdge& e) { return e.target == v; });
+auto Graph::find_edge(uint32_t u, uint32_t v) const
+    -> std::vector<HalfEdge>::const_iterator {
+  return std::find_if(adj_[u].begin(), adj_[u].end(),
+                      [v](const HalfEdge &e) { return e.target == v; });
 }
 
 // ---- Edge management --------------------------------------------------------
 
-void Graph::add_directed_edge(uint32_t u, uint32_t v,
-                              float weight, float length,
-                              EdgeType type, float conductivity) {
-    if (u >= adj_.size() || v >= adj_.size()) {
-        throw std::out_of_range("Graph::add_directed_edge: node ID out of range");
-    }
+void Graph::add_directed_edge(uint32_t u, uint32_t v, float weight,
+                              float length, EdgeType type, float conductivity) {
+  if (u >= adj_.size() || v >= adj_.size()) {
+    throw std::out_of_range("Graph::add_directed_edge: node ID out of range");
+  }
 
-    auto it = find_edge(u, v);
-    if (it != adj_[u].end()) {
-        // Update existing edge
-        it->weight       = weight;
-        it->conductivity = conductivity;
-        it->length       = length;
-        it->type         = type;
-    } else {
-        // Insert new half-edge
-        adj_[u].push_back(HalfEdge{
-            .target       = v,
-            .weight       = weight,
-            .conductivity = conductivity,
-            .length       = length,
-            .type         = type,
-        });
-        ++edge_count_;
-    }
+  auto it = find_edge(u, v);
+  if (it != adj_[u].end()) {
+    // Update existing edge
+    it->weight = weight;
+    it->conductivity = conductivity;
+    it->length = length;
+    it->type = type;
+  } else {
+    // Insert new half-edge
+    adj_[u].push_back(HalfEdge{
+        .target = v,
+        .weight = weight,
+        .conductivity = conductivity,
+        .length = length,
+        .type = type,
+    });
+    ++edge_count_;
+  }
 }
 
-void Graph::add_edge(uint32_t u, uint32_t v,
-                     float weight, float length,
+void Graph::add_edge(uint32_t u, uint32_t v, float weight, float length,
                      EdgeType type, float conductivity) {
-    add_directed_edge(u, v, weight, length, type, conductivity);
-    if (u != v) {  // Avoid double-counting self-loops
-        add_directed_edge(v, u, weight, length, type, conductivity);
-    }
+  add_directed_edge(u, v, weight, length, type, conductivity);
+  if (u != v) { // Avoid double-counting self-loops
+    add_directed_edge(v, u, weight, length, type, conductivity);
+  }
 }
 
 bool Graph::has_edge(uint32_t u, uint32_t v) const {
-    if (u >= adj_.size()) return false;
-    return find_edge(u, v) != adj_[u].end();
+  if (u >= adj_.size())
+    return false;
+  return find_edge(u, v) != adj_[u].end();
 }
 
 bool Graph::remove_directed_edge(uint32_t u, uint32_t v) {
-    if (u >= adj_.size()) return false;
-    auto it = find_edge(u, v);
-    if (it == adj_[u].end()) return false;
+  if (u >= adj_.size())
+    return false;
+  auto it = find_edge(u, v);
+  if (it == adj_[u].end())
+    return false;
 
-    // Swap-and-pop for O(1) removal
-    if (it != adj_[u].end() - 1) {
-        *it = adj_[u].back();
-    }
-    adj_[u].pop_back();
-    --edge_count_;
-    return true;
+  // Swap-and-pop for O(1) removal
+  if (it != adj_[u].end() - 1) {
+    *it = adj_[u].back();
+  }
+  adj_[u].pop_back();
+  --edge_count_;
+  return true;
 }
 
 bool Graph::remove_edge(uint32_t u, uint32_t v) {
-    bool a = remove_directed_edge(u, v);
-    bool b = (u != v) ? remove_directed_edge(v, u) : false;
-    return a || b;
+  bool a = remove_directed_edge(u, v);
+  bool b = (u != v) ? remove_directed_edge(v, u) : false;
+  return a || b;
 }
 
 // ---- Neighbor access --------------------------------------------------------
 
 std::span<const HalfEdge> Graph::neighbors(uint32_t node) const {
-    if (node >= adj_.size()) {
-        throw std::out_of_range("Graph::neighbors: node ID out of range");
-    }
-    return adj_[node];
+  if (node >= adj_.size()) {
+    throw std::out_of_range("Graph::neighbors: node ID out of range");
+  }
+  return adj_[node];
 }
 
 std::span<HalfEdge> Graph::neighbors_mut(uint32_t node) {
-    if (node >= adj_.size()) {
-        throw std::out_of_range("Graph::neighbors_mut: node ID out of range");
-    }
-    return adj_[node];
+  if (node >= adj_.size()) {
+    throw std::out_of_range("Graph::neighbors_mut: node ID out of range");
+  }
+  return adj_[node];
 }
 
 uint32_t Graph::degree(uint32_t node) const {
-    if (node >= adj_.size()) return 0;
-    return static_cast<uint32_t>(adj_[node].size());
+  if (node >= adj_.size())
+    return 0;
+  return static_cast<uint32_t>(adj_[node].size());
 }
 
 // ---- Bulk access ------------------------------------------------------------
 
-void Graph::for_each_edge(std::function<void(uint32_t, const HalfEdge&)> fn) const {
-    for (uint32_t u = 0; u < adj_.size(); ++u) {
-        for (const auto& e : adj_[u]) {
-            fn(u, e);
-        }
+void Graph::for_each_edge(
+    std::function<void(uint32_t, const HalfEdge &)> fn) const {
+  for (uint32_t u = 0; u < adj_.size(); ++u) {
+    for (const auto &e : adj_[u]) {
+      fn(u, e);
     }
+  }
 }
 
-void Graph::for_each_edge_mut(std::function<void(uint32_t, HalfEdge&)> fn) {
-    for (uint32_t u = 0; u < adj_.size(); ++u) {
-        for (auto& e : adj_[u]) {
-            fn(u, e);
-        }
+void Graph::for_each_edge_mut(std::function<void(uint32_t, HalfEdge &)> fn) {
+  for (uint32_t u = 0; u < adj_.size(); ++u) {
+    for (auto &e : adj_[u]) {
+      fn(u, e);
     }
+  }
 }
 
 // ---- Graph construction helpers ---------------------------------------------
 
 std::vector<uint32_t> Graph::common_neighbors(uint32_t u, uint32_t v) const {
-    std::vector<uint32_t> result;
-    if (u >= adj_.size() || v >= adj_.size()) return result;
-
-    // For small adjacency lists, brute-force intersection is fine.
-    // For large graphs, consider sorted lists + merge or hash-set.
-    const auto& nbrs_u = adj_[u];
-    const auto& nbrs_v = adj_[v];
-
-    // Use the smaller list as probe, larger as lookup
-    const auto* small = &nbrs_u;
-    const auto* large = &nbrs_v;
-    if (small->size() > large->size()) {
-        std::swap(small, large);
-    }
-
-    for (const auto& e : *small) {
-        for (const auto& f : *large) {
-            if (e.target == f.target) {
-                result.push_back(e.target);
-                break;
-            }
-        }
-    }
-
+  std::vector<uint32_t> result;
+  if (u >= adj_.size() || v >= adj_.size())
     return result;
+
+  // For small adjacency lists, brute-force intersection is fine.
+  // For large graphs, consider sorted lists + merge or hash-set.
+  const auto &nbrs_u = adj_[u];
+  const auto &nbrs_v = adj_[v];
+
+  // Use the smaller list as probe, larger as lookup
+  const auto *small = &nbrs_u;
+  const auto *large = &nbrs_v;
+  if (small->size() > large->size()) {
+    std::swap(small, large);
+  }
+
+  for (const auto &e : *small) {
+    for (const auto &f : *large) {
+      if (e.target == f.target) {
+        result.push_back(e.target);
+        break;
+      }
+    }
+  }
+
+  return result;
 }
 
 void Graph::clear_edges() {
-    for (auto& adj : adj_) {
-        adj.clear();
-    }
-    edge_count_ = 0;
+  for (auto &adj : adj_) {
+    adj.clear();
+  }
+  edge_count_ = 0;
 }
 
 void Graph::clear() {
-    adj_.clear();
-    edge_count_ = 0;
-    entity_map_.clear();
+  adj_.clear();
+  edge_count_ = 0;
+  entity_map_.clear();
 }
 
 // ---- Entity mapping ---------------------------------------------------------
 
 void Graph::set_entity_map(uint32_t node, EntityId eid) {
-    if (node >= entity_map_.size()) {
-        entity_map_.resize(node + 1, kInvalidEntity);
-    }
-    entity_map_[node] = eid;
+  if (node >= entity_map_.size()) {
+    entity_map_.resize(node + 1, kInvalidEntity);
+  }
+  entity_map_[node] = eid;
 }
 
 EntityId Graph::node_entity(uint32_t node) const {
-    if (node >= entity_map_.size()) return kInvalidEntity;
-    return entity_map_[node];
+  if (node >= entity_map_.size())
+    return kInvalidEntity;
+  return entity_map_[node];
 }
 
 } // namespace apeiron::core
