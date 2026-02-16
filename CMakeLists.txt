@@ -154,6 +154,10 @@ add_library(apeiron_core STATIC
     src/systems/PhysarumSolver.cpp
     src/systems/CannistraciHebb.cpp
 
+    # Phase 2+: TDA Subsystem
+    src/systems/DBSCAN.cpp
+    src/systems/Mapper.cpp
+
     # Phase 3: Experience (UI)
     src/ui/BrailleCanvas.cpp
     src/ui/ForceLayout.cpp
@@ -250,6 +254,8 @@ if(BUILD_TESTING)
         tests/test_braille_canvas.cpp
         tests/test_force_layout.cpp
         tests/test_tui_app.cpp
+        tests/test_dbscan.cpp
+        tests/test_mapper.cpp
     )
 
     target_link_libraries(apeiron_tests PRIVATE

@@ -286,6 +286,10 @@ const char* simd_backend() noexcept {
 // Shared implementations (use the tier-specific dot_product / norm_sq)
 // ============================================================================
 
+float distance_l2(const float* a, const float* b, std::size_t dim) noexcept {
+    return std::sqrt(distance_l2_sq(a, b, dim));
+}
+
 float distance_cosine(const float* a, const float* b, std::size_t dim) noexcept {
     float ab = dot_product(a, b, dim);
     float na = norm_sq(a, dim);
