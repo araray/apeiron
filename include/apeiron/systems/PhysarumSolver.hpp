@@ -1,3 +1,4 @@
+// include/apeiron/systems/PhysarumSolver.hpp
 // ============================================================================
 // Apeiron — Physarum Solver (Bio-Mimetic Pathfinding)
 // ============================================================================
