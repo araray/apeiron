@@ -23,11 +23,13 @@
 
 #include "apeiron/query/AST.hpp"
 #include "apeiron/core/Graph.hpp"
+#include "apeiron/core/HNSWIndex.hpp"
 
 #include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -118,6 +120,23 @@ struct ExecutorContext {
     using NNCallback = std::function<
         std::vector<std::pair<uint32_t, float>>(uint32_t node_id, uint32_t k)>;
     NNCallback nn_search;
+
+    /// Optional: HNSW index for direct vector search.
+    /// Used by SEARCH command to query by embedding vector.
+    core::HNSWIndex* hnsw_index = nullptr;
+
+    /// Optional: callback to embed text into a vector.
+    /// Returns true on success (output written to the span), false on failure.
+    using EmbedCallback = std::function<bool(std::string_view text, std::span<float> out)>;
+    EmbedCallback embed_text;
+
+    /// Optional: embedding dimension (needed to allocate temp vector for SEARCH).
+    uint32_t embed_dim = 0;
+
+    /// Optional: callback to read text for a node (blob heap text lookup).
+    /// (node_id) → text string, or empty if not available.
+    using TextCallback = std::function<std::string(uint32_t node_id)>;
+    TextCallback get_text;
 };
 
 // ---- Executor --------------------------------------------------------------
@@ -159,6 +178,7 @@ private:
     [[nodiscard]] QueryResult exec_pathfind(const PathfindStmt& stmt);
     [[nodiscard]] QueryResult exec_nearest(const NearestStmt& stmt);
     [[nodiscard]] QueryResult exec_mapper(const MapperStmt& stmt);
+    [[nodiscard]] QueryResult exec_search(const SearchStmt& stmt);
     [[nodiscard]] QueryResult exec_stats(const StatsStmt& stmt);
     [[nodiscard]] QueryResult exec_help(const HelpStmt& stmt);
 

@@ -127,6 +127,8 @@ std::string dump_ast(const Statement& stmt) {
             std::string r = "MAPPER";
             for (auto& a : s.params) r += " " + a.name + "=" + dump_value(a.value);
             return r;
+        } else if constexpr (std::is_same_v<T, SearchStmt>) {
+            return "SEARCH \"" + s.query_text + "\" k=" + std::to_string(s.k);
         } else if constexpr (std::is_same_v<T, StatsStmt>) {
             return "STATS";
         } else if constexpr (std::is_same_v<T, HelpStmt>) {
@@ -213,12 +215,13 @@ ParseResult Parser::parse_statement() {
         case TokenType::Pathfind: return parse_pathfind();
         case TokenType::Nearest:  return parse_nearest();
         case TokenType::Mapper:   return parse_mapper();
+        case TokenType::Search:   return parse_search();
         case TokenType::Stats:    advance(); return Statement{StatsStmt{}};
         case TokenType::Help:     advance(); return Statement{HelpStmt{}};
         default:
             return std::unexpected(error(
                 "unexpected token '" + current().lexeme +
-                "'; expected SELECT, PREDICT, PATHFIND, NEAREST, MAPPER, STATS, or HELP"));
+                "'; expected SELECT, PREDICT, PATHFIND, NEAREST, MAPPER, SEARCH, STATS, or HELP"));
     }
 }
 
@@ -320,6 +323,30 @@ ParseResult Parser::parse_mapper() {
     auto args = parse_named_args();
     if (!args) return std::unexpected(args.error());
     stmt.params = std::move(*args);
+
+    return Statement{std::move(stmt)};
+}
+
+ParseResult Parser::parse_search() {
+    advance();  // Consume SEARCH
+
+    SearchStmt stmt;
+
+    // Query text (required string literal)
+    auto text = expect(TokenType::String);
+    if (!text) return std::unexpected(text.error());
+    stmt.query_text = std::move(text->lexeme);
+
+    // Optional k= parameter
+    auto args = parse_named_args();
+    if (!args) return std::unexpected(args.error());
+    for (auto& arg : *args) {
+        if (arg.name == "k") {
+            if (auto* v = std::get_if<int64_t>(&arg.value)) {
+                stmt.k = static_cast<uint32_t>(*v);
+            }
+        }
+    }
 
     return Statement{std::move(stmt)};
 }

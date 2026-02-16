@@ -48,6 +48,7 @@ enum class TokenType : uint8_t {
     Stats,          ///< STATS    (show graph statistics)
     Help,           ///< HELP     (show help text)
     Mapper,         ///< MAPPER   (run TDA mapper)
+    Search,         ///< SEARCH   (vector search by text query)
 
     // --- Source/target keywords ---
     Nodes,          ///< NODES    (select target / from source)

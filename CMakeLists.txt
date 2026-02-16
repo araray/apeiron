@@ -20,7 +20,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(apeiron
-    VERSION 0.4.0
+    VERSION 0.5.0
     DESCRIPTION "Autopoietic engine for semantic data discovery"
     LANGUAGES CXX
 )
@@ -158,6 +158,9 @@ add_library(apeiron_core STATIC
     src/systems/DBSCAN.cpp
     src/systems/Mapper.cpp
 
+    # Phase 5: Data Pipeline (Ingestion)
+    src/systems/Ingest.cpp
+
     # Phase 3: Experience (UI)
     src/ui/BrailleCanvas.cpp
     src/ui/ForceLayout.cpp
@@ -264,6 +267,7 @@ if(BUILD_TESTING)
         tests/test_cql_lexer.cpp
         tests/test_cql_parser.cpp
         tests/test_cql_executor.cpp
+        tests/test_ingest.cpp
     )
 
     target_link_libraries(apeiron_tests PRIVATE

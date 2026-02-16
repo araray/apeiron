@@ -8,13 +8,15 @@
 // Grammar (informal EBNF):
 //
 //   statement     → select_stmt | predict_stmt | pathfind_stmt
-//                 | nearest_stmt | mapper_stmt | stats_stmt | help_stmt
+//                 | nearest_stmt | mapper_stmt | search_stmt
+//                 | stats_stmt | help_stmt
 //
 //   select_stmt   → SELECT target FROM source [WHERE condition]
 //   predict_stmt  → PREDICT [named_args...]
 //   pathfind_stmt → PATHFIND INTEGER TO INTEGER [named_args...]
 //   nearest_stmt  → NEAREST INTEGER [named_args...]
 //   mapper_stmt   → MAPPER [named_args...]
+//   search_stmt   → SEARCH STRING [named_args...]
 //   stats_stmt    → STATS
 //   help_stmt     → HELP
 //
@@ -135,6 +137,7 @@ private:
     [[nodiscard]] ParseResult parse_pathfind();
     [[nodiscard]] ParseResult parse_nearest();
     [[nodiscard]] ParseResult parse_mapper();
+    [[nodiscard]] ParseResult parse_search();
 
     // -- Target and source ---------------------------------------------------
 

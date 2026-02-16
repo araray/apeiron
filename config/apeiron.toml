@@ -28,3 +28,12 @@ scan_interval_ms = 1000      # Background scan interval
 braille_enabled = true
 color_mode = "truecolor"     # "truecolor", "256", "basic"
 refresh_rate_ms = 16          # ~60 FPS
+
+[ingest]
+chunk_size = 512              # Target chunk size in characters
+chunk_overlap = 64            # Overlap between consecutive chunks
+min_chunk_len = 32            # Minimum chunk length (discard shorter)
+embedding_provider = "stub"   # "stub" (random vectors) or "file" (pre-computed)
+embedding_file = ""           # Path to binary embedding file (for "file" provider)
+embedding_dim = 128           # Embedding dimension (for "stub" provider)
+graph_k = 10                  # k-NN for building graph from HNSW edges

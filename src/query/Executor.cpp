@@ -193,6 +193,7 @@ QueryResult Executor::execute(const Statement& stmt) {
         if constexpr (std::is_same_v<T, PathfindStmt>) return exec_pathfind(s);
         if constexpr (std::is_same_v<T, NearestStmt>)  return exec_nearest(s);
         if constexpr (std::is_same_v<T, MapperStmt>)   return exec_mapper(s);
+        if constexpr (std::is_same_v<T, SearchStmt>)   return exec_search(s);
         if constexpr (std::is_same_v<T, StatsStmt>)    return exec_stats(s);
         if constexpr (std::is_same_v<T, HelpStmt>)     return exec_help(s);
     }, stmt);
@@ -386,6 +387,55 @@ QueryResult Executor::exec_mapper(const MapperStmt& stmt) {
     return QueryResult{.success = true,
                        .message = "Mapper: " + std::to_string(result.nodes.size()) + " Reeb nodes, " +
                                   std::to_string(result.reeb_graph.num_edges() / 2) + " Reeb edges",
+                       .data = std::move(rows)};
+}
+
+QueryResult Executor::exec_search(const SearchStmt& stmt) {
+    // SEARCH requires: HNSW index + embedding callback
+    if (!ctx_.hnsw_index) {
+        return QueryResult{.success = false,
+                           .message = "No HNSW index available. Load data first."};
+    }
+    if (!ctx_.embed_text || ctx_.embed_dim == 0) {
+        return QueryResult{.success = false,
+                           .message = "No embedding provider available."};
+    }
+
+    // Embed the query text
+    std::vector<float> query_vec(ctx_.embed_dim);
+    if (!ctx_.embed_text(stmt.query_text, query_vec)) {
+        return QueryResult{.success = false,
+                           .message = "Failed to embed query text."};
+    }
+
+    // Search the HNSW index
+    auto results = ctx_.hnsw_index->search(
+        query_vec.data(), static_cast<std::size_t>(stmt.k));
+
+    // Convert to NodeRow results
+    std::vector<NodeRow> rows;
+    rows.reserve(results.size());
+    for (auto& r : results) {
+        auto nid = static_cast<uint32_t>(r.entity_id);
+        uint32_t deg = 0;
+        uint32_t comm = 0;
+        if (ctx_.graph && nid < ctx_.graph->num_nodes()) {
+            deg = ctx_.graph->degree(nid);
+        }
+        if (ctx_.communities && nid < ctx_.communities->size()) {
+            comm = (*ctx_.communities)[nid];
+        }
+        rows.push_back(NodeRow{
+            .node_id = nid,
+            .degree = deg,
+            .community = comm,
+            .ch_score = r.distance,  // Re-use ch_score field for distance
+        });
+    }
+
+    return QueryResult{.success = true,
+                       .message = std::to_string(rows.size()) +
+                                  " result(s) for SEARCH \"" + stmt.query_text + "\"",
                        .data = std::move(rows)};
 }
 

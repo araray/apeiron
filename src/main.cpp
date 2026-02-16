@@ -19,8 +19,11 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <memory>
+#include <span>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -36,19 +39,21 @@ void print_usage() {
       << "\nUsage:\n"
       << "  aprn init   <path>                    Create a new arena file\n"
       << "  aprn info   <path>                    Show arena metadata\n"
+      << "  aprn ingest <file> [-o arena.aprn]    Ingest documents into arena\n"
       << "  aprn index  <path> <vectors.bin>      Index vectors from binary "
          "file\n"
       << "  aprn query  <path> <vector.bin> [-k N] Search for nearest "
          "neighbors\n"
-      << "  aprn tui    [<path>]                  Launch interactive TUI "
+      << "  aprn tui    [-f arena.aprn]            Launch interactive TUI "
          "dashboard\n"
-      << "  aprn cql    <query>                   Run a CQL query "
+      << "  aprn cql    [-f arena.aprn] <query>    Run a CQL query "
          "(one-shot)\n"
       << "  aprn render [<path>] [-w W] [-h H]    Render graph to Braille "
          "(stdout)\n"
       << "  aprn --version                        Show version\n"
       << "  aprn --help                           Show this help\n"
       << "\n"
+      << "Ingest file formats: .txt (plain text), .csv, .jsonl/.ndjson\n"
       << "Vector file format (binary, little-endian):\n"
       << "  uint32_t count          Number of vectors\n"
       << "  uint32_t dim            Embedding dimension\n"
@@ -353,19 +358,220 @@ apeiron::core::Graph build_demo_graph(uint32_t n = 30) {
   return g;
 }
 
+int cmd_ingest(int argc, char *argv[]) {
+  if (argc < 3) {
+    std::cerr << "Error: usage: aprn ingest <file> [-o arena.aprn] "
+                 "[--dim N] [--chunk-size N]\n";
+    return 1;
+  }
+
+  std::string input_path = argv[2];
+  std::string output_path = "output.aprn";
+  uint32_t embed_dim = 128;
+  uint32_t chunk_size = 512;
+  uint32_t chunk_overlap = 64;
+  uint32_t min_chunk_len = 32;
+  uint32_t graph_k = 10;
+  std::string embed_provider = "stub";
+  std::string embed_file;
+
+  // Parse optional flags
+  for (int i = 3; i < argc; ++i) {
+    std::string arg = argv[i];
+    if ((arg == "-o" || arg == "--output") && i + 1 < argc) {
+      output_path = argv[++i];
+    } else if (arg == "--dim" && i + 1 < argc) {
+      embed_dim = static_cast<uint32_t>(std::atoi(argv[++i]));
+    } else if (arg == "--chunk-size" && i + 1 < argc) {
+      chunk_size = static_cast<uint32_t>(std::atoi(argv[++i]));
+    } else if (arg == "--chunk-overlap" && i + 1 < argc) {
+      chunk_overlap = static_cast<uint32_t>(std::atoi(argv[++i]));
+    } else if (arg == "--graph-k" && i + 1 < argc) {
+      graph_k = static_cast<uint32_t>(std::atoi(argv[++i]));
+    } else if (arg == "--embeddings" && i + 1 < argc) {
+      embed_provider = "file";
+      embed_file = argv[++i];
+    }
+  }
+
+  if (!std::filesystem::exists(input_path)) {
+    std::cerr << "Error: input file not found: " << input_path << "\n";
+    return 1;
+  }
+
+  try {
+    // Create arena
+    apeiron::core::ArenaOptions arena_opts{
+        .path = output_path,
+        .size_mb = 256,
+        .entity_capacity = 1048576,
+    };
+    apeiron::core::HyperArena arena(arena_opts);
+
+    // Create embedding provider
+    std::unique_ptr<apeiron::systems::EmbeddingProvider> embedder;
+    if (embed_provider == "file" && !embed_file.empty()) {
+      embedder =
+          std::make_unique<apeiron::systems::FileEmbeddingProvider>(embed_file);
+      embed_dim = embedder->dim();
+    } else {
+      embedder =
+          std::make_unique<apeiron::systems::StubEmbeddingProvider>(embed_dim);
+    }
+
+    std::cout << "Ingesting: " << input_path << "\n"
+              << "  Output arena: " << output_path << "\n"
+              << "  Embedder:     " << embedder->name()
+              << " (dim=" << embedder->dim() << ")\n"
+              << "  Chunk size:   " << chunk_size << "\n"
+              << "  Graph k:      " << graph_k << "\n";
+
+    // Configure pipeline
+    apeiron::systems::IngestConfig cfg;
+    cfg.chunk.chunk_size = chunk_size;
+    cfg.chunk.chunk_overlap = chunk_overlap;
+    cfg.chunk.min_chunk_len = min_chunk_len;
+    cfg.build_graph = true;
+    cfg.graph_k = graph_k;
+
+    apeiron::systems::IngestPipeline pipeline(arena, std::move(embedder), cfg);
+    pipeline.set_progress_callback([](uint32_t current, uint32_t total) {
+      std::cout << "\r  Progress: " << current << " / " << total
+                << " entities" << std::flush;
+    });
+
+    auto result = pipeline.ingest_file(input_path);
+    if (!result) {
+      std::cerr << "\nError: " << result.error() << "\n";
+      return 1;
+    }
+
+    std::cout << "\n\nIngestion complete:\n"
+              << "  Documents read:  " << result->documents_read << "\n"
+              << "  Chunks created:  " << result->chunks_created << "\n"
+              << "  Entities stored: " << result->entities_stored << "\n"
+              << "  HNSW nodes:      " << result->hnsw_nodes << "\n"
+              << "  Graph nodes:     " << result->graph_nodes << "\n"
+              << "  Graph edges:     " << result->graph_edges << "\n"
+              << "  Elapsed:         " << result->elapsed_ms << " ms\n";
+
+    arena.flush();
+    std::cout << "Arena saved to: " << output_path << "\n";
+    return 0;
+
+  } catch (const std::exception &e) {
+    std::cerr << "Error: " << e.what() << "\n";
+    return 1;
+  }
+}
+
 int cmd_cql(int argc, char *argv[]) {
-  // Collect all args after "cql" into a single query string
+  // Parse -f <arena> flag and collect remaining args as query
+  std::string arena_path;
   std::string query_str;
   for (int i = 2; i < argc; ++i) {
-    if (i > 2) query_str += ' ';
-    query_str += argv[i];
+    std::string arg = argv[i];
+    if ((arg == "-f" || arg == "--file") && i + 1 < argc) {
+      arena_path = argv[++i];
+    } else {
+      if (!query_str.empty()) query_str += ' ';
+      query_str += arg;
+    }
   }
   if (query_str.empty()) {
     std::cerr << "Error: empty CQL query. Try: aprn cql HELP\n";
     return 1;
   }
 
-  // Build a demo graph for one-shot queries
+  // If an arena file is provided, load it and set up full context
+  if (!arena_path.empty()) {
+    if (!std::filesystem::exists(arena_path)) {
+      std::cerr << "Error: arena not found: " << arena_path << "\n";
+      return 1;
+    }
+    try {
+      auto file_size = std::filesystem::file_size(arena_path);
+      apeiron::core::ArenaOptions opts{
+          .path = arena_path,
+          .size_mb = static_cast<std::size_t>(
+              (file_size + 1024 * 1024 - 1) / (1024 * 1024)),
+          .create_if_missing = false,
+      };
+      apeiron::core::HyperArena arena(opts);
+
+      // Ingest from the arena: we need the HNSW index to be rebuilt
+      // For now, read the entity count and dimension from the superblock
+      // and reconstruct the HNSW index. The blob heap stores vectors
+      // contiguously from offset 0 (as written by ingest or index commands).
+      auto entity_count = arena.superblock().entity_count;
+      if (entity_count == 0) {
+        std::cerr << "Warning: arena has no entities, using demo graph.\n";
+        // Fall through to demo graph below
+      } else {
+        // Detect dimension from HNSW header in graph region.
+        // The get_vec lambda captures vec_bytes by reference so we can
+        // update it after the HNSWIndex reads the real dim from disk.
+        apeiron::core::HNSWConfig hnsw_cfg{};
+        std::size_t vec_bytes =
+            static_cast<std::size_t>(hnsw_cfg.dim) * sizeof(float);
+        auto get_vec = [&arena, &vec_bytes](apeiron::EntityId eid) -> const float * {
+          auto data = arena.blob_read(
+              static_cast<uint64_t>(eid) * vec_bytes,
+              static_cast<uint32_t>(vec_bytes));
+          if (data.empty()) return nullptr;
+          return reinterpret_cast<const float *>(data.data());
+        };
+
+        apeiron::core::HNSWIndex idx(arena, hnsw_cfg, get_vec);
+        // Now update vec_bytes with the real dimension from the stored index
+        vec_bytes = static_cast<std::size_t>(idx.dim()) * sizeof(float);
+
+        if (idx.node_count() > 0) {
+          // Build graph from HNSW
+          uint32_t n = idx.node_count();
+          apeiron::core::Graph graph(n);
+          for (uint32_t i = 0; i < n; ++i) {
+            graph.set_entity_map(i, idx.node_entity(i));
+          }
+          for (uint32_t i = 0; i < n; ++i) {
+            const float *vec = get_vec(idx.node_entity(i));
+            if (!vec) continue;
+            auto results = idx.search(vec, 10);
+            for (auto &r : results) {
+              auto target = static_cast<uint32_t>(r.entity_id);
+              if (target == i || target >= n) continue;
+              graph.add_edge(i, target, 1.0f / (1.0f + r.distance),
+                             r.distance, apeiron::core::EdgeType::HNSW);
+            }
+          }
+
+          std::vector<uint32_t> communities(n, 0);
+
+          apeiron::query::ExecutorContext ctx;
+          ctx.graph = &graph;
+          ctx.communities = &communities;
+          ctx.hnsw_index = &idx;
+          ctx.embed_dim = idx.dim();
+          // Stub embedder for search queries
+          apeiron::systems::StubEmbeddingProvider query_embedder(idx.dim());
+          ctx.embed_text = [&query_embedder](std::string_view text,
+                                             std::span<float> out) -> bool {
+            return query_embedder.embed(text, out);
+          };
+          apeiron::query::Executor executor(ctx);
+
+          auto result = executor.run(query_str);
+          std::cout << result.format() << "\n";
+          return result.success ? 0 : 1;
+        }
+      }
+    } catch (const std::exception &e) {
+      std::cerr << "Error loading arena: " << e.what() << "\n";
+      return 1;
+    }
+  }
+
+  // Fallback: demo graph
   auto graph = build_demo_graph(30);
   std::vector<uint32_t> communities;
   communities.reserve(graph.num_nodes());
@@ -383,21 +589,112 @@ int cmd_cql(int argc, char *argv[]) {
   return result.success ? 0 : 1;
 }
 
-int cmd_tui([[maybe_unused]] int argc, [[maybe_unused]] char *argv[]) {
-  // Optional arena path argument (unused for now — demo graph)
+int cmd_tui(int argc, char *argv[]) {
+  // Parse -f <arena> flag
+  std::string arena_path;
+  for (int i = 2; i < argc; ++i) {
+    std::string arg = argv[i];
+    if ((arg == "-f" || arg == "--file") && i + 1 < argc) {
+      arena_path = argv[++i];
+    }
+  }
+
   std::cout << "Launching Apeiron TUI...\n";
 
-  auto graph = build_demo_graph(30);
+  // Persistent resources that must outlive the TUI event loop.
+  // Heap-allocated to keep their addresses stable for the executor context.
+  std::unique_ptr<apeiron::core::HyperArena> arena_ptr;
+  std::unique_ptr<apeiron::core::HNSWIndex> hnsw_ptr;
+  std::unique_ptr<apeiron::systems::StubEmbeddingProvider> embedder_ptr;
+  std::size_t tui_vec_bytes = 0;  // Updated after HNSW reads real dim from disk
+
+  apeiron::core::Graph graph(0);
   std::vector<uint32_t> communities;
-  communities.reserve(graph.num_nodes());
-  for (uint32_t i = 0; i < graph.num_nodes(); i++) {
-    communities.push_back(i / 10); // 3 communities
+
+  if (!arena_path.empty() && std::filesystem::exists(arena_path)) {
+    try {
+      auto file_size = std::filesystem::file_size(arena_path);
+      apeiron::core::ArenaOptions opts{
+          .path = arena_path,
+          .size_mb = static_cast<std::size_t>(
+              (file_size + 1024 * 1024 - 1) / (1024 * 1024)),
+          .create_if_missing = false,
+      };
+      arena_ptr = std::make_unique<apeiron::core::HyperArena>(opts);
+
+      apeiron::core::HNSWConfig hnsw_cfg{};
+      tui_vec_bytes =
+          static_cast<std::size_t>(hnsw_cfg.dim) * sizeof(float);
+      auto get_vec = [&arena_ptr, &tui_vec_bytes](apeiron::EntityId eid) -> const float * {
+        auto data = arena_ptr->blob_read(
+            static_cast<uint64_t>(eid) * tui_vec_bytes,
+            static_cast<uint32_t>(tui_vec_bytes));
+        if (data.empty()) return nullptr;
+        return reinterpret_cast<const float *>(data.data());
+      };
+      hnsw_ptr = std::make_unique<apeiron::core::HNSWIndex>(
+          *arena_ptr, hnsw_cfg, get_vec);
+      // Update vec_bytes with the real dimension from the stored index
+      tui_vec_bytes = static_cast<std::size_t>(hnsw_ptr->dim()) * sizeof(float);
+
+      if (hnsw_ptr->node_count() > 0) {
+        uint32_t n = hnsw_ptr->node_count();
+        graph = apeiron::core::Graph(n);
+        for (uint32_t i = 0; i < n; ++i) {
+          graph.set_entity_map(i, hnsw_ptr->node_entity(i));
+        }
+        for (uint32_t i = 0; i < n; ++i) {
+          const float *vec = get_vec(hnsw_ptr->node_entity(i));
+          if (!vec) continue;
+          auto results = hnsw_ptr->search(vec, 10);
+          for (auto &r : results) {
+            auto target = static_cast<uint32_t>(r.entity_id);
+            if (target == i || target >= n) continue;
+            graph.add_edge(i, target, 1.0f / (1.0f + r.distance),
+                           r.distance, apeiron::core::EdgeType::HNSW);
+          }
+        }
+        communities.resize(n, 0);
+        std::cout << "Loaded " << n << " nodes from " << arena_path << "\n";
+      } else {
+        std::cout << "Arena has no HNSW nodes, using demo graph.\n";
+        graph = build_demo_graph(30);
+        communities.reserve(graph.num_nodes());
+        for (uint32_t i = 0; i < graph.num_nodes(); i++)
+          communities.push_back(i / 10);
+      }
+    } catch (const std::exception &e) {
+      std::cerr << "Warning: " << e.what() << " — falling back to demo.\n";
+      graph = build_demo_graph(30);
+      communities.reserve(graph.num_nodes());
+      for (uint32_t i = 0; i < graph.num_nodes(); i++)
+        communities.push_back(i / 10);
+    }
+  } else {
+    graph = build_demo_graph(30);
+    communities.reserve(graph.num_nodes());
+    for (uint32_t i = 0; i < graph.num_nodes(); i++)
+      communities.push_back(i / 10);
   }
 
   // Set up the CQL executor context
   apeiron::query::ExecutorContext exec_ctx;
   exec_ctx.graph = &graph;
   exec_ctx.communities = &communities;
+
+  // Wire HNSW + embedder for SEARCH support when loaded from arena
+  if (hnsw_ptr && hnsw_ptr->node_count() > 0) {
+    exec_ctx.hnsw_index = hnsw_ptr.get();
+    exec_ctx.embed_dim = hnsw_ptr->dim();
+    embedder_ptr =
+        std::make_unique<apeiron::systems::StubEmbeddingProvider>(
+            hnsw_ptr->dim());
+    exec_ctx.embed_text = [&embedder_ptr](std::string_view text,
+                                           std::span<float> out) -> bool {
+      return embedder_ptr->embed(text, out);
+    };
+  }
+
   apeiron::query::Executor executor(exec_ctx);
 
   apeiron::ui::TuiApp app;
@@ -488,6 +785,9 @@ int main(int argc, char *argv[]) {
       return 1;
     }
     return cmd_index(argv[2], argv[3]);
+  }
+  if (cmd == "ingest") {
+    return cmd_ingest(argc, argv);
   }
   if (cmd == "query") {
     if (argc < 4) {

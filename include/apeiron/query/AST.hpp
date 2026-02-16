@@ -158,6 +158,12 @@ struct MapperStmt {
     std::vector<NamedArg> params;
 };
 
+/// SEARCH "query text" [k=N]
+struct SearchStmt {
+    std::string query_text;           ///< The text to embed and search for
+    uint32_t    k = 10;               ///< Number of results to return
+};
+
 /// STATS — display graph statistics
 struct StatsStmt {};
 
@@ -171,6 +177,7 @@ using Statement = std::variant<
     PathfindStmt,
     NearestStmt,
     MapperStmt,
+    SearchStmt,
     StatsStmt,
     HelpStmt
 >;
