@@ -1,0 +1,158 @@
+// include/apeiron/query/Parser.hpp
+// ============================================================================
+// Apeiron — CQL Recursive-Descent Parser
+// ============================================================================
+//
+// Parses a token stream into a typed AST Statement.
+//
+// Grammar (informal EBNF):
+//
+//   statement     → select_stmt | predict_stmt | pathfind_stmt
+//                 | nearest_stmt | mapper_stmt | stats_stmt | help_stmt
+//
+//   select_stmt   → SELECT target FROM source [WHERE condition]
+//   predict_stmt  → PREDICT [named_args...]
+//   pathfind_stmt → PATHFIND INTEGER TO INTEGER [named_args...]
+//   nearest_stmt  → NEAREST INTEGER [named_args...]
+//   mapper_stmt   → MAPPER [named_args...]
+//   stats_stmt    → STATS
+//   help_stmt     → HELP
+//
+//   target        → STAR | NODES | EDGES | CLUSTERS
+//   source        → GRAPH | NODES | EDGES | CLUSTERS
+//
+//   condition     → or_expr
+//   or_expr       → and_expr (OR and_expr)*
+//   and_expr      → unary_cond (AND unary_cond)*
+//   unary_cond    → NOT? primary_cond
+//   primary_cond  → comparison | func_pred | LPAREN condition RPAREN
+//   comparison    → field comp_op value
+//   func_pred     → IDENTIFIER LPAREN [value (COMMA value)*] RPAREN
+//   comp_op       → EQ | NEQ | LT | GT | LTE | GTE
+//   field         → IDENTIFIER (DOT IDENTIFIER)*
+//   value         → INTEGER | FLOAT | STRING | IDENTIFIER
+//
+//   named_args    → (IDENTIFIER EQ value)*
+//
+// Error handling:
+//   Returns a ParseResult variant: either a Statement or an error string.
+//   Errors include the character offset of the offending token.
+//
+// Thread safety: NOT thread-safe. Each parse() call is independent.
+//
+// ============================================================================
+
+#pragma once
+
+#include "apeiron/query/AST.hpp"
+#include "apeiron/query/Token.hpp"
+
+#include <expected>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace apeiron::query {
+
+// ---- Parse error -----------------------------------------------------------
+
+/// A parse error with location and message.
+struct ParseError {
+    std::string message;
+    uint32_t    offset = 0;   ///< Character offset in the input
+
+    /// Format as "error at offset N: message".
+    [[nodiscard]] std::string format() const;
+};
+
+// ---- Parse result ----------------------------------------------------------
+
+/// Result of parsing: either a Statement or an error.
+using ParseResult = std::expected<Statement, ParseError>;
+
+// ---- Parser API ------------------------------------------------------------
+
+/// Parse a CQL query string into an AST Statement.
+///
+/// @param input  The CQL query text.
+/// @returns      A Statement on success, or ParseError on failure.
+[[nodiscard]] ParseResult parse(std::string_view input);
+
+/// Parse from a pre-tokenized token stream.
+///
+/// @param tokens  Token vector (must end with TokenType::End).
+/// @returns       A Statement on success, or ParseError on failure.
+[[nodiscard]] ParseResult parse_tokens(const std::vector<Token>& tokens);
+
+// ---- Parser class (for fine-grained control) --------------------------------
+
+/// Recursive-descent parser for CQL.
+///
+/// Typically, use the free function parse() instead of constructing
+/// this directly.
+class Parser {
+public:
+    /// Construct from a token stream.
+    explicit Parser(std::vector<Token> tokens);
+
+    /// Parse the complete statement.
+    [[nodiscard]] ParseResult parse_statement();
+
+private:
+    std::vector<Token> tokens_;
+    std::size_t        pos_ = 0;
+
+    // -- Token stream access -------------------------------------------------
+
+    /// Current token.
+    [[nodiscard]] const Token& current() const;
+
+    /// Peek ahead by `offset` tokens.
+    [[nodiscard]] const Token& peek(std::size_t offset = 0) const;
+
+    /// Advance to the next token and return the previous one.
+    Token advance();
+
+    /// Consume a token of the expected type, or return error.
+    [[nodiscard]] std::expected<Token, ParseError> expect(TokenType type);
+
+    /// Check if current token matches the given type.
+    [[nodiscard]] bool check(TokenType type) const;
+
+    /// Consume if current matches, return true; otherwise false.
+    bool match(TokenType type);
+
+    /// Is the parser at the end of the token stream?
+    [[nodiscard]] bool at_end() const;
+
+    /// Create a parse error at the current position.
+    [[nodiscard]] ParseError error(const std::string& msg) const;
+
+    // -- Statement parsers ---------------------------------------------------
+
+    [[nodiscard]] ParseResult parse_select();
+    [[nodiscard]] ParseResult parse_predict();
+    [[nodiscard]] ParseResult parse_pathfind();
+    [[nodiscard]] ParseResult parse_nearest();
+    [[nodiscard]] ParseResult parse_mapper();
+
+    // -- Target and source ---------------------------------------------------
+
+    [[nodiscard]] std::expected<SelectTarget, ParseError> parse_target();
+    [[nodiscard]] std::expected<SelectSource, ParseError> parse_source();
+
+    // -- Condition (WHERE clause) parsers ------------------------------------
+
+    [[nodiscard]] std::expected<ConditionPtr, ParseError> parse_condition();
+    [[nodiscard]] std::expected<ConditionPtr, ParseError> parse_or_expr();
+    [[nodiscard]] std::expected<ConditionPtr, ParseError> parse_and_expr();
+    [[nodiscard]] std::expected<ConditionPtr, ParseError> parse_unary_cond();
+    [[nodiscard]] std::expected<ConditionPtr, ParseError> parse_primary_cond();
+
+    // -- Value and argument parsers ------------------------------------------
+
+    [[nodiscard]] std::expected<Value, ParseError> parse_value();
+    [[nodiscard]] std::expected<std::vector<NamedArg>, ParseError> parse_named_args();
+};
+
+} // namespace apeiron::query

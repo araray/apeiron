@@ -1,0 +1,192 @@
+// include/apeiron/query/Executor.hpp
+// ============================================================================
+// Apeiron — CQL Query Executor
+// ============================================================================
+//
+// Executes parsed CQL AST statements against the live Apeiron subsystems:
+//   - Graph traversal and filtering
+//   - HNSW vector search (via callback)
+//   - Cannistraci-Hebb link prediction
+//   - Physarum pathfinding
+//   - TDA Mapper computation
+//
+// The executor is designed to be embedded in both the TUI REPL and
+// a potential future REST/gRPC API. It returns structured results
+// that can be rendered as text (for the TUI) or serialized (for APIs).
+//
+// Thread safety: NOT thread-safe. The executor reads/writes the Graph
+// and other subsystems which are themselves not thread-safe.
+//
+// ============================================================================
+
+#pragma once
+
+#include "apeiron/query/AST.hpp"
+#include "apeiron/core/Graph.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <string>
+#include <variant>
+#include <vector>
+
+namespace apeiron::query {
+
+// ---- Query result types ----------------------------------------------------
+
+/// A single node result row.
+struct NodeRow {
+    uint32_t node_id    = 0;
+    uint32_t degree     = 0;
+    uint32_t community  = 0;      ///< Community/cluster label (if available)
+    float    ch_score   = 0.0f;   ///< Best CH score (if computed)
+};
+
+/// A single edge result row.
+struct EdgeRow {
+    uint32_t source     = 0;
+    uint32_t target     = 0;
+    float    weight     = 0.0f;
+    float    conductivity = 0.0f;
+    uint8_t  type       = 0;      ///< EdgeType enum value
+};
+
+/// A cluster/Reeb node result row.
+struct ClusterRow {
+    uint32_t cluster_id   = 0;
+    uint32_t member_count = 0;
+    float    center_value = 0.0f;  ///< Lens value at interval center
+    std::vector<uint32_t> members; ///< Node IDs in this cluster
+};
+
+/// Pathfinding result.
+struct PathResult {
+    std::vector<uint32_t> path;
+    float total_conductivity = 0.0f;
+    uint32_t alive_edges     = 0;
+    uint32_t iterations      = 0;
+};
+
+/// Link prediction result.
+struct PredictionResult {
+    struct Link {
+        uint32_t source;
+        uint32_t target;
+        float    score;
+    };
+    std::vector<Link> proposals;
+    std::size_t candidates_evaluated = 0;
+    std::size_t links_inserted       = 0;
+};
+
+/// Structured query result.
+struct QueryResult {
+    bool    success = true;
+    std::string message;           ///< Human-readable summary / error
+
+    /// Result payload (empty variant for stats/help).
+    std::variant<
+        std::monostate,            ///< No structured data (stats, help)
+        std::vector<NodeRow>,      ///< Node query results
+        std::vector<EdgeRow>,      ///< Edge query results
+        std::vector<ClusterRow>,   ///< Cluster query results
+        PathResult,                ///< Pathfind result
+        PredictionResult           ///< Predict result
+    > data;
+
+    /// Format the result as a human-readable string for the TUI.
+    [[nodiscard]] std::string format() const;
+};
+
+// ---- Executor context (binds subsystems) -----------------------------------
+
+/// Holds references to the subsystems that the executor dispatches to.
+/// The caller is responsible for keeping these alive during execution.
+struct ExecutorContext {
+    core::Graph* graph = nullptr;  ///< The primary graph (required)
+
+    /// Optional: community labels per node (from Mapper or manual).
+    const std::vector<uint32_t>* communities = nullptr;
+
+    /// Optional: Mapper result (for cluster queries).
+    /// Caller owns the MapperResult; executor only reads it.
+    const void* mapper_result = nullptr;  // Opaque; cast to MapperResult* internally.
+
+    /// Optional: callback for HNSW nearest-neighbor search on a node.
+    /// (node_id, k) → vector of (neighbor_node_id, distance) pairs.
+    using NNCallback = std::function<
+        std::vector<std::pair<uint32_t, float>>(uint32_t node_id, uint32_t k)>;
+    NNCallback nn_search;
+};
+
+// ---- Executor --------------------------------------------------------------
+
+/// Executes CQL statements against the Apeiron engine.
+///
+/// Usage:
+/// @code
+///   core::Graph g(100);
+///   // ... build graph ...
+///   ExecutorContext ctx{.graph = &g};
+///   Executor exec(ctx);
+///
+///   auto result = exec.execute(parse("SELECT * FROM nodes WHERE degree > 5"));
+///   std::cout << result.format() << std::endl;
+/// @endcode
+class Executor {
+public:
+    /// Construct with the given context.
+    explicit Executor(ExecutorContext ctx);
+
+    /// Execute a parsed statement.
+    [[nodiscard]] QueryResult execute(const Statement& stmt);
+
+    /// Convenience: parse + execute in one call.
+    [[nodiscard]] QueryResult run(std::string_view query);
+
+    /// Access the context.
+    [[nodiscard]] ExecutorContext& context() noexcept { return ctx_; }
+    [[nodiscard]] const ExecutorContext& context() const noexcept { return ctx_; }
+
+private:
+    ExecutorContext ctx_;
+
+    // -- Per-statement executors ----------------------------------------------
+
+    [[nodiscard]] QueryResult exec_select(const SelectStmt& stmt);
+    [[nodiscard]] QueryResult exec_predict(const PredictStmt& stmt);
+    [[nodiscard]] QueryResult exec_pathfind(const PathfindStmt& stmt);
+    [[nodiscard]] QueryResult exec_nearest(const NearestStmt& stmt);
+    [[nodiscard]] QueryResult exec_mapper(const MapperStmt& stmt);
+    [[nodiscard]] QueryResult exec_stats(const StatsStmt& stmt);
+    [[nodiscard]] QueryResult exec_help(const HelpStmt& stmt);
+
+    // -- Condition evaluation ------------------------------------------------
+
+    /// Evaluate a condition against a node. Returns true if the node passes.
+    [[nodiscard]] bool eval_condition(
+        const Condition& cond, uint32_t node_id) const;
+
+    /// Evaluate a condition against an edge.
+    [[nodiscard]] bool eval_edge_condition(
+        const Condition& cond, uint32_t src, const core::HalfEdge& edge) const;
+
+    // -- Helpers -------------------------------------------------------------
+
+    /// Get a node's "field" value (degree, community, etc.) for comparisons.
+    [[nodiscard]] std::optional<Value> node_field(
+        uint32_t node_id, const std::string& field) const;
+
+    /// Get an edge's "field" value for comparisons.
+    [[nodiscard]] std::optional<Value> edge_field(
+        uint32_t src, const core::HalfEdge& edge,
+        const std::string& field) const;
+
+    /// Extract a named argument from a list, returning default if missing.
+    template<typename T>
+    [[nodiscard]] T get_arg(const std::vector<NamedArg>& args,
+                            const std::string& name, T default_val) const;
+};
+
+} // namespace apeiron::query

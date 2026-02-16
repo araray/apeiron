@@ -162,6 +162,11 @@ add_library(apeiron_core STATIC
     src/ui/BrailleCanvas.cpp
     src/ui/ForceLayout.cpp
     src/ui/TuiApp.cpp
+
+    # Phase 4: Interface (CQL Query Language)
+    src/query/Lexer.cpp
+    src/query/Parser.cpp
+    src/query/Executor.cpp
 )
 
 # Apply SIMD flags to hot-path sources (not globally, to avoid issues with
@@ -256,6 +261,9 @@ if(BUILD_TESTING)
         tests/test_tui_app.cpp
         tests/test_dbscan.cpp
         tests/test_mapper.cpp
+        tests/test_cql_lexer.cpp
+        tests/test_cql_parser.cpp
+        tests/test_cql_executor.cpp
     )
 
     target_link_libraries(apeiron_tests PRIVATE
@@ -301,4 +309,9 @@ message(STATUS "Phase 3: Experience (CLI) ✓")
 message(STATUS "  - Braille canvas rasterizer")
 message(STATUS "  - Fruchterman-Reingold force layout")
 message(STATUS "  - FTXUI split-pane dashboard")
+message(STATUS "")
+message(STATUS "Phase 4: Interface (CQL) ✓")
+message(STATUS "  - Lexer/tokenizer")
+message(STATUS "  - Recursive-descent parser")
+message(STATUS "  - Query executor (Graph/CH/Physarum/Mapper dispatch)")
 message(STATUS "")

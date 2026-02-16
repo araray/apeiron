@@ -42,6 +42,8 @@ void print_usage() {
          "neighbors\n"
       << "  aprn tui    [<path>]                  Launch interactive TUI "
          "dashboard\n"
+      << "  aprn cql    <query>                   Run a CQL query "
+         "(one-shot)\n"
       << "  aprn render [<path>] [-w W] [-h H]    Render graph to Braille "
          "(stdout)\n"
       << "  aprn --version                        Show version\n"
@@ -351,6 +353,36 @@ apeiron::core::Graph build_demo_graph(uint32_t n = 30) {
   return g;
 }
 
+int cmd_cql(int argc, char *argv[]) {
+  // Collect all args after "cql" into a single query string
+  std::string query_str;
+  for (int i = 2; i < argc; ++i) {
+    if (i > 2) query_str += ' ';
+    query_str += argv[i];
+  }
+  if (query_str.empty()) {
+    std::cerr << "Error: empty CQL query. Try: aprn cql HELP\n";
+    return 1;
+  }
+
+  // Build a demo graph for one-shot queries
+  auto graph = build_demo_graph(30);
+  std::vector<uint32_t> communities;
+  communities.reserve(graph.num_nodes());
+  for (uint32_t i = 0; i < graph.num_nodes(); i++) {
+    communities.push_back(i / 10);
+  }
+
+  apeiron::query::ExecutorContext ctx;
+  ctx.graph = &graph;
+  ctx.communities = &communities;
+  apeiron::query::Executor executor(ctx);
+
+  auto result = executor.run(query_str);
+  std::cout << result.format() << "\n";
+  return result.success ? 0 : 1;
+}
+
 int cmd_tui([[maybe_unused]] int argc, [[maybe_unused]] char *argv[]) {
   // Optional arena path argument (unused for now — demo graph)
   std::cout << "Launching Apeiron TUI...\n";
@@ -362,17 +394,21 @@ int cmd_tui([[maybe_unused]] int argc, [[maybe_unused]] char *argv[]) {
     communities.push_back(i / 10); // 3 communities
   }
 
+  // Set up the CQL executor context
+  apeiron::query::ExecutorContext exec_ctx;
+  exec_ctx.graph = &graph;
+  exec_ctx.communities = &communities;
+  apeiron::query::Executor executor(exec_ctx);
+
   apeiron::ui::TuiApp app;
   app.set_graph(graph);
   app.set_communities(std::move(communities));
-  app.set_command_handler([](const std::string &cmd) -> std::string {
-    if (cmd == "help") {
-      return "Commands: help, stats, quit";
-    }
-    if (cmd == "stats") {
-      return "Demo graph — use 'aprn tui <arena>' for real data";
-    }
-    return "Unknown command: " + cmd + " (try 'help')";
+  app.set_command_handler([&executor](const std::string &cmd) -> std::string {
+    if (cmd.empty()) return "";
+    if (cmd == "quit" || cmd == "exit" || cmd == "q") return "quit";
+    // Dispatch all input through the CQL executor
+    auto result = executor.run(cmd);
+    return result.format();
   });
 
   try {
@@ -469,6 +505,9 @@ int main(int argc, char *argv[]) {
   }
   if (cmd == "tui") {
     return cmd_tui(argc, argv);
+  }
+  if (cmd == "cql") {
+    return cmd_cql(argc, argv);
   }
   if (cmd == "render") {
     return cmd_render(argc, argv);

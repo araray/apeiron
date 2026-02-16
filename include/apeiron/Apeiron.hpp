@@ -35,3 +35,10 @@
 #include "apeiron/ui/BrailleCanvas.hpp"
 #include "apeiron/ui/ForceLayout.hpp"
 #include "apeiron/ui/TuiApp.hpp"
+
+// Query Language (Phase 4: Interface)
+#include "apeiron/query/Token.hpp"
+#include "apeiron/query/Lexer.hpp"
+#include "apeiron/query/AST.hpp"
+#include "apeiron/query/Parser.hpp"
+#include "apeiron/query/Executor.hpp"

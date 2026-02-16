@@ -1,0 +1,293 @@
+// src/query/Lexer.cpp
+// ============================================================================
+// Apeiron — CQL Lexer Implementation
+// ============================================================================
+
+#include "apeiron/query/Lexer.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <unordered_map>
+
+namespace apeiron::query {
+
+// ---- token_type_name --------------------------------------------------------
+
+std::string_view token_type_name(TokenType type) noexcept {
+    switch (type) {
+        case TokenType::Integer:    return "INTEGER";
+        case TokenType::Float:      return "FLOAT";
+        case TokenType::String:     return "STRING";
+        case TokenType::Identifier: return "IDENTIFIER";
+        case TokenType::Select:     return "SELECT";
+        case TokenType::From:       return "FROM";
+        case TokenType::Where:      return "WHERE";
+        case TokenType::And:        return "AND";
+        case TokenType::Or:         return "OR";
+        case TokenType::Not:        return "NOT";
+        case TokenType::Predict:    return "PREDICT";
+        case TokenType::Pathfind:   return "PATHFIND";
+        case TokenType::To:         return "TO";
+        case TokenType::Nearest:    return "NEAREST";
+        case TokenType::Stats:      return "STATS";
+        case TokenType::Help:       return "HELP";
+        case TokenType::Mapper:     return "MAPPER";
+        case TokenType::Nodes:      return "NODES";
+        case TokenType::Edges:      return "EDGES";
+        case TokenType::Clusters:   return "CLUSTERS";
+        case TokenType::Graph:      return "GRAPH";
+        case TokenType::Star:       return "STAR";
+        case TokenType::Comma:      return "COMMA";
+        case TokenType::Lparen:     return "LPAREN";
+        case TokenType::Rparen:     return "RPAREN";
+        case TokenType::Eq:         return "EQ";
+        case TokenType::Neq:        return "NEQ";
+        case TokenType::Lt:         return "LT";
+        case TokenType::Gt:         return "GT";
+        case TokenType::Lte:        return "LTE";
+        case TokenType::Gte:        return "GTE";
+        case TokenType::Dot:        return "DOT";
+        case TokenType::End:        return "END";
+        case TokenType::Error:      return "ERROR";
+    }
+    return "UNKNOWN";
+}
+
+// ---- Lexer ------------------------------------------------------------------
+
+Lexer::Lexer(std::string_view input) : input_(input) {}
+
+char Lexer::current() const noexcept {
+    if (pos_ >= input_.size()) return '\0';
+    return input_[pos_];
+}
+
+char Lexer::advance() {
+    char c = current();
+    if (pos_ < input_.size()) ++pos_;
+    return c;
+}
+
+void Lexer::skip_whitespace() {
+    while (pos_ < input_.size() && std::isspace(static_cast<unsigned char>(input_[pos_]))) {
+        ++pos_;
+    }
+}
+
+TokenType Lexer::classify_keyword(std::string_view word) {
+    // Convert to uppercase for case-insensitive comparison.
+    // Using a static map for O(1) lookup.
+    static const std::unordered_map<std::string, TokenType> keywords = {
+        {"SELECT",   TokenType::Select},
+        {"FROM",     TokenType::From},
+        {"WHERE",    TokenType::Where},
+        {"AND",      TokenType::And},
+        {"OR",       TokenType::Or},
+        {"NOT",      TokenType::Not},
+        {"PREDICT",  TokenType::Predict},
+        {"PATHFIND", TokenType::Pathfind},
+        {"TO",       TokenType::To},
+        {"NEAREST",  TokenType::Nearest},
+        {"STATS",    TokenType::Stats},
+        {"HELP",     TokenType::Help},
+        {"MAPPER",   TokenType::Mapper},
+        {"NODES",    TokenType::Nodes},
+        {"EDGES",    TokenType::Edges},
+        {"CLUSTERS", TokenType::Clusters},
+        {"GRAPH",    TokenType::Graph},
+    };
+
+    std::string upper(word);
+    std::transform(upper.begin(), upper.end(), upper.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+
+    auto it = keywords.find(upper);
+    if (it != keywords.end()) {
+        return it->second;
+    }
+    return TokenType::Identifier;
+}
+
+Token Lexer::read_identifier() {
+    uint32_t start = pos_;
+    while (pos_ < input_.size() &&
+           (std::isalnum(static_cast<unsigned char>(input_[pos_])) ||
+            input_[pos_] == '_')) {
+        ++pos_;
+    }
+    std::string lexeme(input_.substr(start, pos_ - start));
+    TokenType type = classify_keyword(lexeme);
+    return Token{.type = type, .lexeme = std::move(lexeme), .offset = start};
+}
+
+Token Lexer::read_number() {
+    uint32_t start = pos_;
+    bool has_dot = false;
+
+    // Optional leading minus is NOT consumed here (it's a separate token
+    // or handled by the parser). Numbers start with a digit.
+    while (pos_ < input_.size()) {
+        char c = input_[pos_];
+        if (c == '.' && !has_dot) {
+            // Check that the next char is a digit (to distinguish from DOT operator)
+            if (pos_ + 1 < input_.size() &&
+                std::isdigit(static_cast<unsigned char>(input_[pos_ + 1]))) {
+                has_dot = true;
+                ++pos_;
+            } else {
+                break;
+            }
+        } else if (std::isdigit(static_cast<unsigned char>(c))) {
+            ++pos_;
+        } else {
+            break;
+        }
+    }
+
+    std::string lexeme(input_.substr(start, pos_ - start));
+    TokenType type = has_dot ? TokenType::Float : TokenType::Integer;
+    return Token{.type = type, .lexeme = std::move(lexeme), .offset = start};
+}
+
+Token Lexer::read_string(char quote) {
+    uint32_t start = pos_;
+    ++pos_;  // Skip opening quote
+
+    std::string content;
+    while (pos_ < input_.size() && input_[pos_] != quote) {
+        if (input_[pos_] == '\\' && pos_ + 1 < input_.size()) {
+            // Escape sequence
+            ++pos_;
+            switch (input_[pos_]) {
+                case 'n':  content += '\n'; break;
+                case 't':  content += '\t'; break;
+                case '\\': content += '\\'; break;
+                case '\'': content += '\''; break;
+                case '"':  content += '"';  break;
+                default:   content += input_[pos_]; break;
+            }
+        } else {
+            content += input_[pos_];
+        }
+        ++pos_;
+    }
+
+    if (pos_ >= input_.size()) {
+        // Unterminated string
+        return Token{.type = TokenType::Error,
+                     .lexeme = "unterminated string",
+                     .offset = start};
+    }
+
+    ++pos_;  // Skip closing quote
+    return Token{.type = TokenType::String,
+                 .lexeme = std::move(content),
+                 .offset = start};
+}
+
+Token Lexer::next_token() {
+    skip_whitespace();
+
+    if (at_end()) {
+        return Token{.type = TokenType::End, .lexeme = "", .offset = pos_};
+    }
+
+    uint32_t start = pos_;
+    char c = current();
+
+    // --- Identifiers and keywords ---
+    if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') {
+        return read_identifier();
+    }
+
+    // --- Numbers ---
+    if (std::isdigit(static_cast<unsigned char>(c))) {
+        return read_number();
+    }
+
+    // --- Strings ---
+    if (c == '"' || c == '\'') {
+        return read_string(c);
+    }
+
+    // --- Operators ---
+    advance();
+    switch (c) {
+        case '*': return Token{.type = TokenType::Star,   .lexeme = "*", .offset = start};
+        case ',': return Token{.type = TokenType::Comma,  .lexeme = ",", .offset = start};
+        case '(': return Token{.type = TokenType::Lparen, .lexeme = "(", .offset = start};
+        case ')': return Token{.type = TokenType::Rparen, .lexeme = ")", .offset = start};
+        case '.': return Token{.type = TokenType::Dot,    .lexeme = ".", .offset = start};
+
+        case '=':
+            return Token{.type = TokenType::Eq, .lexeme = "=", .offset = start};
+
+        case '!':
+            if (current() == '=') {
+                advance();
+                return Token{.type = TokenType::Neq, .lexeme = "!=", .offset = start};
+            }
+            return Token{.type = TokenType::Error,
+                         .lexeme = std::string("unexpected '!'"),
+                         .offset = start};
+
+        case '<':
+            if (current() == '=') {
+                advance();
+                return Token{.type = TokenType::Lte, .lexeme = "<=", .offset = start};
+            }
+            if (current() == '>') {
+                advance();
+                return Token{.type = TokenType::Neq, .lexeme = "<>", .offset = start};
+            }
+            return Token{.type = TokenType::Lt, .lexeme = "<", .offset = start};
+
+        case '>':
+            if (current() == '=') {
+                advance();
+                return Token{.type = TokenType::Gte, .lexeme = ">=", .offset = start};
+            }
+            return Token{.type = TokenType::Gt, .lexeme = ">", .offset = start};
+
+        default:
+            return Token{.type = TokenType::Error,
+                         .lexeme = std::string(1, c),
+                         .offset = start};
+    }
+}
+
+Token Lexer::peek() const {
+    // Make a copy of the lexer state to peek without advancing.
+    Lexer copy(*this);
+    return copy.next_token();
+}
+
+// ---- Free function: tokenize ------------------------------------------------
+
+std::vector<Token> tokenize(std::string_view input) {
+    Lexer lex(input);
+    std::vector<Token> tokens;
+
+    while (true) {
+        Token tok = lex.next_token();
+        tokens.push_back(tok);
+        if (tok.type == TokenType::End || tok.type == TokenType::Error) {
+            // If error, continue scanning to collect all tokens
+            if (tok.type == TokenType::Error && !lex.at_end()) {
+                continue;
+            }
+            break;
+        }
+    }
+
+    // Ensure the last token is End.
+    if (tokens.empty() || tokens.back().type != TokenType::End) {
+        tokens.push_back(Token{.type = TokenType::End,
+                               .lexeme = "",
+                               .offset = static_cast<uint32_t>(input.size())});
+    }
+
+    return tokens;
+}
+
+} // namespace apeiron::query
