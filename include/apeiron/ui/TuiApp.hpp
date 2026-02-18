@@ -8,12 +8,12 @@
 //
 // Pane layout:
 //   ┌──────────┬────────────────────┬──────────┐
-//   │  LENS    │       MAP          │ INSPECTOR│
-//   │ (params) │  (Braille canvas)  │ (details)│
+//   │  LENS    │       MAP          │INSPECTOR │
+//   │ (params) │  (Braille canvas)  │(details) │
 //   │          │                    │          │
 //   ├──────────┴────────────────────┴──────────┤
-//   │              COMMAND LINE                 │
-//   └───────────────────────────────────────────┘
+//   │              COMMAND LINE                │
+//   └──────────────────────────────────────────┘
 //
 // Technology:
 //   - FTXUI for layout, event handling, and TrueColor rendering
@@ -97,6 +97,11 @@ public:
     /// Set community/cluster IDs per node (for coloring).
     /// Vector must have size == graph.num_nodes().
     void set_communities(std::vector<uint32_t> communities);
+
+    /// Set per-node sheaf consistency scores.
+    /// Nodes with score > threshold are rendered in red (inconsistent).
+    /// Vector must have size == graph.num_nodes().
+    void set_sheaf_scores(std::vector<float> scores, float threshold = 1.0f);
 
     /// Set the command handler for the bottom REPL pane.
     void set_command_handler(CommandHandler handler);

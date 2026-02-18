@@ -20,7 +20,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(apeiron
-    VERSION 0.7.0
+    VERSION 0.8.0
     DESCRIPTION "Autopoietic engine for semantic data discovery"
     LANGUAGES CXX
 )
@@ -163,6 +163,9 @@ add_library(apeiron_core STATIC
     # Phase 5: Data Pipeline (Ingestion)
     src/systems/Ingest.cpp
 
+    # Phase 6: Cross-Language Bindings (C API)
+    src/bindings/apeiron_c.cpp
+
     # Phase 3: Experience (UI)
     src/ui/BrailleCanvas.cpp
     src/ui/ForceLayout.cpp
@@ -272,6 +275,7 @@ if(BUILD_TESTING)
         tests/test_cql_parser.cpp
         tests/test_cql_executor.cpp
         tests/test_ingest.cpp
+        tests/test_c_api.cpp
     )
 
     target_link_libraries(apeiron_tests PRIVATE
@@ -323,4 +327,13 @@ message(STATUS "  - Lexer/tokenizer")
 message(STATUS "  - Recursive-descent parser")
 message(STATUS "  - Query executor (Graph/CH/Physarum/Mapper dispatch)")
 message(STATUS "  - Sheaf Consistency Engine (cohomological truth maintenance)")
+message(STATUS "")
+message(STATUS "Phase 5: Data Pipeline ✓")
+message(STATUS "  - Document ingestion (.txt, .csv, .jsonl, .md, .html, .json)")
+message(STATUS "  - Stub/File/External embedding providers")
+message(STATUS "  - TOML config wiring (confy-cpp)")
+message(STATUS "")
+message(STATUS "Phase 6: Cross-Language Bindings (Foundation) ✓")
+message(STATUS "  - C API header (apeiron_c.h) for Python/Rust FFI")
+message(STATUS "  - Opaque handle types with C ABI stability")
 message(STATUS "")

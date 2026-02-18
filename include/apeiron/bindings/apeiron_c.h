@@ -1,0 +1,271 @@
+// include/apeiron/bindings/apeiron_c.h
+// ============================================================================
+// Apeiron — C API (Foundation for Python/Rust Bindings)
+// ============================================================================
+//
+// This header defines a stable C ABI for the Apeiron engine, providing the
+// foundation for cross-language bindings:
+//
+//   Python: pybind11 or ctypes/cffi wrapping this C API
+//   Rust:   bindgen or cxx crate wrapping this C API
+//
+// Design principles:
+//   - All functions use C linkage (extern "C") and C-compatible types.
+//   - Opaque handle types for internal C++ objects (arena, index, pipeline).
+//   - Error handling via return codes + aprn_last_error() string retrieval.
+//   - Zero-copy access to arena memory via raw pointers + sizes.
+//   - All strings are null-terminated UTF-8.
+//
+// Memory model:
+//   - Caller owns handles and must call the corresponding _destroy() function.
+//   - Pointers returned by _data() functions point into mmap'd memory and
+//     are valid only while the owning arena handle is alive.
+//   - The C API does NOT do any internal locking. Callers must synchronize
+//     concurrent access externally.
+//
+// Spec reference: §3.3.2 (Cross-Language Bindings)
+//
+// ============================================================================
+
+#ifndef APEIRON_C_H
+#define APEIRON_C_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// ============================================================================
+// Version
+// ============================================================================
+
+/// Return the Apeiron version string (e.g., "0.8.0").
+const char* aprn_version(void);
+
+// ============================================================================
+// Error Handling
+// ============================================================================
+
+/// Return the last error message from any aprn_* call, or NULL if no error.
+/// The returned pointer is valid until the next aprn_* call on the same thread.
+const char* aprn_last_error(void);
+
+// ============================================================================
+// Opaque Handle Types
+// ============================================================================
+
+/// Opaque handle to a HyperArena (memory-mapped file engine).
+typedef struct aprn_arena_t aprn_arena_t;
+
+/// Opaque handle to an HNSW nearest-neighbor index.
+typedef struct aprn_hnsw_t aprn_hnsw_t;
+
+/// Opaque handle to a Graph.
+typedef struct aprn_graph_t aprn_graph_t;
+
+/// Opaque handle to an IngestPipeline.
+typedef struct aprn_pipeline_t aprn_pipeline_t;
+
+// ============================================================================
+// Arena Lifecycle
+// ============================================================================
+
+/// Create or open an arena file.
+///
+/// @param path          Path to the arena file (UTF-8).
+/// @param size_mb       Size in MiB (ignored if file exists and read_only).
+/// @param entity_cap    Entity capacity (ignored if file exists).
+/// @param create        If true, create the file if it doesn't exist.
+/// @param read_only     If true, open in read-only mode.
+/// @returns             Arena handle, or NULL on error (check aprn_last_error).
+aprn_arena_t* aprn_arena_open(const char* path,
+                              size_t size_mb,
+                              uint64_t entity_cap,
+                              int create,
+                              int read_only);
+
+/// Flush dirty pages to disk.
+void aprn_arena_flush(aprn_arena_t* arena);
+
+/// Close and free the arena handle.
+void aprn_arena_destroy(aprn_arena_t* arena);
+
+/// Get the number of live entities.
+uint64_t aprn_arena_entity_count(const aprn_arena_t* arena);
+
+/// Get the entity capacity.
+uint64_t aprn_arena_entity_capacity(const aprn_arena_t* arena);
+
+/// Get the embedding dimension stored in the superblock (0 if not set).
+uint32_t aprn_arena_embedding_dim(const aprn_arena_t* arena);
+
+// ============================================================================
+// Blob Heap (Zero-Copy Data Access)
+// ============================================================================
+
+/// Read raw bytes from the blob heap.
+///
+/// @param arena   Arena handle.
+/// @param offset  Byte offset into the blob heap.
+/// @param length  Number of bytes to read.
+/// @param out     Output pointer (set to point into mmap'd memory).
+/// @returns       Number of bytes available (may be < length if near end),
+///                or 0 on error.
+size_t aprn_blob_read(const aprn_arena_t* arena,
+                      uint64_t offset,
+                      uint32_t length,
+                      const void** out);
+
+/// Get a pointer to a vector for a given entity (zero-copy).
+///
+/// @param arena      Arena handle.
+/// @param entity_id  Entity index.
+/// @param dim        Embedding dimension (for offset calculation).
+/// @param out        Output pointer to dim floats.
+/// @returns          1 on success, 0 if vector not available.
+int aprn_get_vector(const aprn_arena_t* arena,
+                    uint64_t entity_id,
+                    uint32_t dim,
+                    const float** out);
+
+// ============================================================================
+// HNSW Index
+// ============================================================================
+
+/// Create or attach to the HNSW index in an arena.
+///
+/// @param arena   Arena handle (must outlive the index).
+/// @param dim     Embedding dimension.
+/// @param M       Max connections per upper layer (0 = use default 16).
+/// @param ef_con  Build-time beam width (0 = use default 200).
+/// @param ef_srch Query-time beam width (0 = use default 50).
+/// @returns       HNSW handle, or NULL on error.
+aprn_hnsw_t* aprn_hnsw_create(aprn_arena_t* arena,
+                              uint32_t dim,
+                              uint16_t M,
+                              uint16_t ef_con,
+                              uint16_t ef_srch);
+
+/// Insert an entity into the HNSW index.
+/// @returns The internal node ID, or UINT32_MAX on failure.
+uint32_t aprn_hnsw_insert(aprn_hnsw_t* idx, uint64_t entity_id);
+
+/// Search result entry.
+typedef struct {
+    uint64_t entity_id;
+    float    distance;
+} aprn_search_result_t;
+
+/// Search for k nearest neighbors.
+///
+/// @param idx      HNSW handle.
+/// @param query    Pointer to dim floats (query vector).
+/// @param k        Number of neighbors to find.
+/// @param results  Output array (must have room for k entries).
+/// @returns        Number of results found (may be < k).
+uint32_t aprn_hnsw_search(const aprn_hnsw_t* idx,
+                          const float* query,
+                          size_t k,
+                          aprn_search_result_t* results);
+
+/// Get the number of nodes in the index.
+uint32_t aprn_hnsw_node_count(const aprn_hnsw_t* idx);
+
+/// Destroy the HNSW handle.
+void aprn_hnsw_destroy(aprn_hnsw_t* idx);
+
+// ============================================================================
+// Graph
+// ============================================================================
+
+/// Create a graph with the given node count.
+aprn_graph_t* aprn_graph_create(uint32_t num_nodes);
+
+/// Add an edge to the graph.
+void aprn_graph_add_edge(aprn_graph_t* g,
+                         uint32_t source,
+                         uint32_t target,
+                         float weight,
+                         float length);
+
+/// Get the degree (number of edges) of a node.
+uint32_t aprn_graph_degree(const aprn_graph_t* g, uint32_t node);
+
+/// Get the number of nodes in the graph.
+uint32_t aprn_graph_num_nodes(const aprn_graph_t* g);
+
+/// Get the total number of directed edges.
+size_t aprn_graph_num_edges(const aprn_graph_t* g);
+
+/// Destroy the graph handle.
+void aprn_graph_destroy(aprn_graph_t* g);
+
+// ============================================================================
+// Ingestion Pipeline
+// ============================================================================
+
+/// Create an ingestion pipeline with a stub embedding provider.
+///
+/// @param arena      Arena handle (must outlive the pipeline).
+/// @param embed_dim  Embedding dimension for the stub provider.
+/// @param chunk_size Target chunk size in characters.
+/// @param graph_k    k for building kNN graph.
+/// @returns          Pipeline handle, or NULL on error.
+aprn_pipeline_t* aprn_pipeline_create_stub(aprn_arena_t* arena,
+                                           uint32_t embed_dim,
+                                           uint32_t chunk_size,
+                                           uint32_t graph_k);
+
+/// Create an ingestion pipeline with an external embedding command.
+///
+/// @param arena      Arena handle.
+/// @param command    Shell command for embedding (stdin→stdout protocol).
+/// @param embed_dim  Expected embedding dimension.
+/// @param chunk_size Target chunk size.
+/// @param graph_k    k for kNN graph.
+/// @returns          Pipeline handle, or NULL on error.
+aprn_pipeline_t* aprn_pipeline_create_external(aprn_arena_t* arena,
+                                               const char* command,
+                                               uint32_t embed_dim,
+                                               uint32_t chunk_size,
+                                               uint32_t graph_k);
+
+/// Ingest a file.
+///
+/// @param pipeline   Pipeline handle.
+/// @param path       Path to input file (UTF-8).
+/// @param out_chunks Output: number of chunks created.
+/// @param out_nodes  Output: number of HNSW nodes.
+/// @returns          0 on success, non-zero on error (check aprn_last_error).
+int aprn_pipeline_ingest_file(aprn_pipeline_t* pipeline,
+                              const char* path,
+                              uint32_t* out_chunks,
+                              uint32_t* out_nodes);
+
+/// Destroy the pipeline handle.
+void aprn_pipeline_destroy(aprn_pipeline_t* pipeline);
+
+// ============================================================================
+// CQL Query Execution
+// ============================================================================
+
+/// Execute a CQL query string against a graph.
+///
+/// @param query   CQL query string (UTF-8, null-terminated).
+/// @param graph   Graph handle (may be NULL for HELP/STATS).
+/// @param hnsw    Optional HNSW handle (for SEARCH/NEAREST).
+/// @returns       Result string (caller must free with aprn_free_string).
+char* aprn_cql_execute(const char* query,
+                       aprn_graph_t* graph,
+                       aprn_hnsw_t* hnsw);
+
+/// Free a string returned by aprn_cql_execute.
+void aprn_free_string(char* str);
+
+#ifdef __cplusplus
+} // extern "C"
+#endif
+
+#endif // APEIRON_C_H

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -97,6 +98,75 @@ bool FileEmbeddingProvider::embed([[maybe_unused]] std::string_view text,
 }
 
 // ============================================================================
+// ExternalEmbeddingProvider
+// ============================================================================
+
+ExternalEmbeddingProvider::ExternalEmbeddingProvider(std::string command,
+                                                     uint32_t dim)
+    : command_(std::move(command)), dim_(dim) {
+    if (command_.empty()) {
+        throw std::runtime_error("ExternalEmbeddingProvider: empty command");
+    }
+    if (dim_ == 0) {
+        throw std::runtime_error("ExternalEmbeddingProvider: dimension must be > 0");
+    }
+}
+
+bool ExternalEmbeddingProvider::embed(std::string_view text,
+                                      std::span<float> out) {
+    if (out.size() < dim_) return false;
+
+    // Sanitize input: replace newlines with spaces for line protocol
+    std::string sanitized(text);
+    for (char& c : sanitized) {
+        if (c == '\n' || c == '\r') c = ' ';
+    }
+
+    // Build command: echo text | command
+    // Use a temporary file to avoid shell injection from text content
+    auto tmp_path = std::filesystem::temp_directory_path() /
+                    ("aprn_embed_" + std::to_string(count_) + ".txt");
+    {
+        std::ofstream tmp(tmp_path);
+        if (!tmp) return false;
+        tmp << sanitized << "\n";
+    }
+
+    std::string full_cmd = command_ + " < " +
+                           "\"" + tmp_path.string() + "\"" + " 2>/dev/null";
+
+    FILE* pipe = popen(full_cmd.c_str(), "r");
+    if (!pipe) {
+        std::filesystem::remove(tmp_path);
+        return false;
+    }
+
+    // Read space-separated floats from stdout
+    uint32_t read_count = 0;
+    char buf[4096];
+    std::string output;
+    while (fgets(buf, sizeof(buf), pipe) != nullptr) {
+        output += buf;
+    }
+    int status = pclose(pipe);
+    std::filesystem::remove(tmp_path);
+
+    if (status != 0) return false;
+
+    // Parse floats
+    std::istringstream iss(output);
+    for (uint32_t i = 0; i < dim_ && iss; ++i) {
+        if (!(iss >> out[i])) return false;
+        ++read_count;
+    }
+
+    if (read_count < dim_) return false;
+
+    ++count_;
+    return true;
+}
+
+// ============================================================================
 // DocumentChunker
 // ============================================================================
 
@@ -171,6 +241,9 @@ InputFormat detect_format(const std::filesystem::path& path) {
 
     if (ext == ".csv" || ext == ".tsv") return InputFormat::CSV;
     if (ext == ".jsonl" || ext == ".ndjson") return InputFormat::JSONL;
+    if (ext == ".md" || ext == ".markdown") return InputFormat::Markdown;
+    if (ext == ".html" || ext == ".htm") return InputFormat::HTML;
+    if (ext == ".json") return InputFormat::JSON;
     return InputFormat::PlainText;
 }
 
@@ -219,6 +292,217 @@ std::string_view trim(std::string_view s) {
     while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())))
         s.remove_suffix(1);
     return s;
+}
+
+/// Strip Markdown formatting to plain text.
+/// Removes: headers (#), emphasis (*/_), links [text](url), code fences,
+/// block quotes (>), horizontal rules (---/***), and excessive whitespace.
+std::string strip_markdown(std::string_view input) {
+    std::string result;
+    result.reserve(input.size());
+
+    bool in_code_fence = false;
+    std::istringstream stream(std::string(input));
+    std::string line;
+
+    while (std::getline(stream, line)) {
+        auto trimmed = trim(line);
+
+        // Toggle code fences
+        if (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if (in_code_fence) {
+            result += line;
+            result += '\n';
+            continue;
+        }
+
+        // Skip horizontal rules
+        if (trimmed.find_first_not_of("-*_ ") == std::string_view::npos &&
+            trimmed.size() >= 3) {
+            continue;
+        }
+
+        // Strip header markers (### Heading → Heading)
+        std::string_view sv = trimmed;
+        while (!sv.empty() && sv.front() == '#') sv.remove_prefix(1);
+        if (sv.size() < trimmed.size()) { // Was a header
+            while (!sv.empty() && sv.front() == ' ') sv.remove_prefix(1);
+            trimmed = sv;
+        }
+
+        // Strip block quote markers
+        if (!trimmed.empty() && trimmed.front() == '>') {
+            trimmed.remove_prefix(1);
+            if (!trimmed.empty() && trimmed.front() == ' ') trimmed.remove_prefix(1);
+        }
+
+        // Inline: strip emphasis markers (*bold*, _italic_, **strong**)
+        std::string cleaned;
+        cleaned.reserve(trimmed.size());
+        for (std::size_t i = 0; i < trimmed.size(); ++i) {
+            char c = trimmed[i];
+            // Skip emphasis markers
+            if ((c == '*' || c == '_') && i + 1 < trimmed.size()) {
+                // Skip doubled markers too
+                if (trimmed[i + 1] == c) { ++i; continue; }
+                continue;
+            }
+            // Convert [text](url) → text
+            if (c == '[') {
+                auto close = trimmed.find(']', i + 1);
+                if (close != std::string_view::npos &&
+                    close + 1 < trimmed.size() && trimmed[close + 1] == '(') {
+                    auto pclose = trimmed.find(')', close + 2);
+                    if (pclose != std::string_view::npos) {
+                        cleaned += trimmed.substr(i + 1, close - i - 1);
+                        i = pclose;
+                        continue;
+                    }
+                }
+            }
+            // Strip inline code backticks
+            if (c == '`') continue;
+            cleaned += c;
+        }
+
+        if (!cleaned.empty()) {
+            result += cleaned;
+            result += '\n';
+        }
+    }
+    return result;
+}
+
+/// Strip HTML tags and decode basic entities. Returns plain text content.
+std::string strip_html(std::string_view input) {
+    std::string result;
+    result.reserve(input.size());
+
+    bool in_tag = false;
+    bool in_script = false;  // Skip <script>...</script> content
+    bool in_style = false;   // Skip <style>...</style> content
+
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        char c = input[i];
+
+        if (c == '<') {
+            // Check for script/style start/end
+            auto remaining = input.substr(i);
+            if (remaining.size() >= 7) {
+                auto lower_tag = remaining.substr(0, 8);
+                std::string lt(lower_tag);
+                std::transform(lt.begin(), lt.end(), lt.begin(),
+                    [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+                if (lt.starts_with("<script"))  { in_script = true; }
+                if (lt.starts_with("</script")) { in_script = false; }
+                if (lt.starts_with("<style"))   { in_style = true; }
+                if (lt.starts_with("</style"))  { in_style = false; }
+            }
+            in_tag = true;
+            continue;
+        }
+
+        if (c == '>') {
+            in_tag = false;
+            // Insert space after block-level closing tags
+            result += ' ';
+            continue;
+        }
+
+        if (in_tag || in_script || in_style) continue;
+
+        // Decode basic HTML entities
+        if (c == '&' && i + 1 < input.size()) {
+            auto semi = input.find(';', i + 1);
+            if (semi != std::string_view::npos && semi - i < 10) {
+                auto entity = input.substr(i + 1, semi - i - 1);
+                if (entity == "amp")  { result += '&';  i = semi; continue; }
+                if (entity == "lt")   { result += '<';  i = semi; continue; }
+                if (entity == "gt")   { result += '>';  i = semi; continue; }
+                if (entity == "quot") { result += '"';  i = semi; continue; }
+                if (entity == "apos") { result += '\''; i = semi; continue; }
+                if (entity == "nbsp") { result += ' ';  i = semi; continue; }
+            }
+        }
+        result += c;
+    }
+
+    // Collapse multiple whitespace into single spaces
+    std::string cleaned;
+    cleaned.reserve(result.size());
+    bool last_space = false;
+    for (char c : result) {
+        bool is_space = std::isspace(static_cast<unsigned char>(c));
+        if (is_space) {
+            if (!last_space) cleaned += ' ';
+            last_space = true;
+        } else {
+            cleaned += c;
+            last_space = false;
+        }
+    }
+    return cleaned;
+}
+
+/// Extract string values from a JSON structure (simple recursive descent).
+/// Finds all string values associated with common text keys
+/// ("text", "content", "body", "description", "title", "message").
+void extract_json_strings(std::string_view json,
+                          std::vector<std::string>& out,
+                          const std::string& text_col) {
+    // Simple extraction: find all "key": "value" pairs where key is text-like
+    static const std::vector<std::string> text_keys = {
+        "text", "content", "body", "description", "title", "message"
+    };
+
+    // If text_col is non-default, prioritize it
+    std::vector<std::string> search_keys;
+    if (text_col != "text") {
+        search_keys.push_back(text_col);
+    }
+    for (const auto& k : text_keys) {
+        if (k != text_col) search_keys.push_back(k);
+    }
+
+    for (const auto& key : search_keys) {
+        std::string search_str = "\"" + key + "\"";
+        std::size_t pos = 0;
+        while ((pos = json.find(search_str, pos)) != std::string_view::npos) {
+            pos += search_str.size();
+            // Skip to colon
+            while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
+            if (pos >= json.size() || json[pos] != ':') continue;
+            ++pos;
+            while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
+            if (pos >= json.size() || json[pos] != '"') continue;
+            ++pos;
+
+            // Extract string value
+            std::string value;
+            while (pos < json.size() && json[pos] != '"') {
+                if (json[pos] == '\\' && pos + 1 < json.size()) {
+                    ++pos;
+                    switch (json[pos]) {
+                        case 'n':  value += '\n'; break;
+                        case 't':  value += '\t'; break;
+                        case '\\': value += '\\'; break;
+                        case '"':  value += '"';  break;
+                        default:   value += json[pos]; break;
+                    }
+                } else {
+                    value += json[pos];
+                }
+                ++pos;
+            }
+            if (!value.empty()) {
+                out.push_back(std::move(value));
+            }
+            if (pos < json.size()) ++pos; // Skip closing quote
+        }
+    }
 }
 
 } // anonymous namespace
@@ -326,6 +610,39 @@ read_documents(const std::filesystem::path& path,
             if (!value.empty()) {
                 docs.push_back(std::move(value));
             }
+        }
+        return docs;
+    }
+
+    if (format == InputFormat::Markdown) {
+        std::string content{std::istreambuf_iterator<char>(in),
+                            std::istreambuf_iterator<char>()};
+        if (!content.empty()) {
+            auto stripped = strip_markdown(content);
+            if (!stripped.empty()) {
+                docs.push_back(std::move(stripped));
+            }
+        }
+        return docs;
+    }
+
+    if (format == InputFormat::HTML) {
+        std::string content{std::istreambuf_iterator<char>(in),
+                            std::istreambuf_iterator<char>()};
+        if (!content.empty()) {
+            auto stripped = strip_html(content);
+            if (!stripped.empty()) {
+                docs.push_back(std::move(stripped));
+            }
+        }
+        return docs;
+    }
+
+    if (format == InputFormat::JSON) {
+        std::string content{std::istreambuf_iterator<char>(in),
+                            std::istreambuf_iterator<char>()};
+        if (!content.empty()) {
+            extract_json_strings(content, docs, text_col);
         }
         return docs;
     }

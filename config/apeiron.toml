@@ -7,7 +7,7 @@ size_mb = 256
 entity_capacity = 1048576    # 1M entities
 
 [embedding]
-dimension = 1536             # OpenAI ada-002 default
+dimension = 128              # Default runtime dimension (override with APEIRON_EMBED_DIM at build time)
 
 [hnsw]
 M = 16                       # Max connections per layer

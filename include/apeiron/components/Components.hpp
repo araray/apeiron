@@ -27,8 +27,10 @@ namespace apeiron::components {
 // ---- Compile-time embedding dimension -------------------------------------
 
 #ifndef APEIRON_EMBED_DIM
-/// Default embedding dimension (OpenAI ada-002 / text-embedding-3-small).
-#define APEIRON_EMBED_DIM 1536
+/// Default embedding dimension. Override at build time for larger models:
+///   cmake -DAPEIRON_EMBED_DIM=1536 ...   (OpenAI ada-002)
+///   cmake -DAPEIRON_EMBED_DIM=768  ...   (MiniLM-L6)
+#define APEIRON_EMBED_DIM 128
 #endif
 
 inline constexpr std::size_t kEmbedDim = APEIRON_EMBED_DIM;

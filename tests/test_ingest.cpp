@@ -639,3 +639,198 @@ TEST_F(IngestTest, MissingFileReturnsError) {
     auto result = pipeline.ingest_file("/nonexistent/document.txt");
     EXPECT_FALSE(result.has_value());
 }
+
+// ============================================================================
+// New File Format Tests (IP-AUDIT-0010)
+// ============================================================================
+
+TEST(FormatDetect, MarkdownExtension) {
+    EXPECT_EQ(detect_format("docs/readme.md"), InputFormat::Markdown);
+    EXPECT_EQ(detect_format("notes.markdown"), InputFormat::Markdown);
+}
+
+TEST(FormatDetect, HTMLExtension) {
+    EXPECT_EQ(detect_format("page.html"), InputFormat::HTML);
+    EXPECT_EQ(detect_format("index.htm"), InputFormat::HTML);
+}
+
+TEST(FormatDetect, JSONExtension) {
+    EXPECT_EQ(detect_format("data.json"), InputFormat::JSON);
+}
+
+TEST(ReadDocs, Markdown) {
+    TempFile tf(".md");
+    {
+        std::ofstream out(tf.path());
+        out << "# Header One\n\n"
+            << "This is a **bold** paragraph with *emphasis*.\n\n"
+            << "## Sub-header\n\n"
+            << "A [link](http://example.com) and `inline code`.\n\n"
+            << "```\ncode block\n```\n\n"
+            << "> Blockquote text here\n";
+    }
+    auto result = read_documents(tf.path(), InputFormat::Markdown);
+    ASSERT_TRUE(result.has_value());
+    ASSERT_EQ(result->size(), 1u);
+    // Should contain "Header One", "bold paragraph", etc. but NOT the # or **
+    auto& text = result->at(0);
+    EXPECT_NE(text.find("Header One"), std::string::npos);
+    EXPECT_NE(text.find("bold"), std::string::npos);
+    EXPECT_NE(text.find("emphasis"), std::string::npos);
+    EXPECT_NE(text.find("link"), std::string::npos);
+    EXPECT_NE(text.find("code block"), std::string::npos);
+    EXPECT_NE(text.find("Blockquote"), std::string::npos);
+    // Should NOT contain markdown markers
+    EXPECT_EQ(text.find("##"), std::string::npos);
+    EXPECT_EQ(text.find("```"), std::string::npos);
+}
+
+TEST(ReadDocs, HTML) {
+    TempFile tf(".html");
+    {
+        std::ofstream out(tf.path());
+        out << "<html><head><title>Test</title>"
+            << "<style>body { color: red; }</style></head>\n"
+            << "<body><h1>Hello World</h1>\n"
+            << "<p>This is a &amp; test &lt;paragraph&gt;.</p>\n"
+            << "<script>alert('xss');</script>\n"
+            << "<p>Second paragraph.</p></body></html>\n";
+    }
+    auto result = read_documents(tf.path(), InputFormat::HTML);
+    ASSERT_TRUE(result.has_value());
+    ASSERT_EQ(result->size(), 1u);
+    auto& text = result->at(0);
+    EXPECT_NE(text.find("Hello World"), std::string::npos);
+    EXPECT_NE(text.find("& test <paragraph>"), std::string::npos);
+    EXPECT_NE(text.find("Second paragraph"), std::string::npos);
+    // Should NOT contain HTML tags or script content
+    EXPECT_EQ(text.find("<h1>"), std::string::npos);
+    EXPECT_EQ(text.find("alert"), std::string::npos);
+    EXPECT_EQ(text.find("color: red"), std::string::npos);
+}
+
+TEST(ReadDocs, JSON) {
+    TempFile tf(".json");
+    {
+        std::ofstream out(tf.path());
+        out << R"({
+            "documents": [
+                {"text": "First document here", "id": 1},
+                {"text": "Second document here", "id": 2}
+            ],
+            "description": "A collection of test documents"
+        })";
+    }
+    auto result = read_documents(tf.path(), InputFormat::JSON);
+    ASSERT_TRUE(result.has_value());
+    // Should extract text fields and description
+    EXPECT_GE(result->size(), 2u);  // At least the two text fields
+    bool found_first = false, found_second = false;
+    for (const auto& doc : *result) {
+        if (doc.find("First document") != std::string::npos) found_first = true;
+        if (doc.find("Second document") != std::string::npos) found_second = true;
+    }
+    EXPECT_TRUE(found_first);
+    EXPECT_TRUE(found_second);
+}
+
+TEST_F(IngestTest, MarkdownIngestion) {
+    TempFile doc_file(".md");
+    {
+        std::ofstream out(doc_file.path());
+        out << "# Apeiron Design\n\n"
+            << "The engine uses **topological** methods for data discovery.\n\n"
+            << "## Architecture\n\n"
+            << "Built on memory-mapped arenas with HNSW indexing.\n";
+    }
+
+    IngestConfig cfg;
+    cfg.chunk.chunk_size = 256;
+    cfg.chunk.min_chunk_len = 10;
+    cfg.graph_k = 2;
+
+    auto pipeline = make_pipeline(cfg);
+    auto result = pipeline.ingest_file(doc_file.path());
+    ASSERT_TRUE(result.has_value()) << result.error();
+    EXPECT_EQ(result->documents_read, 1u);
+    EXPECT_GT(result->chunks_created, 0u);
+}
+
+TEST_F(IngestTest, HTMLIngestion) {
+    TempFile doc_file(".html");
+    {
+        std::ofstream out(doc_file.path());
+        out << "<html><body>"
+            << "<h1>Research Paper</h1>"
+            << "<p>Graph neural networks enable learning on irregular domains.</p>"
+            << "<p>Applications include molecular property prediction.</p>"
+            << "</body></html>";
+    }
+
+    IngestConfig cfg;
+    cfg.chunk.chunk_size = 256;
+    cfg.chunk.min_chunk_len = 10;
+    cfg.graph_k = 2;
+
+    auto pipeline = make_pipeline(cfg);
+    auto result = pipeline.ingest_file(doc_file.path());
+    ASSERT_TRUE(result.has_value()) << result.error();
+    EXPECT_EQ(result->documents_read, 1u);
+    EXPECT_GT(result->chunks_created, 0u);
+}
+
+// ============================================================================
+// ExternalEmbeddingProvider Tests (IP-AUDIT-0005)
+// ============================================================================
+
+TEST(ExternalEmbed, ConstructionValidation) {
+    // Empty command should throw
+    EXPECT_THROW(
+        ExternalEmbeddingProvider("", 128),
+        std::runtime_error);
+    // Zero dimension should throw
+    EXPECT_THROW(
+        ExternalEmbeddingProvider("echo 1.0", 0),
+        std::runtime_error);
+}
+
+TEST(ExternalEmbed, BasicEchoCommand) {
+    // Use a shell command that echoes the right number of floats
+    // This tests the subprocess protocol without needing Python
+    constexpr uint32_t dim = 4;
+    std::string cmd = "echo '0.5 0.5 0.5 0.5'";
+
+    ExternalEmbeddingProvider provider(cmd, dim);
+    EXPECT_EQ(provider.dim(), dim);
+    EXPECT_EQ(provider.name(), "ExternalEmbeddingProvider");
+
+    std::vector<float> out(dim);
+    bool ok = provider.embed("test text", out);
+    EXPECT_TRUE(ok);
+    EXPECT_NEAR(out[0], 0.5f, 1e-5f);
+    EXPECT_NEAR(out[1], 0.5f, 1e-5f);
+    EXPECT_NEAR(out[2], 0.5f, 1e-5f);
+    EXPECT_NEAR(out[3], 0.5f, 1e-5f);
+    EXPECT_EQ(provider.count(), 1u);
+}
+
+TEST(ExternalEmbed, InsufficientOutput) {
+    // Command outputs fewer floats than expected
+    constexpr uint32_t dim = 8;
+    std::string cmd = "echo '1.0 2.0'";  // Only 2 floats for dim=8
+
+    ExternalEmbeddingProvider provider(cmd, dim);
+    std::vector<float> out(dim);
+    bool ok = provider.embed("test", out);
+    EXPECT_FALSE(ok);  // Should fail due to insufficient output
+}
+
+TEST(ExternalEmbed, FailingCommand) {
+    constexpr uint32_t dim = 4;
+    std::string cmd = "false";  // Always exits non-zero
+
+    ExternalEmbeddingProvider provider(cmd, dim);
+    std::vector<float> out(dim);
+    bool ok = provider.embed("test", out);
+    EXPECT_FALSE(ok);
+}

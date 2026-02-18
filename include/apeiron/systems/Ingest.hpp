@@ -129,6 +129,45 @@ private:
     uint32_t pos_   = 0;
 };
 
+// ---- External Embedding Provider -------------------------------------------
+
+/// Calls an external subprocess to produce real embedding vectors.
+///
+/// Protocol (line-oriented, one embedding per invocation):
+///   - Apeiron writes the text chunk as a single line to the process's stdin.
+///   - The process writes `dim` space-separated floats to stdout.
+///   - The process exits with code 0 on success.
+///
+/// Example usage:
+///   aprn ingest docs.txt --embed-cmd "python3 scripts/embed.py --dim 384"
+///
+/// The external command is invoked once per chunk. For batch efficiency,
+/// the command should ideally keep a persistent model loaded (e.g., via
+/// a long-running server mode). A reference Python script is provided
+/// in scripts/embed.py.
+class ExternalEmbeddingProvider final : public EmbeddingProvider {
+public:
+    /// @param command  Shell command to invoke (must accept text on stdin,
+    ///                 produce floats on stdout).
+    /// @param dim      Expected embedding dimension.
+    explicit ExternalEmbeddingProvider(std::string command, uint32_t dim);
+
+    [[nodiscard]] bool embed(std::string_view text,
+                             std::span<float> out) override;
+    [[nodiscard]] uint32_t dim() const noexcept override { return dim_; }
+    [[nodiscard]] std::string_view name() const noexcept override {
+        return "ExternalEmbeddingProvider";
+    }
+
+    /// Number of successful embeddings produced so far.
+    [[nodiscard]] uint32_t count() const noexcept { return count_; }
+
+private:
+    std::string command_;
+    uint32_t dim_;
+    uint32_t count_ = 0;
+};
+
 // ---- Document Chunker -------------------------------------------------------
 
 /// Configuration for text chunking.
@@ -169,6 +208,9 @@ enum class InputFormat : uint8_t {
     PlainText,   ///< Raw text file (one document)
     CSV,         ///< CSV with a text column
     JSONL,       ///< JSON Lines (one JSON object per line, "text" field)
+    Markdown,    ///< Markdown file (formatting stripped to plain text)
+    HTML,        ///< HTML file (tags stripped, text content extracted)
+    JSON,        ///< JSON file (text fields extracted from nested structure)
 };
 
 /// Detect input file format from extension.

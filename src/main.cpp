@@ -28,6 +28,49 @@
 
 namespace {
 
+/// Locate the config file. Search order:
+///   1. Explicit --config CLI path
+///   2. ./apeiron.toml (current directory)
+///   3. ./config/apeiron.toml (project tree)
+///   4. Empty string (no file — defaults + env only)
+std::string find_config_path(const std::string& explicit_path = {}) {
+  if (!explicit_path.empty()) return explicit_path;
+  if (std::filesystem::exists("apeiron.toml")) return "apeiron.toml";
+  if (std::filesystem::exists("config/apeiron.toml")) return "config/apeiron.toml";
+  return {};
+}
+
+/// Load configuration from TOML file + environment variables + defaults.
+/// Environment variables use the APRN_ prefix (e.g. APRN_ARENA_SIZE_MB).
+confy::Config load_config(const std::string& config_path = {}) {
+  confy::LoadOptions cfg_opts;
+
+  // Defaults mirror config/apeiron.toml
+  cfg_opts.defaults = {
+      {"arena", {{"size_mb", 256}, {"entity_capacity", 1048576}}},
+      {"embedding", {{"dimension", 128}}},
+      {"hnsw", {{"M", 16}, {"ef_construction", 200}, {"ef_search", 50}, {"max_layers", 6}}},
+      {"physarum", {{"iterations", 100}, {"decay_rate", 0.5}, {"adaptation_step", 0.1}}},
+      {"automata", {{"ch_threshold", 0.3}, {"scan_interval_ms", 1000}}},
+      {"tui", {{"braille_enabled", true}, {"color_mode", "truecolor"}, {"refresh_rate_ms", 16}}},
+      {"ingest", {{"chunk_size", 512}, {"chunk_overlap", 64}, {"min_chunk_len", 32},
+                  {"embedding_provider", "stub"}, {"embedding_file", ""},
+                  {"embedding_dim", 128}, {"graph_k", 10}}}
+  };
+
+  // Wire the TOML file if it exists
+  auto resolved = find_config_path(config_path);
+  if (!resolved.empty() && std::filesystem::exists(resolved)) {
+    cfg_opts.file_path = resolved;
+  }
+
+  // Environment variable prefix: APRN_ARENA_SIZE_MB → arena.size_mb
+  cfg_opts.prefix = "APRN";
+  cfg_opts.load_dotenv_file = false;
+
+  return confy::Config::load(cfg_opts);
+}
+
 void print_version() {
   std::cout << "aprn (Apeiron) v" << APEIRON_VERSION_MAJOR << "."
             << APEIRON_VERSION_MINOR << "." << APEIRON_VERSION_PATCH << "\n";
@@ -52,24 +95,22 @@ void print_usage() {
          "(stdout)\n"
       << "  aprn --version                        Show version\n"
       << "  aprn --help                           Show this help\n"
-      << "\n"
-      << "Ingest file formats: .txt (plain text), .csv, .jsonl/.ndjson\n"
+      << "\nGlobal options:\n"
+      << "  --config <path>   Path to TOML config file (default: auto-detect)\n"
+      << "\nIngest file formats: .txt, .csv, .jsonl/.ndjson, .md, .html, .json\n"
+      << "Embedding providers: stub (random), file (pre-computed), "
+         "external (subprocess)\n"
       << "Vector file format (binary, little-endian):\n"
       << "  uint32_t count          Number of vectors\n"
       << "  uint32_t dim            Embedding dimension\n"
       << "  float[count * dim]      Vector data (row-major)\n";
 }
 
-int cmd_init(const std::string &path_str) {
+int cmd_init(const std::string &path_str, const std::string &config_path = {}) {
   std::filesystem::path path(path_str);
 
-  // Default configuration
-  confy::LoadOptions cfg_opts;
-  cfg_opts.defaults = {
-      {"arena", {{"size_mb", 256}, {"entity_capacity", 1048576}}}};
-
-  // Load config (from env, defaults, etc.)
-  confy::Config cfg = confy::Config::load(cfg_opts);
+  // Load configuration from file + env + defaults
+  auto cfg = load_config(config_path);
 
   auto size_mb = cfg.get<int>("arena.size_mb", 256);
   auto capacity = cfg.get<int>("arena.entity_capacity", 1048576);
@@ -222,10 +263,15 @@ int cmd_index(const std::string &arena_path, const std::string &vectors_path) {
       return reinterpret_cast<const float *>(data.data());
     };
 
-    // Configure HNSW
+    // Configure HNSW (using loaded config)
+    auto cfg = load_config();
     apeiron::core::HNSWConfig config{};
     config.dim = vf.dim;
     config.metric = apeiron::core::simd::Metric::Cosine;
+    config.M = static_cast<uint16_t>(cfg.get<int>("hnsw.M", 16));
+    config.ef_construction = static_cast<uint16_t>(cfg.get<int>("hnsw.ef_construction", 200));
+    config.ef_search = static_cast<uint16_t>(cfg.get<int>("hnsw.ef_search", 50));
+    config.max_layers = static_cast<uint8_t>(cfg.get<int>("hnsw.max_layers", 6));
 
     apeiron::core::HNSWIndex idx(arena, config, get_vec);
 
@@ -361,21 +407,40 @@ apeiron::core::Graph build_demo_graph(uint32_t n = 30) {
 int cmd_ingest(int argc, char *argv[]) {
   if (argc < 3) {
     std::cerr << "Error: usage: aprn ingest <file> [-o arena.aprn] "
-                 "[--dim N] [--chunk-size N]\n";
+                 "[--dim N] [--chunk-size N] [--config path]\n";
     return 1;
   }
 
   std::string input_path = argv[2];
-  std::string output_path = "output.aprn";
-  uint32_t embed_dim = 128;
-  uint32_t chunk_size = 512;
-  uint32_t chunk_overlap = 64;
-  uint32_t min_chunk_len = 32;
-  uint32_t graph_k = 10;
-  std::string embed_provider = "stub";
-  std::string embed_file;
+  std::string config_path;
 
-  // Parse optional flags
+  // First pass: extract --config if present (needed before loading config)
+  for (int i = 3; i < argc; ++i) {
+    std::string arg = argv[i];
+    if (arg == "--config" && i + 1 < argc) {
+      config_path = argv[++i];
+    }
+  }
+
+  // Load configuration from file + env + defaults
+  auto cfg = load_config(config_path);
+
+  // Initialize from config, then allow CLI overrides
+  std::string output_path = "output.aprn";
+  uint32_t embed_dim = static_cast<uint32_t>(cfg.get<int>("ingest.embedding_dim", 128));
+  uint32_t chunk_size = static_cast<uint32_t>(cfg.get<int>("ingest.chunk_size", 512));
+  uint32_t chunk_overlap = static_cast<uint32_t>(cfg.get<int>("ingest.chunk_overlap", 64));
+  uint32_t min_chunk_len = static_cast<uint32_t>(cfg.get<int>("ingest.min_chunk_len", 32));
+  uint32_t graph_k = static_cast<uint32_t>(cfg.get<int>("ingest.graph_k", 10));
+  std::string embed_provider = cfg.get<std::string>("ingest.embedding_provider", "stub");
+  std::string embed_file = cfg.get<std::string>("ingest.embedding_file", "");
+  // Also load the embedding.dimension as the authoritative dimension
+  uint32_t embed_dim_global = static_cast<uint32_t>(cfg.get<int>("embedding.dimension", 128));
+  if (embed_dim == 128 && embed_dim_global != 128) {
+    embed_dim = embed_dim_global;  // Prefer global setting if ingest default wasn't overridden
+  }
+
+  // Parse optional CLI flags (override config)
   for (int i = 3; i < argc; ++i) {
     std::string arg = argv[i];
     if ((arg == "-o" || arg == "--output") && i + 1 < argc) {
@@ -391,6 +456,11 @@ int cmd_ingest(int argc, char *argv[]) {
     } else if (arg == "--embeddings" && i + 1 < argc) {
       embed_provider = "file";
       embed_file = argv[++i];
+    } else if (arg == "--embed-cmd" && i + 1 < argc) {
+      embed_provider = "external";
+      embed_file = argv[++i]; // Reuse embed_file for the command string
+    } else if (arg == "--config") {
+      ++i; // Already consumed in first pass
     }
   }
 
@@ -400,11 +470,13 @@ int cmd_ingest(int argc, char *argv[]) {
   }
 
   try {
-    // Create arena
+    // Create arena (use config for arena sizing)
+    auto arena_size = static_cast<std::size_t>(cfg.get<int>("arena.size_mb", 256));
+    auto arena_cap = static_cast<uint64_t>(cfg.get<int>("arena.entity_capacity", 1048576));
     apeiron::core::ArenaOptions arena_opts{
         .path = output_path,
-        .size_mb = 256,
-        .entity_capacity = 1048576,
+        .size_mb = arena_size,
+        .entity_capacity = arena_cap,
     };
     apeiron::core::HyperArena arena(arena_opts);
 
@@ -414,6 +486,10 @@ int cmd_ingest(int argc, char *argv[]) {
       embedder =
           std::make_unique<apeiron::systems::FileEmbeddingProvider>(embed_file);
       embed_dim = embedder->dim();
+    } else if (embed_provider == "external" && !embed_file.empty()) {
+      embedder =
+          std::make_unique<apeiron::systems::ExternalEmbeddingProvider>(
+              embed_file, embed_dim);
     } else {
       embedder =
           std::make_unique<apeiron::systems::StubEmbeddingProvider>(embed_dim);
@@ -426,15 +502,20 @@ int cmd_ingest(int argc, char *argv[]) {
               << "  Chunk size:   " << chunk_size << "\n"
               << "  Graph k:      " << graph_k << "\n";
 
-    // Configure pipeline
-    apeiron::systems::IngestConfig cfg;
-    cfg.chunk.chunk_size = chunk_size;
-    cfg.chunk.chunk_overlap = chunk_overlap;
-    cfg.chunk.min_chunk_len = min_chunk_len;
-    cfg.build_graph = true;
-    cfg.graph_k = graph_k;
+    // Configure pipeline (propagate loaded config values)
+    apeiron::systems::IngestConfig icfg;
+    icfg.chunk.chunk_size = chunk_size;
+    icfg.chunk.chunk_overlap = chunk_overlap;
+    icfg.chunk.min_chunk_len = min_chunk_len;
+    icfg.build_graph = true;
+    icfg.graph_k = graph_k;
+    // Wire HNSW params from config
+    icfg.hnsw.M = static_cast<uint16_t>(cfg.get<int>("hnsw.M", 16));
+    icfg.hnsw.ef_construction = static_cast<uint16_t>(cfg.get<int>("hnsw.ef_construction", 200));
+    icfg.hnsw.ef_search = static_cast<uint16_t>(cfg.get<int>("hnsw.ef_search", 50));
+    icfg.hnsw.max_layers = static_cast<uint8_t>(cfg.get<int>("hnsw.max_layers", 6));
 
-    apeiron::systems::IngestPipeline pipeline(arena, std::move(embedder), cfg);
+    apeiron::systems::IngestPipeline pipeline(arena, std::move(embedder), icfg);
     pipeline.set_progress_callback([](uint32_t current, uint32_t total) {
       std::cout << "\r  Progress: " << current << " / " << total
                 << " entities" << std::flush;
@@ -790,6 +871,39 @@ int cmd_tui(int argc, char *argv[]) {
   apeiron::ui::TuiApp app;
   app.set_graph(graph);
   app.set_communities(std::move(communities));
+
+  // Compute sheaf consistency scores for visual flagging (IP-AUDIT-0006)
+  if (hnsw_ptr && hnsw_ptr->node_count() > 0 && tui_embed_dim > 0 && arena_ptr) {
+    auto n = graph.num_nodes();
+    auto get_vec_sheaf = [&arena_ptr, tui_vec_bytes](uint32_t node_id) -> const float* {
+      auto data = arena_ptr->blob_read(
+          static_cast<uint64_t>(node_id) * tui_vec_bytes,
+          static_cast<uint32_t>(tui_vec_bytes));
+      if (data.empty()) return nullptr;
+      return reinterpret_cast<const float*>(data.data());
+    };
+    auto get_neighbors_sheaf = [&graph](uint32_t node_id)
+        -> std::vector<std::pair<uint32_t, float>> {
+      std::vector<std::pair<uint32_t, float>> result;
+      if (node_id < graph.num_nodes()) {
+        for (const auto& e : graph.neighbors(node_id)) {
+          result.emplace_back(e.target, e.weight);
+        }
+      }
+      return result;
+    };
+    apeiron::systems::SheafConfig sheaf_cfg;
+    sheaf_cfg.threshold = 1.0f;
+    auto sheaf_result = apeiron::systems::compute_consistency(
+        get_vec_sheaf, get_neighbors_sheaf, n, tui_embed_dim, sheaf_cfg);
+    // Extract per-node scores into a flat vector
+    std::vector<float> scores(n, 0.0f);
+    for (const auto& ns : sheaf_result.node_scores) {
+      if (ns.node_id < n) scores[ns.node_id] = ns.score;
+    }
+    app.set_sheaf_scores(std::move(scores), sheaf_cfg.threshold);
+  }
+
   app.set_command_handler([&executor](const std::string &cmd) -> std::string {
     if (cmd.empty()) return "";
     if (cmd == "quit" || cmd == "exit" || cmd == "q") return "quit";
@@ -845,6 +959,15 @@ int main(int argc, char *argv[]) {
     return 1;
   }
 
+  // Extract global --config flag before command dispatch
+  std::string global_config_path;
+  for (int i = 1; i < argc; ++i) {
+    if (std::string(argv[i]) == "--config" && i + 1 < argc) {
+      global_config_path = argv[i + 1];
+      break;
+    }
+  }
+
   std::string cmd = argv[1];
 
   if (cmd == "--version" || cmd == "-v") {
@@ -860,7 +983,7 @@ int main(int argc, char *argv[]) {
       std::cerr << "Error: missing <path> argument\n";
       return 1;
     }
-    return cmd_init(argv[2]);
+    return cmd_init(argv[2], global_config_path);
   }
   if (cmd == "info") {
     if (argc < 3) {

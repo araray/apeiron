@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iomanip>
 #include <sstream>
 
 // FTXUI headers — only needed in this .cpp
@@ -25,6 +26,8 @@ struct TuiApp::Impl {
   // --- Data ---
   const core::Graph *graph = nullptr;
   std::vector<uint32_t> communities;
+  std::vector<float> sheaf_scores;
+  float sheaf_threshold = 1.0f;
   CommandHandler command_handler;
   NodeInfoResolver node_info_resolver;
 
@@ -65,10 +68,25 @@ void TuiApp::Impl::recompute_layout() {
 // ---- Rendering to BrailleCanvas --------------------------------------------
 
 Color TuiApp::Impl::node_color(uint32_t id) const {
+  Color c = colors::kCyan;
   if (!communities.empty() && id < static_cast<uint32_t>(communities.size())) {
-    return community_color(communities[id]);
+    c = community_color(communities[id]);
   }
-  return colors::kCyan;
+  // Override with red tint for sheaf-inconsistent nodes
+  if (!sheaf_scores.empty() && id < static_cast<uint32_t>(sheaf_scores.size())) {
+    if (sheaf_scores[id] > sheaf_threshold) {
+      // Blend toward red proportional to how much over threshold
+      float intensity = std::min(1.0f,
+          (sheaf_scores[id] - sheaf_threshold) / sheaf_threshold);
+      c.r = static_cast<uint8_t>(static_cast<float>(c.r) * (1.0f - intensity) +
+                                  255.0f * intensity);
+      c.g = static_cast<uint8_t>(static_cast<float>(c.g) * (1.0f - intensity) +
+                                  60.0f * intensity);
+      c.b = static_cast<uint8_t>(static_cast<float>(c.b) * (1.0f - intensity) +
+                                  60.0f * intensity);
+    }
+  }
+  return c;
 }
 
 void TuiApp::Impl::render_to_canvas(uint32_t w_px, uint32_t h_px) const {
@@ -154,6 +172,12 @@ NodeInfo TuiApp::Impl::resolve_node(uint32_t id) const {
       info.community_id = communities[id];
     }
 
+    // Populate sheaf consistency score
+    if (!sheaf_scores.empty() &&
+        id < static_cast<uint32_t>(sheaf_scores.size())) {
+      info.sheaf_score = sheaf_scores[id];
+    }
+
     // Collect hallucinated links
     for (const auto &e : graph->neighbors(id)) {
       if (e.type == core::EdgeType::Hallucinated) {
@@ -184,6 +208,11 @@ void TuiApp::set_graph(const core::Graph &graph) {
 
 void TuiApp::set_communities(std::vector<uint32_t> communities) {
   impl_->communities = std::move(communities);
+}
+
+void TuiApp::set_sheaf_scores(std::vector<float> scores, float threshold) {
+  impl_->sheaf_scores = std::move(scores);
+  impl_->sheaf_threshold = threshold;
 }
 
 void TuiApp::set_command_handler(CommandHandler handler) {
@@ -413,6 +442,22 @@ void TuiApp::run() {
       inspector_lines.push_back(text("Deg:   " + std::to_string(info.degree)));
       inspector_lines.push_back(
           text("Comm:  " + std::to_string(info.community_id)));
+      // Show sheaf consistency score with visual flagging
+      if (info.sheaf_score > 0.0f) {
+        std::ostringstream ss;
+        ss << std::fixed << std::setprecision(3) << info.sheaf_score;
+        auto score_text = text("Sheaf: " + ss.str());
+        if (!impl_->sheaf_scores.empty() &&
+            info.sheaf_score > impl_->sheaf_threshold) {
+          inspector_lines.push_back(
+              score_text | color(ftxui::Color::Red) | bold);
+          inspector_lines.push_back(
+              text("  ⚠ INCONSISTENT") | color(ftxui::Color::Red));
+        } else {
+          inspector_lines.push_back(
+              score_text | color(ftxui::Color::GreenLight));
+        }
+      }
       if (!info.hallucinated_links.empty()) {
         inspector_lines.push_back(separator());
         inspector_lines.push_back(
