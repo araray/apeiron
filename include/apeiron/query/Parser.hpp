@@ -139,6 +139,7 @@ private:
     [[nodiscard]] ParseResult parse_mapper();
     [[nodiscard]] ParseResult parse_search();
     [[nodiscard]] ParseResult parse_homology();
+    [[nodiscard]] ParseResult parse_consistency();
 
     // -- Target and source ---------------------------------------------------
 

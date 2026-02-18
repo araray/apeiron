@@ -31,6 +31,7 @@
 #include "apeiron/systems/DBSCAN.hpp"
 #include "apeiron/systems/Mapper.hpp"
 #include "apeiron/systems/PersistentHomology.hpp"
+#include "apeiron/systems/SheafConsistency.hpp"
 #include "apeiron/systems/Ingest.hpp"
 
 // UI (Phase 3: Experience)

@@ -93,6 +93,21 @@ struct HomologyResult {
     std::string barcode_text;         ///< Formatted barcode display
 };
 
+/// Sheaf consistency result.
+struct ConsistencyQueryResult {
+    uint32_t nodes_examined        = 0;
+    uint32_t edges_examined        = 0;
+    uint32_t flagged_count         = 0;
+    uint32_t consistent_components = 0;
+    uint32_t total_components      = 0;
+    uint32_t inconsistent_edges    = 0;
+    float    mean_delta            = 0.0f;
+    float    max_delta             = 0.0f;
+    float    frobenius_norm        = 0.0f;
+    float    threshold             = 1.0f;
+    std::string report_text;          ///< Full formatted report
+};
+
 /// Structured query result.
 struct QueryResult {
     bool    success = true;
@@ -106,7 +121,8 @@ struct QueryResult {
         std::vector<ClusterRow>,   ///< Cluster query results
         PathResult,                ///< Pathfind result
         PredictionResult,          ///< Predict result
-        HomologyResult             ///< Persistent homology barcodes
+        HomologyResult,            ///< Persistent homology barcodes
+        ConsistencyQueryResult     ///< Sheaf consistency analysis
     > data;
 
     /// Format the result as a human-readable string for the TUI.
@@ -197,6 +213,7 @@ private:
     [[nodiscard]] QueryResult exec_mapper(const MapperStmt& stmt);
     [[nodiscard]] QueryResult exec_search(const SearchStmt& stmt);
     [[nodiscard]] QueryResult exec_homology(const HomologyStmt& stmt);
+    [[nodiscard]] QueryResult exec_consistency(const ConsistencyStmt& stmt);
     [[nodiscard]] QueryResult exec_stats(const StatsStmt& stmt);
     [[nodiscard]] QueryResult exec_help(const HelpStmt& stmt);
 

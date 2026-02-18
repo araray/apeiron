@@ -169,6 +169,11 @@ struct HomologyStmt {
     std::vector<NamedArg> params;
 };
 
+/// CONSISTENCY [threshold=F] [scope=global|local] [sample=N]
+struct ConsistencyStmt {
+    std::vector<NamedArg> params;
+};
+
 /// STATS — display graph statistics
 struct StatsStmt {};
 
@@ -184,6 +189,7 @@ using Statement = std::variant<
     MapperStmt,
     SearchStmt,
     HomologyStmt,
+    ConsistencyStmt,
     StatsStmt,
     HelpStmt
 >;

@@ -20,7 +20,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(apeiron
-    VERSION 0.6.0
+    VERSION 0.7.0
     DESCRIPTION "Autopoietic engine for semantic data discovery"
     LANGUAGES CXX
 )
@@ -158,6 +158,7 @@ add_library(apeiron_core STATIC
     src/systems/DBSCAN.cpp
     src/systems/Mapper.cpp
     src/systems/PersistentHomology.cpp
+    src/systems/SheafConsistency.cpp
 
     # Phase 5: Data Pipeline (Ingestion)
     src/systems/Ingest.cpp
@@ -266,6 +267,7 @@ if(BUILD_TESTING)
         tests/test_dbscan.cpp
         tests/test_mapper.cpp
         tests/test_persistent_homology.cpp
+        tests/test_sheaf_consistency.cpp
         tests/test_cql_lexer.cpp
         tests/test_cql_parser.cpp
         tests/test_cql_executor.cpp
@@ -320,4 +322,5 @@ message(STATUS "Phase 4: Interface (CQL) ✓")
 message(STATUS "  - Lexer/tokenizer")
 message(STATUS "  - Recursive-descent parser")
 message(STATUS "  - Query executor (Graph/CH/Physarum/Mapper dispatch)")
+message(STATUS "  - Sheaf Consistency Engine (cohomological truth maintenance)")
 message(STATUS "")

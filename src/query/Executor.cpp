@@ -9,6 +9,7 @@
 #include "apeiron/systems/Mapper.hpp"
 #include "apeiron/systems/PersistentHomology.hpp"
 #include "apeiron/systems/PhysarumSolver.hpp"
+#include "apeiron/systems/SheafConsistency.hpp"
 
 #include <algorithm>
 #include <iomanip>
@@ -179,6 +180,8 @@ std::string QueryResult::format() const {
             }
         } else if constexpr (std::is_same_v<T, HomologyResult>) {
             oss << message << "\n" << d.barcode_text;
+        } else if constexpr (std::is_same_v<T, ConsistencyQueryResult>) {
+            oss << message << "\n" << d.report_text;
         }
     }, data);
     return oss.str();
@@ -204,6 +207,7 @@ QueryResult Executor::execute(const Statement& stmt) {
         if constexpr (std::is_same_v<T, MapperStmt>)   return exec_mapper(s);
         if constexpr (std::is_same_v<T, SearchStmt>)   return exec_search(s);
         if constexpr (std::is_same_v<T, HomologyStmt>) return exec_homology(s);
+        if constexpr (std::is_same_v<T, ConsistencyStmt>) return exec_consistency(s);
         if constexpr (std::is_same_v<T, StatsStmt>)    return exec_stats(s);
         if constexpr (std::is_same_v<T, HelpStmt>)     return exec_help(s);
     }, stmt);
@@ -542,6 +546,77 @@ QueryResult Executor::exec_homology(const HomologyStmt& stmt) {
         .data = std::move(hr)};
 }
 
+QueryResult Executor::exec_consistency(const ConsistencyStmt& stmt) {
+    if (!ctx_.graph) {
+        return QueryResult{.success = false, .message = "No graph loaded"};
+    }
+    if (!ctx_.get_vector || ctx_.embed_dim == 0) {
+        return QueryResult{.success = false,
+                           .message = "No embedding vectors available. "
+                                      "CONSISTENCY requires vectors (load data with embeddings first)."};
+    }
+
+    auto& g = *ctx_.graph;
+    uint32_t n = g.num_nodes();
+    if (n < 2) {
+        return QueryResult{.success = false,
+                           .message = "Need at least 2 nodes for consistency check"};
+    }
+
+    // Parse parameters
+    systems::SheafConfig cfg;
+    cfg.threshold = get_arg(stmt.params, "threshold", cfg.threshold);
+    cfg.sample = static_cast<uint32_t>(
+        get_arg(stmt.params, "sample", static_cast<int64_t>(0)));
+
+    auto scope_str = get_arg(stmt.params, "scope", std::string{"global"});
+    if (scope_str == "local") {
+        cfg.scope = systems::ConsistencyScope::Local;
+    }
+
+    // Build accessors that bridge ExecutorContext → SheafConsistency API
+    systems::VectorAccessor vec_fn = [this](uint32_t nid) -> const float* {
+        return ctx_.get_vector(nid);
+    };
+
+    systems::NeighborAccessor nbr_fn = [&g](uint32_t nid)
+        -> std::vector<std::pair<uint32_t, float>> {
+        std::vector<std::pair<uint32_t, float>> result;
+        if (nid >= g.num_nodes()) return result;
+        auto nbrs = g.neighbors(nid);
+        result.reserve(nbrs.size());
+        for (auto& e : nbrs) {
+            result.emplace_back(e.target, e.weight);
+        }
+        return result;
+    };
+
+    auto result = systems::compute_consistency(
+        vec_fn, nbr_fn, n, ctx_.embed_dim, cfg);
+
+    auto report = systems::format_consistency(result, /*verbose=*/true);
+
+    ConsistencyQueryResult cqr;
+    cqr.nodes_examined = result.num_nodes();
+    cqr.edges_examined = result.total_edges;
+    cqr.flagged_count = result.num_flagged();
+    cqr.consistent_components = result.consistent_components;
+    cqr.total_components = result.total_components;
+    cqr.inconsistent_edges = result.inconsistent_edges;
+    cqr.mean_delta = result.mean_delta;
+    cqr.max_delta = result.max_delta;
+    cqr.frobenius_norm = result.global_frobenius;
+    cqr.threshold = result.threshold_used;
+    cqr.report_text = std::move(report);
+
+    return QueryResult{
+        .success = true,
+        .message = "Sheaf consistency on " + std::to_string(result.num_nodes()) +
+                   " nodes, " + std::to_string(result.total_edges) + " edges" +
+                   " (" + std::to_string(result.num_flagged()) + " flagged)",
+        .data = std::move(cqr)};
+}
+
 QueryResult Executor::exec_stats([[maybe_unused]] const StatsStmt& stmt) {
     if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded"};
     auto& g = *ctx_.graph;
@@ -593,6 +668,7 @@ QueryResult Executor::exec_help([[maybe_unused]] const HelpStmt& stmt) {
         "  NEAREST node_id [k=N]                     Find nearest neighbors\n"
         "  SEARCH \"text\" [k=N]                       Semantic search by text\n"
         "  HOMOLOGY [max_dim=N] [threshold=F] [sample=N]  Persistence barcodes\n"
+        "  CONSISTENCY [threshold=F] [sample=N]             Sheaf consistency check\n"
         "  MAPPER [intervals=N] [overlap=F]          Run TDA Mapper\n"
         "  STATS                                     Show graph statistics\n"
         "  HELP                                      This help text\n\n"
