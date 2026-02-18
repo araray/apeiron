@@ -1,0 +1,127 @@
+// include/apeiron/systems/PersistentHomology.hpp
+// ============================================================================
+// Apeiron — Persistent Homology (TDA Core)
+// ============================================================================
+//
+// Computes Vietoris-Rips persistent homology barcodes for a point cloud.
+//
+// Two levels of computation:
+//   - Dimension 0 (connected components): Union-find on the edge filtration.
+//     Time complexity: O(E · α(N)) where E = edges, α = inverse Ackermann.
+//   - Dimension 1 (loops/holes): Boundary matrix reduction over Z/2Z on
+//     the Rips complex up to dimension 2 (triangles). Time: O(E + T²) where
+//     T = number of triangles in the complex.
+//
+// References:
+//   - Edelsbrunner, Harer: "Computational Topology" (2010), Ch. VII
+//   - Bauer: "Ripser: efficient computation of Vietoris-Rips persistence
+//     barcodes" (2021), JACT. Algorithmic ideas for optimization.
+//   - Zomorodian, Carlsson: "Computing Persistent Homology" (2005), DCG.
+//
+// Thread safety: NOT thread-safe (stateful internal structures).
+//
+// ============================================================================
+
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <string>
+#include <vector>
+
+namespace apeiron::systems {
+
+// ---- Result types -----------------------------------------------------------
+
+/// A single persistence interval: [birth, death) in the filtration.
+///
+/// - dimension 0: connected components (birth = 0 for the first point
+///   in each component; death = edge weight that merges the component)
+/// - dimension 1: loops/holes (birth = triangle weight, death = ∞ or
+///   a higher-dimensional simplex that fills the loop)
+///
+/// Infinite death is represented by `kInfiniteBar`.
+struct PersistenceInterval {
+    uint8_t dimension = 0;   ///< Homological dimension (0, 1, or 2)
+    float   birth     = 0.0f; ///< Filtration value at birth
+    float   death     = 0.0f; ///< Filtration value at death
+
+    /// Persistence (lifetime) of this feature.
+    [[nodiscard]] float persistence() const noexcept {
+        return death - birth;
+    }
+};
+
+/// Sentinel for features that never die (infinite bars).
+inline constexpr float kInfiniteBar = std::numeric_limits<float>::infinity();
+
+/// Summary statistics for persistence intervals.
+struct PersistenceStats {
+    uint32_t betti_0 = 0;               ///< β₀: connected components (infinite bars in dim 0)
+    uint32_t betti_1 = 0;               ///< β₁: loops/holes (infinite bars in dim 1)
+    uint32_t total_intervals_0 = 0;     ///< Total intervals in dimension 0
+    uint32_t total_intervals_1 = 0;     ///< Total intervals in dimension 1
+    float    max_persistence_0 = 0.0f;  ///< Longest finite bar in dim 0
+    float    max_persistence_1 = 0.0f;  ///< Longest finite bar in dim 1
+    float    mean_persistence_0 = 0.0f; ///< Mean finite persistence in dim 0
+    float    mean_persistence_1 = 0.0f; ///< Mean finite persistence in dim 1
+};
+
+// ---- Configuration ----------------------------------------------------------
+
+/// Configuration for persistent homology computation.
+struct HomologyConfig {
+    uint8_t  max_dimension = 1;       ///< Maximum homological dimension (0 or 1)
+    float    max_threshold = -1.0f;   ///< Max filtration value (-1 = auto from data)
+    uint32_t max_edges     = 500000;  ///< Safety limit on edges to process
+    uint32_t max_triangles = 200000;  ///< Safety limit on triangles to enumerate
+};
+
+// ---- Computation API --------------------------------------------------------
+
+/// Compute Vietoris-Rips persistent homology from a distance function.
+///
+/// @param distance_fn  Symmetric pairwise distance: (i, j) → float, i < j.
+/// @param n            Number of points.
+/// @param config       Computation parameters.
+/// @returns            Persistence intervals sorted by (dimension, birth).
+[[nodiscard]] std::vector<PersistenceInterval> compute_persistence(
+    const std::function<float(uint32_t, uint32_t)>& distance_fn,
+    uint32_t n,
+    const HomologyConfig& config = {});
+
+/// Convenience: compute from a condensed distance matrix.
+///
+/// The matrix stores the upper triangle in row-major order:
+///   dist(0,1), dist(0,2), ..., dist(0,n-1), dist(1,2), ..., dist(n-2,n-1)
+/// Total entries: n*(n-1)/2.
+[[nodiscard]] std::vector<PersistenceInterval> compute_persistence(
+    const std::vector<float>& condensed_dists,
+    uint32_t n,
+    const HomologyConfig& config = {});
+
+/// Convenience: compute from raw vectors using L2 distance.
+///
+/// Vectors are stored contiguously: vectors[i * dim ... (i+1) * dim).
+///
+/// @param vectors  Pointer to n × dim float array.
+/// @param n        Number of points.
+/// @param dim      Embedding dimension.
+/// @param config   Computation parameters.
+[[nodiscard]] std::vector<PersistenceInterval> compute_persistence_from_vectors(
+    const float* vectors,
+    uint32_t n,
+    uint32_t dim,
+    const HomologyConfig& config = {});
+
+/// Compute summary statistics from persistence intervals.
+[[nodiscard]] PersistenceStats persistence_stats(
+    const std::vector<PersistenceInterval>& intervals);
+
+/// Format persistence intervals as a human-readable barcode string.
+[[nodiscard]] std::string format_barcodes(
+    const std::vector<PersistenceInterval>& intervals,
+    uint32_t max_bars = 30);
+
+} // namespace apeiron::systems

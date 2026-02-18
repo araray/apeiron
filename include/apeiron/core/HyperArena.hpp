@@ -72,8 +72,11 @@ public:
     [[nodiscard]] ComponentRegistry&       components()       { return *components_; }
     [[nodiscard]] const ComponentRegistry& components() const { return *components_; }
 
-    /// Access the superblock (metadata).
+    /// Access the superblock (metadata) — read-only.
     [[nodiscard]] const Superblock& superblock() const { return *sb_; }
+
+    /// Access the superblock (metadata) — mutable (for writing extended fields).
+    [[nodiscard]] Superblock& superblock() { return *sb_; }
 
     // -- Blob heap ----------------------------------------------------------
 

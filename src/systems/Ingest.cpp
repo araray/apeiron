@@ -415,12 +415,41 @@ IngestPipeline::ingest_documents(const std::vector<std::string>& documents) {
     // Step 3: Store all text chunks AFTER the vector block.
     text_blob_base_ = arena_.superblock().blob_heap_used;
 
+    // Track per-chunk text offsets relative to text_blob_base_
+    struct TextOffsetEntry {
+        uint64_t offset;  // Byte offset from text_blob_base_
+        uint32_t length;  // Length of the text in bytes
+        uint32_t _pad;    // Alignment padding
+    };
+    std::vector<TextOffsetEntry> text_offsets;
+    text_offsets.reserve(total_chunks);
+
     for (uint32_t i = 0; i < total_chunks; ++i) {
+        uint64_t rel_offset = arena_.superblock().blob_heap_used - text_blob_base_;
+        auto text_len = static_cast<uint32_t>(all_chunks[i].text.size());
         auto text_off = arena_.blob_append(all_chunks[i].text);
         if (!text_off) {
             return std::unexpected("Blob heap full at chunk " +
                                    std::to_string(i) + " (text)");
         }
+        text_offsets.push_back({rel_offset, text_len, 0});
+    }
+
+    // Step 3b: Persist the text offset table in the blob heap so that
+    //          future sessions can reconstruct TextCallback without
+    //          re-ingesting. Write the table location to the superblock.
+    {
+        uint64_t table_blob_offset = arena_.superblock().blob_heap_used;
+        auto table_bytes = std::as_bytes(std::span<const TextOffsetEntry>{
+            text_offsets.data(), text_offsets.size()});
+        auto table_off = arena_.blob_append(table_bytes);
+        if (!table_off) {
+            return std::unexpected("Blob heap full (text offset table)");
+        }
+        auto& sb = arena_.superblock();
+        sb.embedding_dim = dim;
+        sb.text_offset_count = total_chunks;
+        sb.text_offset_table = table_blob_offset;
     }
 
     // Step 4: Allocate entities (one per chunk)

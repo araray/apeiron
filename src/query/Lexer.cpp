@@ -33,6 +33,7 @@ std::string_view token_type_name(TokenType type) noexcept {
         case TokenType::Help:       return "HELP";
         case TokenType::Mapper:     return "MAPPER";
         case TokenType::Search:     return "SEARCH";
+        case TokenType::Homology:   return "HOMOLOGY";
         case TokenType::Nodes:      return "NODES";
         case TokenType::Edges:      return "EDGES";
         case TokenType::Clusters:   return "CLUSTERS";
@@ -93,6 +94,7 @@ TokenType Lexer::classify_keyword(std::string_view word) {
         {"HELP",     TokenType::Help},
         {"MAPPER",   TokenType::Mapper},
         {"SEARCH",   TokenType::Search},
+        {"HOMOLOGY", TokenType::Homology},
         {"NODES",    TokenType::Nodes},
         {"EDGES",    TokenType::Edges},
         {"CLUSTERS", TokenType::Clusters},

@@ -7,6 +7,7 @@
 #include "apeiron/query/Parser.hpp"
 #include "apeiron/systems/CannistraciHebb.hpp"
 #include "apeiron/systems/Mapper.hpp"
+#include "apeiron/systems/PersistentHomology.hpp"
 #include "apeiron/systems/PhysarumSolver.hpp"
 
 #include <algorithm>
@@ -113,14 +114,20 @@ std::string QueryResult::format() const {
         } else if constexpr (std::is_same_v<T, std::vector<NodeRow>>) {
             oss << message << "\n";
             if (d.empty()) { oss << "  (no matching nodes)"; return; }
+            bool has_text = !d.empty() && !d[0].text_snippet.empty();
             oss << "  " << std::left
                 << std::setw(8) << "NODE" << std::setw(8) << "DEGREE"
-                << std::setw(10) << "COMMUNITY" << "\n";
+                << std::setw(10) << "COMMUNITY"
+                << (has_text ? "  TEXT" : "") << "\n";
             auto shown = std::min(d.size(), std::size_t{50});
-            for (std::size_t i = 0; i < shown; ++i)
+            for (std::size_t i = 0; i < shown; ++i) {
                 oss << "  " << std::left << std::setw(8) << d[i].node_id
                     << std::setw(8) << d[i].degree
-                    << std::setw(10) << d[i].community << "\n";
+                    << std::setw(10) << d[i].community;
+                if (has_text && !d[i].text_snippet.empty())
+                    oss << "  " << d[i].text_snippet;
+                oss << "\n";
+            }
             if (d.size() > shown)
                 oss << "  ... and " << (d.size() - shown) << " more\n";
         } else if constexpr (std::is_same_v<T, std::vector<EdgeRow>>) {
@@ -170,6 +177,8 @@ std::string QueryResult::format() const {
                 if (d.proposals.size() > shown)
                     oss << "    ... and " << (d.proposals.size() - shown) << " more\n";
             }
+        } else if constexpr (std::is_same_v<T, HomologyResult>) {
+            oss << message << "\n" << d.barcode_text;
         }
     }, data);
     return oss.str();
@@ -194,6 +203,7 @@ QueryResult Executor::execute(const Statement& stmt) {
         if constexpr (std::is_same_v<T, NearestStmt>)  return exec_nearest(s);
         if constexpr (std::is_same_v<T, MapperStmt>)   return exec_mapper(s);
         if constexpr (std::is_same_v<T, SearchStmt>)   return exec_search(s);
+        if constexpr (std::is_same_v<T, HomologyStmt>) return exec_homology(s);
         if constexpr (std::is_same_v<T, StatsStmt>)    return exec_stats(s);
         if constexpr (std::is_same_v<T, HelpStmt>)     return exec_help(s);
     }, stmt);
@@ -425,11 +435,21 @@ QueryResult Executor::exec_search(const SearchStmt& stmt) {
         if (ctx_.communities && nid < ctx_.communities->size()) {
             comm = (*ctx_.communities)[nid];
         }
+        std::string snippet;
+        if (ctx_.get_text) {
+            snippet = ctx_.get_text(nid);
+            // Truncate to a readable snippet (first 120 chars)
+            if (snippet.size() > 120) {
+                snippet.resize(117);
+                snippet += "...";
+            }
+        }
         rows.push_back(NodeRow{
             .node_id = nid,
             .degree = deg,
             .community = comm,
             .ch_score = r.distance,  // Re-use ch_score field for distance
+            .text_snippet = std::move(snippet),
         });
     }
 
@@ -437,6 +457,89 @@ QueryResult Executor::exec_search(const SearchStmt& stmt) {
                        .message = std::to_string(rows.size()) +
                                   " result(s) for SEARCH \"" + stmt.query_text + "\"",
                        .data = std::move(rows)};
+}
+
+QueryResult Executor::exec_homology(const HomologyStmt& stmt) {
+    if (!ctx_.graph) {
+        return QueryResult{.success = false, .message = "No graph loaded"};
+    }
+
+    auto& g = *ctx_.graph;
+    uint32_t n = g.num_nodes();
+    if (n < 2) {
+        return QueryResult{.success = false,
+                           .message = "Need at least 2 nodes for homology"};
+    }
+
+    // Parse parameters
+    uint8_t max_dim = 1;
+    float threshold = -1.0f;
+    uint32_t sample = std::min(n, 500u); // Default sample size for large graphs
+    for (auto& arg : stmt.params) {
+        if (arg.name == "max_dim" || arg.name == "dim") {
+            if (auto* v = std::get_if<int64_t>(&arg.value))
+                max_dim = static_cast<uint8_t>(std::clamp(*v, int64_t{0}, int64_t{1}));
+        } else if (arg.name == "threshold") {
+            if (auto* v = std::get_if<double>(&arg.value))
+                threshold = static_cast<float>(*v);
+            else if (auto* vi = std::get_if<int64_t>(&arg.value))
+                threshold = static_cast<float>(*vi);
+        } else if (arg.name == "sample") {
+            if (auto* v = std::get_if<int64_t>(&arg.value))
+                sample = static_cast<uint32_t>(std::clamp(*v, int64_t{2}, int64_t{5000}));
+        }
+    }
+    sample = std::min(sample, n);
+
+    // Build distance function from graph or vectors
+    systems::HomologyConfig cfg;
+    cfg.max_dimension = max_dim;
+    cfg.max_threshold = threshold;
+
+    std::vector<systems::PersistenceInterval> intervals;
+
+    if (ctx_.get_vector && ctx_.embed_dim > 0) {
+        // Use raw vectors for distance computation (more accurate)
+        // Collect vectors for the sample
+        std::vector<float> sample_vecs(static_cast<std::size_t>(sample) * ctx_.embed_dim);
+        for (uint32_t i = 0; i < sample; ++i) {
+            const float* v = ctx_.get_vector(i);
+            if (v) {
+                std::copy(v, v + ctx_.embed_dim,
+                          sample_vecs.data() + static_cast<std::size_t>(i) * ctx_.embed_dim);
+            }
+        }
+        intervals = systems::compute_persistence_from_vectors(
+            sample_vecs.data(), sample, ctx_.embed_dim, cfg);
+    } else {
+        // Fall back to graph-based shortest-path distance
+        auto dist_fn = [&g](uint32_t i, uint32_t j) -> float {
+            if (g.has_edge(i, j)) {
+                for (auto& e : g.neighbors(i)) {
+                    if (e.target == j) return e.length;
+                }
+            }
+            return 100.0f; // Large distance for disconnected pairs
+        };
+        intervals = systems::compute_persistence(dist_fn, sample, cfg);
+    }
+
+    auto stats = systems::persistence_stats(intervals);
+    auto barcode_text = systems::format_barcodes(intervals);
+
+    HomologyResult hr;
+    hr.betti_0 = stats.betti_0;
+    hr.betti_1 = stats.betti_1;
+    hr.total_intervals = stats.total_intervals_0 + stats.total_intervals_1;
+    hr.max_persistence_0 = stats.max_persistence_0;
+    hr.max_persistence_1 = stats.max_persistence_1;
+    hr.barcode_text = std::move(barcode_text);
+
+    return QueryResult{
+        .success = true,
+        .message = "Persistent homology computed on " +
+                   std::to_string(sample) + " nodes",
+        .data = std::move(hr)};
 }
 
 QueryResult Executor::exec_stats([[maybe_unused]] const StatsStmt& stmt) {
@@ -488,6 +591,8 @@ QueryResult Executor::exec_help([[maybe_unused]] const HelpStmt& stmt) {
         "  PREDICT [threshold=F] [max=N]             Run CH link prediction\n"
         "  PATHFIND src TO dst [iterations=N]        Physarum pathfinding\n"
         "  NEAREST node_id [k=N]                     Find nearest neighbors\n"
+        "  SEARCH \"text\" [k=N]                       Semantic search by text\n"
+        "  HOMOLOGY [max_dim=N] [threshold=F] [sample=N]  Persistence barcodes\n"
         "  MAPPER [intervals=N] [overlap=F]          Run TDA Mapper\n"
         "  STATS                                     Show graph statistics\n"
         "  HELP                                      This help text\n\n"

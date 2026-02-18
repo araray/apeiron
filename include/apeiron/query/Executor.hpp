@@ -42,7 +42,8 @@ struct NodeRow {
     uint32_t node_id    = 0;
     uint32_t degree     = 0;
     uint32_t community  = 0;      ///< Community/cluster label (if available)
-    float    ch_score   = 0.0f;   ///< Best CH score (if computed)
+    float    ch_score   = 0.0f;   ///< Best CH score (if computed) / distance (SEARCH)
+    std::string text_snippet;     ///< Text content snippet (for SEARCH results, empty otherwise)
 };
 
 /// A single edge result row.
@@ -82,6 +83,16 @@ struct PredictionResult {
     std::size_t links_inserted       = 0;
 };
 
+/// Persistent homology result.
+struct HomologyResult {
+    uint32_t betti_0 = 0;
+    uint32_t betti_1 = 0;
+    uint32_t total_intervals = 0;
+    float    max_persistence_0 = 0.0f;
+    float    max_persistence_1 = 0.0f;
+    std::string barcode_text;         ///< Formatted barcode display
+};
+
 /// Structured query result.
 struct QueryResult {
     bool    success = true;
@@ -94,7 +105,8 @@ struct QueryResult {
         std::vector<EdgeRow>,      ///< Edge query results
         std::vector<ClusterRow>,   ///< Cluster query results
         PathResult,                ///< Pathfind result
-        PredictionResult           ///< Predict result
+        PredictionResult,          ///< Predict result
+        HomologyResult             ///< Persistent homology barcodes
     > data;
 
     /// Format the result as a human-readable string for the TUI.
@@ -137,6 +149,11 @@ struct ExecutorContext {
     /// (node_id) → text string, or empty if not available.
     using TextCallback = std::function<std::string(uint32_t node_id)>;
     TextCallback get_text;
+
+    /// Optional: callback to read a node's raw vector (for homology).
+    /// (node_id) → pointer to dim floats, or nullptr.
+    using VectorCallback = std::function<const float*(uint32_t node_id)>;
+    VectorCallback get_vector;
 };
 
 // ---- Executor --------------------------------------------------------------
@@ -179,6 +196,7 @@ private:
     [[nodiscard]] QueryResult exec_nearest(const NearestStmt& stmt);
     [[nodiscard]] QueryResult exec_mapper(const MapperStmt& stmt);
     [[nodiscard]] QueryResult exec_search(const SearchStmt& stmt);
+    [[nodiscard]] QueryResult exec_homology(const HomologyStmt& stmt);
     [[nodiscard]] QueryResult exec_stats(const StatsStmt& stmt);
     [[nodiscard]] QueryResult exec_help(const HelpStmt& stmt);
 

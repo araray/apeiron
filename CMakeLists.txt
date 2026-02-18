@@ -20,7 +20,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(apeiron
-    VERSION 0.5.1
+    VERSION 0.6.0
     DESCRIPTION "Autopoietic engine for semantic data discovery"
     LANGUAGES CXX
 )
@@ -157,6 +157,7 @@ add_library(apeiron_core STATIC
     # Phase 2+: TDA Subsystem
     src/systems/DBSCAN.cpp
     src/systems/Mapper.cpp
+    src/systems/PersistentHomology.cpp
 
     # Phase 5: Data Pipeline (Ingestion)
     src/systems/Ingest.cpp
@@ -264,6 +265,7 @@ if(BUILD_TESTING)
         tests/test_tui_app.cpp
         tests/test_dbscan.cpp
         tests/test_mapper.cpp
+        tests/test_persistent_homology.cpp
         tests/test_cql_lexer.cpp
         tests/test_cql_parser.cpp
         tests/test_cql_executor.cpp

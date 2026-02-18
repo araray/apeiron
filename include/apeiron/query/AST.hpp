@@ -164,6 +164,11 @@ struct SearchStmt {
     uint32_t    k = 10;               ///< Number of results to return
 };
 
+/// HOMOLOGY [max_dim=N] [threshold=F] [sample=N]
+struct HomologyStmt {
+    std::vector<NamedArg> params;
+};
+
 /// STATS — display graph statistics
 struct StatsStmt {};
 
@@ -178,6 +183,7 @@ using Statement = std::variant<
     NearestStmt,
     MapperStmt,
     SearchStmt,
+    HomologyStmt,
     StatsStmt,
     HelpStmt
 >;

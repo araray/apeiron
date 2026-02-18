@@ -500,20 +500,26 @@ int cmd_cql(int argc, char *argv[]) {
       apeiron::core::HyperArena arena(opts);
 
       // Ingest from the arena: we need the HNSW index to be rebuilt
-      // For now, read the entity count and dimension from the superblock
-      // and reconstruct the HNSW index. The blob heap stores vectors
-      // contiguously from offset 0 (as written by ingest or index commands).
+      // Read entity count and dimension from the superblock (v0.6+).
       auto entity_count = arena.superblock().entity_count;
       if (entity_count == 0) {
         std::cerr << "Warning: arena has no entities, using demo graph.\n";
         // Fall through to demo graph below
       } else {
-        // Detect dimension from HNSW header in graph region.
-        // The get_vec lambda captures vec_bytes by reference so we can
-        // update it after the HNSWIndex reads the real dim from disk.
+        // Read embedding dimension from superblock. If 0 (pre-v0.6 arena),
+        // fall back to HNSW header detection via the old pattern.
+        const auto& sb = arena.superblock();
+        uint32_t embed_dim = sb.embedding_dim;
+
+        // Build HNSW index — the get_vec lambda uses embed_dim to
+        // compute byte offsets. For pre-v0.6 arenas, we start with the
+        // HNSW default and update after construction.
         apeiron::core::HNSWConfig hnsw_cfg{};
-        std::size_t vec_bytes =
-            static_cast<std::size_t>(hnsw_cfg.dim) * sizeof(float);
+        std::size_t vec_bytes = (embed_dim > 0)
+            ? static_cast<std::size_t>(embed_dim) * sizeof(float)
+            : static_cast<std::size_t>(hnsw_cfg.dim) * sizeof(float);
+        // For pre-v0.6 arenas, capture by reference so we can update.
+        // For v0.6+, vec_bytes is already correct and won't change.
         auto get_vec = [&arena, &vec_bytes](apeiron::EntityId eid) -> const float * {
           auto data = arena.blob_read(
               static_cast<uint64_t>(eid) * vec_bytes,
@@ -523,8 +529,11 @@ int cmd_cql(int argc, char *argv[]) {
         };
 
         apeiron::core::HNSWIndex idx(arena, hnsw_cfg, get_vec);
-        // Now update vec_bytes with the real dimension from the stored index
-        vec_bytes = static_cast<std::size_t>(idx.dim()) * sizeof(float);
+        // For pre-v0.6 arenas, update vec_bytes from HNSW header
+        if (embed_dim == 0) {
+          embed_dim = idx.dim();
+          vec_bytes = static_cast<std::size_t>(embed_dim) * sizeof(float);
+        }
 
         if (idx.node_count() > 0) {
           // Build graph from HNSW
@@ -551,13 +560,44 @@ int cmd_cql(int argc, char *argv[]) {
           ctx.graph = &graph;
           ctx.communities = &communities;
           ctx.hnsw_index = &idx;
-          ctx.embed_dim = idx.dim();
+          ctx.embed_dim = embed_dim;
           // Stub embedder for search queries
-          apeiron::systems::StubEmbeddingProvider query_embedder(idx.dim());
+          apeiron::systems::StubEmbeddingProvider query_embedder(embed_dim);
           ctx.embed_text = [&query_embedder](std::string_view text,
                                              std::span<float> out) -> bool {
             return query_embedder.embed(text, out);
           };
+          // Wire vector accessor for HOMOLOGY command
+          ctx.get_vector = [&get_vec](uint32_t node_id) -> const float* {
+            return get_vec(static_cast<apeiron::EntityId>(node_id));
+          };
+
+          // Wire TextCallback from persisted text offset table (v0.6+)
+          struct TextOffsetEntry {
+              uint64_t offset;
+              uint32_t length;
+              uint32_t _pad;
+          };
+          if (sb.text_offset_count > 0 && sb.text_offset_table > 0) {
+            uint64_t text_blob_base = static_cast<uint64_t>(n) * vec_bytes;
+            auto table_bytes = arena.blob_read(
+                sb.text_offset_table,
+                static_cast<uint32_t>(sb.text_offset_count * sizeof(TextOffsetEntry)));
+            if (!table_bytes.empty()) {
+              const auto* entries = reinterpret_cast<const TextOffsetEntry*>(
+                  table_bytes.data());
+              auto entry_count = sb.text_offset_count;
+              ctx.get_text = [&arena, text_blob_base, entries, entry_count](
+                                 uint32_t node_id) -> std::string {
+                if (node_id >= entry_count) return {};
+                auto abs_offset = text_blob_base + entries[node_id].offset;
+                auto sv = arena.blob_read_string(
+                    abs_offset, entries[node_id].length);
+                return std::string(sv);
+              };
+            }
+          }
+
           apeiron::query::Executor executor(ctx);
 
           auto result = executor.run(query_str);
@@ -606,10 +646,20 @@ int cmd_tui(int argc, char *argv[]) {
   std::unique_ptr<apeiron::core::HyperArena> arena_ptr;
   std::unique_ptr<apeiron::core::HNSWIndex> hnsw_ptr;
   std::unique_ptr<apeiron::systems::StubEmbeddingProvider> embedder_ptr;
-  std::size_t tui_vec_bytes = 0;  // Updated after HNSW reads real dim from disk
+  std::size_t tui_vec_bytes = 0;
+  uint32_t tui_embed_dim = 0;
 
   apeiron::core::Graph graph(0);
   std::vector<uint32_t> communities;
+
+  // Persistent text offset table (must outlive the TUI for TextCallback)
+  struct TextOffsetEntry {
+      uint64_t offset;
+      uint32_t length;
+      uint32_t _pad;
+  };
+  std::vector<TextOffsetEntry> tui_text_offsets;
+  uint64_t tui_text_blob_base = 0;
 
   if (!arena_path.empty() && std::filesystem::exists(arena_path)) {
     try {
@@ -622,9 +672,14 @@ int cmd_tui(int argc, char *argv[]) {
       };
       arena_ptr = std::make_unique<apeiron::core::HyperArena>(opts);
 
+      // Read embedding dimension from superblock (v0.6+)
+      const auto& sb = arena_ptr->superblock();
+      tui_embed_dim = sb.embedding_dim;
+
       apeiron::core::HNSWConfig hnsw_cfg{};
-      tui_vec_bytes =
-          static_cast<std::size_t>(hnsw_cfg.dim) * sizeof(float);
+      tui_vec_bytes = (tui_embed_dim > 0)
+          ? static_cast<std::size_t>(tui_embed_dim) * sizeof(float)
+          : static_cast<std::size_t>(hnsw_cfg.dim) * sizeof(float);
       auto get_vec = [&arena_ptr, &tui_vec_bytes](apeiron::EntityId eid) -> const float * {
         auto data = arena_ptr->blob_read(
             static_cast<uint64_t>(eid) * tui_vec_bytes,
@@ -634,8 +689,11 @@ int cmd_tui(int argc, char *argv[]) {
       };
       hnsw_ptr = std::make_unique<apeiron::core::HNSWIndex>(
           *arena_ptr, hnsw_cfg, get_vec);
-      // Update vec_bytes with the real dimension from the stored index
-      tui_vec_bytes = static_cast<std::size_t>(hnsw_ptr->dim()) * sizeof(float);
+      // For pre-v0.6 arenas, update from HNSW header
+      if (tui_embed_dim == 0) {
+        tui_embed_dim = hnsw_ptr->dim();
+        tui_vec_bytes = static_cast<std::size_t>(tui_embed_dim) * sizeof(float);
+      }
 
       if (hnsw_ptr->node_count() > 0) {
         uint32_t n = hnsw_ptr->node_count();
@@ -655,6 +713,20 @@ int cmd_tui(int argc, char *argv[]) {
           }
         }
         communities.resize(n, 0);
+
+        // Load text offset table for TextCallback (v0.6+)
+        if (sb.text_offset_count > 0 && sb.text_offset_table > 0) {
+          tui_text_blob_base = static_cast<uint64_t>(n) * tui_vec_bytes;
+          auto table_bytes = arena_ptr->blob_read(
+              sb.text_offset_table,
+              static_cast<uint32_t>(sb.text_offset_count * sizeof(TextOffsetEntry)));
+          if (!table_bytes.empty()) {
+            const auto* entries = reinterpret_cast<const TextOffsetEntry*>(
+                table_bytes.data());
+            tui_text_offsets.assign(entries, entries + sb.text_offset_count);
+          }
+        }
+
         std::cout << "Loaded " << n << " nodes from " << arena_path << "\n";
       } else {
         std::cout << "Arena has no HNSW nodes, using demo graph.\n";
@@ -685,13 +757,31 @@ int cmd_tui(int argc, char *argv[]) {
   // Wire HNSW + embedder for SEARCH support when loaded from arena
   if (hnsw_ptr && hnsw_ptr->node_count() > 0) {
     exec_ctx.hnsw_index = hnsw_ptr.get();
-    exec_ctx.embed_dim = hnsw_ptr->dim();
+    exec_ctx.embed_dim = tui_embed_dim;
     embedder_ptr =
-        std::make_unique<apeiron::systems::StubEmbeddingProvider>(
-            hnsw_ptr->dim());
+        std::make_unique<apeiron::systems::StubEmbeddingProvider>(tui_embed_dim);
     exec_ctx.embed_text = [&embedder_ptr](std::string_view text,
                                            std::span<float> out) -> bool {
       return embedder_ptr->embed(text, out);
+    };
+    // Wire TextCallback from persisted text offset table (v0.6+)
+    if (!tui_text_offsets.empty() && arena_ptr) {
+      exec_ctx.get_text = [&arena_ptr, &tui_text_offsets, tui_text_blob_base](
+                               uint32_t node_id) -> std::string {
+        if (node_id >= tui_text_offsets.size()) return {};
+        auto abs_offset = tui_text_blob_base + tui_text_offsets[node_id].offset;
+        auto sv = arena_ptr->blob_read_string(
+            abs_offset, tui_text_offsets[node_id].length);
+        return std::string(sv);
+      };
+    }
+    // Wire vector accessor for HOMOLOGY command
+    exec_ctx.get_vector = [&arena_ptr, tui_vec_bytes](uint32_t node_id) -> const float* {
+      auto data = arena_ptr->blob_read(
+          static_cast<uint64_t>(node_id) * tui_vec_bytes,
+          static_cast<uint32_t>(tui_vec_bytes));
+      if (data.empty()) return nullptr;
+      return reinterpret_cast<const float*>(data.data());
     };
   }
 

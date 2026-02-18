@@ -60,9 +60,18 @@ struct alignas(64) Superblock {
     uint64_t blob_heap_size;       ///< Total capacity of the blob heap
     uint64_t blob_heap_used;       ///< Bytes currently consumed in blob heap
 
+    // ---- Extended metadata (v0.6) -------------------------------------------
+    // These fields occupy the first 16 bytes of what was previously reserved.
+    // Older arenas (v0.5) have these zeroed, which triggers safe fallbacks:
+    //   embedding_dim == 0       → read dimension from HNSW header
+    //   text_offset_count == 0   → no persisted text offset table
+    uint32_t embedding_dim;            ///< Embedding vector dimension (0 = use HNSW header)
+    uint32_t text_offset_count;        ///< Number of entries in the text offset table
+    uint64_t text_offset_table;        ///< Blob-heap byte offset of the text offset table
+
     // ---- Reserved (padding to fill 4096 bytes) ----------------------------
-    // 16 (ident) + 24 (entity) + 96 (regions: 12 * 8) = 136
-    uint8_t reserved[4096 - 16 - 24 - 96];
+    // 16 (ident) + 24 (entity) + 96 (regions) + 16 (extended) = 152
+    uint8_t reserved[4096 - 16 - 24 - 96 - 16];
 };
 
 static_assert(sizeof(Superblock) == 4096,

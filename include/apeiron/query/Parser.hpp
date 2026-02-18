@@ -138,6 +138,7 @@ private:
     [[nodiscard]] ParseResult parse_nearest();
     [[nodiscard]] ParseResult parse_mapper();
     [[nodiscard]] ParseResult parse_search();
+    [[nodiscard]] ParseResult parse_homology();
 
     // -- Target and source ---------------------------------------------------
 
