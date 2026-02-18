@@ -302,7 +302,7 @@ std::string strip_markdown(std::string_view input) {
     result.reserve(input.size());
 
     bool in_code_fence = false;
-    std::istringstream stream(std::string(input));
+    std::istringstream stream{std::string(input)};
     std::string line;
 
     while (std::getline(stream, line)) {
@@ -704,12 +704,11 @@ IngestPipeline::ingest_documents(const std::vector<std::string>& documents) {
     }
 
     uint32_t dim = embedder_->dim();
-    std::size_t vec_bytes = static_cast<std::size_t>(dim) * sizeof(float);
     std::vector<float> vec_buf(dim);
     auto total_chunks = static_cast<uint32_t>(all_chunks.size());
 
     // Step 2: Embed all chunks and store vectors CONTIGUOUSLY in the blob heap.
-    // This ensures entity i's vector is at vec_blob_base_ + i * vec_bytes.
+    // This ensures entity i's vector is at vec_blob_base_ + i * (dim * sizeof(float)).
     vec_blob_base_ = arena_.superblock().blob_heap_used;
 
     for (uint32_t i = 0; i < total_chunks; ++i) {
