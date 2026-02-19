@@ -120,8 +120,9 @@ void AutomataRunner::loop(std::stop_token stoken) {
             if (stoken.stop_requested()) return;
             // Sleep in 50ms increments for responsive cancellation.
             auto remaining = deadline - std::chrono::steady_clock::now();
-            auto sleep_time = std::min(remaining,
-                                       std::chrono::milliseconds(50));
+            auto chunk = std::chrono::duration_cast<decltype(remaining)>(
+                            std::chrono::milliseconds(50));
+            auto sleep_time = std::min(remaining, chunk);
             if (sleep_time.count() > 0) {
                 std::this_thread::sleep_for(sleep_time);
             }
