@@ -153,20 +153,6 @@ public:
     [[nodiscard]] DBSCANResult cluster_points(
         const std::vector<std::vector<float>>& points) const;
 
-    // -- Generic clustering with custom distance ------------------------------
-
-    /// Cluster using an arbitrary distance function.
-    ///
-    /// @param num_items  Total number of items to cluster.
-    /// @param dist_fn    Distance function: dist_fn(i, j) -> float distance.
-    /// @return           Clustering result with one label per item.
-    [[nodiscard]] DBSCANResult cluster_generic(
-        uint32_t num_items,
-        DistanceFunction dist_fn) const;
-
-    // -- Accessors ------------------------------------------------------------
-
-    /// Get the current configuration.
     [[nodiscard]] const DBSCANConfig& config() const noexcept { return config_; }
 
 private:
