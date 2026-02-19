@@ -368,4 +368,69 @@ DBSCAN::cluster_graph_subset(const core::Graph &graph,
   return result;
 }
 
+// ---------------------------------------------------------------------------
+// Auto-epsilon: k-NN distance heuristic for automatic DBSCAN epsilon
+// ---------------------------------------------------------------------------
+
+float estimate_epsilon(uint32_t num_items,
+                       const DistanceFunction& dist_fn,
+                       uint32_t k,
+                       float percentile) {
+    if (num_items == 0 || k == 0) return 0.0f;
+    if (num_items <= k) return 0.0f;
+
+    // Clamp percentile to [0, 1].
+    percentile = std::clamp(percentile, 0.0f, 1.0f);
+
+    // For each point, find the distance to its k-th nearest neighbor.
+    std::vector<float> k_distances(num_items, 0.0f);
+
+    for (uint32_t i = 0; i < num_items; ++i) {
+        // Collect distances to all other points.
+        std::vector<float> dists;
+        dists.reserve(num_items - 1);
+
+        for (uint32_t j = 0; j < num_items; ++j) {
+            if (i == j) continue;
+            dists.push_back(dist_fn(i, j));
+        }
+
+        // Partial sort to find the k-th smallest distance.
+        if (dists.size() >= k) {
+            std::nth_element(dists.begin(),
+                             dists.begin() + static_cast<std::ptrdiff_t>(k - 1),
+                             dists.end());
+            k_distances[i] = dists[k - 1];
+        } else if (!dists.empty()) {
+            // Fewer than k neighbors — use the largest distance.
+            k_distances[i] = *std::max_element(dists.begin(), dists.end());
+        }
+    }
+
+    // Sort the k-distances.
+    std::sort(k_distances.begin(), k_distances.end());
+
+    // Pick the value at the given percentile.
+    auto idx = static_cast<std::size_t>(
+        percentile * static_cast<float>(num_items - 1));
+    idx = std::min(idx, static_cast<std::size_t>(num_items - 1));
+
+    return k_distances[idx];
+}
+
+float estimate_epsilon(const std::vector<std::vector<float>>& points,
+                       uint32_t k,
+                       float percentile) {
+    if (points.empty()) return 0.0f;
+
+    const std::size_t dim = points[0].size();
+    auto num_items = static_cast<uint32_t>(points.size());
+
+    DistanceFunction dist_fn = [&points, dim](uint32_t i, uint32_t j) -> float {
+        return core::simd::distance_l2(points[i].data(), points[j].data(), dim);
+    };
+
+    return estimate_epsilon(num_items, std::move(dist_fn), k, percentile);
+}
+
 } // namespace apeiron::systems

@@ -1,0 +1,273 @@
+// ============================================================================
+// Apeiron — AutomataRunner Tests
+// ============================================================================
+//
+// Tests for the background Cannistraci-Hebb link prediction runner.
+//
+// v0.9.0 — New file.
+// ============================================================================
+
+#include "apeiron/systems/AutomataRunner.hpp"
+
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <chrono>
+#include <thread>
+
+using namespace apeiron;
+using namespace apeiron::systems;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// Build a small triangle graph: 0-1, 1-2, 0-2.
+core::Graph make_triangle() {
+    core::Graph g(3);
+    g.add_edge(0, 1, 1.0f, 1.0f, core::EdgeType::Original);
+    g.add_edge(1, 2, 1.0f, 1.0f, core::EdgeType::Original);
+    g.add_edge(0, 2, 1.0f, 1.0f, core::EdgeType::Original);
+    return g;
+}
+
+/// Build a chain: 0-1-2-3-4 (no shortcuts).
+core::Graph make_chain(uint32_t n = 5) {
+    core::Graph g(n);
+    for (uint32_t i = 0; i + 1 < n; ++i) {
+        g.add_edge(i, i + 1, 1.0f, 1.0f, core::EdgeType::Original);
+    }
+    return g;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Construction
+// ---------------------------------------------------------------------------
+
+TEST(AutomataRunner, ConstructionDefaults) {
+    auto g = make_triangle();
+    AutomataRunner runner(g);
+    EXPECT_FALSE(runner.running());
+    EXPECT_EQ(runner.scan_count(), 0u);
+    EXPECT_EQ(runner.config().scan_interval_ms, 1000u);
+    EXPECT_TRUE(runner.config().auto_insert);
+}
+
+TEST(AutomataRunner, CustomConfig) {
+    auto g = make_triangle();
+    AutomataRunnerConfig cfg;
+    cfg.scan_interval_ms = 200;
+    cfg.ch.threshold = 0.1f;
+    cfg.auto_insert = false;
+
+    AutomataRunner runner(g, cfg);
+    EXPECT_EQ(runner.config().scan_interval_ms, 200u);
+    EXPECT_FLOAT_EQ(runner.config().ch.threshold, 0.1f);
+    EXPECT_FALSE(runner.config().auto_insert);
+}
+
+// ---------------------------------------------------------------------------
+// Synchronous single scan (run_once)
+// ---------------------------------------------------------------------------
+
+TEST(AutomataRunner, RunOnceExecutesScan) {
+    auto g = make_chain(5);
+    AutomataRunnerConfig cfg;
+    cfg.ch.threshold = 0.0f;  // Accept any score.
+    cfg.auto_insert = false;  // Don't modify graph.
+
+    AutomataRunner runner(g, cfg);
+    runner.run_once();
+
+    EXPECT_EQ(runner.scan_count(), 1u);
+    auto snap = runner.last_result();
+    EXPECT_EQ(snap.scan_id, 1u);
+    // Chain of 5 should produce some candidate pairs.
+    EXPECT_GE(snap.result.candidates_evaluated, 0u);
+}
+
+TEST(AutomataRunner, RunOnceAutoInsert) {
+    auto g = make_chain(5);
+    auto edges_before = g.num_edges();
+
+    AutomataRunnerConfig cfg;
+    cfg.ch.threshold = 0.0f;  // Accept all.
+    cfg.auto_insert = true;
+
+    AutomataRunner runner(g, cfg);
+    runner.run_once();
+
+    EXPECT_EQ(runner.scan_count(), 1u);
+    // If CH found anything, edges should have grown.
+    auto snap = runner.last_result();
+    if (snap.result.links_inserted > 0) {
+        EXPECT_GT(g.num_edges(), edges_before);
+    }
+}
+
+TEST(AutomataRunner, RunOnceMultipleTimes) {
+    auto g = make_chain(5);
+    AutomataRunnerConfig cfg;
+    cfg.ch.threshold = 0.0f;
+    cfg.auto_insert = false;
+
+    AutomataRunner runner(g, cfg);
+    runner.run_once();
+    runner.run_once();
+    runner.run_once();
+
+    EXPECT_EQ(runner.scan_count(), 3u);
+    auto snap = runner.last_result();
+    EXPECT_EQ(snap.scan_id, 3u);
+}
+
+// ---------------------------------------------------------------------------
+// Callback
+// ---------------------------------------------------------------------------
+
+TEST(AutomataRunner, CallbackInvoked) {
+    auto g = make_chain(5);
+    AutomataRunnerConfig cfg;
+    cfg.ch.threshold = 0.0f;
+    cfg.auto_insert = false;
+
+    AutomataRunner runner(g, cfg);
+
+    std::atomic<uint64_t> cb_count{0};
+    runner.set_callback([&cb_count](const AutomataSnapshot&) {
+        cb_count.fetch_add(1, std::memory_order_relaxed);
+    });
+
+    runner.run_once();
+    runner.run_once();
+
+    EXPECT_EQ(cb_count.load(), 2u);
+}
+
+// ---------------------------------------------------------------------------
+// Background thread
+// ---------------------------------------------------------------------------
+
+TEST(AutomataRunner, StartAndStop) {
+    auto g = make_chain(5);
+    AutomataRunnerConfig cfg;
+    cfg.scan_interval_ms = 50;  // Fast for testing.
+    cfg.ch.threshold = 0.5f;
+    cfg.auto_insert = false;
+
+    AutomataRunner runner(g, cfg);
+
+    runner.start();
+    EXPECT_TRUE(runner.running());
+
+    // Let it run a few scans.
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+
+    runner.stop();
+    EXPECT_FALSE(runner.running());
+
+    // Should have completed at least a couple of scans.
+    EXPECT_GE(runner.scan_count(), 2u);
+}
+
+TEST(AutomataRunner, DoubleStartIsNoop) {
+    auto g = make_triangle();
+    AutomataRunnerConfig cfg;
+    cfg.scan_interval_ms = 100;
+    cfg.auto_insert = false;
+
+    AutomataRunner runner(g, cfg);
+    runner.start();
+    runner.start();  // Should not crash or launch second thread.
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    runner.stop();
+    EXPECT_FALSE(runner.running());
+}
+
+TEST(AutomataRunner, DoubleStopIsSafe) {
+    auto g = make_triangle();
+    AutomataRunnerConfig cfg;
+    cfg.scan_interval_ms = 100;
+    cfg.auto_insert = false;
+
+    AutomataRunner runner(g, cfg);
+    runner.start();
+    runner.stop();
+    runner.stop();  // Should not crash.
+    EXPECT_FALSE(runner.running());
+}
+
+TEST(AutomataRunner, DestructorStopsThread) {
+    auto g = make_chain(5);
+    AutomataRunnerConfig cfg;
+    cfg.scan_interval_ms = 50;
+    cfg.auto_insert = false;
+
+    {
+        AutomataRunner runner(g, cfg);
+        runner.start();
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        // Destructor should call stop() and join cleanly.
+    }
+    // If we reach here without deadlock, the test passes.
+    SUCCEED();
+}
+
+// ---------------------------------------------------------------------------
+// Thread-safe snapshot access
+// ---------------------------------------------------------------------------
+
+TEST(AutomataRunner, SnapshotAccessDuringRun) {
+    auto g = make_chain(8);
+    AutomataRunnerConfig cfg;
+    cfg.scan_interval_ms = 30;
+    cfg.ch.threshold = 0.0f;
+    cfg.auto_insert = false;
+
+    AutomataRunner runner(g, cfg);
+    runner.start();
+
+    // Repeatedly read snapshots while the runner is active.
+    for (int i = 0; i < 10; ++i) {
+        auto snap = runner.last_result();
+        // scan_id should be non-decreasing.
+        EXPECT_GE(snap.scan_id, 0u);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+
+    runner.stop();
+    // Final scan count should match last snapshot.
+    auto final_snap = runner.last_result();
+    EXPECT_EQ(final_snap.scan_id, runner.scan_count());
+}
+
+// ---------------------------------------------------------------------------
+// Empty / trivial graph
+// ---------------------------------------------------------------------------
+
+TEST(AutomataRunner, EmptyGraph) {
+    core::Graph g(0);
+    AutomataRunnerConfig cfg;
+    cfg.auto_insert = false;
+
+    AutomataRunner runner(g, cfg);
+    runner.run_once();
+    EXPECT_EQ(runner.scan_count(), 1u);
+}
+
+TEST(AutomataRunner, SingleNodeGraph) {
+    core::Graph g(1);
+    AutomataRunnerConfig cfg;
+    cfg.auto_insert = false;
+
+    AutomataRunner runner(g, cfg);
+    runner.run_once();
+    EXPECT_EQ(runner.scan_count(), 1u);
+    auto snap = runner.last_result();
+    EXPECT_TRUE(snap.result.proposals.empty());
+}

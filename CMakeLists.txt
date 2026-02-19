@@ -20,7 +20,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(apeiron
-    VERSION 0.8.0
+    VERSION 0.9.0
     DESCRIPTION "Autopoietic engine for semantic data discovery"
     LANGUAGES CXX
 )
@@ -175,6 +175,10 @@ add_library(apeiron_core STATIC
     src/query/Lexer.cpp
     src/query/Parser.cpp
     src/query/Executor.cpp
+
+    # v0.9.0: Audit remediation — shared init helper, background automata
+    src/ArenaSession.cpp
+    src/systems/AutomataRunner.cpp
 )
 
 # Apply SIMD flags to hot-path sources (not globally, to avoid issues with
@@ -276,6 +280,9 @@ if(BUILD_TESTING)
         tests/test_cql_executor.cpp
         tests/test_ingest.cpp
         tests/test_c_api.cpp
+        # v0.9.0: Audit remediation tests
+        tests/test_automata_runner.cpp
+        tests/test_auto_epsilon.cpp
     )
 
     target_link_libraries(apeiron_tests PRIVATE
@@ -316,6 +323,7 @@ message(STATUS "Phase 2: Dynamics (Brain) ✓")
 message(STATUS "  - Graph adjacency structure")
 message(STATUS "  - Physarum flux solver (bio-mimetic pathfinding)")
 message(STATUS "  - Cannistraci-Hebb link prediction (epitopological engine)")
+message(STATUS "  - Background CH automata runner (std::jthread)")
 message(STATUS "")
 message(STATUS "Phase 3: Experience (CLI) ✓")
 message(STATUS "  - Braille canvas rasterizer")
@@ -336,4 +344,11 @@ message(STATUS "")
 message(STATUS "Phase 6: Cross-Language Bindings (Foundation) ✓")
 message(STATUS "  - C API header (apeiron_c.h) for Python/Rust FFI")
 message(STATUS "  - Opaque handle types with C ABI stability")
+message(STATUS "")
+message(STATUS "v0.9.0 Audit Remediation ✓")
+message(STATUS "  - ArenaSession shared init helper (dedup)")
+message(STATUS "  - TextOffsetEntry promoted to Types.hpp")
+message(STATUS "  - Named constants (snippet_max, homology_cap, history_lines)")
+message(STATUS "  - DBSCAN auto-epsilon (k-NN distance heuristic)")
+message(STATUS "  - AutomataRunner (background CH via std::jthread)")
 message(STATUS "")

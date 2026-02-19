@@ -23,11 +23,17 @@ adaptation_step = 0.1
 [automata]
 ch_threshold = 0.3           # Minimum CH-score to hallucinate a link
 scan_interval_ms = 1000      # Background scan interval
+auto_insert = true           # Whether to auto-insert predicted links
 
 [tui]
 braille_enabled = true
 color_mode = "truecolor"     # "truecolor", "256", "basic"
 refresh_rate_ms = 16          # ~60 FPS
+command_history_lines = 4     # Lines of command history shown in bottom pane
+
+[query]
+snippet_max_len = 120         # Max character length for SEARCH result text snippets
+homology_sample_cap = 500     # Default max sample size for HOMOLOGY command
 
 [ingest]
 chunk_size = 512              # Target chunk size in characters
@@ -37,3 +43,7 @@ embedding_provider = "stub"   # "stub" (random vectors) or "file" (pre-computed)
 embedding_file = ""           # Path to binary embedding file (for "file" provider)
 embedding_dim = 128           # Embedding dimension (for "stub" provider)
 graph_k = 10                  # k-NN for building graph from HNSW edges
+
+[dbscan]
+auto_epsilon_k = 5            # k for k-NN distance heuristic in auto-epsilon
+auto_epsilon_percentile = 0.9 # Percentile of sorted k-distances to use [0,1]

@@ -1,11 +1,14 @@
 // include/apeiron/core/Types.hpp
 // ============================================================================
-// Apeiron — Common Types & Constants
+// Apeiron — Core Type Definitions
 // ============================================================================
 //
-// Foundational type definitions used across the entire codebase.
-// Follows the ECS naming conventions from the spec.
+// Fundamental types, constants, and utility functions used throughout the
+// Apeiron codebase.  This header is intentionally lightweight (no heavy
+// includes) so it can be pulled in from any translation unit.
 //
+// v0.9.0 — Added TextOffsetEntry (previously duplicated in main.cpp ×2
+//           and Ingest.cpp ×1).
 // ============================================================================
 
 #pragma once
@@ -16,43 +19,77 @@
 
 namespace apeiron {
 
-// ---- Fundamental ID types -------------------------------------------------
+// ---------------------------------------------------------------------------
+// Entity & Component identifiers
+// ---------------------------------------------------------------------------
 
-/// Unique identifier for an entity in the ECS. 64-bit to support large
-/// corpora (billions of documents in theory).
+/// Unique entity identifier (64-bit to support large arenas).
 using EntityId = uint64_t;
 
-/// Sentinel value representing "no entity" / invalid ID.
+/// Sentinel value indicating an invalid / unassigned entity.
 inline constexpr EntityId kInvalidEntity = std::numeric_limits<EntityId>::max();
 
-/// Identifies a registered component type within the ComponentRegistry.
+/// Component-type identifier used by ComponentRegistry.
 using ComponentTypeId = uint32_t;
 
-/// Sentinel for unregistered component type.
+/// Sentinel for invalid component type.
 inline constexpr ComponentTypeId kInvalidComponentType = std::numeric_limits<ComponentTypeId>::max();
 
-// ---- Arena constants ------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Arena constants
+// ---------------------------------------------------------------------------
 
-/// Magic bytes for the Hyper-Arena superblock: 'A', 'P', 'R', 'N'
-inline constexpr uint32_t kArenaMagic = 0x4E525041; // "APRN" in little-endian
+/// Magic bytes stored in the Superblock header ('APRN' as little-endian u32).
+inline constexpr uint32_t kArenaMagic = 0x4E525041;
 
 /// Current arena format version.
 inline constexpr uint32_t kArenaVersion = 1;
 
-/// Default alignment for component arrays (cache-line aligned).
+/// Typical CPU cache-line size used for alignment hints.
 inline constexpr std::size_t kCacheLineSize = 64;
 
-/// Maximum number of component types that can be registered.
+/// Maximum number of distinct component types a single arena supports.
 inline constexpr uint32_t kMaxComponentTypes = 256;
 
-/// Maximum number of entities per arena (default; can be overridden in config).
-inline constexpr uint64_t kDefaultEntityCapacity = 1'048'576; // 1M
+/// Default maximum entity capacity for newly created arenas.
+inline constexpr uint64_t kDefaultEntityCapacity = 1'048'576;
 
-// ---- Size helpers ---------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Text offset table entry (arena blob layout)
+// ---------------------------------------------------------------------------
+//
+// The ingestion pipeline stores document chunks in the blob heap and writes
+// a contiguous array of TextOffsetEntry records so that text can be retrieved
+// by node ID at query / TUI time.
+//
+// Memory layout: 16 bytes, naturally aligned.
+//
+//   [  offset : uint64_t ]  — byte offset *relative* to the text blob base
+//   [  length : uint32_t ]  — byte length of the stored UTF-8 text
+//   [  _pad   : uint32_t ]  — reserved / padding (must be 0)
+//
+// This struct used to be defined in three anonymous-namespace copies (two in
+// main.cpp and one in Ingest.cpp).  Centralising it here prevents drift and
+// enables reuse by the C API and Python bindings.
+// ---------------------------------------------------------------------------
 
-/// Round `n` up to the next multiple of `alignment`.
+struct TextOffsetEntry {
+    uint64_t offset;    ///< Relative byte offset within the text blob region.
+    uint32_t length;    ///< Length of the text chunk in bytes.
+    uint32_t _pad;      ///< Reserved — must be zero.
+};
+static_assert(sizeof(TextOffsetEntry) == 16,
+              "TextOffsetEntry must be exactly 16 bytes for arena compatibility");
+static_assert(alignof(TextOffsetEntry) <= 8,
+              "TextOffsetEntry alignment must not exceed 8");
+
+// ---------------------------------------------------------------------------
+// Utility
+// ---------------------------------------------------------------------------
+
+/// Round `n` up to the next multiple of `alignment` (must be power-of-2).
 [[nodiscard]] constexpr std::size_t align_up(std::size_t n, std::size_t alignment) noexcept {
     return (n + alignment - 1) & ~(alignment - 1);
 }
 
-} // namespace apeiron
+}  // namespace apeiron

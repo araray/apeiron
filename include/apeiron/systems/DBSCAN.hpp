@@ -35,6 +35,8 @@
 // Spec reference: Implementation plan §2.2.2 (Mapper uses DBSCAN),
 //                 Spec §2.2.2 (Mapper pipeline step 3).
 //
+// v0.9.0 — Added estimate_epsilon() free function (k-NN distance heuristic)
+//           and kAutoEpsilon sentinel for automatic epsilon selection.
 // ============================================================================
 
 #pragma once
@@ -108,7 +110,10 @@ public:
     /// Construct with the given configuration.
     explicit DBSCAN(const DBSCANConfig& config = {});
 
-    // -- Graph-based clustering -----------------------------------------------
+    /// Cluster a generic set of items given a distance function.
+    [[nodiscard]] DBSCANResult cluster_generic(
+        uint32_t num_items,
+        DistanceFunction dist_fn) const;
 
     /// Cluster all nodes in the graph based on adjacency.
     ///
@@ -191,4 +196,44 @@ private:
         const DistanceFunction& dist_fn) const;
 };
 
-} // namespace apeiron::systems
+// ---------------------------------------------------------------------------
+// Auto-epsilon estimation (k-NN distance heuristic)
+// ---------------------------------------------------------------------------
+//
+// Standard approach: for each point compute the distance to its k-th nearest
+// neighbor, sort those distances, and return the value at a configurable
+// percentile (the "knee" of the sorted k-dist curve).
+//
+// Reference:
+//   Ester, M. et al., "A density-based algorithm for discovering clusters
+//   in large spatial databases with noise", KDD 1996.
+//   Rahmah, N. & Sitanggang, I.S., "Determination of optimal epsilon (Eps)
+//   value on DBSCAN algorithm", IOP Conf. Ser., 2016.
+// ---------------------------------------------------------------------------
+
+/// Sentinel value: pass as `DBSCANConfig::epsilon` to request auto-estimation.
+inline constexpr float kAutoEpsilon = -1.0f;
+
+/// Estimate a suitable DBSCAN epsilon using the k-th nearest neighbor
+/// distance heuristic.
+///
+/// @param num_items     Number of data points.
+/// @param dist_fn       Pairwise distance function.
+/// @param k             The k in "k-th nearest neighbor" (typically min_points).
+/// @param percentile    Which percentile of sorted k-distances to use [0,1].
+///                      Default 0.9 picks the 90th percentile (robust to
+///                      outliers while still capturing cluster density).
+/// @return Estimated epsilon.  Returns 0.0f if num_items < k+1.
+[[nodiscard]] float estimate_epsilon(
+    uint32_t num_items,
+    const DistanceFunction& dist_fn,
+    uint32_t k = 5,
+    float percentile = 0.9f);
+
+/// Convenience overload for point-cloud data.
+[[nodiscard]] float estimate_epsilon(
+    const std::vector<std::vector<float>>& points,
+    uint32_t k = 5,
+    float percentile = 0.9f);
+
+}  // namespace apeiron::systems

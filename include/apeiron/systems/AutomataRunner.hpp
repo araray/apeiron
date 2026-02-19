@@ -1,0 +1,151 @@
+// ============================================================================
+// Apeiron — AutomataRunner: Background Cannistraci-Hebb Link Prediction
+// ============================================================================
+//
+// The spec (§2.3.1) states that the CH automata "continuously runs in the
+// background".  This component wraps CannistraciHebbSystem in an std::jthread
+// with a configurable scan interval, feeding predicted links back into the
+// live Graph as EdgeType::Hallucinated edges.
+//
+// Thread-safety contract:
+//   - The runner holds a std::mutex that serialises each scan.
+//   - Callers may read scan results (last_result()) at any time; a copy
+//     is returned under the lock.
+//   - The Graph& reference must remain valid for the runner's lifetime.
+//     Concurrent reads of the graph by other threads are safe (Graph's
+//     adjacency list is append-only for add_edge); however, graph mutation
+//     by other threads while a scan is in progress is *not* protected.
+//     In practice the runner is the only writer during background scans.
+//
+// Lifecycle:
+//   1. Construct with Graph&, config, interval.
+//   2. Call start() to launch the background jthread.
+//   3. Call stop() (or destroy) to request cancellation and join.
+//
+// v0.9.0 — New file.
+// ============================================================================
+
+#pragma once
+
+#include "apeiron/core/Graph.hpp"
+#include "apeiron/systems/CannistraciHebb.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <stop_token>
+#include <thread>
+
+namespace apeiron::systems {
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+struct AutomataRunnerConfig {
+    /// Milliseconds between successive CH scans.
+    uint32_t scan_interval_ms = 1000;
+
+    /// CH parameters forwarded to CannistraciHebbSystem.
+    CannistraciHebbConfig ch = {};
+
+    /// If true, predicted links are automatically inserted into the graph.
+    bool auto_insert = true;
+};
+
+// ---------------------------------------------------------------------------
+// Scan result snapshot (returned under lock)
+// ---------------------------------------------------------------------------
+
+struct AutomataSnapshot {
+    CannistraciHebbResult result;   ///< Most recent CH result.
+    uint64_t              scan_id = 0;  ///< Monotonically increasing scan counter.
+    std::chrono::steady_clock::time_point timestamp;
+};
+
+// ---------------------------------------------------------------------------
+// Optional callback invoked after each scan (on the runner thread).
+// ---------------------------------------------------------------------------
+
+using AutomataScanCallback = std::function<void(const AutomataSnapshot&)>;
+
+// ---------------------------------------------------------------------------
+// AutomataRunner
+// ---------------------------------------------------------------------------
+
+class AutomataRunner {
+public:
+    /// Construct (does NOT start the background thread).
+    ///
+    /// @param graph      Mutable reference — the runner inserts hallucinated edges.
+    /// @param config     Runner + CH configuration.
+    explicit AutomataRunner(core::Graph& graph,
+                            const AutomataRunnerConfig& config = {});
+
+    ~AutomataRunner();
+
+    // Non-copyable, non-movable (owns a jthread).
+    AutomataRunner(const AutomataRunner&) = delete;
+    AutomataRunner& operator=(const AutomataRunner&) = delete;
+    AutomataRunner(AutomataRunner&&) = delete;
+    AutomataRunner& operator=(AutomataRunner&&) = delete;
+
+    // -----------------------------------------------------------------------
+    // Lifecycle
+    // -----------------------------------------------------------------------
+
+    /// Launch the background scan thread.  No-op if already running.
+    void start();
+
+    /// Request stop and join.  Safe to call multiple times.
+    void stop();
+
+    /// @return true while the background thread is active.
+    [[nodiscard]] bool running() const noexcept;
+
+    // -----------------------------------------------------------------------
+    // Results
+    // -----------------------------------------------------------------------
+
+    /// Thread-safe copy of the latest scan result.
+    [[nodiscard]] AutomataSnapshot last_result() const;
+
+    /// Total number of completed scans since construction (atomic read).
+    [[nodiscard]] uint64_t scan_count() const noexcept;
+
+    // -----------------------------------------------------------------------
+    // Callbacks
+    // -----------------------------------------------------------------------
+
+    /// Register a callback invoked on the runner thread after each scan.
+    void set_callback(AutomataScanCallback cb);
+
+    // -----------------------------------------------------------------------
+    // Configuration
+    // -----------------------------------------------------------------------
+
+    [[nodiscard]] const AutomataRunnerConfig& config() const noexcept { return config_; }
+
+    /// Run exactly one scan synchronously (on the calling thread).
+    /// Useful for testing without starting the background thread.
+    void run_once();
+
+private:
+    core::Graph&          graph_;
+    AutomataRunnerConfig  config_;
+    CannistraciHebbSystem ch_system_;
+
+    mutable std::mutex    mu_;
+    AutomataSnapshot      snapshot_;
+    std::atomic<uint64_t> scan_count_{0};
+    AutomataScanCallback  callback_;
+
+    std::jthread          thread_;
+
+    /// Main loop executed on the jthread.
+    void loop(std::stop_token stoken);
+};
+
+}  // namespace apeiron::systems
