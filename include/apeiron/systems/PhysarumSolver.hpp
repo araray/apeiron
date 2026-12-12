@@ -54,11 +54,11 @@ struct PhysarumConfig {
 
 /// Result of a Physarum solve: the discovered path network.
 struct PhysarumResult {
-    /// Node IDs on the strongest path from source to sink (greedy walk
-    /// along highest-conductivity edges). Empty if no path found.
+    /// Node IDs on the strongest path from source to sink (pressure-guided
+    /// greedy walk descending toward the sink). Empty if no path found.
     std::vector<uint32_t> primary_path;
 
-    /// Total conductivity along the primary path.
+    /// Bottleneck (minimum) conductivity along the primary path.
     float path_conductivity = 0.0f;
 
     /// Pressure field at each node after convergence.
@@ -91,7 +91,14 @@ public:
 
     /// Solve for the best path network between source and sink.
     ///
-    /// @param graph   The graph (edge conductivities are modified in-place).
+    /// When a primary path is found, its edges that are still typed
+    /// EdgeType::Original are re-tagged as EdgeType::Physarum so downstream
+    /// consumers (TUI highlighting, STATS type counters) can identify the
+    /// discovered highway. HNSW-typed edges keep their type (vector-space
+    /// provenance); Hallucinated edges likewise keep their type.
+    ///
+    /// @param graph   The graph (edge conductivities and edge types are
+    ///                modified in-place).
     /// @param source  Source node ID.
     /// @param sink    Sink/target node ID.
     /// @returns Result containing the primary path and diagnostics.
@@ -131,12 +138,16 @@ private:
         core::Graph& graph,
         const std::vector<float>& pressure) const;
 
-    /// Extract the primary path by greedy walk from source to sink
-    /// along highest-conductivity edges.
+    /// Extract the primary path by pressure-guided greedy walk from source
+    /// to sink: at each node prefer the unvisited conductive neighbor with
+    /// the lowest pressure (flow descends source -> sink), breaking ties by
+    /// highest conductivity. Falls back to pure conductivity ranking when
+    /// the pressure field is empty.
     [[nodiscard]] std::vector<uint32_t> extract_path(
         const core::Graph& graph,
         uint32_t source,
-        uint32_t sink) const;
+        uint32_t sink,
+        const std::vector<float>& pressure) const;
 
     /// Count edges with conductivity above the threshold.
     [[nodiscard]] std::size_t count_alive_edges(

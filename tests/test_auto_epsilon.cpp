@@ -154,6 +154,43 @@ TEST(EstimateEpsilon, IntegrationWithDBSCAN) {
 }
 
 // ---------------------------------------------------------------------------
+// kAutoEpsilon sentinel wired into DBSCAN::cluster_points
+// ---------------------------------------------------------------------------
+
+TEST(EstimateEpsilon, AutoEpsilonSentinelFindsTwoClusters) {
+    // Two well-separated 1D blobs. With epsilon = kAutoEpsilon, the
+    // point-based entry must estimate epsilon via the k-NN heuristic
+    // (auto_epsilon_k = 5, auto_epsilon_percentile = 0.9 by default) and
+    // still find both clusters.
+    std::vector<std::vector<float>> points;
+    for (int i = 0; i < 12; ++i) {
+        points.push_back({static_cast<float>(i) * 0.05f, 0.0f});
+    }
+    for (int i = 0; i < 12; ++i) {
+        points.push_back({20.0f + static_cast<float>(i) * 0.05f, 0.0f});
+    }
+
+    DBSCANConfig cfg;
+    cfg.epsilon = kAutoEpsilon;
+    cfg.min_points = 4;
+
+    DBSCAN dbscan(cfg);
+    auto result = dbscan.cluster_points(points);
+
+    ASSERT_EQ(result.labels.size(), 24u);
+    EXPECT_EQ(result.num_clusters, 2u);
+    EXPECT_EQ(result.noise_count, 0u);
+
+    for (std::size_t i = 0; i < 12; ++i) {
+        EXPECT_EQ(result.labels[i], result.labels[0]);
+    }
+    for (std::size_t i = 12; i < 24; ++i) {
+        EXPECT_EQ(result.labels[i], result.labels[12]);
+    }
+    EXPECT_NE(result.labels[0], result.labels[12]);
+}
+
+// ---------------------------------------------------------------------------
 // Percentile clamping
 // ---------------------------------------------------------------------------
 

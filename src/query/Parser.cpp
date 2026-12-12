@@ -332,6 +332,12 @@ ParseResult Parser::parse_mapper() {
     MapperStmt stmt;
     auto args = parse_named_args();
     if (!args) return std::unexpected(args.error());
+    for (auto& arg : *args) {
+        if (arg.name == "lens") {
+            if (auto* s = std::get_if<std::string>(&arg.value))
+                stmt.lens = *s;
+        }
+    }
     stmt.params = std::move(*args);
 
     return Statement{std::move(stmt)};

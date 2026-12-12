@@ -8,7 +8,9 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <random>
 #include <set>
+#include <vector>
 
 using namespace apeiron::core;
 
@@ -237,6 +239,80 @@ TEST(GraphTest, CommonNeighbors_OutOfRange) {
     Graph g(3);
     auto cn = g.common_neighbors(0, 99);
     EXPECT_TRUE(cn.empty());
+}
+
+TEST(GraphTest, CommonNeighbors_PreservesProbeOrder) {
+    // u=0 has neighbors [3, 2, 1] in insertion order; v=4 has [1, 2, 3].
+    // Equal degrees, so u's list is the probe: the result follows u's
+    // adjacency order, not sorted order.
+    Graph g(5);
+    g.add_edge(0, 3);
+    g.add_edge(0, 2);
+    g.add_edge(0, 1);
+    g.add_edge(1, 4);
+    g.add_edge(2, 4);
+    g.add_edge(3, 4);
+
+    auto cn = g.common_neighbors(0, 4);
+    ASSERT_EQ(cn.size(), 3u);
+    EXPECT_EQ(cn[0], 3u);
+    EXPECT_EQ(cn[1], 2u);
+    EXPECT_EQ(cn[2], 1u);
+}
+
+TEST(GraphTest, CommonNeighbors_SmallerListIsProbe) {
+    // u=0 has 3 neighbors, v=1 has 2: the result follows v's (smaller)
+    // adjacency order [4, 2].
+    Graph g(6);
+    g.add_edge(0, 3);
+    g.add_edge(0, 2);
+    g.add_edge(0, 4);
+    g.add_edge(1, 4);
+    g.add_edge(1, 2);
+
+    auto cn = g.common_neighbors(0, 1);
+    ASSERT_EQ(cn.size(), 2u);
+    EXPECT_EQ(cn[0], 4u);
+    EXPECT_EQ(cn[1], 2u);
+}
+
+TEST(GraphTest, CommonNeighbors_MatchesBruteForce) {
+    std::mt19937 rng(123);
+    constexpr uint32_t kN = 40;
+
+    for (int trial = 0; trial < 20; ++trial) {
+        Graph g(kN);
+        for (uint32_t a = 0; a < kN; ++a) {
+            for (uint32_t b = a + 1; b < kN; ++b) {
+                if ((rng() % 3) == 0) {
+                    g.add_edge(a, b);
+                }
+            }
+        }
+
+        for (int q = 0; q < 30; ++q) {
+            const uint32_t u = rng() % kN;
+            const uint32_t v = rng() % kN;
+
+            auto cn = g.common_neighbors(u, v);
+
+            // Reference: the smaller adjacency list's order (ties keep u)
+            // filtered by membership in the other list.
+            const auto nu = g.neighbors(u);
+            const auto nv = g.neighbors(v);
+            const bool u_is_probe = nu.size() <= nv.size();
+            const auto &probe = u_is_probe ? nu : nv;
+            const uint32_t other = u_is_probe ? v : u;
+
+            std::vector<uint32_t> ref;
+            for (const auto &e : probe) {
+                if (g.has_edge(other, e.target)) {
+                    ref.push_back(e.target);
+                }
+            }
+            EXPECT_EQ(cn, ref) << "u=" << u << " v=" << v << " trial=" << trial;
+        }
+    }
 }
 
 // ---- Clear ------------------------------------------------------------------

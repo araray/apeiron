@@ -10,9 +10,13 @@
 // Statement types:
 //   - SelectStmt:   SELECT target FROM source [WHERE condition]
 //   - PredictStmt:  PREDICT [threshold=X] [max=N]
-//   - PathfindStmt: PATHFIND src TO dst [iterations=N]
+//   - PathfindStmt: PATHFIND src TO dst [iterations=N] [decay=F]
 //   - NearestStmt:  NEAREST node_id [k=N]
-//   - MapperStmt:   MAPPER [intervals=N] [overlap=F]
+//   - MapperStmt:   MAPPER [intervals=N] [overlap=F] [eps=F] [min_pts=N]
+//                     [lens=degree|eccentricity|density|component]
+//   - SearchStmt:   SEARCH "text" [k=N]
+//   - HomologyStmt: HOMOLOGY [max_dim=N] [threshold=F] [sample=N]
+//   - ConsistencyStmt: CONSISTENCY [threshold=F] [sample=N] [scope=global|local]
 //   - StatsStmt:    STATS
 //   - HelpStmt:     HELP
 //
@@ -150,11 +154,12 @@ struct PathfindStmt {
 /// NEAREST node_id [k=N]
 struct NearestStmt {
     uint32_t node_id = 0;
-    uint32_t k       = 10;
+    uint32_t k       = 5;   ///< Number of neighbors (spec §9.3 default)
 };
 
-/// MAPPER [intervals=N] [overlap=F] [eps=F] [min_pts=N]
+/// MAPPER [intervals=N] [overlap=F] [eps=F] [min_pts=N] [lens=L]
 struct MapperStmt {
+    std::string lens = "degree";  ///< Lens: degree|eccentricity|density|component
     std::vector<NamedArg> params;
 };
 

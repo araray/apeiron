@@ -10,9 +10,14 @@
 #include "apeiron/bindings/apeiron_c.h"
 #include "apeiron/Apeiron.hpp"
 
+#include <algorithm>
 #include <cstring>
+#include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 // ============================================================================
 // Thread-local error buffer
@@ -30,6 +35,13 @@ void clear_error() {
     g_last_error.clear();
 }
 
+/// Blob-heap byte offset where the contiguous vector block begins.
+/// Read live from the superblock: 0 means "legacy arena, vectors at base 0",
+/// and ingestion updates the field after the vector block is written.
+uint64_t vector_block_base(const apeiron::core::HyperArena& arena) {
+    return arena.superblock().vector_base_offset;
+}
+
 } // anonymous namespace
 
 // ============================================================================
@@ -45,6 +57,7 @@ struct aprn_hnsw_t {
     std::unique_ptr<apeiron::core::HNSWIndex> owned;
     std::function<const float*(apeiron::EntityId)> get_vec;
     uint32_t dim = 0;
+    apeiron::core::HyperArena* arena = nullptr; // Non-owning; must outlive the handle
 };
 
 struct aprn_graph_t {
@@ -153,7 +166,8 @@ int aprn_get_vector(const aprn_arena_t* arena,
     clear_error();
     if (!arena || !arena->arena || !out || dim == 0) return 0;
     size_t vec_bytes = static_cast<size_t>(dim) * sizeof(float);
-    auto data = arena->arena->blob_read(entity_id * vec_bytes,
+    uint64_t base = vector_block_base(*arena->arena);
+    auto data = arena->arena->blob_read(base + entity_id * vec_bytes,
                                         static_cast<uint32_t>(vec_bytes));
     if (data.empty()) return 0;
     *out = reinterpret_cast<const float*>(data.data());
@@ -180,9 +194,13 @@ aprn_hnsw_t* aprn_hnsw_create(aprn_arena_t* arena,
 
         size_t vec_bytes = static_cast<size_t>(dim) * sizeof(float);
         auto* arena_raw = arena->arena.get();
+        handle->arena = arena_raw;
         handle->get_vec = [arena_raw, vec_bytes](apeiron::EntityId eid) -> const float* {
+            // Base is read live: ingestion may publish vector_base_offset
+            // after this handle was created.
+            uint64_t base = vector_block_base(*arena_raw);
             auto data = arena_raw->blob_read(
-                static_cast<uint64_t>(eid) * vec_bytes,
+                base + static_cast<uint64_t>(eid) * vec_bytes,
                 static_cast<uint32_t>(vec_bytes));
             if (data.empty()) return nullptr;
             return reinterpret_cast<const float*>(data.data());
@@ -332,6 +350,39 @@ aprn_pipeline_t* aprn_pipeline_create_external(aprn_arena_t* arena,
     }
 }
 
+aprn_pipeline_t* aprn_pipeline_create_file(aprn_arena_t* arena,
+                                           const char* embeddings_path,
+                                           uint32_t embed_dim,
+                                           uint32_t chunk_size,
+                                           uint32_t graph_k) {
+    clear_error();
+    if (!arena || !arena->arena || !embeddings_path) {
+        set_error("NULL arena or embeddings path");
+        return nullptr;
+    }
+    try {
+        auto embedder = std::make_unique<apeiron::systems::FileEmbeddingProvider>(
+            std::filesystem::path(embeddings_path));
+        if (embed_dim != 0 && embed_dim != embedder->dim()) {
+            set_error("embed_dim mismatch: requested " + std::to_string(embed_dim) +
+                      ", embeddings file declares " + std::to_string(embedder->dim()));
+            return nullptr;
+        }
+        apeiron::systems::IngestConfig cfg;
+        cfg.chunk.chunk_size = chunk_size;
+        cfg.graph_k = graph_k;
+
+        auto handle = std::make_unique<aprn_pipeline_t>();
+        handle->arena_ref = arena;
+        handle->pipeline = std::make_unique<apeiron::systems::IngestPipeline>(
+            *arena->arena, std::move(embedder), cfg);
+        return handle.release();
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return nullptr;
+    }
+}
+
 int aprn_pipeline_ingest_file(aprn_pipeline_t* pipeline,
                               const char* path,
                               uint32_t* out_chunks,
@@ -361,7 +412,7 @@ void aprn_pipeline_destroy(aprn_pipeline_t* pipeline) {
 
 char* aprn_cql_execute(const char* query,
                        aprn_graph_t* graph,
-                       aprn_hnsw_t* /* hnsw */) {
+                       aprn_hnsw_t* hnsw) {
     clear_error();
     if (!query) {
         set_error("NULL query");
@@ -376,6 +427,147 @@ char* aprn_cql_execute(const char* query,
             static apeiron::core::Graph empty_graph(0);
             ctx.graph = &empty_graph;
         }
+
+        if (hnsw && hnsw->index && hnsw->arena) {
+            auto* arena_raw = hnsw->arena;
+            const auto& sb = arena_raw->superblock();
+
+            // Resolve the embedding dimension: superblock (persisted by
+            // ingestion) wins, then the handle's declared dim, then the
+            // HNSW header (covers attach-to-existing-index).
+            uint32_t vec_dim = sb.embedding_dim;
+            if (vec_dim == 0) vec_dim = hnsw->dim;
+            if (vec_dim == 0) vec_dim = hnsw->index->dim();
+            const size_t vec_bytes = static_cast<size_t>(vec_dim) * sizeof(float);
+            ctx.embed_dim = vec_dim;
+            ctx.hnsw_index = hnsw->index;
+
+            // Base-corrected vector reader (entity-indexed: entity e's
+            // vector lives at vector_base + e * vec_bytes).
+            auto read_vec = [arena_raw, vec_bytes](apeiron::EntityId eid) -> const float* {
+                if (vec_bytes == 0) return nullptr;
+                uint64_t base = vector_block_base(*arena_raw);
+                auto data = arena_raw->blob_read(
+                    base + static_cast<uint64_t>(eid) * vec_bytes,
+                    static_cast<uint32_t>(vec_bytes));
+                if (data.empty()) return nullptr;
+                return reinterpret_cast<const float*>(data.data());
+            };
+
+            // Graph node ids are positions in the ordered list of live
+            // entities (ids are not contiguous after entity recycling), and
+            // HNSW search results carry real entity ids: translate through
+            // this list in both directions.
+            std::vector<apeiron::EntityId> live_entities;
+            arena_raw->entities().for_each_alive(
+                [&live_entities](apeiron::EntityId eid) {
+                    live_entities.push_back(eid);
+                });
+            std::unordered_map<apeiron::EntityId, uint32_t> node_of_entity;
+            node_of_entity.reserve(live_entities.size() * 2);
+            for (uint32_t i = 0; i < live_entities.size(); ++i) {
+                node_of_entity[live_entities[i]] = i;
+            }
+            const uint32_t graph_n = ctx.graph->num_nodes();
+
+            // Executor-facing accessors take graph node ids; translate to
+            // entity ids for the entity-keyed stores.
+            ctx.get_vector =
+                [live_entities, read_vec](uint32_t node_id) -> const float* {
+                if (node_id >= live_entities.size()) return nullptr;
+                return read_vec(live_entities[node_id]);
+            };
+            ctx.entity_to_node =
+                [node_of_entity](apeiron::EntityId eid) -> uint32_t {
+                auto it = node_of_entity.find(eid);
+                return it == node_of_entity.end()
+                           ? apeiron::core::kInvalidNode
+                           : it->second;
+            };
+
+            auto* hnsw_raw = hnsw->index;
+            ctx.nn_search =
+                [hnsw_raw, read_vec, live_entities, node_of_entity, graph_n](
+                    uint32_t node_id, uint32_t k)
+                    -> std::vector<std::pair<uint32_t, float>> {
+                if (node_id >= live_entities.size()) return {};
+                const float* query_vec = read_vec(live_entities[node_id]);
+                if (!query_vec) return {};
+                auto hits = hnsw_raw->search(query_vec, k);
+                std::vector<std::pair<uint32_t, float>> out;
+                out.reserve(hits.size());
+                for (const auto& hit : hits) {
+                    auto it = node_of_entity.find(hit.entity_id);
+                    if (it == node_of_entity.end()) continue;  // not a live entity
+                    if (it->second >= graph_n) continue;       // outside caller's graph
+                    out.emplace_back(it->second, hit.distance);
+                }
+                return out;
+            };
+
+            // Text lookup via the persisted offset table written by the
+            // ingestion pipeline. Entry offsets are relative to the text
+            // region; the region base is derived from the table itself
+            // (ingest writes [vector block][text chunks][offset table] back
+            // to back, so the last entry's end pins the region start) —
+            // that stays correct when a later `index` run moved the vector
+            // block. The vector-block formula is the fallback.
+            if (sb.text_offset_count > 0 && sb.text_offset_table > 0) {
+                auto table = arena_raw->blob_read(
+                    sb.text_offset_table,
+                    static_cast<uint32_t>(sb.text_offset_count *
+                                          sizeof(apeiron::TextOffsetEntry)));
+                if (!table.empty()) {
+                    const auto* entries =
+                        reinterpret_cast<const apeiron::TextOffsetEntry*>(table.data());
+                    const uint32_t entry_count = sb.text_offset_count;
+                    const auto& last = entries[entry_count - 1];
+                    const uint64_t text_end = last.offset + last.length;
+                    uint64_t text_base;
+                    if (text_end <= sb.text_offset_table) {
+                        text_base = sb.text_offset_table - text_end;
+                    } else {
+                        text_base = sb.vector_base_offset +
+                            static_cast<uint64_t>(entry_count) * vec_bytes;
+                    }
+
+                    // Table entry i ↔ HNSW node i (ingest insertion order);
+                    // translate graph node ids (live-list positions) through
+                    // the live list + HNSW metadata.
+                    std::vector<uint32_t> entry_for_node(
+                        std::max(live_entities.size(),
+                                 static_cast<std::size_t>(graph_n)),
+                        apeiron::core::kInvalidNode);
+                    uint32_t limit =
+                        std::min(hnsw->index->node_count(), entry_count);
+                    for (uint32_t i = 0; i < limit; ++i) {
+                        auto it = node_of_entity.find(
+                            hnsw->index->node_entity(i));
+                        if (it == node_of_entity.end()) continue;
+                        if (it->second >= entry_for_node.size()) continue;
+                        entry_for_node[it->second] = i;
+                    }
+
+                    ctx.get_text =
+                        [arena_raw, entries, entry_count, text_base,
+                         entry_for_node](uint32_t node_id) -> std::string {
+                        if (node_id >= entry_for_node.size()) return {};
+                        auto entry = entry_for_node[node_id];
+                        if (entry == apeiron::core::kInvalidNode ||
+                            entry >= entry_count) return {};
+                        auto sv = arena_raw->blob_read_string(
+                            text_base + entries[entry].offset,
+                            entries[entry].length);
+                        return std::string(sv);
+                    };
+                }
+            }
+
+            // NB: ctx.embed_text is deliberately left unset — the C ABI has
+            // no embedding callback yet, so SEARCH fails gracefully with
+            // "No embedding provider available" (see Executor::exec_search).
+        }
+
         apeiron::query::Executor executor(ctx);
         auto result = executor.run(query);
         auto formatted = result.format();

@@ -247,6 +247,41 @@ TEST(AutomataRunner, SnapshotAccessDuringRun) {
 }
 
 // ---------------------------------------------------------------------------
+// Concurrent run_once + background loop (scan serialization stress)
+// ---------------------------------------------------------------------------
+
+TEST(AutomataRunner, ConcurrentRunOnceAndBackgroundLoop) {
+    auto g = make_chain(20);
+    AutomataRunnerConfig cfg;
+    cfg.scan_interval_ms = 1; // Hammer the scan path.
+    cfg.ch.threshold = 0.0f;
+    cfg.auto_insert = false; // Read-only scans keep the graph stable.
+
+    AutomataRunner runner(g, cfg);
+
+    std::atomic<bool> stop_user{false};
+    std::jthread user([&runner, &stop_user] {
+        while (!stop_user.load(std::memory_order_relaxed)) {
+            runner.run_once();
+        }
+    });
+
+    runner.start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    runner.stop(); // Joins the background thread.
+    stop_user.store(true);
+    user.join();
+
+    EXPECT_FALSE(runner.running());
+    EXPECT_GE(runner.scan_count(), 2u);
+
+    // Snapshot stays consistent with the counter after concurrent use.
+    auto snap = runner.last_result();
+    EXPECT_LE(snap.scan_id, runner.scan_count());
+}
+
+// ---------------------------------------------------------------------------
 // Empty / trivial graph
 // ---------------------------------------------------------------------------
 

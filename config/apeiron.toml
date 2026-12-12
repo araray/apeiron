@@ -45,5 +45,8 @@ embedding_dim = 128           # Embedding dimension (for "stub" provider)
 graph_k = 10                  # k-NN for building graph from HNSW edges
 
 [dbscan]
+# Reserved: MAPPER uses graph-mode DBSCAN with explicit eps=/min_pts= named
+# args; the auto-epsilon k-NN heuristic is point-mode-only and has no CLI
+# consumer path yet. Keys are parsed but intentionally unwired.
 auto_epsilon_k = 5            # k for k-NN distance heuristic in auto-epsilon
 auto_epsilon_percentile = 0.9 # Percentile of sorted k-distances to use [0,1]

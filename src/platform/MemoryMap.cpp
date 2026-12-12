@@ -33,6 +33,7 @@ std::wstring to_win_path(const std::filesystem::path &p) { return p.wstring(); }
 
 void MemoryMap::open_and_map(const MapOptions &opts) {
   path_ = opts.path;
+  access_ = opts.access;
 
   // --- Open or create the file ---
   DWORD desired_access = GENERIC_READ;
@@ -150,7 +151,8 @@ MemoryMap::MemoryMap(MemoryMap &&other) noexcept
     : data_(std::exchange(other.data_, nullptr)),
       size_(std::exchange(other.size_, 0)), path_(std::move(other.path_)),
       file_handle_(std::exchange(other.file_handle_, INVALID_HANDLE_VALUE)),
-      mapping_handle_(std::exchange(other.mapping_handle_, nullptr)) {}
+      mapping_handle_(std::exchange(other.mapping_handle_, nullptr)),
+      access_(other.access_) {}
 
 MemoryMap &MemoryMap::operator=(MemoryMap &&other) noexcept {
   if (this != &other) {
@@ -160,6 +162,7 @@ MemoryMap &MemoryMap::operator=(MemoryMap &&other) noexcept {
     path_ = std::move(other.path_);
     file_handle_ = std::exchange(other.file_handle_, INVALID_HANDLE_VALUE);
     mapping_handle_ = std::exchange(other.mapping_handle_, nullptr);
+    access_ = other.access_;
   }
   return *this;
 }
@@ -188,6 +191,7 @@ namespace {
 
 void MemoryMap::open_and_map(const MapOptions &opts) {
   path_ = opts.path;
+  access_ = opts.access;
 
   // --- Open or create the file ---
   int flags = (opts.access == MapAccess::ReadWrite) ? O_RDWR : O_RDONLY;
@@ -270,7 +274,7 @@ MemoryMap::~MemoryMap() { close(); }
 MemoryMap::MemoryMap(MemoryMap &&other) noexcept
     : data_(std::exchange(other.data_, nullptr)),
       size_(std::exchange(other.size_, 0)), path_(std::move(other.path_)),
-      fd_(std::exchange(other.fd_, -1)) {}
+      fd_(std::exchange(other.fd_, -1)), access_(other.access_) {}
 
 MemoryMap &MemoryMap::operator=(MemoryMap &&other) noexcept {
   if (this != &other) {
@@ -279,6 +283,7 @@ MemoryMap &MemoryMap::operator=(MemoryMap &&other) noexcept {
     size_ = std::exchange(other.size_, 0);
     path_ = std::move(other.path_);
     fd_ = std::exchange(other.fd_, -1);
+    access_ = other.access_;
   }
   return *this;
 }

@@ -31,7 +31,7 @@
 //   - Component density: f(v) = local edge density
 //   - Custom: any user-provided std::function<float(uint32_t)>
 //
-// Spec reference: Implementation plan §2.2.2, Spec §2.2.2
+// Spec reference: Spec 7.5 (DESIGN_AND_SPEC v0.9.0)
 //
 // Thread safety: NOT thread-safe. Stateless between compute() calls.
 //

@@ -6,7 +6,8 @@
 #include "apeiron/core/EntityManager.hpp"
 #include "apeiron/core/Superblock.hpp"
 
-#include <bit> // std::countr_zero (C++20), std::popcount
+#include <algorithm> // std::reverse
+#include <bit>       // std::countr_zero (C++20), std::popcount
 #include <cstring>
 
 namespace apeiron::core {
@@ -25,7 +26,48 @@ inline int ctz64(uint64_t val) noexcept { return std::countr_zero(val); }
 
 EntityManager::EntityManager(Superblock *sb, uint8_t *bitmask,
                              uint64_t capacity) noexcept
-    : sb_(sb), bitmask_(bitmask), capacity_(capacity) {}
+    : sb_(sb), bitmask_(bitmask), capacity_(capacity) {
+  // Reopen path: an existing arena with live entities may carry holes
+  // from previous sessions — preload them so recycled IDs are
+  // immediately reusable. Fresh (or fully drained) arenas start with an
+  // empty stack; the first-fit scan hands out those IDs anyway.
+  if (sb_->entity_count > 0) {
+    rebuild_free_stack();
+  }
+}
+
+void EntityManager::rebuild_free_stack() {
+  free_stack_.clear();
+
+  // Count holes first so the stack can be reserved up front — the
+  // constructor is noexcept, and a pre-reserved vector never
+  // reallocates during the fill.
+  const auto *words = reinterpret_cast<const uint64_t *>(bitmask_);
+  const uint64_t num_words = (capacity_ + 63) / 64;
+  uint64_t holes = 0;
+  for (uint64_t w = 0; w < num_words; ++w) {
+    holes += std::popcount(~words[w]);
+  }
+  const uint64_t tail_bits = capacity_ % 64;
+  if (tail_bits != 0) {
+    holes -= 64 - tail_bits; // Over-capacity bits in the final word.
+  }
+  free_stack_.reserve(holes);
+
+  for (uint64_t w = 0; w < num_words; ++w) {
+    uint64_t free_bits = ~words[w]; // Zero bits are holes.
+    while (free_bits != 0) {
+      int bit_pos = ctz64(free_bits);
+      EntityId id = w * 64 + static_cast<uint64_t>(bit_pos);
+      if (id < capacity_) {
+        free_stack_.push_back(id);
+      }
+      free_bits &= free_bits - 1;
+    }
+  }
+  // Reverse so the lowest IDs pop first (consistent with first-fit).
+  std::reverse(free_stack_.begin(), free_stack_.end());
+}
 
 // ---- Bitmask helpers ------------------------------------------------------
 
@@ -83,23 +125,18 @@ std::optional<EntityId> EntityManager::allocate() {
     return std::nullopt;
   }
 
-  // Strategy: prefer free-list (O(1)), fall back to bitmask scan.
+  // Strategy: prefer the free stack (O(1) LIFO reuse), fall back to
+  // first-fit bitmask scan.
   EntityId id = kInvalidEntity;
 
-  if (sb_->free_list_head != kInvalidEntity) {
-    // Pop from free list.
-    // The free list is stored as a linked list using the bitmask region
-    // itself: when an entity is freed, we store the "next free" pointer
-    // in the first 8 bytes of where its component data would go.
-    // For simplicity in Phase 1a, we use a simpler approach:
-    // the free_list_head is just the last-destroyed ID, and we fall
-    // back to scanning if it's already re-allocated.
-    id = sb_->free_list_head;
-    sb_->free_list_head = kInvalidEntity; // Single-entry free list for now
-    if (test_bit(id)) {
-      // Already alive (stale free-list entry) — fall back to scan
-      id = kInvalidEntity;
+  while (!free_stack_.empty()) {
+    id = free_stack_.back();
+    free_stack_.pop_back();
+    if (!test_bit(id)) {
+      break; // Valid recycled ID
     }
+    // Stale entry (already alive) — discard and keep popping.
+    id = kInvalidEntity;
   }
 
   if (id == kInvalidEntity) {
@@ -111,6 +148,8 @@ std::optional<EntityId> EntityManager::allocate() {
 
   set_bit(id);
   sb_->entity_count++;
+  sb_->free_list_head =
+      free_stack_.empty() ? kInvalidEntity : free_stack_.back();
   return id;
 }
 
@@ -122,7 +161,9 @@ bool EntityManager::destroy(EntityId id) {
   clear_bit(id);
   sb_->entity_count--;
 
-  // Push onto the single-entry free list (simple for Phase 1a).
+  // Push onto the free stack; free_list_head mirrors the top for
+  // observability.
+  free_stack_.push_back(id);
   sb_->free_list_head = id;
 
   return true;

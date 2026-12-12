@@ -233,7 +233,7 @@ TEST(CQLParser, NearestBasic) {
     ASSERT_TRUE(std::holds_alternative<NearestStmt>(stmt));
     auto& ns = std::get<NearestStmt>(stmt);
     EXPECT_EQ(ns.node_id, 42u);
-    EXPECT_EQ(ns.k, 10u);  // default
+    EXPECT_EQ(ns.k, 5u);  // default (spec §9.3)
 }
 
 TEST(CQLParser, NearestWithK) {
@@ -256,6 +256,36 @@ TEST(CQLParser, MapperWithArgs) {
     ASSERT_EQ(ms.params.size(), 2u);
     EXPECT_EQ(ms.params[0].name, "intervals");
     EXPECT_EQ(ms.params[1].name, "overlap");
+    EXPECT_EQ(ms.lens, "degree");  // default
+}
+
+TEST(CQLParser, MapperLensArg) {
+    auto stmt = parse_ok("MAPPER lens=eccentricity intervals=5");
+    auto& ms = std::get<MapperStmt>(stmt);
+    EXPECT_EQ(ms.lens, "eccentricity");
+
+    auto stmt2 = parse_ok("MAPPER lens=\"density\"");
+    EXPECT_EQ(std::get<MapperStmt>(stmt2).lens, "density");
+}
+
+// ---- Negative number literals -----------------------------------------------
+
+TEST(CQLParser, NegativeIntLiteral) {
+    auto stmt = parse_ok("HOMOLOGY threshold=-1");
+    auto& hs = std::get<HomologyStmt>(stmt);
+    ASSERT_EQ(hs.params.size(), 1u);
+    EXPECT_EQ(hs.params[0].name, "threshold");
+    ASSERT_TRUE(std::holds_alternative<int64_t>(hs.params[0].value));
+    EXPECT_EQ(std::get<int64_t>(hs.params[0].value), -1);
+}
+
+TEST(CQLParser, NegativeFloatLiteral) {
+    auto stmt = parse_ok("PATHFIND 1 TO 2 decay=-0.5");
+    auto& pf = std::get<PathfindStmt>(stmt);
+    ASSERT_EQ(pf.params.size(), 1u);
+    EXPECT_EQ(pf.params[0].name, "decay");
+    ASSERT_TRUE(std::holds_alternative<double>(pf.params[0].value));
+    EXPECT_DOUBLE_EQ(std::get<double>(pf.params[0].value), -0.5);
 }
 
 // ---- Error handling ---------------------------------------------------------

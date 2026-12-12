@@ -11,7 +11,7 @@
 //       * Entity bitmask
 //       * Component registry metadata
 //       * Dense component arrays
-//       * Adjacency list (CSR graph)
+//       * HNSW index (graph adjacency lives heap-side; see core/Graph.hpp)
 //       * Blob heap (text storage)
 //   - Free-list head pointer for entity recycling.
 //
@@ -42,7 +42,7 @@ struct alignas(64) Superblock {
     uint64_t free_list_head;      ///< Head of the recycled-ID free list
                                    ///  (kInvalidEntity if empty)
 
-    // ---- Region offsets (56 bytes) ----------------------------------------
+    // ---- Region offsets (96 bytes) ----------------------------------------
     uint64_t bitmask_offset;       ///< Byte offset of the entity alive-bitmask
     uint64_t bitmask_size;         ///< Size of the bitmask region in bytes
 
@@ -52,7 +52,7 @@ struct alignas(64) Superblock {
     uint64_t dense_arrays_offset;  ///< Byte offset of the dense component arrays
     uint64_t dense_arrays_size;    ///< Total size allocated for dense arrays
 
-    uint64_t graph_offset;         ///< Byte offset of the graph region (HNSW + adjacency)
+    uint64_t graph_offset;         ///< Byte offset of the graph region (HNSW index)
     uint64_t graph_size;           ///< Total capacity of the graph region
     uint64_t graph_used;           ///< Bytes currently consumed in graph region
 
@@ -69,15 +69,23 @@ struct alignas(64) Superblock {
     uint32_t text_offset_count;        ///< Number of entries in the text offset table
     uint64_t text_offset_table;        ///< Blob-heap byte offset of the text offset table
 
+    // ---- Vector storage metadata -------------------------------------------
+    // Occupies the first 8 bytes of the former reserved region (offset 152).
+    // The arena version is unchanged (kArenaVersion == 1): legacy files read
+    // 0 here, which means "vectors assumed at blob-heap offset 0".
+    uint64_t vector_base_offset;       ///< Blob-heap byte offset where the vector block begins
+
     // ---- Reserved (padding to fill 4096 bytes) ----------------------------
-    // 16 (ident) + 24 (entity) + 96 (regions) + 16 (extended) = 152
-    uint8_t reserved[4096 - 16 - 24 - 96 - 16];
+    // 16 (ident) + 24 (entity) + 96 (regions) + 16 (extended) + 8 (vector meta) = 160
+    uint8_t reserved[4096 - 16 - 24 - 96 - 16 - 8];
 };
 
 static_assert(sizeof(Superblock) == 4096,
               "Superblock must be exactly one 4K page");
 static_assert(alignof(Superblock) == 64,
               "Superblock must be cache-line aligned");
+static_assert(offsetof(Superblock, vector_base_offset) == 152,
+              "vector_base_offset must live at byte offset 152 (former reserved space)");
 
 // ---- Superblock utility functions -----------------------------------------
 

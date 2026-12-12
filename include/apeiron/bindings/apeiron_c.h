@@ -120,6 +120,11 @@ size_t aprn_blob_read(const aprn_arena_t* arena,
 
 /// Get a pointer to a vector for a given entity (zero-copy).
 ///
+/// The vector block base is taken from the arena superblock
+/// (vector_base_offset); arenas written before that field existed use base 0.
+/// The vector for `entity_id` lives at
+/// `vector_base_offset + entity_id * dim * sizeof(float)` in the blob heap.
+///
 /// @param arena      Arena handle.
 /// @param entity_id  Entity index.
 /// @param dim        Embedding dimension (for offset calculation).
@@ -135,6 +140,11 @@ int aprn_get_vector(const aprn_arena_t* arena,
 // ============================================================================
 
 /// Create or attach to the HNSW index in an arena.
+///
+/// If the arena already contains an HNSW index (e.g. one built by the
+/// ingestion pipeline), the existing index is attached instead of a fresh
+/// one: aprn_hnsw_node_count() then reflects the persisted nodes, which must
+/// not be inserted again.
 ///
 /// @param arena   Arena handle (must outlive the index).
 /// @param dim     Embedding dimension.
@@ -232,6 +242,27 @@ aprn_pipeline_t* aprn_pipeline_create_external(aprn_arena_t* arena,
                                                uint32_t chunk_size,
                                                uint32_t graph_k);
 
+/// Create an ingestion pipeline with pre-computed embeddings from a file.
+///
+/// File format (little-endian): uint32 count, uint32 dim, then count*dim
+/// row-major floats. Vectors are served sequentially: the first chunk uses
+/// vector 0, the second vector 1, and so on (a file with more vectors than
+/// chunks is fine; fewer is an ingestion error).
+///
+/// @param arena           Arena handle (must outlive the pipeline).
+/// @param embeddings_path Path to the binary embeddings file (UTF-8).
+/// @param embed_dim       Expected embedding dimension; 0 accepts whatever
+///                        the file declares. A non-zero value that disagrees
+///                        with the file header is an error.
+/// @param chunk_size      Target chunk size in characters.
+/// @param graph_k         k for building kNN graph.
+/// @returns               Pipeline handle, or NULL on error.
+aprn_pipeline_t* aprn_pipeline_create_file(aprn_arena_t* arena,
+                                           const char* embeddings_path,
+                                           uint32_t embed_dim,
+                                           uint32_t chunk_size,
+                                           uint32_t graph_k);
+
 /// Ingest a file.
 ///
 /// @param pipeline   Pipeline handle.
@@ -251,11 +282,27 @@ void aprn_pipeline_destroy(aprn_pipeline_t* pipeline);
 // CQL Query Execution
 // ============================================================================
 
-/// Execute a CQL query string against a graph.
+/// Execute a CQL query string against a graph and (optionally) an HNSW index.
+///
+/// When `hnsw` is non-NULL the executor context is wired for vector-aware
+/// statements:
+///   - NEAREST resolves neighbours through the HNSW index instead of falling
+///     back to graph edges. The node id argument is an arena entity id, and
+///     returned neighbour ids are positions in the arena's ordered list of
+///     live entities (the graph-node space).
+///   - HOMOLOGY reads node vectors from the arena's vector block.
+///   - SEARCH results would carry text snippets from the persisted text
+///     offset table (see aprn_pipeline_create_stub / _file / _external).
+///
+/// SEARCH additionally requires a text→vector embedding callback, which the
+/// C ABI does not provide yet; SEARCH over the C API therefore fails
+/// gracefully with "No embedding provider available" until such a callback
+/// is added in a future revision.
 ///
 /// @param query   CQL query string (UTF-8, null-terminated).
 /// @param graph   Graph handle (may be NULL for HELP/STATS).
-/// @param hnsw    Optional HNSW handle (for SEARCH/NEAREST).
+/// @param hnsw    Optional HNSW handle (must be created from the arena the
+///                graph describes; enables NEAREST/HOMOLOGY vector paths).
 /// @returns       Result string (caller must free with aprn_free_string).
 char* aprn_cql_execute(const char* query,
                        aprn_graph_t* graph,

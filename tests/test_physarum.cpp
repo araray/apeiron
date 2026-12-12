@@ -175,6 +175,35 @@ TEST(PhysarumTest, Diamond_AsymmetricWeights) {
     EXPECT_EQ(result.primary_path[1], 1u);
 }
 
+// ---- Dead-end trap regression -----------------------------------------------
+
+TEST(PhysarumTest, DeadEndBranch_StillFindsPath) {
+    // Corridor 0-1-2-3 (source 0, sink 3) with a dead-end tip 2-5. The tip
+    // edge starts with a high conductivity and the corridor link 2-3 is
+    // long (weak), so after a few iterations the tip still carries a much
+    // higher conductivity than the corridor link. A pure
+    // highest-conductivity walk steps into the tip and dead-ends there;
+    // the pressure-guided walk must instead follow the pressure field down
+    // to the sink.
+    Graph g(6);
+    g.add_edge(0, 1, 1.0f, 1.0f, EdgeType::Original, 1.0f);
+    g.add_edge(1, 2, 1.0f, 1.0f, EdgeType::Original, 1.0f);
+    g.add_edge(2, 3, 1.0f, 100.0f, EdgeType::Original, 1.0f); // weak corridor link
+    g.add_edge(2, 5, 1.0f, 0.01f, EdgeType::Original, 100.0f); // strong dead-end tip
+
+    PhysarumConfig cfg;
+    cfg.iterations = 10;
+    cfg.decay_rate = 0.3f;
+    cfg.relaxation_sweeps = 10;
+
+    PhysarumSolver solver(cfg);
+    auto result = solver.solve(g, 0, 3);
+
+    ASSERT_FALSE(result.primary_path.empty());
+    EXPECT_EQ(result.primary_path.front(), 0u);
+    EXPECT_EQ(result.primary_path.back(), 3u);
+}
+
 // ---- Grid tests -------------------------------------------------------------
 
 TEST(PhysarumTest, Grid_FindsPath) {
@@ -314,6 +343,73 @@ TEST(PhysarumTest, ConfigAccessor) {
     cfg.iterations = 42;
     PhysarumSolver solver(cfg);
     EXPECT_EQ(solver.config().iterations, 42u);
+}
+
+// ---- Primary path edge tagging ----------------------------------------------
+
+TEST(PhysarumTest, PrimaryPathEdgesTaggedPhysarum) {
+    // Chain 0-1-2-3 where edge 0-1 carries HNSW provenance: it must keep
+    // its type, while the Original edges on the path become Physarum.
+    Graph g(4);
+    g.add_edge(0, 1, 1.0f, 1.0f, EdgeType::HNSW, 1.0f);
+    g.add_edge(1, 2, 1.0f, 1.0f, EdgeType::Original, 1.0f);
+    g.add_edge(2, 3, 1.0f, 1.0f, EdgeType::Original, 1.0f);
+
+    PhysarumConfig cfg;
+    cfg.iterations = 50;
+    PhysarumSolver solver(cfg);
+    auto result = solver.solve(g, 0, 3);
+
+    ASSERT_FALSE(result.primary_path.empty());
+
+    auto type_between = [&g](uint32_t u, uint32_t v) -> EdgeType {
+        for (const auto& e : g.neighbors(u)) {
+            if (e.target == v)
+                return e.type;
+        }
+        return EdgeType::Original; // Unreachable in this test
+    };
+
+    // Both half-edges of each on-path Original edge are re-tagged ...
+    EXPECT_EQ(type_between(1, 2), EdgeType::Physarum);
+    EXPECT_EQ(type_between(2, 1), EdgeType::Physarum);
+    EXPECT_EQ(type_between(2, 3), EdgeType::Physarum);
+    EXPECT_EQ(type_between(3, 2), EdgeType::Physarum);
+    // ... while HNSW edges keep their vector-space provenance.
+    EXPECT_EQ(type_between(0, 1), EdgeType::HNSW);
+    EXPECT_EQ(type_between(1, 0), EdgeType::HNSW);
+}
+
+TEST(PhysarumTest, EdgeTaggingCoversExactlyPathEdges) {
+    // Diamond: whichever branch the walk takes, exactly the path edges
+    // become Physarum and the off-path branch edges stay Original.
+    auto g = make_diamond();
+    PhysarumConfig cfg;
+    cfg.iterations = 100;
+    cfg.relaxation_sweeps = 10;
+
+    PhysarumSolver solver(cfg);
+    auto result = solver.solve(g, 0, 3);
+
+    ASSERT_FALSE(result.primary_path.empty());
+
+    std::set<std::pair<uint32_t, uint32_t>> path_edges;
+    for (std::size_t i = 0; i + 1 < result.primary_path.size(); ++i) {
+        uint32_t u = result.primary_path[i];
+        uint32_t v = result.primary_path[i + 1];
+        path_edges.insert({u, v});
+        path_edges.insert({v, u});
+    }
+    ASSERT_EQ(path_edges.size(), 4u); // 2 undirected edges, both directions
+
+    g.for_each_edge([&](uint32_t src, const HalfEdge& e) {
+        bool on_path = path_edges.count({src, e.target}) > 0;
+        if (on_path) {
+            EXPECT_EQ(e.type, EdgeType::Physarum);
+        } else {
+            EXPECT_EQ(e.type, EdgeType::Original);
+        }
+    });
 }
 
 // ---- Edge conductivity preservation -----------------------------------------

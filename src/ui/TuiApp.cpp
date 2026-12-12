@@ -6,6 +6,7 @@
 #include "apeiron/ui/TuiApp.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <iomanip>
 #include <sstream>
@@ -17,6 +18,227 @@
 #include <ftxui/dom/elements.hpp>
 
 namespace apeiron::ui {
+
+// ---- Command handler response ----------------------------------------------
+
+bool is_quit_response(const std::string &response) {
+  return response.size() == 4 &&
+         std::equal(response.begin(), response.end(), "quit",
+                    [](char a, char b) {
+                      return std::tolower(static_cast<unsigned char>(a)) == b;
+                    });
+}
+
+// ============================================================================
+// Shared drawing implementation (no FTXUI)
+// ============================================================================
+
+namespace {
+
+// Node color: community palette, blended toward red for sheaf-inconsistent
+// nodes (score above threshold).
+Color node_color(uint32_t id, const std::vector<uint32_t> &communities,
+                 const std::vector<float> &sheaf_scores,
+                 float sheaf_threshold) {
+  Color c = colors::kCyan;
+  if (!communities.empty() && id < static_cast<uint32_t>(communities.size())) {
+    c = community_color(communities[id]);
+  }
+  // Override with red tint for sheaf-inconsistent nodes
+  if (!sheaf_scores.empty() &&
+      id < static_cast<uint32_t>(sheaf_scores.size())) {
+    if (sheaf_scores[id] > sheaf_threshold) {
+      // Blend toward red proportional to how much over threshold
+      float intensity = std::min(1.0f,
+          (sheaf_scores[id] - sheaf_threshold) / sheaf_threshold);
+      c.r = static_cast<uint8_t>(static_cast<float>(c.r) * (1.0f - intensity) +
+                                  255.0f * intensity);
+      c.g = static_cast<uint8_t>(static_cast<float>(c.g) * (1.0f - intensity) +
+                                  60.0f * intensity);
+      c.b = static_cast<uint8_t>(static_cast<float>(c.b) * (1.0f - intensity) +
+                                  60.0f * intensity);
+    }
+  }
+  return c;
+}
+
+// Draw edges and nodes onto `canvas` at the given pixel positions. This is
+// the single drawing implementation shared by the headless rendering paths
+// (render_to_canvas / render_graph) and the interactive FTXUI map pane.
+void draw_map(BrailleCanvas &canvas, const core::Graph &graph,
+              const std::vector<std::pair<uint32_t, uint32_t>> &pixels,
+              uint32_t selected, const std::vector<uint32_t> &communities,
+              const std::vector<float> &sheaf_scores,
+              float sheaf_threshold) {
+  const uint32_t n = graph.num_nodes();
+
+  // Draw edges first (so nodes render on top)
+  for (uint32_t u = 0; u < n; u++) {
+    if (u >= pixels.size())
+      break;
+    for (const auto &e : graph.neighbors(u)) {
+      if (e.target <= u)
+        continue; // Draw each undirected edge once
+      if (e.target >= pixels.size())
+        continue;
+
+      Color edge_color = colors::kGray;
+      if (e.type == core::EdgeType::Hallucinated) {
+        edge_color = Color{100, 100, 180}; // Dim blue for hallucinated
+      } else if (e.type == core::EdgeType::Physarum) {
+        edge_color = Color{180, 140, 60}; // Warm amber for Physarum paths
+      }
+
+      canvas.draw_line(static_cast<int32_t>(pixels[u].first),
+                       static_cast<int32_t>(pixels[u].second),
+                       static_cast<int32_t>(pixels[e.target].first),
+                       static_cast<int32_t>(pixels[e.target].second),
+                       edge_color);
+    }
+  }
+
+  // Draw nodes
+  for (uint32_t i = 0; i < n && i < static_cast<uint32_t>(pixels.size());
+       i++) {
+    const auto [px, py] = pixels[i];
+    Color c = node_color(i, communities, sheaf_scores, sheaf_threshold);
+
+    // Selected node gets a larger marker
+    if (i == selected) {
+      canvas.fill_circle(static_cast<int32_t>(px), static_cast<int32_t>(py), 3,
+                         colors::kYellow);
+    } else {
+      // Small dot for regular nodes
+      canvas.set(px, py, c);
+      // If degree > 0, draw a 2-pixel dot
+      if (graph.degree(i) > 2) {
+        canvas.fill_circle(static_cast<int32_t>(px), static_cast<int32_t>(py),
+                           1, c);
+      }
+    }
+  }
+}
+
+// ============================================================================
+// Snippet text wrapping (Inspector pane)
+// ============================================================================
+
+// Maximum number of lines the content snippet occupies in the Inspector.
+constexpr size_t kSnippetMaxLines = 3;
+
+// Split a UTF-8 string into codepoint strings; invalid bytes become
+// single-byte entries.
+std::vector<std::string> split_utf8(const std::string &s) {
+  std::vector<std::string> cps;
+  for (size_t i = 0; i < s.size();) {
+    const unsigned char b = static_cast<unsigned char>(s[i]);
+    size_t len = 1;
+    if (b >= 0xC0 && b < 0xE0)
+      len = 2;
+    else if (b >= 0xE0 && b < 0xF0)
+      len = 3;
+    else if (b >= 0xF0)
+      len = 4;
+    len = std::min(len, s.size() - i);
+    cps.push_back(s.substr(i, len));
+    i += len;
+  }
+  return cps;
+}
+
+// Truncate `line` to at most `width` columns, marking removals with "…".
+// Codepoint-granular so multi-byte characters stay intact.
+void ellipsize_line(std::string &line, uint32_t width) {
+  const auto cps = split_utf8(line);
+  const size_t keep = cps.size() >= width ? width - 1 : cps.size();
+  std::string out;
+  for (size_t i = 0; i < keep; i++)
+    out += cps[i];
+  out += "\u2026"; // …
+  line = std::move(out);
+}
+
+// Word-wrap `text` to `width` columns, capping the result at `max_lines`.
+// Words longer than the width are hard-broken; when the text overflows the
+// cap, the last line is ellipsized. Widths count codepoints as columns.
+std::vector<std::string> wrap_snippet(const std::string &text, uint32_t width,
+                                      size_t max_lines) {
+  std::vector<std::string> lines;
+  if (text.empty() || max_lines == 0)
+    return lines;
+  if (width == 0)
+    width = 1;
+
+  const auto cps = split_utf8(text);
+  auto is_space = [](const std::string &cp) {
+    return cp == " " || cp == "\t" || cp == "\n" || cp == "\r";
+  };
+
+  std::string line;
+  size_t line_cols = 0;
+  size_t i = 0;
+  bool overflow = false;
+
+  auto flush_line = [&]() {
+    if (line_cols > 0) {
+      lines.push_back(line);
+      line.clear();
+      line_cols = 0;
+    }
+  };
+
+  while (i < cps.size() && !overflow) {
+    while (i < cps.size() && is_space(cps[i]))
+      i++;
+    if (i >= cps.size())
+      break;
+
+    // Word extent: maximal run of non-space codepoints
+    const size_t word_end = [&]() {
+      size_t j = i;
+      while (j < cps.size() && !is_space(cps[j]))
+        j++;
+      return j;
+    }();
+
+    while (i < word_end) {
+      const size_t used = line_cols + (line_cols > 0 ? 1 : 0);
+      const size_t avail = used >= width ? 0 : width - used;
+      // An empty line always takes at least one codepoint (hard-breaking
+      // overlong words); a non-empty line takes the word only if it fits.
+      const size_t take =
+          line_cols == 0 ? std::min(word_end - i, static_cast<size_t>(width))
+                         : (word_end - i <= avail ? word_end - i : 0);
+      if (take == 0) {
+        flush_line();
+        if (lines.size() >= max_lines) {
+          overflow = true;
+          break;
+        }
+        continue;
+      }
+      if (line_cols > 0)
+        line += " ";
+      for (size_t k = 0; k < take; k++)
+        line += cps[i + k];
+      line_cols += take + (line_cols > 0 ? 1 : 0);
+      i += take;
+    }
+  }
+
+  if (overflow) {
+    if (!lines.empty())
+      ellipsize_line(lines.back(), width);
+  } else if (line_cols > 0 && lines.size() < max_lines) {
+    lines.push_back(line);
+  }
+  return lines;
+}
+
+// Inspector pane content width (pane is 24 columns wide including border).
+constexpr uint32_t kInspectorContentWidth = 22;
+
+} // namespace
 
 // ============================================================================
 // Impl (pimpl)
@@ -41,6 +263,7 @@ struct TuiApp::Impl {
   std::string command_input;
   std::string command_output;
   std::vector<std::string> command_history;
+  size_t command_history_lines = 4;
 
   // --- Rendering cache ---
   mutable BrailleCanvas canvas{160, 100}; // Default; resized on render
@@ -49,7 +272,6 @@ struct TuiApp::Impl {
   void recompute_layout();
   void render_to_canvas(uint32_t w_px, uint32_t h_px) const;
   NodeInfo resolve_node(uint32_t id) const;
-  Color node_color(uint32_t id) const;
 };
 
 // ---- Layout ----------------------------------------------------------------
@@ -67,28 +289,6 @@ void TuiApp::Impl::recompute_layout() {
 
 // ---- Rendering to BrailleCanvas --------------------------------------------
 
-Color TuiApp::Impl::node_color(uint32_t id) const {
-  Color c = colors::kCyan;
-  if (!communities.empty() && id < static_cast<uint32_t>(communities.size())) {
-    c = community_color(communities[id]);
-  }
-  // Override with red tint for sheaf-inconsistent nodes
-  if (!sheaf_scores.empty() && id < static_cast<uint32_t>(sheaf_scores.size())) {
-    if (sheaf_scores[id] > sheaf_threshold) {
-      // Blend toward red proportional to how much over threshold
-      float intensity = std::min(1.0f,
-          (sheaf_scores[id] - sheaf_threshold) / sheaf_threshold);
-      c.r = static_cast<uint8_t>(static_cast<float>(c.r) * (1.0f - intensity) +
-                                  255.0f * intensity);
-      c.g = static_cast<uint8_t>(static_cast<float>(c.g) * (1.0f - intensity) +
-                                  60.0f * intensity);
-      c.b = static_cast<uint8_t>(static_cast<float>(c.b) * (1.0f - intensity) +
-                                  60.0f * intensity);
-    }
-  }
-  return c;
-}
-
 void TuiApp::Impl::render_to_canvas(uint32_t w_px, uint32_t h_px) const {
   // Resize canvas if needed
   if (canvas.width() != w_px || canvas.height() != h_px) {
@@ -104,52 +304,8 @@ void TuiApp::Impl::render_to_canvas(uint32_t w_px, uint32_t h_px) const {
 
   // Map layout positions to pixel coordinates
   auto pixels = layout.to_pixels(w_px, h_px, 4.0f);
-  const uint32_t n = graph->num_nodes();
-
-  // Draw edges first (so nodes render on top)
-  for (uint32_t u = 0; u < n; u++) {
-    if (u >= pixels.size())
-      break;
-    for (const auto &e : graph->neighbors(u)) {
-      if (e.target <= u)
-        continue; // Draw each undirected edge once
-      if (e.target >= pixels.size())
-        continue;
-
-      Color edge_color = colors::kGray;
-      if (e.type == core::EdgeType::Hallucinated) {
-        edge_color = Color{100, 100, 180}; // Dim blue for hallucinated
-      } else if (e.type == core::EdgeType::Physarum) {
-        edge_color = Color{180, 140, 60}; // Warm amber for Physarum paths
-      }
-
-      canvas.draw_line(static_cast<int32_t>(pixels[u].first),
-                       static_cast<int32_t>(pixels[u].second),
-                       static_cast<int32_t>(pixels[e.target].first),
-                       static_cast<int32_t>(pixels[e.target].second),
-                       edge_color);
-    }
-  }
-
-  // Draw nodes
-  for (uint32_t i = 0; i < n && i < static_cast<uint32_t>(pixels.size()); i++) {
-    const auto [px, py] = pixels[i];
-    Color c = node_color(i);
-
-    // Selected node gets a larger marker
-    if (i == selected) {
-      canvas.fill_circle(static_cast<int32_t>(px), static_cast<int32_t>(py), 3,
-                         colors::kYellow);
-    } else {
-      // Small dot for regular nodes
-      canvas.set(px, py, c);
-      // If degree > 0, draw a 2-pixel dot
-      if (graph->degree(i) > 2) {
-        canvas.fill_circle(static_cast<int32_t>(px), static_cast<int32_t>(py),
-                           1, c);
-      }
-    }
-  }
+  draw_map(canvas, *graph, pixels, selected, communities, sheaf_scores,
+           sheaf_threshold);
 }
 
 // ---- Node info resolution --------------------------------------------------
@@ -219,6 +375,10 @@ void TuiApp::set_command_handler(CommandHandler handler) {
   impl_->command_handler = std::move(handler);
 }
 
+void TuiApp::set_command_history_lines(size_t lines) {
+  impl_->command_history_lines = std::max<size_t>(1, lines);
+}
+
 void TuiApp::set_node_info_resolver(NodeInfoResolver resolver) {
   impl_->node_info_resolver = std::move(resolver);
 }
@@ -255,7 +415,76 @@ std::string TuiApp::render_frame(uint32_t canvas_w_chars,
   return impl_->canvas.render_utf8(true);
 }
 
+std::vector<InspectorLine>
+TuiApp::inspector_lines(uint32_t content_width) const {
+  std::vector<InspectorLine> lines;
+
+  if (impl_->selected == UINT32_MAX || !impl_->graph ||
+      impl_->selected >= impl_->graph->num_nodes()) {
+    lines.push_back({"No node selected", InspectorLineKind::Normal});
+    lines.push_back({"Use ←→ to navigate", InspectorLineKind::Normal});
+    return lines;
+  }
+
+  const NodeInfo info = impl_->resolve_node(impl_->selected);
+  lines.push_back({"ID:    " + std::to_string(info.node_id)});
+  lines.push_back({"Label: " + info.label});
+
+  if (!info.content_snippet.empty()) {
+    for (const auto &seg :
+         wrap_snippet(info.content_snippet, content_width, kSnippetMaxLines)) {
+      lines.push_back({seg, InspectorLineKind::Snippet});
+    }
+  }
+
+  lines.push_back({"Deg:   " + std::to_string(info.degree)});
+  lines.push_back({"Comm:  " + std::to_string(info.community_id)});
+
+  // Show sheaf consistency score with visual flagging
+  if (info.sheaf_score > 0.0f) {
+    std::ostringstream ss;
+    ss << std::fixed << std::setprecision(3) << info.sheaf_score;
+    const bool inconsistent = !impl_->sheaf_scores.empty() &&
+                              info.sheaf_score > impl_->sheaf_threshold;
+    lines.push_back({"Sheaf: " + ss.str(),
+                     inconsistent ? InspectorLineKind::SheafBad
+                                  : InspectorLineKind::SheafOk});
+    if (inconsistent) {
+      lines.push_back({"  ⚠ INCONSISTENT", InspectorLineKind::Warning});
+    }
+  }
+
+  if (!info.hallucinated_links.empty()) {
+    lines.push_back({"CH Links: " + std::to_string(info.hallucinated_links.size()),
+                     InspectorLineKind::Accent});
+    for (auto hl : info.hallucinated_links) {
+      lines.push_back({"  → " + std::to_string(hl)});
+    }
+  }
+
+  return lines;
+}
+
 // ---- FTXUI interactive run -------------------------------------------------
+
+namespace {
+
+// Blit a BrailleCanvas into an FTXUI Canvas. Both use the same 2x4-dot
+// Braille encoding and pixel coordinates, so each set pixel is copied with
+// its cell color.
+void blit_to_ftxui(const BrailleCanvas &src, ftxui::Canvas &dst) {
+  for (uint32_t y = 0; y < src.height(); ++y) {
+    for (uint32_t x = 0; x < src.width(); ++x) {
+      if (!src.get(x, y))
+        continue;
+      const Color c = src.cell_color(x / 2, y / 4);
+      dst.DrawPoint(static_cast<int>(x), static_cast<int>(y), true,
+                    ftxui::Color::RGB(c.r, c.g, c.b));
+    }
+  }
+}
+
+} // namespace
 
 void TuiApp::run() {
   using namespace ftxui;
@@ -313,11 +542,15 @@ void TuiApp::run() {
       impl_->command_history.push_back("> " + cmd_input);
       impl_->command_history.push_back(response);
       cmd_input.clear();
+      if (is_quit_response(response)) {
+        screen.Exit();
+      }
       return true;
     }
 
-    // 'q' to quit (when not in input)
-    if (event == Event::Character('q')) {
+    // 'q' to quit (not while the command input is focused, so that typing
+    // 'q' into the input reaches it)
+    if (event == Event::Character('q') && !cmd_component->Focused()) {
       screen.Exit();
       return true;
     }
@@ -356,63 +589,25 @@ void TuiApp::run() {
       impl_->recompute_layout();
     }
 
-    // --- Map pane: Braille canvas via ftxui::Canvas ---
-    // We use FTXUI's Canvas element for direct pixel drawing.
+    // --- Map pane: Braille canvas via the shared drawing implementation ---
+    // The graph is rendered into a BrailleCanvas (same routine as the
+    // headless path) and blitted into FTXUI's Canvas.
     auto map_element = canvas([this](Canvas &c) {
-      const uint32_t w = static_cast<uint32_t>(c.width());
-      const uint32_t h = static_cast<uint32_t>(c.height());
-
+      if (c.width() <= 0 || c.height() <= 0)
+        return;
       if (!impl_->graph || impl_->graph->num_nodes() == 0)
         return;
+      if (impl_->layout.positions().empty())
+        return;
 
-      // Map layout positions to canvas pixels
-      auto pixels = impl_->layout.to_pixels(w, h, 4.0f);
-      const uint32_t n = impl_->graph->num_nodes();
-
-      // Draw edges
-      for (uint32_t u = 0; u < n; u++) {
-        if (u >= pixels.size())
-          break;
-        for (const auto &e : impl_->graph->neighbors(u)) {
-          if (e.target <= u)
-            continue;
-          if (e.target >= pixels.size())
-            continue;
-
-          auto [x0, y0] = pixels[u];
-          auto [x1, y1] = pixels[e.target];
-
-          ftxui::Color line_color;
-          if (e.type == core::EdgeType::Hallucinated) {
-            line_color = ftxui::Color::RGB(100, 100, 180);
-          } else if (e.type == core::EdgeType::Physarum) {
-            line_color = ftxui::Color::RGB(180, 140, 60);
-          } else {
-            line_color = ftxui::Color::RGB(80, 80, 80);
-          }
-
-          c.DrawPointLine(static_cast<int>(x0), static_cast<int>(y0),
-                          static_cast<int>(x1), static_cast<int>(y1),
-                          line_color);
-        }
-      }
-
-      // Draw nodes
-      for (uint32_t i = 0; i < n && i < static_cast<uint32_t>(pixels.size());
-           i++) {
-        auto [px, py] = pixels[i];
-        auto nc = impl_->node_color(i);
-        ftxui::Color node_color_ftx = ftxui::Color::RGB(nc.r, nc.g, nc.b);
-
-        if (i == impl_->selected) {
-          // Highlighted selected node
-          c.DrawPointCircleFilled(static_cast<int>(px), static_cast<int>(py), 3,
-                                  ftxui::Color::Yellow);
-        } else {
-          c.DrawPoint(static_cast<int>(px), static_cast<int>(py), true,
-                      node_color_ftx);
-        }
-      }
+      BrailleCanvas map_canvas(static_cast<uint32_t>(c.width()),
+                               static_cast<uint32_t>(c.height()));
+      auto pixels = impl_->layout.to_pixels(map_canvas.width(),
+                                            map_canvas.height(), 4.0f);
+      draw_map(map_canvas, *impl_->graph, pixels, impl_->selected,
+               impl_->communities, impl_->sheaf_scores,
+               impl_->sheaf_threshold);
+      blit_to_ftxui(map_canvas, c);
     });
 
     // --- Lens pane ---
@@ -429,59 +624,47 @@ void TuiApp::run() {
         border | size(WIDTH, EQUAL, 22);
 
     // --- Inspector pane ---
-    Elements inspector_lines;
-    inspector_lines.push_back(text("◆ INSPECTOR") | bold |
+    Elements inspector_elems;
+    inspector_elems.push_back(text("◆ INSPECTOR") | bold |
                               color(ftxui::Color::Cyan));
-    inspector_lines.push_back(separator());
+    inspector_elems.push_back(separator());
 
-    if (impl_->selected != UINT32_MAX && impl_->graph &&
-        impl_->selected < impl_->graph->num_nodes()) {
-      auto info = impl_->resolve_node(impl_->selected);
-      inspector_lines.push_back(text("ID:    " + std::to_string(info.node_id)));
-      inspector_lines.push_back(text("Label: " + info.label));
-      inspector_lines.push_back(text("Deg:   " + std::to_string(info.degree)));
-      inspector_lines.push_back(
-          text("Comm:  " + std::to_string(info.community_id)));
-      // Show sheaf consistency score with visual flagging
-      if (info.sheaf_score > 0.0f) {
-        std::ostringstream ss;
-        ss << std::fixed << std::setprecision(3) << info.sheaf_score;
-        auto score_text = text("Sheaf: " + ss.str());
-        if (!impl_->sheaf_scores.empty() &&
-            info.sheaf_score > impl_->sheaf_threshold) {
-          inspector_lines.push_back(
-              score_text | color(ftxui::Color::Red) | bold);
-          inspector_lines.push_back(
-              text("  ⚠ INCONSISTENT") | color(ftxui::Color::Red));
-        } else {
-          inspector_lines.push_back(
-              score_text | color(ftxui::Color::GreenLight));
-        }
+    for (const auto &line : inspector_lines(kInspectorContentWidth)) {
+      Element line_el = text(line.text);
+      switch (line.kind) {
+      case InspectorLineKind::Snippet:
+        line_el = std::move(line_el) | dim;
+        break;
+      case InspectorLineKind::SheafOk:
+        line_el = std::move(line_el) | color(ftxui::Color::GreenLight);
+        break;
+      case InspectorLineKind::SheafBad:
+        line_el = std::move(line_el) | color(ftxui::Color::Red) | bold;
+        break;
+      case InspectorLineKind::Warning:
+        line_el = std::move(line_el) | color(ftxui::Color::Red);
+        break;
+      case InspectorLineKind::Accent:
+        inspector_elems.push_back(separator());
+        line_el = std::move(line_el) | color(ftxui::Color::BlueLight);
+        break;
+      case InspectorLineKind::Normal:
+        break;
       }
-      if (!info.hallucinated_links.empty()) {
-        inspector_lines.push_back(separator());
-        inspector_lines.push_back(
-            text("CH Links: " +
-                 std::to_string(info.hallucinated_links.size())) |
-            color(ftxui::Color::BlueLight));
-        for (auto hl : info.hallucinated_links) {
-          inspector_lines.push_back(text("  → " + std::to_string(hl)));
-        }
-      }
-    } else {
-      inspector_lines.push_back(text("No node selected"));
-      inspector_lines.push_back(text("Use ←→ to navigate"));
+      inspector_elems.push_back(std::move(line_el));
     }
 
     auto inspector_pane =
-        vbox(std::move(inspector_lines)) | border | size(WIDTH, EQUAL, 24);
+        vbox(std::move(inspector_elems)) | border | size(WIDTH, EQUAL, 24);
 
     // --- Command pane ---
     Elements cmd_lines;
     cmd_lines.push_back(text("◆ COMMAND") | bold | color(ftxui::Color::Cyan));
-    // Show recent history (last 4 lines)
+    // Show recent history (bounded by command_history_lines)
     const auto &hist = impl_->command_history;
-    size_t start = hist.size() > 4 ? hist.size() - 4 : 0;
+    size_t start = hist.size() > impl_->command_history_lines
+                       ? hist.size() - impl_->command_history_lines
+                       : 0;
     for (size_t i = start; i < hist.size(); i++) {
       cmd_lines.push_back(text(hist[i]) | dim);
     }
@@ -520,43 +703,9 @@ std::string render_graph(const core::Graph &graph, uint32_t canvas_w,
   // Map to pixels
   auto pixels = layout.to_pixels(canvas_w, canvas_h, 4.0f);
 
-  // Create canvas
+  // Create canvas and draw via the shared implementation
   BrailleCanvas bcanvas(canvas_w, canvas_h);
-  const uint32_t n = graph.num_nodes();
-
-  // Draw edges
-  for (uint32_t u = 0; u < n; u++) {
-    if (u >= pixels.size())
-      break;
-    for (const auto &e : graph.neighbors(u)) {
-      if (e.target <= u)
-        continue;
-      if (e.target >= pixels.size())
-        continue;
-
-      Color edge_color = colors::kGray;
-      if (e.type == core::EdgeType::Hallucinated) {
-        edge_color = Color{100, 100, 180};
-      } else if (e.type == core::EdgeType::Physarum) {
-        edge_color = Color{180, 140, 60};
-      }
-
-      bcanvas.draw_line(static_cast<int32_t>(pixels[u].first),
-                        static_cast<int32_t>(pixels[u].second),
-                        static_cast<int32_t>(pixels[e.target].first),
-                        static_cast<int32_t>(pixels[e.target].second),
-                        edge_color);
-    }
-  }
-
-  // Draw nodes
-  for (uint32_t i = 0; i < n && i < static_cast<uint32_t>(pixels.size()); i++) {
-    Color c = colors::kCyan;
-    if (!communities.empty() && i < static_cast<uint32_t>(communities.size())) {
-      c = community_color(communities[i]);
-    }
-    bcanvas.set(pixels[i].first, pixels[i].second, c);
-  }
+  draw_map(bcanvas, graph, pixels, UINT32_MAX, communities, {}, 1.0f);
 
   return bcanvas.render_utf8(ansi_color);
 }

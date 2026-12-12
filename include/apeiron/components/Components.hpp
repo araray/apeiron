@@ -35,6 +35,14 @@ namespace apeiron::components {
 
 inline constexpr std::size_t kEmbedDim = APEIRON_EMBED_DIM;
 
+// ---- v0.9.x storage decision (gap doc T1B-08) -------------------------------
+//
+// The blob heap plus the superblock text-offset table (see Ingest.cpp:710-768)
+// is the canonical storage path for vectors and text: the production ingestion
+// pipeline writes embeddings and text chunks there. The component structs below
+// define the typed ECS schema reserved for future wiring; they are currently
+// unused by the production pipeline.
+
 // ---- VectorComponent ------------------------------------------------------
 
 /// Stores the dense embedding vector for an entity.

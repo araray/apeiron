@@ -1,6 +1,9 @@
 # CQL — Categorical Query Language
 
-Apeiron's built-in query language for exploring graph topology, running subsystem algorithms, and filtering results.
+Apeiron's built-in query language for exploring graph topology, running subsystem
+algorithms (link prediction, pathfinding, TDA Mapper, persistent homology, sheaf
+consistency), and filtering results. Keywords are case-insensitive; strings may
+use single or double quotes.
 
 ## Quick Start
 
@@ -9,6 +12,9 @@ Apeiron's built-in query language for exploring graph topology, running subsyste
 aprn cql STATS
 aprn cql 'SELECT * FROM nodes WHERE degree > 3'
 
+# With an arena file
+aprn cql -f arena.aprn 'PREDICT threshold=0.2'
+
 # Interactive from TUI
 aprn tui
 > HELP
@@ -16,87 +22,169 @@ aprn tui
 
 ## Commands
 
-### STATS
-Display graph statistics (node/edge counts, degree distribution, edge type breakdown).
-
-```sql
-STATS
-```
+Ten statements are supported: `SELECT`, `PREDICT`, `PATHFIND`, `NEAREST`,
+`MAPPER`, `SEARCH`, `HOMOLOGY`, `CONSISTENCY`, `STATS`, `HELP`.
 
 ### SELECT
-Query nodes, edges, or clusters with optional filtering.
+Query nodes, edges, or Mapper clusters with optional filtering.
 
 ```sql
 SELECT * FROM nodes
 SELECT * FROM edges
-SELECT * FROM clusters
-
--- With filtering
-SELECT * FROM nodes WHERE degree > 3
-SELECT * FROM nodes WHERE community = 1
-SELECT * FROM edges WHERE type = "Hallucinated"
-SELECT * FROM edges WHERE weight < 0.5
+SELECT * FROM clusters        -- requires MAPPER in the same session
 ```
+
+`SELECT` target may be `*`, `nodes`, `edges`, or `clusters`; the `FROM` source
+may be `graph`, `nodes`, `edges`, or `clusters`. `FROM clusters` reads the most
+recent `MAPPER` run in the same session (see MAPPER).
 
 ### WHERE Conditions
 
+Comparisons pick fields from the row source: node fields for `FROM nodes`,
+edge fields for `FROM edges`.
+
 | Condition | Description | Example |
 |-----------|-------------|---------|
-| `field op value` | Comparison | `degree > 3`, `weight < 0.5` |
-| `connected_to(N)` | Node is neighbor of N | `connected_to(0)` |
-| `has_type(Name)` | Node has edge of given type | `has_type(Physarum)` |
+| `field op value` | Comparison (`=`, `!=`, `<>`, `<`, `>`, `<=`, `>=`) | `degree > 3`, `weight < 0.5` |
+| `connected_to(N)` | Node is a neighbor of N | `connected_to(0)` |
+| `has_type(Name)` | Node has an edge of the given type | `has_type(Hallucinated)` |
 | `isolated()` | Node has degree 0 | `isolated()` |
-| `hub()` | Node has above-average degree | `hub()` |
+| `hub()` | Node degree is above the graph mean | `hub()` |
 | `cond AND cond` | Both must be true | `degree > 2 AND community = 1` |
-| `cond OR cond` | Either can be true | `community = 0 OR community = 2` |
-| `NOT cond` | Negation | `NOT isolated()` |
+| `cond OR cond` | Either may be true | `community = 0 OR community = 2` |
+| `NOT cond` | Negation (single `NOT`, no chaining) | `NOT isolated()` |
 | `(cond)` | Grouping | `(degree > 3 OR hub()) AND community = 0` |
 
-**Node fields**: `node_id`, `degree`, `community`  
-**Edge fields**: `source`/`src`, `target`/`dst`, `weight`, `conductivity`, `type`
+**Node fields**: `degree`, `node_id` (alias `id`), `community` (alias `cluster_id`)
+**Edge fields**: `source` (alias `src`), `target` (alias `dst`), `weight`,
+`conductivity`, `length`, `type` (`Original` / `HNSW` / `Hallucinated` / `Physarum`)
+
+Unknown fields make a condition evaluate to false rather than failing the query.
 
 ### PREDICT
-Run Cannistraci-Hebb link prediction. Proposes new edges based on epitopological learning.
+Run Cannistraci-Hebb link prediction. Proposes (and inserts) new edges based on
+epitopological learning.
 
 ```sql
 PREDICT
-PREDICT threshold=0.3
-PREDICT threshold=0.5 max=100
+PREDICT threshold=0.2
+PREDICT threshold=0.3 max=100
 ```
 
-Parameters: `threshold` (float, default 0.1), `max` (int, default 1000)
+Parameters: `threshold` (float, default **0.1**), `max` (int, default 1000)
 
 ### PATHFIND
-Find paths using Physarum-inspired bio-mimetic solver.
+Find paths between two nodes using the Physarum-inspired bio-mimetic solver.
 
 ```sql
 PATHFIND 0 TO 15
-PATHFIND 0 TO 15 iterations=100
+PATHFIND 0 TO 15 iterations=200
 PATHFIND 3 TO 27 iterations=200 decay=0.05
 ```
 
 Parameters: `iterations` (int, default 100), `decay` (float, default 0.1)
 
 ### NEAREST
-Find k-nearest neighbors of a node (graph-based or HNSW when available).
+Find the k-nearest neighbors of a node — HNSW-backed when an index and
+neighbor callback are available, otherwise direct graph neighbors.
 
 ```sql
 NEAREST 5
 NEAREST 5 k=10
 ```
 
-Parameters: `k` (int, default 5)
+Parameters: `k` (int, default **5**)
 
 ### MAPPER
-Run TDA Mapper algorithm on the graph using degree as the lens function.
+Run the TDA Mapper algorithm: cover a lens function's range with overlapping
+intervals, cluster each preimage with DBSCAN, and build a Reeb graph.
 
 ```sql
 MAPPER
 MAPPER intervals=10 overlap=0.4
-MAPPER intervals=5 overlap=0.3 eps=0.5 min_pts=3
+MAPPER intervals=5 eps=0.5 min_pts=3
+MAPPER lens=eccentricity
+MAPPER lens=density intervals=8
 ```
 
-Parameters: `intervals` (int, default 10), `overlap` (float, default 0.3), `eps` (float, default 0.5), `min_pts` (int, default 3)
+Parameters: `intervals` (int, default 10), `overlap` (float, default 0.3),
+`eps` (float, default **0.5**), `min_pts` (int, default **3**),
+`lens` (one of `degree` (default), `eccentricity`, `density`, `component`).
+
+An unknown `lens=` value fails with an error listing the valid values.
+
+Each run publishes its result: a subsequent `SELECT * FROM clusters` in the
+same session returns the Reeb nodes of the latest `MAPPER` run. Running
+`SELECT * FROM clusters` without a prior `MAPPER` in that session reports
+"No Mapper result. Run MAPPER first."
+
+### SEARCH
+Semantic search: embeds the query text and searches the HNSW index. Requires a
+loaded index and embedding provider; results include a text snippet (truncated
+to 120 characters) when node text is available.
+
+```sql
+SEARCH "cluster collapse mechanism"
+SEARCH "hub nodes" k=20
+```
+
+Parameters: `k` (int, default 10)
+
+### HOMOLOGY
+Compute persistence barcodes (persistent homology) over node embeddings when
+available, otherwise over graph shortest-path distances.
+
+```sql
+HOMOLOGY
+HOMOLOGY max_dim=1
+HOMOLOGY threshold=0.5 sample=200
+HOMOLOGY sample=0          -- auto: min(node_count, 500)
+```
+
+Parameters: `max_dim` (int, default 1; values clamped to 0–1),
+`threshold` (float, default -1 = automatic),
+`sample` (int, default 0 = AUTO → min(node_count, 500); explicit values are
+clamped to 2–5000 and then to the node count).
+
+### CONSISTENCY
+Sheaf-consistency check over embedding vectors. Requires loaded vectors.
+
+```sql
+CONSISTENCY
+CONSISTENCY threshold=0.5
+CONSISTENCY sample=100
+```
+
+Parameters: `threshold` (float, default 1.0), `sample` (int, default 0 = use
+all nodes), `scope` (`global` | `local`, default `global` — **reserved**,
+parsed but not yet acted upon).
+
+### STATS
+Graph statistics: node/edge counts, degree distribution, edge-type breakdown.
+
+```sql
+STATS
+```
+
+### HELP
+Show the command reference (with current defaults) inside the REPL.
+
+```sql
+HELP
+```
+
+## Number literals
+
+Integer and float literals, optionally negative (CQL has no arithmetic, so a
+leading `-` is always part of a number):
+
+```sql
+HOMOLOGY threshold=-1
+PATHFIND 1 TO 2 decay=-0.5
+SELECT * FROM edges WHERE weight < -0.0
+```
+
+A `-` not followed by a digit or `.` is a lexer error.
 
 ## Examples
 
@@ -107,40 +195,66 @@ aprn cql 'SELECT * FROM nodes WHERE hub() AND community = 0'
 # Find all Physarum-type edges with low weight
 aprn cql 'SELECT * FROM edges WHERE type = "Physarum" AND weight < 0.5'
 
-# Run link prediction with tight threshold
-aprn cql 'PREDICT threshold=0.5 max=50'
+# Isolated nodes that are not connected to node 0
+aprn cql 'SELECT * FROM nodes WHERE isolated() AND NOT connected_to(0)'
+
+# Run link prediction with a tight threshold
+aprn cql 'PREDICT threshold=0.2 max=50'
 
 # Pathfind between distant nodes
 aprn cql 'PATHFIND 0 TO 29 iterations=200'
+
+# Cluster structure with the eccentricity lens, then inspect clusters
+aprn cql 'MAPPER lens=eccentricity intervals=8'
+aprn cql 'SELECT * FROM clusters'
+
+# Topology + consistency overview
+aprn cql 'HOMOLOGY'
+aprn cql 'CONSISTENCY threshold=0.5'
 
 # Check graph statistics
 aprn cql STATS
 ```
 
+Note: each `aprn cql` invocation is a fresh session, so `MAPPER` +
+`SELECT * FROM clusters` must be run in one query within one session (in the
+TUI, run them as consecutive statements in the same REPL session).
+
 ## Grammar (EBNF)
 
 ```ebnf
-statement   = select | predict | pathfind | nearest | mapper | stats | help
-select      = "SELECT" ("*" | target) "FROM" source ["WHERE" condition]
+statement   = select | predict | pathfind | nearest | mapper | search
+            | homology | consistency | stats | help
+
+select      = "SELECT" ("*" | "nodes" | "edges" | "clusters") "FROM" source
+              ["WHERE" condition]
 predict     = "PREDICT" {named_arg}
 pathfind    = "PATHFIND" integer "TO" integer {named_arg}
 nearest     = "NEAREST" integer {named_arg}
 mapper      = "MAPPER" {named_arg}
+search      = "SEARCH" string {named_arg}
+homology    = "HOMOLOGY" {named_arg}
+consistency = "CONSISTENCY" {named_arg}
 stats       = "STATS"
 help        = "HELP"
 
-target      = "*" | "nodes" | "edges" | "clusters"
-source      = "nodes" | "edges" | "clusters" | "graph"
+source      = "graph" | "nodes" | "edges" | "clusters"
 named_arg   = identifier "=" value
 
 condition   = or_expr
 or_expr     = and_expr {"OR" and_expr}
-and_expr    = not_expr {"AND" not_expr}
-not_expr    = "NOT" not_expr | primary
+and_expr    = unary {"AND" unary}
+unary       = ["NOT"] primary
 primary     = comparison | function_pred | "(" condition ")"
-comparison  = identifier op value
+comparison  = field op value
 function_pred = identifier "(" [value {"," value}] ")"
+field       = identifier {"." identifier}
 op          = "=" | "!=" | "<" | ">" | "<=" | ">=" | "<>"
 
-value       = integer | float | string | identifier
+value       = number | string | identifier
+number      = integer | float        (* optional leading "-" *)
 ```
+
+Keywords are case-insensitive. A single `NOT` applies to one primary
+condition; use parentheses to negate a compound expression. Dotted fields
+(`field.subfield`) parse but are not resolved by the executor yet.

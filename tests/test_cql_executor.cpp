@@ -272,6 +272,93 @@ TEST_F(CQLExecutorTest, MapperBasic) {
     // (exact count depends on DBSCAN settings; just check it doesn't crash)
 }
 
+TEST_F(CQLExecutorTest, MapperThenSelectClusters) {
+    Executor exec(ctx);
+    auto m1 = exec.run("MAPPER intervals=5 overlap=0.3");
+    ASSERT_TRUE(m1.success);
+    auto* m1rows = std::get_if<std::vector<ClusterRow>>(&m1.data);
+    ASSERT_NE(m1rows, nullptr);
+    ASSERT_FALSE(m1rows->empty());
+
+    auto s1 = exec.run("SELECT * FROM clusters");
+    EXPECT_TRUE(s1.success);
+    auto* s1rows = std::get_if<std::vector<ClusterRow>>(&s1.data);
+    ASSERT_NE(s1rows, nullptr);
+    EXPECT_EQ(s1rows->size(), m1rows->size());
+
+    // Re-running MAPPER replaces the published result
+    auto m2 = exec.run("MAPPER intervals=3");
+    ASSERT_TRUE(m2.success);
+    auto* m2rows = std::get_if<std::vector<ClusterRow>>(&m2.data);
+    ASSERT_NE(m2rows, nullptr);
+
+    auto s2 = exec.run("SELECT * FROM clusters");
+    ASSERT_TRUE(s2.success);
+    auto* s2rows = std::get_if<std::vector<ClusterRow>>(&s2.data);
+    ASSERT_NE(s2rows, nullptr);
+    EXPECT_EQ(s2rows->size(), m2rows->size());
+}
+
+TEST_F(CQLExecutorTest, MapperUnknownLens) {
+    Executor exec(ctx);
+    auto result = exec.run("MAPPER lens=bogus");
+    EXPECT_FALSE(result.success);
+    EXPECT_NE(result.message.find("Unknown lens"), std::string::npos);
+    EXPECT_NE(result.message.find("degree"), std::string::npos);
+}
+
+TEST_F(CQLExecutorTest, MapperLensEccentricity) {
+    Executor exec(ctx);
+    auto result = exec.run("MAPPER lens=eccentricity intervals=3");
+    EXPECT_TRUE(result.success);
+    EXPECT_NE(result.message.find("Reeb nodes"), std::string::npos);
+}
+
+// ---- Command defaults (spec §9.3) --------------------------------------------
+
+TEST_F(CQLExecutorTest, PredictDefaultThreshold) {
+    Executor exec(ctx);
+    auto result = exec.run("PREDICT");
+    EXPECT_TRUE(result.success);
+    EXPECT_NE(result.message.find("threshold=0.100000"), std::string::npos);
+}
+
+TEST_F(CQLExecutorTest, NearestDefaultK) {
+    ctx.nn_search = [](uint32_t id, uint32_t k) {
+        std::vector<std::pair<uint32_t, float>> out;
+        for (uint32_t i = 1; i <= k; ++i)
+            out.emplace_back((id + i) % 10, 0.1f * static_cast<float>(i));
+        return out;
+    };
+    Executor exec(ctx);
+    auto result = exec.run("NEAREST 0");
+    EXPECT_TRUE(result.success);
+
+    auto* rows = std::get_if<std::vector<NodeRow>>(&result.data);
+    ASSERT_NE(rows, nullptr);
+    EXPECT_EQ(rows->size(), 5u);
+}
+
+TEST_F(CQLExecutorTest, SelectNodesHubPredicate) {
+    Executor exec(ctx);
+    auto result = exec.run("SELECT * FROM nodes WHERE hub()");
+    EXPECT_TRUE(result.success);
+
+    auto* rows = std::get_if<std::vector<NodeRow>>(&result.data);
+    ASSERT_NE(rows, nullptr);
+    // Degrees: nodes 0, 2, 5, 7 have 3; the rest have 2; mean = 2.4
+    EXPECT_EQ(rows->size(), 4u);
+}
+
+TEST_F(CQLExecutorTest, HomologyNegativeThresholdAutoSample) {
+    Executor exec(ctx);
+    auto result = exec.run("HOMOLOGY threshold=-1");
+    EXPECT_TRUE(result.success);
+    EXPECT_TRUE(std::holds_alternative<HomologyResult>(result.data));
+    // sample omitted → AUTO = min(n, cap) = 10 nodes
+    EXPECT_NE(result.message.find("10 nodes"), std::string::npos);
+}
+
 // ---- Error handling ---------------------------------------------------------
 
 TEST_F(CQLExecutorTest, ParseError) {
@@ -370,4 +457,68 @@ TEST_F(CQLExecutorTest, SelectEdgesAndCondition) {
     auto* rows = std::get_if<std::vector<EdgeRow>>(&result.data);
     ASSERT_NE(rows, nullptr);
     EXPECT_EQ(rows->size(), 1u);  // Only the Physarum edge (0.3)
+}
+
+// ---- PATHFIND base config from ExecutorContext (T1C-01) ----------------------
+
+TEST_F(CQLExecutorTest, PathfindUsesContextPhysarumConfig) {
+    ctx.physarum.iterations = 7;
+    Executor exec(ctx);
+
+    // No named args → the context config drives the solve.
+    auto result = exec.run("PATHFIND 0 TO 5");
+    EXPECT_TRUE(result.success);
+    auto* pr = std::get_if<PathResult>(&result.data);
+    ASSERT_NE(pr, nullptr);
+    EXPECT_EQ(pr->iterations, 7u);
+    EXPECT_FALSE(pr->path.empty());
+
+    // CQL named args override the context config.
+    auto overridden = exec.run("PATHFIND 0 TO 5 iterations=20");
+    EXPECT_TRUE(overridden.success);
+    auto* pr2 = std::get_if<PathResult>(&overridden.data);
+    ASSERT_NE(pr2, nullptr);
+    EXPECT_EQ(pr2->iterations, 20u);
+}
+
+TEST_F(CQLExecutorTest, PathfindDefaultConfigIterations) {
+    // Default-constructed PhysarumConfig: iterations = 100.
+    Executor exec(ctx);
+    auto result = exec.run("PATHFIND 0 TO 5");
+    EXPECT_TRUE(result.success);
+    auto* pr = std::get_if<PathResult>(&result.data);
+    ASSERT_NE(pr, nullptr);
+    EXPECT_EQ(pr->iterations, 100u);
+}
+
+// ---- format(): SEARCH TEXT column -------------------------------------------
+
+TEST(QueryResultFormatTest, TextColumnWhenAnyRowHasSnippet) {
+    // Row 0 has no snippet; the TEXT column must still appear because
+    // row 1 carries one (regression: column was decided from row 0 only).
+    QueryResult r;
+    r.success = true;
+    r.message = "2 result(s)";
+    r.data = std::vector<NodeRow>{
+        NodeRow{.node_id = 3, .degree = 2, .community = 0,
+                .ch_score = 0.1f, .text_snippet = {}},
+        NodeRow{.node_id = 7, .degree = 1, .community = 1,
+                .ch_score = 0.2f, .text_snippet = "chunk with text"},
+    };
+    auto formatted = r.format();
+    EXPECT_NE(formatted.find("TEXT"), std::string::npos);
+    EXPECT_NE(formatted.find("chunk with text"), std::string::npos);
+    // The snippet-less row still prints its numeric columns.
+    EXPECT_NE(formatted.find("3"), std::string::npos);
+}
+
+TEST(QueryResultFormatTest, NoTextColumnWhenAllSnippetsEmpty) {
+    QueryResult r;
+    r.success = true;
+    r.message = "1 result(s)";
+    r.data = std::vector<NodeRow>{
+        NodeRow{.node_id = 3, .degree = 2, .community = 0, .ch_score = 0.1f},
+    };
+    auto formatted = r.format();
+    EXPECT_EQ(formatted.find("TEXT"), std::string::npos);
 }

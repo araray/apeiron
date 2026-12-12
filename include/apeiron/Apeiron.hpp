@@ -28,6 +28,7 @@
 // Systems (Phase 2: Dynamics)
 #include "apeiron/systems/PhysarumSolver.hpp"
 #include "apeiron/systems/CannistraciHebb.hpp"
+#include "apeiron/systems/AutomataRunner.hpp"
 #include "apeiron/systems/DBSCAN.hpp"
 #include "apeiron/systems/Mapper.hpp"
 #include "apeiron/systems/PersistentHomology.hpp"
@@ -45,3 +46,6 @@
 #include "apeiron/query/AST.hpp"
 #include "apeiron/query/Parser.hpp"
 #include "apeiron/query/Executor.hpp"
+
+// Session (v0.9.0) — depends on the core, systems and query headers above
+#include "apeiron/ArenaSession.hpp"

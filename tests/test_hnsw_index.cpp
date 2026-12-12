@@ -544,6 +544,105 @@ TEST_F(HNSWTest, DeterministicWithSeed) {
 }
 
 // ============================================================================
+// graph_used accounting
+// ============================================================================
+
+TEST_F(HNSWTest, GraphUsedStartsAtHeaderOnly) {
+    auto config = test_config();
+    HNSWIndex idx(*arena_, config, get_vector_fn());
+    EXPECT_EQ(arena_->graph_used(), sizeof(HNSWHeader));
+}
+
+TEST_F(HNSWTest, GraphUsedGrowsWithInserts) {
+    auto config = test_config(); // M=8 → M0=16, node entry = 16 + 64 = 80 B
+    HNSWIndex idx(*arena_, config, get_vector_fn());
+    idx.seed(7);
+
+    const auto *hdr =
+        reinterpret_cast<const HNSWHeader *>(arena_->graph_base());
+    const std::size_t entry =
+        sizeof(HNSWNodeMeta) +
+        static_cast<std::size_t>(hdr->M0) * sizeof(uint32_t);
+
+    auto expected = [&] {
+        return std::size_t{sizeof(HNSWHeader)} +
+               static_cast<std::size_t>(idx.node_count()) * entry +
+               static_cast<std::size_t>(hdr->upper_pool_used);
+    };
+
+    EXPECT_EQ(arena_->graph_used(), sizeof(HNSWHeader));
+
+    std::size_t prev = arena_->graph_used();
+    for (std::size_t i = 0; i < 25; ++i) {
+        EntityId eid = i;
+        arena_->entities().allocate();
+        store_vector(eid, rand_vec(kTestDim, 500 + i));
+        ASSERT_TRUE(idx.insert(eid).has_value());
+
+        EXPECT_EQ(arena_->graph_used(), expected());
+        EXPECT_GE(arena_->graph_used(), prev);
+        prev = arena_->graph_used();
+    }
+    EXPECT_GT(arena_->graph_used(), sizeof(HNSWHeader));
+}
+
+TEST_F(HNSWTest, GraphUsedCorrectAfterReopen) {
+    std::size_t used_after_build = 0;
+    {
+        auto idx = build_index(30);
+        used_after_build = arena_->graph_used();
+        EXPECT_GT(used_after_build, sizeof(HNSWHeader));
+        arena_->flush(false);
+    }
+
+    ArenaOptions opts{};
+    opts.path = tmp_.path();
+    opts.size_mb = 16;
+    opts.entity_capacity = 10'000;
+    opts.create_if_missing = false;
+    HyperArena arena2(opts);
+
+    // A fresh index over the persisted region recomputes graph_used from
+    // the header — no inserts needed.
+    auto config = test_config();
+    HNSWIndex idx2(arena2, config, get_vector_fn());
+    EXPECT_EQ(arena2.graph_used(), used_after_build);
+}
+
+TEST_F(HNSWTest, ReadOnlyAttachAndSearch) {
+    // Build the index read-write, then reopen the arena read-only (PROT_READ
+    // mapping): attaching must not write the superblock — the graph_used
+    // sync is skipped when the persisted value is already current — and
+    // searches must return the same results as the read-write attach.
+    auto idx = build_index(30);
+    arena_->flush(false);
+    const std::size_t used_after_build = arena_->graph_used();
+
+    ArenaOptions ro_opts{};
+    ro_opts.path = tmp_.path();
+    ro_opts.size_mb = 16;
+    ro_opts.entity_capacity = 10'000;
+    ro_opts.create_if_missing = false;
+    ro_opts.read_only = true;
+    HyperArena arena_ro(ro_opts);
+
+    auto config = test_config();
+    HNSWIndex idx_ro(arena_ro, config, get_vector_fn());
+    EXPECT_EQ(idx_ro.node_count(), 30u);
+    EXPECT_EQ(arena_ro.graph_used(), used_after_build);
+
+    auto query = rand_vec(kTestDim, 99999);
+    auto results_ro = idx_ro.search(query.data(), 5);
+    auto results_rw = idx->search(query.data(), 5);
+    ASSERT_EQ(results_ro.size(), results_rw.size());
+    ASSERT_FALSE(results_ro.empty());
+    for (std::size_t i = 0; i < results_ro.size(); ++i) {
+        EXPECT_EQ(results_ro[i].entity_id, results_rw[i].entity_id);
+        EXPECT_FLOAT_EQ(results_ro[i].distance, results_rw[i].distance);
+    }
+}
+
+// ============================================================================
 // Index capacity
 // ============================================================================
 

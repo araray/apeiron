@@ -36,6 +36,7 @@ void AutomataRunner::start() {
     // Guard against double-start.
     if (thread_.joinable()) return;
 
+    running_.store(true, std::memory_order_release);
     thread_ = std::jthread([this](std::stop_token stoken) {
         loop(std::move(stoken));
     });
@@ -49,7 +50,7 @@ void AutomataRunner::stop() {
 }
 
 bool AutomataRunner::running() const noexcept {
-    return thread_.joinable() && !thread_.get_stop_token().stop_requested();
+    return running_.load(std::memory_order_acquire);
 }
 
 // ---------------------------------------------------------------------------
@@ -79,27 +80,32 @@ void AutomataRunner::set_callback(AutomataScanCallback cb) {
 // ---------------------------------------------------------------------------
 
 void AutomataRunner::run_once() {
-    CannistraciHebbResult result;
-    if (config_.auto_insert) {
-        result = ch_system_.predict_and_insert(graph_);
-    } else {
-        result = ch_system_.predict(graph_);
-    }
-
-    auto now = std::chrono::steady_clock::now();
-    auto id  = scan_count_.fetch_add(1, std::memory_order_relaxed) + 1;
-
+    AutomataSnapshot local;
     AutomataScanCallback cb_copy;
     {
-        std::lock_guard lock(mu_);
-        snapshot_.result    = result;
-        snapshot_.scan_id   = id;
-        snapshot_.timestamp = now;
-        cb_copy = callback_;
+        // Serialize the entire scan: the background loop and user calls
+        // must not interleave CH scans over the same Graph.
+        std::unique_lock lock(mu_);
+
+        CannistraciHebbResult result;
+        if (config_.auto_insert) {
+            result = ch_system_.predict_and_insert(graph_);
+        } else {
+            result = ch_system_.predict(graph_);
+        }
+
+        local.result    = std::move(result);
+        local.scan_id   = scan_count_.fetch_add(1, std::memory_order_relaxed) + 1;
+        local.timestamp = std::chrono::steady_clock::now();
+
+        snapshot_ = local;
+        cb_copy   = callback_;
     }
 
+    // Callback runs outside the lock, on the local copy — never the
+    // member snapshot, which another scan may overwrite meanwhile.
     if (cb_copy) {
-        cb_copy(snapshot_);
+        cb_copy(local);
     }
 }
 
@@ -117,7 +123,10 @@ void AutomataRunner::loop(std::stop_token stoken) {
         // We split the interval into small chunks for responsive shutdown.
         auto deadline = std::chrono::steady_clock::now() + interval;
         while (std::chrono::steady_clock::now() < deadline) {
-            if (stoken.stop_requested()) return;
+            if (stoken.stop_requested()) {
+                running_.store(false, std::memory_order_release);
+                return;
+            }
             // Sleep in 50ms increments for responsive cancellation.
             auto remaining = deadline - std::chrono::steady_clock::now();
             auto chunk = std::chrono::duration_cast<decltype(remaining)>(
@@ -128,6 +137,7 @@ void AutomataRunner::loop(std::stop_token stoken) {
             }
         }
     }
+    running_.store(false, std::memory_order_release);
 }
 
 }  // namespace apeiron::systems

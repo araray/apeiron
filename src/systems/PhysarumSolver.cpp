@@ -12,6 +12,31 @@
 
 namespace apeiron::systems {
 
+namespace {
+
+/// Re-tag the half-edges of a primary path as EdgeType::Physarum so
+/// downstream consumers (TUI highlighting, STATS type counters) can
+/// identify the discovered highway. Only edges still typed Original are
+/// re-tagged: HNSW edges keep their type (vector-space provenance) and
+/// Hallucinated edges likewise keep theirs. Both half-edges of each
+/// undirected path edge are tagged.
+void tag_path_edges(core::Graph &graph, const std::vector<uint32_t> &path) {
+  for (std::size_t i = 0; i + 1 < path.size(); ++i) {
+    const uint32_t u = path[i];
+    const uint32_t v = path[i + 1];
+    for (auto &e : graph.neighbors_mut(u)) {
+      if (e.target == v && e.type == core::EdgeType::Original)
+        e.type = core::EdgeType::Physarum;
+    }
+    for (auto &e : graph.neighbors_mut(v)) {
+      if (e.target == u && e.type == core::EdgeType::Original)
+        e.type = core::EdgeType::Physarum;
+    }
+  }
+}
+
+} // anonymous namespace
+
 // ---- Construction -----------------------------------------------------------
 
 PhysarumSolver::PhysarumSolver(const PhysarumConfig &config)
@@ -73,14 +98,19 @@ void PhysarumSolver::update_conductivities(
 
 // ---- Path extraction --------------------------------------------------------
 
-std::vector<uint32_t> PhysarumSolver::extract_path(const core::Graph &graph,
-                                                   uint32_t source,
-                                                   uint32_t sink) const {
+std::vector<uint32_t> PhysarumSolver::extract_path(
+    const core::Graph &graph, uint32_t source, uint32_t sink,
+    const std::vector<float> &pressure) const {
   std::vector<uint32_t> path;
   path.push_back(source);
 
-  // Greedy walk: always follow the highest-conductivity outgoing edge
-  // that gets us "closer" to the sink (i.e., hasn't been visited).
+  // Pressure-guided greedy walk: flow descends from the source (high
+  // pressure) to the sink (zero pressure), so at each node prefer the
+  // unvisited conductive neighbor with the LOWEST pressure. Ties — and the
+  // fallback when no pressure field is available — are broken by highest
+  // conductivity. This avoids the dead-ends of a pure
+  // highest-conductivity walk, which can step into a low-flow branch from
+  // which the sink is no longer reachable without revisiting nodes.
   std::unordered_set<uint32_t> visited;
   visited.insert(source);
 
@@ -91,21 +121,35 @@ std::vector<uint32_t> PhysarumSolver::extract_path(const core::Graph &graph,
     if (current == sink)
       break;
 
-    // Find the highest-conductivity unvisited neighbor
+    // Find the best unvisited conductive neighbor
     uint32_t best_next = std::numeric_limits<uint32_t>::max();
+    float best_pressure = std::numeric_limits<float>::max();
     float best_conductivity = -1.0f;
 
     for (const auto &edge : graph.neighbors(current)) {
       if (visited.count(edge.target))
         continue;
-      if (edge.conductivity > best_conductivity) {
+      if (edge.conductivity <= 0.0f)
+        continue; // Broken tube — not traversable
+
+      bool take = false;
+      if (!pressure.empty()) {
+        float p = pressure[edge.target];
+        take = (p < best_pressure) ||
+               (p == best_pressure && edge.conductivity > best_conductivity);
+        if (take) {
+          best_pressure = p;
+          best_conductivity = edge.conductivity;
+          best_next = edge.target;
+        }
+      } else if (edge.conductivity > best_conductivity) {
         best_conductivity = edge.conductivity;
         best_next = edge.target;
       }
     }
 
     if (best_next == std::numeric_limits<uint32_t>::max()) {
-      // Dead end — no unvisited neighbors with positive conductivity
+      // Dead end — no unvisited conductive neighbor
       break;
     }
 
@@ -170,7 +214,11 @@ PhysarumResult PhysarumSolver::solve(core::Graph &graph, uint32_t source,
   result.iterations_done = iter;
 
   // Extract primary path
-  result.primary_path = extract_path(graph, source, sink);
+  result.primary_path = extract_path(graph, source, sink, result.pressures);
+
+  // Tag the discovered highway so downstream highlighting works on real
+  // data (see PhysarumSolver::solve documentation for the provenance rule).
+  tag_path_edges(graph, result.primary_path);
 
   // Compute path conductivity (minimum conductivity along the path)
   if (result.primary_path.size() >= 2) {
@@ -232,7 +280,7 @@ PhysarumResult PhysarumSolver::solve_multi(core::Graph &graph,
   for (auto s : sources) {
     if (s >= n || s == sink)
       continue;
-    auto path = extract_path(graph, s, sink);
+    auto path = extract_path(graph, s, sink, result.pressures);
     if (!path.empty()) {
       // Compute min-conductivity along this path
       float path_cond = std::numeric_limits<float>::max();

@@ -130,8 +130,10 @@ Token Lexer::read_number() {
     uint32_t start = pos_;
     bool has_dot = false;
 
-    // Optional leading minus is NOT consumed here (it's a separate token
-    // or handled by the parser). Numbers start with a digit.
+    // CQL has no arithmetic, so a '-' directly before a digit or '.' can
+    // only start a negative numeric literal.
+    if (current() == '-') ++pos_;
+
     while (pos_ < input_.size()) {
         char c = input_[pos_];
         if (c == '.' && !has_dot) {
@@ -153,6 +155,13 @@ Token Lexer::read_number() {
     std::string lexeme(input_.substr(start, pos_ - start));
     TokenType type = has_dot ? TokenType::Float : TokenType::Integer;
     return Token{.type = type, .lexeme = std::move(lexeme), .offset = start};
+}
+
+bool Lexer::starts_number_at(uint32_t i) const noexcept {
+    if (i >= input_.size()) return false;
+    if (std::isdigit(static_cast<unsigned char>(input_[i]))) return true;
+    return input_[i] == '.' && i + 1 < input_.size() &&
+           std::isdigit(static_cast<unsigned char>(input_[i + 1]));
 }
 
 Token Lexer::read_string(char quote) {
@@ -206,8 +215,9 @@ Token Lexer::next_token() {
         return read_identifier();
     }
 
-    // --- Numbers ---
-    if (std::isdigit(static_cast<unsigned char>(c))) {
+    // --- Numbers (a '-' immediately before digits starts a negative literal) ---
+    if (std::isdigit(static_cast<unsigned char>(c)) ||
+        (c == '-' && starts_number_at(pos_ + 1))) {
         return read_number();
     }
 

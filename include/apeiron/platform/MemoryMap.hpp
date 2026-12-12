@@ -90,6 +90,11 @@ public:
     /// Returns the path of the underlying file.
     [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
 
+    /// Access mode the mapping was opened with. Writing to a ReadOnly
+    /// mapping faults (PROT_READ / PAGE_READONLY), so callers that may
+    /// touch the mapping must check this first.
+    [[nodiscard]] MapAccess access() const noexcept { return access_; }
+
     /// Typed span access for convenience.
     /// @pre is_mapped() && size() >= sizeof(T) * count
     template <typename T>
@@ -117,6 +122,7 @@ private:
     void*                 data_ = nullptr;
     std::size_t           size_ = 0;
     std::filesystem::path path_;
+    MapAccess             access_ = MapAccess::ReadWrite;
 
 #ifdef _WIN32
     void* file_handle_   = nullptr;  // HANDLE (INVALID_HANDLE_VALUE sentinel)

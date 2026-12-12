@@ -94,7 +94,7 @@ bool eval_func_pred(
         for (uint32_t i = 0; i < n; ++i)
             avg_deg += static_cast<double>(g.degree(i));
         avg_deg /= static_cast<double>(n);
-        return static_cast<double>(g.degree(node_id)) > 2.0 * avg_deg;
+        return static_cast<double>(g.degree(node_id)) > avg_deg;
     }
     return false;
 }
@@ -115,7 +115,9 @@ std::string QueryResult::format() const {
         } else if constexpr (std::is_same_v<T, std::vector<NodeRow>>) {
             oss << message << "\n";
             if (d.empty()) { oss << "  (no matching nodes)"; return; }
-            bool has_text = !d.empty() && !d[0].text_snippet.empty();
+            bool has_text = std::any_of(
+                d.begin(), d.end(),
+                [](const NodeRow& row) { return !row.text_snippet.empty(); });
             oss << "  " << std::left
                 << std::setw(8) << "NODE" << std::setw(8) << "DEGREE"
                 << std::setw(10) << "COMMUNITY"
@@ -244,10 +246,15 @@ QueryResult Executor::exec_select(const SelectStmt& stmt) {
                            .data = std::move(rows)};
     }
     if (stmt.source == SelectSource::Clusters) {
-        if (!ctx_.mapper_result)
+        const systems::MapperResult* mr = nullptr;
+        if (ctx_.mapper_result_owned) {
+            mr = ctx_.mapper_result_owned.get();
+        } else if (ctx_.mapper_result) {
+            mr = static_cast<const systems::MapperResult*>(ctx_.mapper_result);
+        }
+        if (!mr)
             return QueryResult{.success = false,
                                .message = "No Mapper result. Run MAPPER first."};
-        auto* mr = static_cast<const systems::MapperResult*>(ctx_.mapper_result);
         std::vector<ClusterRow> rows;
         for (auto& rn : mr->nodes)
             rows.push_back(ClusterRow{.cluster_id = rn.id,
@@ -308,7 +315,7 @@ template<> std::string Executor::get_arg(
 QueryResult Executor::exec_predict(const PredictStmt& stmt) {
     if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded"};
     systems::CannistraciHebbConfig cfg;
-    cfg.threshold = get_arg(stmt.params, "threshold", cfg.threshold);
+    cfg.threshold = get_arg(stmt.params, "threshold", 0.1f);  // spec §9.3
     cfg.max_proposals = static_cast<uint32_t>(
         get_arg(stmt.params, "max", static_cast<int64_t>(cfg.max_proposals)));
     systems::CannistraciHebbSystem ch(cfg);
@@ -331,7 +338,8 @@ QueryResult Executor::exec_pathfind(const PathfindStmt& stmt) {
         return QueryResult{.success = false,
                            .message = "Node out of range (graph has " +
                                       std::to_string(g.num_nodes()) + " nodes)"};
-    systems::PhysarumConfig cfg;
+    // Context config is the base; CQL named args override when provided.
+    systems::PhysarumConfig cfg = ctx_.physarum;
     cfg.iterations = static_cast<uint32_t>(
         get_arg(stmt.params, "iterations", static_cast<int64_t>(cfg.iterations)));
     cfg.decay_rate = static_cast<float>(
@@ -387,20 +395,34 @@ QueryResult Executor::exec_mapper(const MapperStmt& stmt) {
     cfg.overlap = static_cast<float>(
         get_arg(stmt.params, "overlap", static_cast<double>(cfg.overlap)));
     cfg.dbscan.epsilon = static_cast<float>(
-        get_arg(stmt.params, "eps", static_cast<double>(cfg.dbscan.epsilon)));
+        get_arg(stmt.params, "eps", 0.5));  // spec §9.3
     cfg.dbscan.min_points = static_cast<uint32_t>(
-        get_arg(stmt.params, "min_pts", static_cast<int64_t>(cfg.dbscan.min_points)));
+        get_arg(stmt.params, "min_pts", int64_t{3}));  // spec §9.3
+
+    auto& g = *ctx_.graph;
+    systems::LensFunction lens;
+    if (stmt.lens == "degree")              lens = systems::make_degree_lens(g);
+    else if (stmt.lens == "eccentricity")   lens = systems::make_eccentricity_lens(g);
+    else if (stmt.lens == "density")        lens = systems::make_density_lens(g);
+    else if (stmt.lens == "component")      lens = systems::make_component_lens(g);
+    else
+        return QueryResult{.success = false,
+                           .message = "Unknown lens '" + stmt.lens +
+                                      "'. Valid lenses: degree, eccentricity, density, component"};
+
     systems::Mapper mapper(cfg);
-    auto lens = systems::make_degree_lens(*ctx_.graph);
-    auto result = mapper.compute(*ctx_.graph, lens);
+    auto owned = std::make_shared<systems::MapperResult>(
+        mapper.compute(g, lens));
+    ctx_.mapper_result_owned = owned;  // publish for SELECT * FROM clusters
+
     std::vector<ClusterRow> rows;
-    for (auto& rn : result.nodes)
+    for (auto& rn : owned->nodes)
         rows.push_back(ClusterRow{.cluster_id = rn.id,
                                   .member_count = static_cast<uint32_t>(rn.members.size()),
                                   .center_value = rn.interval_center, .members = rn.members});
     return QueryResult{.success = true,
-                       .message = "Mapper: " + std::to_string(result.nodes.size()) + " Reeb nodes, " +
-                                  std::to_string(result.reeb_graph.num_edges() / 2) + " Reeb edges",
+                       .message = "Mapper: " + std::to_string(owned->nodes.size()) + " Reeb nodes, " +
+                                  std::to_string(owned->reeb_graph.num_edges() / 2) + " Reeb edges",
                        .data = std::move(rows)};
 }
 
@@ -426,11 +448,19 @@ QueryResult Executor::exec_search(const SearchStmt& stmt) {
     auto results = ctx_.hnsw_index->search(
         query_vec.data(), static_cast<std::size_t>(stmt.k));
 
-    // Convert to NodeRow results
+    // Convert to NodeRow results. HNSW results carry real entity ids;
+    // translate them to graph node ids when the caller supplied a hook
+    // (graph-only contexts fall back to the direct cast).
     std::vector<NodeRow> rows;
     rows.reserve(results.size());
     for (auto& r : results) {
-        auto nid = static_cast<uint32_t>(r.entity_id);
+        uint32_t nid;
+        if (ctx_.entity_to_node) {
+            nid = ctx_.entity_to_node(r.entity_id);
+            if (nid == core::kInvalidNode) continue;  // entity has no node
+        } else {
+            nid = static_cast<uint32_t>(r.entity_id);
+        }
         uint32_t deg = 0;
         uint32_t comm = 0;
         if (ctx_.graph && nid < ctx_.graph->num_nodes()) {
@@ -442,9 +472,8 @@ QueryResult Executor::exec_search(const SearchStmt& stmt) {
         std::string snippet;
         if (ctx_.get_text) {
             snippet = ctx_.get_text(nid);
-            // Truncate to a readable snippet (first 120 chars)
-            if (snippet.size() > 120) {
-                snippet.resize(117);
+            if (ctx_.snippet_max_len >= 3 && snippet.size() > ctx_.snippet_max_len) {
+                snippet.resize(ctx_.snippet_max_len - 3);
                 snippet += "...";
             }
         }
@@ -478,7 +507,7 @@ QueryResult Executor::exec_homology(const HomologyStmt& stmt) {
     // Parse parameters
     uint8_t max_dim = 1;
     float threshold = -1.0f;
-    uint32_t sample = std::min(n, 500u); // Default sample size for large graphs
+    uint32_t sample = 0;  // 0 → AUTO: min(n, homology_sample_cap)
     for (auto& arg : stmt.params) {
         if (arg.name == "max_dim" || arg.name == "dim") {
             if (auto* v = std::get_if<int64_t>(&arg.value))
@@ -489,11 +518,16 @@ QueryResult Executor::exec_homology(const HomologyStmt& stmt) {
             else if (auto* vi = std::get_if<int64_t>(&arg.value))
                 threshold = static_cast<float>(*vi);
         } else if (arg.name == "sample") {
-            if (auto* v = std::get_if<int64_t>(&arg.value))
-                sample = static_cast<uint32_t>(std::clamp(*v, int64_t{2}, int64_t{5000}));
+            if (auto* v = std::get_if<int64_t>(&arg.value)) {
+                if (*v > 0)
+                    sample = static_cast<uint32_t>(std::clamp(*v, int64_t{2}, int64_t{5000}));
+            }
         }
     }
-    sample = std::min(sample, n);
+    if (sample == 0)
+        sample = std::min<uint32_t>(n, static_cast<uint32_t>(ctx_.homology_sample_cap));
+    else
+        sample = std::min(sample, n);
 
     // Build distance function from graph or vectors
     systems::HomologyConfig cfg;
@@ -569,10 +603,9 @@ QueryResult Executor::exec_consistency(const ConsistencyStmt& stmt) {
     cfg.sample = static_cast<uint32_t>(
         get_arg(stmt.params, "sample", static_cast<int64_t>(0)));
 
-    auto scope_str = get_arg(stmt.params, "scope", std::string{"global"});
-    if (scope_str == "local") {
-        cfg.scope = systems::ConsistencyScope::Local;
-    }
+    // scope= is accepted for forward compatibility but reserved: the
+    // sheaf implementation does not currently read the scope setting.
+    [[maybe_unused]] auto scope_str = get_arg(stmt.params, "scope", std::string{"global"});
 
     // Build accessors that bridge ExecutorContext → SheafConsistency API
     systems::VectorAccessor vec_fn = [this](uint32_t nid) -> const float* {
@@ -663,22 +696,27 @@ QueryResult Executor::exec_help([[maybe_unused]] const HelpStmt& stmt) {
         "  SELECT * FROM nodes [WHERE condition]     Query nodes\n"
         "  SELECT * FROM edges [WHERE condition]     Query edges\n"
         "  SELECT * FROM clusters                    Query Mapper clusters\n"
-        "  PREDICT [threshold=F] [max=N]             Run CH link prediction\n"
-        "  PATHFIND src TO dst [iterations=N]        Physarum pathfinding\n"
-        "  NEAREST node_id [k=N]                     Find nearest neighbors\n"
-        "  SEARCH \"text\" [k=N]                       Semantic search by text\n"
-        "  HOMOLOGY [max_dim=N] [threshold=F] [sample=N]  Persistence barcodes\n"
-        "  CONSISTENCY [threshold=F] [sample=N]             Sheaf consistency check\n"
-        "  MAPPER [intervals=N] [overlap=F]          Run TDA Mapper\n"
+        "  PREDICT [threshold=F] [max=N]             CH link prediction (threshold=0.1, max=1000)\n"
+        "  PATHFIND src TO dst [iterations=N] [decay=F]  Physarum pathfinding (defaults: physarum.* config)\n"
+        "  NEAREST node_id [k=N]                     Find nearest neighbors (k=5)\n"
+        "  SEARCH \"text\" [k=N]                       Semantic search by text (k=10)\n"
+        "  HOMOLOGY [max_dim=N] [threshold=F] [sample=N]  Persistence barcodes (sample=0 = auto)\n"
+        "  CONSISTENCY [threshold=F] [sample=N] [scope=global|local]  Sheaf check (scope reserved)\n"
+        "  MAPPER [intervals=N] [overlap=F] [eps=F] [min_pts=N] [lens=degree|eccentricity|density|component]\n"
+        "                                            TDA Mapper (intervals=10, overlap=0.3, eps=0.5, min_pts=3)\n"
         "  STATS                                     Show graph statistics\n"
         "  HELP                                      This help text\n\n"
         "WHERE conditions:\n"
         "  degree > N         Node degree filter\n"
-        "  community = N      Community/cluster membership\n"
+        "  community = N      Community/cluster membership (alias: cluster_id)\n"
+        "  node_id = N        Node identity (alias: id)\n"
         "  type = Name        Edge type (Original/Hallucinated/Physarum/HNSW)\n"
         "  weight > F         Edge weight filter\n"
+        "  conductivity > F   Edge conductivity filter\n"
         "  connected_to(N)    Node is neighbor of N\n"
         "  has_type(Name)     Node has edge of given type\n"
+        "  isolated()         Node has degree 0\n"
+        "  hub()              Node degree above graph mean\n"
         "  cond AND cond      Boolean conjunction\n"
         "  cond OR cond       Boolean disjunction\n"
         "  NOT cond           Boolean negation\n"

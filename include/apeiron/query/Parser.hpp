@@ -9,6 +9,7 @@
 //
 //   statement     → select_stmt | predict_stmt | pathfind_stmt
 //                 | nearest_stmt | mapper_stmt | search_stmt
+//                 | homology_stmt | consistency_stmt
 //                 | stats_stmt | help_stmt
 //
 //   select_stmt   → SELECT target FROM source [WHERE condition]
@@ -17,6 +18,8 @@
 //   nearest_stmt  → NEAREST INTEGER [named_args...]
 //   mapper_stmt   → MAPPER [named_args...]
 //   search_stmt   → SEARCH STRING [named_args...]
+//   homology_stmt → HOMOLOGY [named_args...]
+//   consistency_stmt → CONSISTENCY [named_args...]
 //   stats_stmt    → STATS
 //   help_stmt     → HELP
 //

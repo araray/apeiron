@@ -18,13 +18,16 @@
 //      e. Temperature cools linearly toward zero.
 //   3. Final positions lie within [0, width] × [0, height].
 //
-// Complexity: O(N² + E) per iteration (adequate for N ≤ ~5000).
-// For larger graphs, consider Barnes-Hut O(N log N) approximation
-// (not implemented here — future extension).
+// Complexity: O(N² + E) per iteration with the default parameters
+// (adequate for N ≤ ~5000). Setting ForceLayoutParams::barnes_hut_theta > 0
+// switches repulsion to a Barnes-Hut quadtree approximation, reducing the
+// per-iteration cost to O(N log N + E) at the price of a small force error.
 //
-// Reference:
+// References:
 //   Fruchterman, T.M.J. & Reingold, E.M. (1991). "Graph Drawing by
 //   Force-Directed Placement." Software—Practice & Experience, 21(11).
+//   Barnes, J. & Hut, P. (1986). "A hierarchical O(N log N) force-calculation
+//   algorithm." Nature, 324, 446–449.
 //
 // Thread safety:
 //   NOT thread-safe. External synchronization required.
@@ -53,6 +56,15 @@ struct ForceLayoutParams {
     float gravity       = 1.0f;    ///< Center gravity strength (prevents drift)
     float repulsion_k   = 0.0f;    ///< Repulsion constant k (0 = auto: √(area/N))
     uint64_t seed       = 42;      ///< RNG seed for reproducible layouts
+
+    /// Barnes-Hut opening angle θ. 0.0 (default) selects the exact O(N²)
+    /// all-pairs repulsion; values > 0 approximate the repulsion of distant
+    /// node groups by their center of mass (cell size / distance < θ), giving
+    /// O(N log N) repulsion. Larger θ is faster but less accurate
+    /// (θ ≈ 0.5 is visually indistinguishable from exact; θ ≥ 1.0 may show
+    /// artifacts on clustered distributions). Negative values are treated as
+    /// 0.0 (exact path).
+    double barnes_hut_theta = 0.0;
 };
 
 // ---- Node position ---------------------------------------------------------
@@ -159,8 +171,50 @@ private:
 
     std::mt19937 rng_;
 
-    /// Compute repulsive forces between all node pairs.
+    /// One quadtree cell: a region of the canvas, the center of mass and
+    /// total charge (body count) of the subtree it roots, and up to four
+    /// quadrant children. A leaf (all children -1) holds its bodies in a
+    /// singly-linked chain headed by first_body and linked through
+    /// body_next_; chains form only for bodies that share a cell too small
+    /// to subdivide further (e.g. coincident positions).
+    struct QuadNode {
+        float x0 = 0.0f, y0 = 0.0f;    ///< Corner of the cell
+        float size = 0.0f;             ///< Side length of the (square) cell
+        float cx = 0.0f, cy = 0.0f;    ///< Center of mass of the subtree
+        int32_t count = 0;             ///< Number of bodies in the subtree
+        int32_t first_body = -1;       ///< Head of the body chain (leaves)
+        int32_t child[4] = {-1, -1, -1, -1};  ///< Quadrant children
+    };
+
+    std::vector<QuadNode> qtree_;      ///< Quadtree nodes (scratch, reused)
+    std::vector<int32_t> body_next_;   ///< Body-chain links for leaf cells
+    float quad_min_cell_ = 0.0f;       ///< Cells at or below this size are not subdivided
+
+    /// Compute repulsive forces: Barnes-Hut approximation when
+    /// params_.barnes_hut_theta > 0, exact all-pairs otherwise.
     void apply_repulsion();
+
+    /// Exact all-pairs repulsion: O(N²) per iteration.
+    void apply_repulsion_exact();
+
+    /// Barnes-Hut repulsion: build the quadtree, then visit it once per body.
+    void apply_repulsion_barnes_hut();
+
+    /// Rebuild the quadtree over the current node positions.
+    void build_quadtree();
+
+    /// Insert body `body` into the quadtree rooted at `node`, subdividing
+    /// leaf cells (or chaining the body) as needed.
+    void qinsert(uint32_t node, uint32_t body);
+
+    /// Split the leaf cell `node` into four quadrant children.
+    void qsubdivide(uint32_t node);
+
+    /// Accumulate the repulsive force exerted on the point (px, py) by all
+    /// bodies except `self`, approximating far cells by their center of mass
+    /// when their size/distance ratio is below `theta`.
+    void qvisit(uint32_t node, uint32_t self, float px, float py,
+                float theta, float &fx, float &fy) const;
 
     /// Compute attractive forces along edges.
     void apply_attraction();

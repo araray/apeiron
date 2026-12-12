@@ -274,3 +274,152 @@ TEST(TuiApp, SetCommandHandler_NoThrow) {
     // verify setting it doesn't crash.
     SUCCEED();
 }
+
+TEST(TuiApp, SetCommandHistoryLines_NoThrow) {
+    TuiApp app;
+    app.set_command_history_lines(0); // Clamped to >= 1
+    app.set_command_history_lines(8);
+    SUCCEED();
+}
+
+// ============================================================================
+// Quit Response Matching
+// ============================================================================
+
+TEST(TuiApp, QuitResponse_ExactCaseInsensitive) {
+    EXPECT_TRUE(is_quit_response("quit"));
+    EXPECT_TRUE(is_quit_response("QUIT"));
+    EXPECT_TRUE(is_quit_response("Quit"));
+    EXPECT_TRUE(is_quit_response("qUiT"));
+}
+
+TEST(TuiApp, QuitResponse_NoSubstringMatch) {
+    EXPECT_FALSE(is_quit_response(""));
+    EXPECT_FALSE(is_quit_response("quitting"));
+    EXPECT_FALSE(is_quit_response("quit now"));
+    EXPECT_FALSE(is_quit_response("say quit"));
+    EXPECT_FALSE(is_quit_response("quitted"));
+    EXPECT_FALSE(is_quit_response("exit"));
+    EXPECT_FALSE(is_quit_response("q"));
+}
+
+// ============================================================================
+// Inspector Content (content snippet rendering)
+// ============================================================================
+
+TEST(TuiApp, InspectorLines_NoSelection) {
+    TuiApp app;
+    auto g = make_triangle();
+    app.set_graph(g);
+    auto lines = app.inspector_lines();
+    ASSERT_FALSE(lines.empty());
+    EXPECT_EQ(lines.front().text, "No node selected");
+    EXPECT_EQ(lines.front().kind, InspectorLineKind::Normal);
+}
+
+TEST(TuiApp, InspectorLines_DefaultResolver) {
+    TuiApp app;
+    auto g = make_triangle();
+    app.set_graph(g);
+    app.select_node(2);
+    auto lines = app.inspector_lines();
+
+    bool has_id = false, has_label = false;
+    for (const auto& line : lines) {
+        if (line.text == "ID:    2") has_id = true;
+        if (line.text == "Label: Node 2") has_label = true;
+    }
+    EXPECT_TRUE(has_id);
+    EXPECT_TRUE(has_label);
+}
+
+TEST(TuiApp, InspectorLines_SnippetRendered) {
+    TuiApp app;
+    auto g = make_triangle();
+    app.set_graph(g);
+    app.set_node_info_resolver([](uint32_t id) -> NodeInfo {
+        NodeInfo info;
+        info.node_id = id;
+        info.label = "Doc";
+        info.content_snippet = "alpha beta gamma delta epsilon zeta eta theta";
+        return info;
+    });
+    app.select_node(1);
+
+    const uint32_t width = 10;
+    auto lines = app.inspector_lines(width);
+
+    // Snippet lines sit between the Label and Deg lines, word-wrapped to the
+    // pane width and capped at a few lines with an ellipsized last line.
+    int label_idx = -1, deg_idx = -1;
+    std::vector<std::pair<size_t, const InspectorLine*>> snippets;
+    for (size_t i = 0; i < lines.size(); i++) {
+        if (lines[i].text.rfind("Label:", 0) == 0) label_idx = static_cast<int>(i);
+        if (lines[i].text.rfind("Deg:", 0) == 0) deg_idx = static_cast<int>(i);
+        if (lines[i].kind == InspectorLineKind::Snippet)
+            snippets.emplace_back(i, &lines[i]);
+    }
+    ASSERT_GE(label_idx, 0);
+    ASSERT_GT(deg_idx, label_idx);
+    ASSERT_FALSE(snippets.empty());
+    ASSERT_LE(snippets.size(), 3u);
+    for (const auto& [idx, line] : snippets) {
+        EXPECT_GT(static_cast<int>(idx), label_idx);
+        EXPECT_LT(static_cast<int>(idx), deg_idx);
+        EXPECT_LE(line->text.size(), width);
+    }
+    // Last line is ellipsized (truncated) — "…" as UTF-8.
+    const auto& last = snippets.back().second->text;
+    ASSERT_GE(last.size(), 3u);
+    EXPECT_EQ(last.compare(last.size() - 3, 3, "\u2026"), 0);
+}
+
+TEST(TuiApp, InspectorLines_SnippetShort_FitsOneLine) {
+    TuiApp app;
+    auto g = make_triangle();
+    app.set_graph(g);
+    app.set_node_info_resolver([](uint32_t id) -> NodeInfo {
+        NodeInfo info;
+        info.node_id = id;
+        info.label = "Doc";
+        info.content_snippet = "hello world";
+        return info;
+    });
+    app.select_node(0);
+
+    auto lines = app.inspector_lines(20);
+    std::vector<const InspectorLine*> snippets;
+    for (const auto& line : lines) {
+        if (line.kind == InspectorLineKind::Snippet) snippets.push_back(&line);
+    }
+    ASSERT_EQ(snippets.size(), 1u);
+    EXPECT_EQ(snippets[0]->text, "hello world");
+}
+
+TEST(TuiApp, InspectorLines_NoSnippet_NoSnippetLines) {
+    TuiApp app;
+    auto g = make_triangle();
+    app.set_graph(g);
+    app.select_node(0);
+    auto lines = app.inspector_lines();
+    for (const auto& line : lines) {
+        EXPECT_NE(line.kind, InspectorLineKind::Snippet);
+    }
+}
+
+TEST(TuiApp, InspectorLines_SheafInconsistent) {
+    TuiApp app;
+    auto g = make_triangle();
+    app.set_graph(g);
+    app.set_sheaf_scores({0.2f, 1.5f, 0.3f}, 1.0f);
+    app.select_node(1);
+    auto lines = app.inspector_lines();
+
+    bool has_bad = false, has_warning = false;
+    for (const auto& line : lines) {
+        if (line.kind == InspectorLineKind::SheafBad) has_bad = true;
+        if (line.kind == InspectorLineKind::Warning) has_warning = true;
+    }
+    EXPECT_TRUE(has_bad);
+    EXPECT_TRUE(has_warning);
+}

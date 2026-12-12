@@ -34,6 +34,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+# PIC so static dependency archives (confy, ftxui) can link into libapeiron.so.
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
 # Build type default
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type" FORCE)
@@ -83,7 +86,11 @@ else()
     message(WARNING "Unknown architecture: ${CMAKE_SYSTEM_PROCESSOR} — SIMD disabled")
 endif()
 
-# SIMD compile flags (applied to hot-path sources only, not globally)
+# SIMD compile flags (applied to hot-path sources only, not globally).
+# check_cxx_compiler_flag below only verifies that the *compiler* accepts
+# -mavx2 / -mfma — it is not a host CPU-capability probe. The resulting
+# APEIRON_HAS_AVX2 / APEIRON_HAS_NEON defines mean "compiler supports ..."
+# and are not consumed by any source yet.
 set(APEIRON_SIMD_FLAGS "")
 if(APEIRON_ARCH STREQUAL "x86_64")
     if(NOT MSVC)
@@ -108,6 +115,15 @@ elseif(APEIRON_ARCH STREQUAL "arm64")
 endif()
 
 # ============================================================================
+# Build Options
+# ============================================================================
+
+# Embedding dimension compiled into components::kEmbedDim / VectorComponent
+# (spec 6.1). Components.hpp falls back to 128 via #ifndef when this is not
+# passed, but defining it here keeps the CLI, tests and consumers consistent.
+set(APEIRON_EMBED_DIM 128 CACHE STRING "Embedding dimension for VectorComponent (spec 6.1)")
+
+# ============================================================================
 # Dependencies
 # ============================================================================
 
@@ -117,8 +133,8 @@ include(FetchContent)
 FetchContent_Declare(
     confy
     GIT_REPOSITORY https://github.com/araray/confy-cpp.git
-    GIT_TAG        main
-    GIT_SHALLOW    TRUE
+    GIT_TAG        8965c2158f880f63f450ce554fe074d50e60b884 # pinned for reproducible builds; was: main
+    GIT_SHALLOW    FALSE # shallow clones cannot fetch a bare commit hash
 )
 FetchContent_MakeAvailable(confy)
 
@@ -137,7 +153,7 @@ FetchContent_MakeAvailable(ftxui)
 # Library: libapeiron
 # ============================================================================
 
-add_library(apeiron_core STATIC
+add_library(apeiron_core_obj OBJECT
     # Platform abstraction
     src/platform/MemoryMap.cpp
 
@@ -181,6 +197,9 @@ add_library(apeiron_core STATIC
     src/systems/AutomataRunner.cpp
 )
 
+# PIC so the same objects can back libapeiron.so (shared C API for FFI).
+set_target_properties(apeiron_core_obj PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 # Apply SIMD flags to hot-path sources (not globally, to avoid issues with
 # code that doesn't expect wider registers / alignment changes).
 if(APEIRON_SIMD_FLAGS)
@@ -192,17 +211,38 @@ if(APEIRON_SIMD_FLAGS)
     message(STATUS "SIMD flags applied to SimdVec.cpp, HNSWIndex.cpp: ${APEIRON_SIMD_FLAGS}")
 endif()
 
-target_include_directories(apeiron_core PUBLIC
+target_include_directories(apeiron_core_obj PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>
 )
 
-target_link_libraries(apeiron_core PUBLIC
+target_link_libraries(apeiron_core_obj PUBLIC
     confy
     ftxui::screen
     ftxui::dom
     ftxui::component
 )
+
+# Compile definitions for platform/arch and the embedding dimension
+target_compile_definitions(apeiron_core_obj PUBLIC
+    APEIRON_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+    APEIRON_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+    APEIRON_VERSION_PATCH=${PROJECT_VERSION_PATCH}
+    APEIRON_EMBED_DIM=${APEIRON_EMBED_DIM}
+    $<$<STREQUAL:${APEIRON_ARCH},x86_64>:APEIRON_ARCH_X86_64>
+    $<$<STREQUAL:${APEIRON_ARCH},arm64>:APEIRON_ARCH_ARM64>
+    $<$<BOOL:${HAVE_AVX2}>:APEIRON_HAS_AVX2>
+    $<$<BOOL:${HAVE_NEON}>:APEIRON_HAS_NEON>
+)
+
+# Static core — objects archived in; usage requirements forwarded from the
+# object library so aprn / apeiron_tests links are unchanged.
+add_library(apeiron_core STATIC $<TARGET_OBJECTS:apeiron_core_obj>)
+target_link_libraries(apeiron_core PUBLIC apeiron_core_obj)
+
+# Shared core — libapeiron.so exporting the aprn_* C API for FFI consumers.
+add_library(apeiron SHARED $<TARGET_OBJECTS:apeiron_core_obj>)
+target_link_libraries(apeiron PUBLIC apeiron_core_obj)
 
 # Platform-specific link dependencies
 if(WIN32)
@@ -214,21 +254,13 @@ else()
     target_link_libraries(apeiron_core PRIVATE
         $<$<PLATFORM_ID:Linux>:rt>
     )
+    target_link_libraries(apeiron PRIVATE
+        $<$<PLATFORM_ID:Linux>:rt>
+    )
 endif()
 
-# Compile definitions for platform/arch
-target_compile_definitions(apeiron_core PUBLIC
-    APEIRON_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
-    APEIRON_VERSION_MINOR=${PROJECT_VERSION_MINOR}
-    APEIRON_VERSION_PATCH=${PROJECT_VERSION_PATCH}
-    $<$<STREQUAL:${APEIRON_ARCH},x86_64>:APEIRON_ARCH_X86_64>
-    $<$<STREQUAL:${APEIRON_ARCH},arm64>:APEIRON_ARCH_ARM64>
-    $<$<BOOL:${HAVE_AVX2}>:APEIRON_HAS_AVX2>
-    $<$<BOOL:${HAVE_NEON}>:APEIRON_HAS_NEON>
-)
-
 # ============================================================================
-# CLI: aprn executable (stub for now)
+# CLI: aprn executable
 # ============================================================================
 
 add_executable(aprn src/main.cpp)
@@ -283,6 +315,7 @@ if(BUILD_TESTING)
         # v0.9.0: Audit remediation tests
         tests/test_automata_runner.cpp
         tests/test_auto_epsilon.cpp
+        tests/test_arena_session.cpp
     )
 
     target_link_libraries(apeiron_tests PRIVATE
@@ -317,7 +350,7 @@ message(STATUS "")
 message(STATUS "Phase 1b: Vector Index ✓")
 message(STATUS "  - SIMD distance kernels (${APEIRON_SIMD_FLAGS})")
 message(STATUS "  - HNSW nearest-neighbor index")
-message(STATUS "  - Graph region persistence")
+message(STATUS "  - Graph adjacency heap-side (arena region holds HNSW only)")
 message(STATUS "")
 message(STATUS "Phase 2: Dynamics (Brain) ✓")
 message(STATUS "  - Graph adjacency structure")
@@ -339,10 +372,12 @@ message(STATUS "")
 message(STATUS "Phase 5: Data Pipeline ✓")
 message(STATUS "  - Document ingestion (.txt, .csv, .jsonl, .md, .html, .json)")
 message(STATUS "  - Stub/File/External embedding providers")
-message(STATUS "  - TOML config wiring (confy-cpp)")
+message(STATUS "  - TOML config wiring (confy-cpp): arena/hnsw/ingest/embedding sections")
+message(STATUS "  - Config sections pending wave 2: physarum/automata/tui/query/dbscan")
 message(STATUS "")
 message(STATUS "Phase 6: Cross-Language Bindings (Foundation) ✓")
 message(STATUS "  - C API header (apeiron_c.h) for Python/Rust FFI")
+message(STATUS "  - Shared library (libapeiron.so) exporting the aprn_* C API")
 message(STATUS "  - Opaque handle types with C ABI stability")
 message(STATUS "")
 message(STATUS "v0.9.0 Audit Remediation ✓")

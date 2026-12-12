@@ -154,24 +154,35 @@ std::vector<uint32_t> Graph::common_neighbors(uint32_t u, uint32_t v) const {
   if (u >= adj_.size() || v >= adj_.size())
     return result;
 
-  // For small adjacency lists, brute-force intersection is fine.
-  // For large graphs, consider sorted lists + merge or hash-set.
+  // Stamp-set intersection: stamp every target of the larger list into a
+  // generation-stamped membership array, then scan the smaller list —
+  // O(deg(u) + deg(v)) instead of the old nested O(deg(u) * deg(v)) loop.
   const auto &nbrs_u = adj_[u];
   const auto &nbrs_v = adj_[v];
 
-  // Use the smaller list as probe, larger as lookup
-  const auto *small = &nbrs_u;
-  const auto *large = &nbrs_v;
-  if (small->size() > large->size()) {
-    std::swap(small, large);
+  // Preserve the historical result ordering: iterate the smaller list in
+  // adjacency order and keep the entries present in the larger one.
+  const auto *probe = &nbrs_u;
+  const auto *lookup = &nbrs_v;
+  if (probe->size() > lookup->size()) {
+    std::swap(probe, lookup);
   }
 
-  for (const auto &e : *small) {
-    for (const auto &f : *large) {
-      if (e.target == f.target) {
-        result.push_back(e.target);
-        break;
-      }
+  if (cn_stamp_.size() < adj_.size()) {
+    cn_stamp_.resize(adj_.size(), 0);
+  }
+  if (++cn_stamp_seq_ == 0) {
+    // Generation counter wrapped: clear all stamps before reuse.
+    std::fill(cn_stamp_.begin(), cn_stamp_.end(), 0);
+    cn_stamp_seq_ = 1;
+  }
+  const uint32_t stamp = cn_stamp_seq_;
+  for (const auto &e : *lookup) {
+    cn_stamp_[e.target] = stamp;
+  }
+  for (const auto &e : *probe) {
+    if (cn_stamp_[e.target] == stamp) {
+      result.push_back(e.target);
     }
   }
 

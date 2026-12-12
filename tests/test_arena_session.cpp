@@ -1,0 +1,466 @@
+// ============================================================================
+// Apeiron — ArenaSession Tests
+// ============================================================================
+//
+// Tests for the shared arena → HNSW → graph → executor-context loader:
+//   - open() failure paths (missing file, empty arena)
+//   - accessors (graph, communities, embed_dim, vector_base_offset)
+//   - get_vector / get_text round-trips against an ingested arena
+//   - entity ↔ graph-node translation
+//   - ExecutorContext wiring, incl. the nn_search (HNSW) callback and the
+//     entity → node translation hook used by SEARCH
+//   - Options (graph_k, snippet/homology caps, read_only) and the
+//     single-arg overload
+//   - SEARCH rows carry graph node ids (not raw entity ids) on arenas with
+//     recycled, non-contiguous entity ids
+//   - move semantics: executor-context pointers must survive the move
+//     that `open()` returning by value performs
+//
+// v0.9.0 — New file (MAIN-CLI work package, T1B-02).
+// ============================================================================
+
+#include "apeiron/Apeiron.hpp"
+
+#include "test_helpers.hpp"
+
+#include <gtest/gtest.h>
+
+#include <cmath>
+#include <fstream>
+#include <string>
+#include <vector>
+
+using namespace apeiron;
+using apeiron::test::TempFile;
+
+// ---------------------------------------------------------------------------
+// Fixture
+// ---------------------------------------------------------------------------
+
+class ArenaSessionTest : public ::testing::Test {
+protected:
+    static constexpr uint32_t kDim = 16;
+    static constexpr uint64_t kSeed = 12345;
+
+    void SetUp() override {
+        core::ArenaOptions opts;
+        opts.path = arena_file_.path();
+        opts.size_mb = 8;
+        opts.entity_capacity = 1024;
+        arena_ = std::make_unique<core::HyperArena>(opts);
+    }
+
+    /// Ingest a multi-chunk document with the stub embedder.
+    /// Keeps the writer arena open (a second read mapping is fine).
+    void ingest_document(const std::string& text) {
+        TempFile doc(".txt");
+        {
+            std::ofstream out(doc.path());
+            out << text;
+        }
+
+        auto embedder = std::make_unique<systems::StubEmbeddingProvider>(kDim, kSeed);
+        systems::IngestConfig cfg;
+        cfg.chunk.chunk_size = 128;
+        cfg.chunk.chunk_overlap = 16;
+        cfg.chunk.min_chunk_len = 16;
+        cfg.graph_k = 5;
+
+        systems::IngestPipeline pipeline(*arena_, std::move(embedder), cfg);
+        auto result = pipeline.ingest_file(doc.path());
+        ASSERT_TRUE(result.has_value()) << result.error();
+        last_ingest_ = *result;
+        arena_->flush();
+    }
+
+    /// Multi-chunk document text.
+    static std::string sample_document() {
+        std::string text;
+        for (int i = 0; i < 20; ++i) {
+            text += "This is sentence number " + std::to_string(i) +
+                    " in our test document. ";
+        }
+        return text;
+    }
+
+    TempFile arena_file_;
+    std::unique_ptr<core::HyperArena> arena_;
+    systems::IngestResult last_ingest_{};
+};
+
+// ---------------------------------------------------------------------------
+// open() failure paths
+// ---------------------------------------------------------------------------
+
+TEST_F(ArenaSessionTest, OpenMissingFile) {
+    auto session = ArenaSession::open("/nonexistent/path/arena.aprn");
+    EXPECT_FALSE(session.has_value());
+}
+
+TEST_F(ArenaSessionTest, FreshArenaHasNoEntities) {
+    auto session = ArenaSession::open(arena_file_.string());
+    EXPECT_FALSE(session.has_value());
+}
+
+// ---------------------------------------------------------------------------
+// Accessors & executor context wiring
+// ---------------------------------------------------------------------------
+
+TEST_F(ArenaSessionTest, AccessorsAfterIngest) {
+    ingest_document(sample_document());
+    ASSERT_GT(last_ingest_.entities_stored, 1u);
+
+    auto session = ArenaSession::open(arena_file_.string());
+    ASSERT_TRUE(session.has_value());
+
+    EXPECT_EQ(session->node_count(), last_ingest_.entities_stored);
+    EXPECT_EQ(session->embed_dim(), kDim);
+    EXPECT_EQ(session->vec_bytes(), static_cast<std::size_t>(kDim) * sizeof(float));
+    EXPECT_EQ(session->vector_base_offset(),
+              arena_->superblock().vector_base_offset);
+
+    EXPECT_EQ(session->graph().num_nodes(), session->node_count());
+    EXPECT_GT(session->graph().num_edges(), 0u);
+    EXPECT_EQ(session->communities().size(), session->node_count());
+
+    auto& ctx = session->executor_context();
+    EXPECT_EQ(ctx.graph, &session->graph());
+    EXPECT_EQ(ctx.communities, &session->communities());
+    EXPECT_EQ(ctx.hnsw_index, &session->hnsw());
+    EXPECT_EQ(ctx.embed_dim, kDim);
+    EXPECT_EQ(ctx.snippet_max_len, kDefaultSnippetMaxLen);
+    EXPECT_EQ(ctx.homology_sample_cap, kDefaultHomologySampleCap);
+    EXPECT_TRUE(static_cast<bool>(ctx.embed_text));
+    EXPECT_TRUE(static_cast<bool>(ctx.get_text));
+    EXPECT_TRUE(static_cast<bool>(ctx.get_vector));
+    EXPECT_TRUE(static_cast<bool>(ctx.nn_search));
+}
+
+TEST_F(ArenaSessionTest, OptionsOverrideContextCaps) {
+    ingest_document(sample_document());
+
+    ArenaSession::Options opts;
+    opts.snippet_max_len = 42;
+    opts.homology_sample_cap = 99;
+    opts.graph_k = 3;
+
+    auto session = ArenaSession::open(arena_file_.string(), opts);
+    ASSERT_TRUE(session.has_value());
+    EXPECT_EQ(session->executor_context().snippet_max_len, 42u);
+    EXPECT_EQ(session->executor_context().homology_sample_cap, 99u);
+    EXPECT_EQ(session->graph().num_nodes(), session->node_count());
+}
+
+TEST_F(ArenaSessionTest, SingleArgOpenUsesDefaults) {
+    ingest_document(sample_document());
+
+    auto session = ArenaSession::open(arena_file_.string());
+    ASSERT_TRUE(session.has_value());
+    EXPECT_EQ(session->node_count(), last_ingest_.entities_stored);
+    EXPECT_EQ(session->executor_context().snippet_max_len, kDefaultSnippetMaxLen);
+    EXPECT_EQ(session->executor_context().homology_sample_cap, kDefaultHomologySampleCap);
+}
+
+// ---------------------------------------------------------------------------
+// Text & vector accessors
+// ---------------------------------------------------------------------------
+
+TEST_F(ArenaSessionTest, TextRoundtrip) {
+    auto doc_text = sample_document();
+    ingest_document(doc_text);
+
+    auto session = ArenaSession::open(arena_file_.string());
+    ASSERT_TRUE(session.has_value());
+
+    // Every node maps to a stored chunk; the first chunk is a prefix of the
+    // document. Out-of-range node ids yield the empty string.
+    EXPECT_FALSE(session->get_text(0).empty());
+    EXPECT_EQ(doc_text.find(session->get_text(0)), 0u);
+    for (uint32_t i = 0; i < session->node_count(); ++i) {
+        EXPECT_FALSE(session->get_text(i).empty()) << "node " << i;
+    }
+    EXPECT_TRUE(session->get_text(session->node_count()).empty());
+}
+
+TEST_F(ArenaSessionTest, VectorRoundtrip) {
+    ingest_document(sample_document());
+
+    auto session = ArenaSession::open(arena_file_.string());
+    ASSERT_TRUE(session.has_value());
+
+    std::vector<float> buf(kDim, 0.0f);
+    for (uint32_t i = 0; i < session->node_count(); ++i) {
+        auto eid = session->entity_of(i);
+        ASSERT_NE(eid, kInvalidEntity);
+        const float* by_entity = session->get_vector(eid);
+        ASSERT_NE(by_entity, nullptr) << "node " << i;
+        const float* by_node = session->get_node_vector(i);
+        ASSERT_NE(by_node, nullptr) << "node " << i;
+        EXPECT_EQ(by_entity, by_node);
+        for (uint32_t d = 0; d < kDim; ++d) {
+            EXPECT_TRUE(std::isfinite(by_entity[d]));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entity ↔ graph-node translation
+// ---------------------------------------------------------------------------
+
+TEST_F(ArenaSessionTest, EntityNodeTranslation) {
+    ingest_document(sample_document());
+
+    auto session = ArenaSession::open(arena_file_.string());
+    ASSERT_TRUE(session.has_value());
+
+    const auto& live = session->live_entities();
+    ASSERT_EQ(live.size(), session->node_count());
+    for (uint32_t i = 0; i < session->node_count(); ++i) {
+        // Ascending live-id list (for_each_alive walks the bitmask low→high)
+        if (i > 0) {
+            EXPECT_LT(live[i - 1], live[i]);
+        }
+        EXPECT_EQ(session->node_of(live[i]), i);
+        EXPECT_EQ(session->entity_of(i), live[i]);
+        EXPECT_TRUE(arena_->entities().is_alive(live[i]));
+    }
+
+    EXPECT_EQ(session->entity_of(session->node_count()), kInvalidEntity);
+    EXPECT_FALSE(session->node_of(kInvalidEntity).has_value());
+    EXPECT_FALSE(session->node_of(0xFFFF'FFFF'FFFF'FFFFull).has_value());
+}
+
+// ---------------------------------------------------------------------------
+// nn_search wiring (T1B-03): HNSW k-NN over the node's own vector
+// ---------------------------------------------------------------------------
+
+TEST_F(ArenaSessionTest, NNSearchMatchesDirectHnswSearch) {
+    ingest_document(sample_document());
+
+    auto session = ArenaSession::open(arena_file_.string());
+    ASSERT_TRUE(session.has_value());
+    const uint32_t n = session->node_count();
+    ASSERT_GE(n, 4u);
+
+    auto& ctx = session->executor_context();
+    ASSERT_TRUE(static_cast<bool>(ctx.nn_search));
+
+    // Direct HNSW search over node 2's vector (k+1 — the node itself ranks
+    // first), translated to node ids with self filtered out.
+    const float* vec = session->get_node_vector(2);
+    ASSERT_NE(vec, nullptr);
+    std::vector<std::pair<uint32_t, float>> expected;
+    for (const auto& r : session->hnsw().search(vec, 4)) {
+        auto node = session->node_of(r.entity_id);
+        if (!node || *node == 2) continue;
+        expected.emplace_back(*node, r.distance);
+    }
+    ASSERT_LE(expected.size(), 3u);
+
+    auto results = ctx.nn_search(2, 3);
+    ASSERT_EQ(results.size(), expected.size());
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        EXPECT_EQ(results[i].first, expected[i].first);
+        EXPECT_FLOAT_EQ(results[i].second, expected[i].second);
+    }
+
+    // Invariants: bounded k, valid node ids, self excluded, sorted by distance.
+    EXPECT_LE(results.size(), 3u);
+    for (const auto& [node_id, dist] : results) {
+        EXPECT_LT(node_id, n);
+        EXPECT_NE(node_id, 2u);
+        EXPECT_TRUE(std::isfinite(dist));
+    }
+    for (std::size_t i = 1; i < results.size(); ++i) {
+        EXPECT_LE(results[i - 1].second, results[i].second);
+    }
+}
+
+TEST_F(ArenaSessionTest, NNSearchRespectsK) {
+    ingest_document(sample_document());
+
+    auto session = ArenaSession::open(arena_file_.string());
+    ASSERT_TRUE(session.has_value());
+    ASSERT_GE(session->node_count(), 6u);
+
+    auto& ctx = session->executor_context();
+    EXPECT_LE(ctx.nn_search(0, 2).size(), 2u);
+    EXPECT_LE(ctx.nn_search(0, 5).size(), 5u);
+    // Out-of-range node id yields no results.
+    EXPECT_TRUE(ctx.nn_search(session->node_count(), 3).empty());
+}
+
+// ---------------------------------------------------------------------------
+// Read-only open (T1C-09): query paths must not need write access to the
+// arena file. The HNSW attach skips the graph_used superblock write when
+// the persisted value is already current, so a PROT_READ mapping survives.
+// ---------------------------------------------------------------------------
+
+TEST_F(ArenaSessionTest, ReadOnlyOpenAndQuery) {
+    ingest_document(sample_document());
+
+    ArenaSession::Options opts;
+    opts.read_only = true;
+    auto session = ArenaSession::open(arena_file_.string(), opts);
+    ASSERT_TRUE(session.has_value());
+    EXPECT_EQ(session->node_count(), last_ingest_.entities_stored);
+
+    auto& ctx = session->executor_context();
+    ASSERT_TRUE(static_cast<bool>(ctx.nn_search));
+    EXPECT_LE(ctx.nn_search(0, 3).size(), 3u);
+    ASSERT_TRUE(static_cast<bool>(ctx.get_text));
+    EXPECT_FALSE(ctx.get_text(0).empty());
+    ASSERT_TRUE(static_cast<bool>(ctx.get_vector));
+    EXPECT_NE(ctx.get_vector(0), nullptr);
+    ASSERT_TRUE(static_cast<bool>(ctx.entity_to_node));
+}
+
+// ---------------------------------------------------------------------------
+// entity → node translation (SEARCH results carry real entity ids)
+// ---------------------------------------------------------------------------
+
+TEST_F(ArenaSessionTest, EntityToNodeHookWired) {
+    ingest_document(sample_document());
+
+    auto session = ArenaSession::open(arena_file_.string());
+    ASSERT_TRUE(session.has_value());
+
+    auto& ctx = session->executor_context();
+    ASSERT_TRUE(static_cast<bool>(ctx.entity_to_node));
+    const auto& live = session->live_entities();
+    for (uint32_t i = 0; i < live.size(); ++i) {
+        EXPECT_EQ(ctx.entity_to_node(live[i]), i);
+    }
+    EXPECT_EQ(ctx.entity_to_node(kInvalidEntity), core::kInvalidNode);
+}
+
+TEST_F(ArenaSessionTest, SearchTranslatesEntityIdsToNodeIds) {
+    // Punch holes in the live-entity list so entity ids are NOT graph node
+    // indices: pre-allocate 10 entities, destroy 4, then ingest 2 chunks —
+    // the free list refills only part of the holes.
+    std::vector<EntityId> pre;
+    for (int i = 0; i < 10; ++i) {
+        auto eid = arena_->entities().allocate();
+        ASSERT_TRUE(eid.has_value());
+        pre.push_back(*eid);
+    }
+    for (std::size_t i : {2u, 4u, 6u, 8u}) {
+        ASSERT_TRUE(arena_->entities().destroy(pre[i]));
+    }
+
+    std::vector<std::string> docs = {
+        "First document about knowledge graphs and semantics.",
+        "Second document with entirely different marine content.",
+    };
+    auto embedder =
+        std::make_unique<systems::StubEmbeddingProvider>(kDim, kSeed);
+    systems::IngestConfig cfg;
+    cfg.chunk.chunk_size = 256;
+    cfg.chunk.min_chunk_len = 5;
+    cfg.build_graph = true;
+    cfg.graph_k = 3;
+    systems::IngestPipeline pipeline(*arena_, std::move(embedder), cfg);
+    auto result = pipeline.ingest_documents(docs);
+    ASSERT_TRUE(result.has_value()) << result.error();
+    ASSERT_EQ(result->hnsw_nodes, 2u);
+    arena_->flush();
+
+    auto session = ArenaSession::open(arena_file_.string());
+    ASSERT_TRUE(session.has_value());
+
+    // The live list must be non-identity (some live id ≠ its node index),
+    // otherwise the test could not distinguish translation from the cast.
+    const auto& live = session->live_entities();
+    ASSERT_GT(live.size(), 2u);
+    bool non_identity = false;
+    for (uint32_t i = 0; i < live.size(); ++i) {
+        if (live[i] != i) non_identity = true;
+    }
+    ASSERT_TRUE(non_identity);
+
+    auto& ctx = session->executor_context();
+    ASSERT_TRUE(static_cast<bool>(ctx.entity_to_node));
+
+    // Expected rows: embed the query through the session's own embedder,
+    // search HNSW directly, translate the hits through node_of.
+    std::vector<float> qvec(kDim, 0.0f);
+    ASSERT_TRUE(ctx.embed_text("knowledge graphs", qvec));
+    auto hits = session->hnsw().search(qvec.data(), 2);
+    ASSERT_FALSE(hits.empty());
+    std::vector<uint32_t> expected_nodes;
+    for (const auto& h : hits) {
+        auto node = session->node_of(h.entity_id);
+        ASSERT_TRUE(node.has_value());
+        expected_nodes.push_back(*node);
+    }
+
+    query::Executor executor(ctx);
+    auto res = executor.run("SEARCH \"knowledge graphs\" k=2");
+    ASSERT_TRUE(res.success) << res.message;
+    auto* rows = std::get_if<std::vector<query::NodeRow>>(&res.data);
+    ASSERT_NE(rows, nullptr);
+    ASSERT_EQ(rows->size(), expected_nodes.size());
+    for (std::size_t i = 0; i < rows->size(); ++i) {
+        // Node ids (positions in the live list), not raw entity ids — and
+        // degrees read from the graph at the translated node.
+        EXPECT_EQ((*rows)[i].node_id, expected_nodes[i]);
+        ASSERT_LT((*rows)[i].node_id, session->graph().num_nodes());
+        EXPECT_EQ((*rows)[i].degree,
+                  session->graph().degree((*rows)[i].node_id));
+    }
+
+    // Text accessor: the offset table is in ingest (slot) order while node
+    // ids follow the ascending live list — the session must reconcile the
+    // two. Exactly the ingested nodes carry text, and each node's text is
+    // its own document's chunk.
+    uint32_t with_text = 0;
+    for (uint32_t i = 0; i < session->graph().num_nodes(); ++i) {
+        if (!session->get_text(i).empty()) ++with_text;
+    }
+    EXPECT_EQ(with_text, session->hnsw().node_count());
+    for (uint32_t i = 0; i < session->hnsw().node_count(); ++i) {
+        auto node = session->node_of(session->hnsw().node_entity(i));
+        ASSERT_TRUE(node.has_value());
+        const auto text = session->get_text(*node);
+        EXPECT_FALSE(text.empty());
+        EXPECT_NE(docs[i].find(text), std::string::npos) << "hnsw node " << i;
+        EXPECT_EQ(docs[(i + 1) % 2].find(text), std::string::npos)
+            << "hnsw node " << i << " text crossed documents";
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Move semantics: open() returns by value, and the executor context holds
+// raw pointers into heap-indirected session members — those must survive
+// the move (regression test for the dangling-&graph_ class of bug).
+// ---------------------------------------------------------------------------
+
+TEST_F(ArenaSessionTest, MovePreservesContextPointers) {
+    ingest_document(sample_document());
+
+    auto session = ArenaSession::open(arena_file_.string());
+    ASSERT_TRUE(session.has_value());
+    auto original_node_count = session->node_count();
+
+    ArenaSession moved(std::move(*session));
+
+    EXPECT_EQ(moved.node_count(), original_node_count);
+    auto& ctx = moved.executor_context();
+    EXPECT_EQ(ctx.graph, &moved.graph());
+    EXPECT_EQ(ctx.communities, &moved.communities());
+    EXPECT_EQ(ctx.hnsw_index, &moved.hnsw());
+
+    // Context callbacks must still work through the moved-to session.
+    ASSERT_TRUE(static_cast<bool>(ctx.get_text));
+    EXPECT_FALSE(ctx.get_text(0).empty());
+    ASSERT_TRUE(static_cast<bool>(ctx.get_vector));
+    EXPECT_NE(ctx.get_vector(0), nullptr);
+    ASSERT_TRUE(static_cast<bool>(ctx.embed_text));
+    ASSERT_TRUE(static_cast<bool>(ctx.nn_search));
+    EXPECT_LE(ctx.nn_search(0, 3).size(), 3u);
+    ASSERT_TRUE(static_cast<bool>(ctx.entity_to_node));
+    EXPECT_EQ(ctx.entity_to_node(moved.entity_of(0)), 0u);
+
+    auto& graph_ref = moved.graph();
+    EXPECT_EQ(graph_ref.num_nodes(), original_node_count);
+}

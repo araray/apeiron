@@ -153,7 +153,9 @@ public:
     // -- Graph construction helpers -------------------------------------------
 
     /// Find the intersection of neighbor sets of u and v.
-    /// Returns a vector of node IDs that are neighbors of both u and v.
+    /// Returns a vector of node IDs that are neighbors of both u and v,
+    /// in the adjacency-list order of the smaller of the two lists.
+    /// O(deg(u) + deg(v)) via a generation-stamped membership array.
     [[nodiscard]] std::vector<uint32_t> common_neighbors(uint32_t u, uint32_t v) const;
 
     /// Clear all edges (keep nodes).
@@ -178,6 +180,13 @@ private:
 
     /// Optional node→entity ID mapping (sized to num_nodes or empty).
     std::vector<EntityId> entity_map_;
+
+    /// Scratch for common_neighbors: generation-stamped membership array
+    /// (lazy-sized to num_nodes). Mutable so the intersection keeps its
+    /// const API; Graph is documented as not thread-safe, so the
+    /// unsynchronized reuse is fine. Copies/moves behave as plain data.
+    mutable std::vector<uint32_t> cn_stamp_;
+    mutable uint32_t              cn_stamp_seq_ = 0;
 
     /// Find a half-edge from u to v (returns iterator into adj_[u]).
     [[nodiscard]] auto find_edge(uint32_t u, uint32_t v)

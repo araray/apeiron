@@ -231,6 +231,7 @@ private:
     std::byte*    nodes_base_ = nullptr;  ///< Start of node entries
     std::byte*    upper_base_ = nullptr;  ///< Start of upper-layer pool
     std::size_t   upper_capacity_ = 0;    ///< Total bytes for upper pool
+    HyperArena*   arena_      = nullptr;  ///< Owning arena (graph_used sync)
 
     std::size_t   node_entry_size_ = 0;   ///< Bytes per node entry (meta + M0 neighbors)
 
@@ -264,6 +265,10 @@ private:
     /// Allocate upper layer storage for a node being inserted at the given level.
     /// @returns Byte offset into the upper pool.
     [[nodiscard]] uint32_t alloc_upper(uint8_t level);
+
+    /// Publish actual graph-region consumption (header + node entries +
+    /// upper pool) to the superblock's graph_used field.
+    void sync_graph_used() noexcept;
 
     // -- HNSW algorithms ----------------------------------------------------
 

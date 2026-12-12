@@ -370,6 +370,38 @@ TEST(PersistentHomologyConfig, MaxEdgesLimit) {
     EXPECT_FALSE(result.empty());
 }
 
+TEST(PersistentHomologyConfig, MaxEdgesKeepsSmallestDistances) {
+    // Cluster A: {0.0, 0.1, 0.25}; cluster B: {10.0, 10.05}.
+    // max_threshold = 1.0 leaves 4 candidate pairs; max_edges = 3 forces
+    // truncation. Lexicographic-first truncation would keep the pairs
+    // (0,1), (0,2), (1,2) — splitting cluster B (β₀ = 3). Retaining the
+    // globally smallest distances keeps (3,4), (0,1), (1,2), so both
+    // clusters stay connected (β₀ = 2).
+    float pts[] = {0.0f, 0.1f, 0.25f, 10.0f, 10.05f};
+    auto dist_fn = [&pts](uint32_t i, uint32_t j) -> float {
+        return std::abs(pts[i] - pts[j]);
+    };
+
+    HomologyConfig cfg{.max_dimension = 0, .max_threshold = 1.0f,
+                       .max_edges = 3};
+    auto result = compute_persistence(dist_fn, 5, cfg);
+    auto stats = persistence_stats(result);
+
+    EXPECT_EQ(stats.betti_0, 2u);
+
+    // The far cluster's intra pair (3,4) at distance 0.05 must survive
+    // truncation: a finite dim-0 bar dies at exactly 0.05.
+    bool found_close_pair = false;
+    for (auto& iv : result) {
+        if (iv.dimension == 0 && iv.death != kInfiniteBar &&
+            std::abs(iv.death - 0.05f) < 1e-6f) {
+            found_close_pair = true;
+        }
+    }
+    EXPECT_TRUE(found_close_pair)
+        << "Expected the 0.05-distance pair to survive truncation";
+}
+
 TEST(PersistentHomologyConfig, MaxTrianglesLimit) {
     // With max_triangles=0, should still compute dim-0 correctly
     HomologyConfig cfg{.max_dimension = 1, .max_triangles = 0};

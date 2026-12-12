@@ -80,7 +80,7 @@ void init_superblock(Superblock &sb, uint64_t capacity,
 
   // Region 3: Dense component arrays.
   // We reserve a large chunk; individual arrays are sub-allocated from here.
-  // Split: 50% dense arrays, 20% graph (HNSW + adjacency), 30% blob heap.
+  // Split: 50% dense arrays, 20% graph (HNSW), 30% blob heap.
   std::size_t remaining = (total_size > offset) ? (total_size - offset) : 0;
   std::size_t dense_size = align_up((remaining * 50) / 100, kCacheLineSize);
   std::size_t graph_size = align_up((remaining * 20) / 100, kCacheLineSize);
@@ -91,7 +91,7 @@ void init_superblock(Superblock &sb, uint64_t capacity,
   sb.dense_arrays_size = dense_size;
   offset += dense_size;
 
-  // Region 4: Graph region (HNSW neighbor lists + adjacency data).
+  // Region 4: Graph region (HNSW neighbor lists).
   sb.graph_offset = offset;
   sb.graph_size = graph_size;
   sb.graph_used = 0;

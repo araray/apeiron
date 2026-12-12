@@ -3,16 +3,20 @@
 // Apeiron — Superblock Tests
 // ============================================================================
 
+#include "apeiron/core/HyperArena.hpp"
 #include "apeiron/core/Superblock.hpp"
 #include "apeiron/core/Types.hpp"
+#include "test_helpers.hpp"
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <cstring>
 #include <vector>
 
 using namespace apeiron;
 using namespace apeiron::core;
+using apeiron::test::TempFile;
 
 // ---- Layout Verification --------------------------------------------------
 
@@ -22,6 +26,15 @@ TEST(Superblock, SizeIs4096) {
 
 TEST(Superblock, CacheLineAligned) {
     EXPECT_EQ(alignof(Superblock), 64u);
+}
+
+TEST(Superblock, VectorBaseOffsetLayout) {
+    // The field takes the first 8 bytes of the former reserved region;
+    // every preceding field keeps its original offset.
+    EXPECT_EQ(offsetof(Superblock, text_offset_table), 144u);
+    EXPECT_EQ(offsetof(Superblock, vector_base_offset), 152u);
+    EXPECT_EQ(offsetof(Superblock, reserved), 160u);
+    EXPECT_EQ(sizeof(Superblock), 4096u);
 }
 
 // ---- Initialization -------------------------------------------------------
@@ -67,6 +80,34 @@ TEST(Superblock, InitTimestampIsReasonable) {
 
     // Timestamp should be after 2025-01-01 (1735689600)
     EXPECT_GT(sb.creation_timestamp, 1735689600u);
+}
+
+TEST(Superblock, InitZeroesVectorBaseOffset) {
+    alignas(64) Superblock sb;
+    init_superblock(sb, 1000, 4 * 1024 * 1024);
+
+    // 0 means "legacy base-0 arena" for readers.
+    EXPECT_EQ(sb.vector_base_offset, 0u);
+}
+
+TEST(Superblock, VectorBaseOffsetRoundTrip) {
+    TempFile tf(".aprn");
+    {
+        ArenaOptions opts;
+        opts.path = tf.path();
+        opts.size_mb = 4;
+        opts.entity_capacity = 1024;
+        HyperArena arena(opts);
+        arena.superblock().vector_base_offset = 123456;
+        arena.flush();
+    }
+
+    ArenaOptions opts;
+    opts.path = tf.path();
+    opts.size_mb = 4;
+    opts.create_if_missing = false;
+    HyperArena reopened(opts);
+    EXPECT_EQ(reopened.superblock().vector_base_offset, 123456u);
 }
 
 // ---- Validation -----------------------------------------------------------

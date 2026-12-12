@@ -10,10 +10,14 @@
 //   - Each entity is a 64-bit index (EntityId).
 //   - Alive/dead status is tracked in a bitset: bit N = 1 means entity N
 //     is alive.
-//   - Allocation scans for the first zero bit (first-fit), or pops from
-//     a free-list of recycled IDs for O(1) reuse.
-//   - The bitmask and free-list head live inside the mmap'd arena, so
-//     all state persists across process restarts.
+//   - Allocation pops recycled IDs from a heap-side LIFO free stack
+//     (O(1) reuse); when the stack is empty it falls back to a
+//     first-fit scan of the bitmask.
+//   - The bitmask and the free-stack top (superblock free_list_head,
+//     observability only) live inside the mmap'd arena, so liveness
+//     state persists across process restarts. The stack itself is
+//     transient: it is rebuilt from the bitmask on open when the arena
+//     has live entities.
 //
 // Thread safety: NOT thread-safe. The HyperArena is expected to serialize
 // mutation operations externally (single-writer model).
@@ -28,6 +32,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <vector>
 
 namespace apeiron::core {
 
@@ -97,6 +102,10 @@ private:
     uint8_t*    bitmask_;
     uint64_t    capacity_;
 
+    /// Heap-side LIFO stack of recycled IDs (transient — not arena
+    /// memory). Back is the top; superblock free_list_head mirrors it.
+    std::vector<EntityId> free_stack_;
+
     // ---- Bitmask helpers --------------------------------------------------
     void set_bit(EntityId id) noexcept;
     void clear_bit(EntityId id) noexcept;
@@ -105,6 +114,10 @@ private:
     /// Scan for the first zero bit starting from `hint`.
     /// Returns kInvalidEntity if none found.
     [[nodiscard]] EntityId find_first_free(EntityId hint = 0) const noexcept;
+
+    /// Rebuild the free stack from the bitmask (all zero bits / holes),
+    /// lowest IDs first. Used on open when the arena has live entities.
+    void rebuild_free_stack();
 };
 
 } // namespace apeiron::core

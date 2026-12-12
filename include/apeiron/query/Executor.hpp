@@ -24,14 +24,20 @@
 #include "apeiron/query/AST.hpp"
 #include "apeiron/core/Graph.hpp"
 #include "apeiron/core/HNSWIndex.hpp"
+#include "apeiron/systems/PhysarumSolver.hpp"
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <variant>
 #include <vector>
+
+namespace apeiron::systems {
+struct MapperResult;
+}
 
 namespace apeiron::query {
 
@@ -131,6 +137,18 @@ struct QueryResult {
 
 // ---- Executor context (binds subsystems) -----------------------------------
 
+// ID conventions (executor boundary):
+//   - Everything the executor sees — result node ids, nn_search inputs and
+//     outputs, get_text/get_vector arguments — is a GRAPH NODE id: the
+//     position of an entity in the session's ascending list of live entity
+//     ids. Implementations translate node → entity internally where the
+//     backing store is entity-keyed (vector block, HNSW).
+//   - The HNSW-facing callback (core::HNSWIndex's get_vector) stays
+//     ENTITY-indexed: HNSW node metadata carries real entity ids and is
+//     fed straight back into it.
+//   - entity_to_node closes the loop for exec_search: HNSW search results
+//     carry entity ids, which the hook translates back to node ids.
+
 /// Holds references to the subsystems that the executor dispatches to.
 /// The caller is responsible for keeping these alive during execution.
 struct ExecutorContext {
@@ -142,6 +160,13 @@ struct ExecutorContext {
     /// Optional: Mapper result (for cluster queries).
     /// Caller owns the MapperResult; executor only reads it.
     const void* mapper_result = nullptr;  // Opaque; cast to MapperResult* internally.
+
+    /// Owned copy of the most recent MAPPER run, published by the executor
+    /// so SELECT * FROM clusters works within the same session. Takes
+    /// precedence over the caller-supplied mapper_result pointer.
+    /// shared_ptr (not unique_ptr) so ExecutorContext stays destructible
+    /// with only a forward declaration of systems::MapperResult.
+    std::shared_ptr<const systems::MapperResult> mapper_result_owned;
 
     /// Optional: callback for HNSW nearest-neighbor search on a node.
     /// (node_id, k) → vector of (neighbor_node_id, distance) pairs.
@@ -170,6 +195,28 @@ struct ExecutorContext {
     /// (node_id) → pointer to dim floats, or nullptr.
     using VectorCallback = std::function<const float*(uint32_t node_id)>;
     VectorCallback get_vector;
+
+    /// Optional: entity → graph-node translation for HNSW search results.
+    /// core::HNSWIndex reports real arena entity ids, which are not graph
+    /// node indices once entity ids have been recycled. exec_search uses
+    /// this hook when set and drops results it maps to kInvalidNode (an
+    /// entity without a graph node); when unset it falls back to treating
+    /// the entity id as the node id (graph-only / test contexts).
+    using EntityToNodeCallback = std::function<uint32_t(EntityId)>;
+    EntityToNodeCallback entity_to_node;
+
+    /// Base Physarum config for PATHFIND (wired from config/CLI by the
+    /// caller). CQL named args (iterations=, decay=) override the matching
+    /// fields per query; the remaining fields apply as-is.
+    systems::PhysarumConfig physarum;
+
+    /// Max text snippet length in SEARCH results (spec §13 default).
+    /// A later CLI/config wave may override this.
+    std::size_t snippet_max_len = 120;
+
+    /// Max nodes HOMOLOGY samples when sample=0 / auto (spec §13 default).
+    /// A later CLI/config wave may override this.
+    std::size_t homology_sample_cap = 500;
 };
 
 // ---- Executor --------------------------------------------------------------

@@ -69,8 +69,11 @@ private:
     /// Read an identifier or keyword starting at pos_.
     Token read_identifier();
 
-    /// Read a number (integer or float) starting at pos_.
+    /// Read a number (integer or float, optionally negative) starting at pos_.
     Token read_number();
+
+    /// Does a numeric literal start at position `i` (digit, or '.' + digit)?
+    [[nodiscard]] bool starts_number_at(uint32_t i) const noexcept;
 
     /// Read a quoted string starting at pos_.
     Token read_string(char quote);

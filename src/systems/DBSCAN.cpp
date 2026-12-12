@@ -31,10 +31,10 @@ DBSCAN::DBSCAN(const DBSCANConfig &config) : config_(config) {}
 
 std::vector<uint32_t>
 DBSCAN::range_query(uint32_t item_idx, uint32_t num_items,
-                    const DistanceFunction &dist_fn) const {
+                    const DistanceFunction &dist_fn, float epsilon) const {
   std::vector<uint32_t> neighbors;
   for (uint32_t j = 0; j < num_items; ++j) {
-    if (dist_fn(item_idx, j) <= config_.epsilon) {
+    if (dist_fn(item_idx, j) <= epsilon) {
       neighbors.push_back(j);
     }
   }
@@ -44,7 +44,7 @@ DBSCAN::range_query(uint32_t item_idx, uint32_t num_items,
 void DBSCAN::expand_cluster(int32_t cluster_id, uint32_t point_idx,
                             std::vector<uint32_t> &neighbors,
                             uint32_t num_items, const DistanceFunction &dist_fn,
-                            std::vector<int32_t> &labels,
+                            float epsilon, std::vector<int32_t> &labels,
                             std::vector<bool> &visited) const {
   labels[point_idx] = cluster_id;
 
@@ -56,7 +56,7 @@ void DBSCAN::expand_cluster(int32_t cluster_id, uint32_t point_idx,
     if (!visited[q]) {
       visited[q] = true;
 
-      auto q_neighbors = range_query(q, num_items, dist_fn);
+      auto q_neighbors = range_query(q, num_items, dist_fn, epsilon);
       if (q_neighbors.size() >= config_.min_points) {
         // q is a core point — add its neighbors to the expansion queue.
         for (uint32_t n : q_neighbors) {
@@ -82,6 +82,12 @@ void DBSCAN::expand_cluster(int32_t cluster_id, uint32_t point_idx,
 
 DBSCANResult DBSCAN::cluster_generic(uint32_t num_items,
                                      DistanceFunction dist_fn) const {
+  return cluster_with_epsilon(num_items, std::move(dist_fn), config_.epsilon);
+}
+
+DBSCANResult
+DBSCAN::cluster_with_epsilon(uint32_t num_items, DistanceFunction dist_fn,
+                             float epsilon) const {
   DBSCANResult result;
   result.labels.assign(num_items, -1); // -1 = unvisited/noise
 
@@ -97,7 +103,7 @@ DBSCANResult DBSCAN::cluster_generic(uint32_t num_items,
       continue;
     visited[i] = true;
 
-    auto neighbors = range_query(i, num_items, dist_fn);
+    auto neighbors = range_query(i, num_items, dist_fn, epsilon);
 
     if (neighbors.size() < config_.min_points) {
       // Mark as noise (may be reclaimed later by a neighboring cluster)
@@ -105,7 +111,7 @@ DBSCANResult DBSCAN::cluster_generic(uint32_t num_items,
     } else {
       // Start a new cluster
       expand_cluster(current_cluster, i, neighbors, num_items, dist_fn,
-                     result.labels, visited);
+                     epsilon, result.labels, visited);
       ++current_cluster;
     }
   }
@@ -144,7 +150,16 @@ DBSCAN::cluster_points(const std::vector<std::vector<float>> &points) const {
     return core::simd::distance_l2(points[i].data(), points[j].data(), dim);
   };
 
-  return cluster_generic(num_items, std::move(dist_fn));
+  // Resolve the kAutoEpsilon sentinel via the k-NN distance heuristic.
+  // (Point-mode only: the graph-based entries treat epsilon as an
+  // edge-weight threshold, where a k-NN heuristic is not meaningful.)
+  float epsilon = config_.epsilon;
+  if (epsilon == kAutoEpsilon) {
+    epsilon = estimate_epsilon(num_items, dist_fn, config_.auto_epsilon_k,
+                               config_.auto_epsilon_percentile);
+  }
+
+  return cluster_with_epsilon(num_items, std::move(dist_fn), epsilon);
 }
 
 // ---- Graph-based clustering -----------------------------------------------
@@ -166,29 +181,6 @@ DBSCANResult DBSCAN::cluster_graph(const core::Graph &graph) const {
   // if they share a direct edge. The epsilon parameter becomes the
   // minimum edge weight required for the edge to count as a neighbor
   // connection.
-
-  DistanceFunction dist_fn = [&graph, this](uint32_t i, uint32_t j) -> float {
-    if (i == j)
-      return 0.0f;
-    if (i >= graph.num_nodes())
-      return std::numeric_limits<float>::infinity();
-
-    auto nbrs = graph.neighbors(i);
-    for (const auto &e : nbrs) {
-      if (e.target == j && e.weight >= config_.epsilon) {
-        // Connected with sufficient weight: distance is 0 (within epsilon)
-        return 0.0f;
-      }
-    }
-    return std::numeric_limits<float>::infinity(); // Not neighbors
-  };
-
-  // For the graph-based mode, we need epsilon to be >= 0 (any distance of 0
-  // should be within range). We use a small positive epsilon for range_query.
-  // However, range_query checks dist <= epsilon. Since connected pairs have
-  // dist = 0.0 and epsilon >= 0, all directly connected nodes with sufficient
-  // weight will be captured. Let's temporarily adjust epsilon for the generic
-  // algorithm to work correctly.
 
   // Build the result using a direct graph-neighbor approach for efficiency
   DBSCANResult result;

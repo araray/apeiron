@@ -62,9 +62,9 @@ enum class ConsistencyScope : uint8_t {
 /// Configuration for sheaf consistency computation.
 struct SheafConfig {
     float threshold        = 1.0f;     ///< Coboundary norm above which an edge is "inconsistent"
-    ConsistencyScope scope = ConsistencyScope::Global;
+    ConsistencyScope scope = ConsistencyScope::Global; ///< Reserved — no-op: the implementation never reads it (computation is always global).
     uint32_t sample        = 0;        ///< 0 = use all nodes; >0 = sample N nodes
-    bool use_embeddings    = true;     ///< Use embedding vectors (requires get_vector)
+    bool use_embeddings    = true;     ///< Reserved — no-op: the implementation never reads it.
 };
 
 // ---- Result types -----------------------------------------------------------

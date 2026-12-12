@@ -32,6 +32,7 @@
 #include "apeiron/ui/BrailleCanvas.hpp"
 #include "apeiron/ui/ForceLayout.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -60,8 +61,30 @@ struct NodeInfo {
 /// returns the response to display.
 using CommandHandler = std::function<std::string(const std::string& command)>;
 
+/// True when a command handler response requests exiting the TUI: an exact,
+/// case-insensitive match of "quit".
+[[nodiscard]] bool is_quit_response(const std::string& response);
+
 /// Callback to resolve node info for the Inspector pane.
 using NodeInfoResolver = std::function<NodeInfo(uint32_t node_id)>;
+
+// ---- Inspector content ------------------------------------------------------
+
+/// Styling hint for one line of Inspector pane content.
+enum class InspectorLineKind {
+    Normal,   ///< Plain text line
+    Snippet,  ///< Content-snippet body (rendered dimmed)
+    SheafOk,      ///< Sheaf score within threshold (rendered green)
+    SheafBad,     ///< Sheaf score above threshold (rendered red, bold)
+    Warning,      ///< Inconsistency warning marker (rendered red)
+    Accent,       ///< Section accent header (rendered blue, after a separator)
+};
+
+/// One line of Inspector pane content: text plus a styling hint.
+struct InspectorLine {
+    std::string text;
+    InspectorLineKind kind = InspectorLineKind::Normal;
+};
 
 // ---- TUI Application -------------------------------------------------------
 
@@ -106,6 +129,10 @@ public:
     /// Set the command handler for the bottom REPL pane.
     void set_command_handler(CommandHandler handler);
 
+    /// Set the number of command-history lines shown in the command pane
+    /// (clamped to at least 1; default 4).
+    void set_command_history_lines(size_t lines);
+
     /// Set the node info resolver for the Inspector pane.
     void set_node_info_resolver(NodeInfoResolver resolver);
 
@@ -119,13 +146,21 @@ public:
 
     // -- Run ------------------------------------------------------------------
 
-    /// Launch the interactive TUI. Blocks until the user presses 'q' or Ctrl-C.
+    /// Launch the interactive TUI. Blocks until the user quits ('q' outside
+    /// the command input, the "quit" command, or Ctrl-C).
     void run();
 
     /// Render a single frame to a string (for testing without FTXUI event loop).
     /// Returns the Braille canvas as a UTF-8 string with ANSI color.
     [[nodiscard]] std::string render_frame(uint32_t canvas_w_chars,
                                            uint32_t canvas_h_chars) const;
+
+    /// Build the Inspector pane content lines for the currently selected
+    /// node (headless; the interactive pane renders these with styling).
+    /// The content snippet is word-wrapped to `content_width` columns and
+    /// capped at a few lines.
+    [[nodiscard]] std::vector<InspectorLine>
+    inspector_lines(uint32_t content_width = 22) const;
 
     // -- State queries --------------------------------------------------------
 

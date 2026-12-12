@@ -19,13 +19,68 @@ Creating arena: "knowledge.aprn"
 Arena created successfully.
 ```
 
+### Ingest Documents
+
+```bash
+aprn ingest <file> [-o arena.aprn] [flags]
+```
+
+Chunks a document and ingests it in one pass: embeddings, HNSW index, and a
+k-NN graph. Supported input formats: `.txt`, `.csv`, `.jsonl`/`.ndjson`,
+`.md`, `.html`, `.json`.
+
+**Flags:**
+- `-o, --output <path>` — output arena (default: `output.aprn`)
+- `--dim N` — embedding dimension
+- `--chunk-size N`, `--chunk-overlap N`, `--min-chunk-len N` — chunking parameters
+- `--graph-k N` — k for the HNSW-derived graph
+- `--embeddings <file.bin>` — pre-computed embeddings (file provider)
+- `--embed-cmd <cmd>` — external embedding command (see below)
+- `--config <path>` — TOML config file
+
+**Example:**
+```bash
+$ aprn ingest README.md -o knowledge.aprn
+Ingesting: README.md
+  Output arena: knowledge.aprn
+  Embedder:     StubEmbeddingProvider (dim=128)
+  Chunk size:   512
+  Graph k:      10
+...
+Arena saved to: knowledge.aprn
+```
+
+#### Embedding Commands (`--embed-cmd`)
+
+`--embed-cmd` is available on `ingest`, `cql`, and `tui`. The value is a
+shell command passed through verbatim: Apeiron writes the text chunk to the
+command's stdin and reads `dim` floats from its stdout. Any embedder plugs
+in — including a persistent server-mode script that keeps the model loaded
+across chunks; `scripts/embed.py --server` implements one (length-prefixed
+protocol, model loaded once). The command string is passed through
+unchanged, so server-style embedders need no aprn-side handling:
+
+```bash
+$ aprn ingest docs.txt --embed-cmd "python3 scripts/embed.py --dim 384 --server"
+```
+
+```bash
+$ aprn ingest docs.txt --embed-cmd "python3 scripts/embed.py --dim 384"
+```
+
+On `cql`/`tui` the same flag selects the external provider for query-time
+text embedding; without it, queries fall back to the stub embedder.
+
 ### Inspect an Arena
 
 ```bash
 aprn info <path>
 ```
 
-Displays metadata about an existing arena file, including graph region (HNSW) statistics.
+Displays metadata about an existing arena file: superblock fields (including
+the vector-block base and embedding dimension), blob-heap and graph-region
+usage, and — when an index is present — the full HNSW statistics block. The
+arena is opened read-only.
 
 **Example:**
 ```bash
@@ -35,10 +90,22 @@ Arena: "knowledge.aprn"
   Entity capacity: 1048576
   Entity count:    100
   Components:      0
-  Graph region:    53656832 / 53656832 bytes
-  Blob heap used:  12800 / 80485120 bytes
+  Graph region:    262144 / 53656832 bytes
+  Blob heap used:  102400 / 80485120 bytes
+  Vector base:     65536 bytes
+  Embedding dim:   128
   File size:       268435456 bytes (256 MiB)
+  HNSW index:
+    nodes:           100 / 298092
+    max layer:       3 (of 6)
+    M / M0:          16 / 32
+    ef_construction: 200
+    ef_search:       50
+    dim:             128
+    metric:          Cosine
 ```
+
+An arena without an index prints `HNSW index:      none`.
 
 ### Index Vectors (Phase 1b)
 
@@ -64,13 +131,19 @@ SIMD backend: AVX2+FMA
 Arena flushed.
 ```
 
+**Index canonicality:** the vector block written by `index` is canonical —
+indexing an already-ingested arena supersedes the ingest-time vectors (the
+superblock's `vector_base_offset` is republished; last writer wins).
+
 ### Search Nearest Neighbors (Phase 1b)
 
 ```bash
 aprn query <arena> <query.bin> [-k N]
 ```
 
-Search for the k nearest neighbors of query vectors. Default k=10.
+Search for the k nearest neighbors of query vectors. Default k=10. The arena
+is opened read-only — queries never mutate the arena file. Results carry
+arena entity ids.
 
 **Example:**
 ```bash
@@ -86,32 +159,65 @@ Query 0 (182.6 µs, k=5):
   [4] entity=97   dist=0.679557
 ```
 
+### Run CQL Queries
+
+```bash
+aprn cql [-f arena.aprn] <query>
+```
+
+Runs a one-shot CQL (Categorical Query Language) statement: `SELECT`,
+`PREDICT`, `PATHFIND`, `NEAREST`, `SEARCH`, `HOMOLOGY`, `CONSISTENCY`,
+`MAPPER`, `STATS`, `HELP` — see `docs/CQL_USAGE.md` for the full grammar.
+With `-f <arena>` the query runs against the arena's HNSW-backed graph;
+without an arena (or when it cannot be loaded) a demo graph is used.
+
+`PATHFIND` defaults come from the `[physarum]` config section
+(`iterations`, `decay_rate`, `adaptation_step`); per-query `iterations=` /
+`decay=` named args override them.
+
+**Example:**
+```bash
+$ aprn cql -f knowledge.aprn 'STATS'
+$ aprn cql -f knowledge.aprn 'NEAREST 0 k=3'
+$ aprn cql -f knowledge.aprn --embed-cmd "python3 scripts/embed.py" 'SEARCH "quantum flux" k=5'
+```
+
 ### Interactive TUI Dashboard (Phase 3)
 
 ```bash
-aprn tui [<arena>]
+aprn tui [-f arena.aprn] [flags]
 ```
 
-Launch the interactive 4-pane terminal dashboard. Without an arena argument, a demo graph is rendered. The TUI features:
+Launch the interactive 4-pane terminal dashboard. Without an arena, a demo graph is rendered. The TUI features:
 
 - **Lens pane** (left): Layout parameter sliders (iterations, gravity), relayout button, graph stats
 - **Map pane** (center): Real-time Braille canvas graph visualization via FTXUI
 - **Inspector pane** (right): Node details, degree, community, hallucinated links
 - **Command pane** (bottom): REPL for commands (`help`, `stats`)
 
+**Flags:**
+- `-f, --file <arena>` — load the arena (HNSW graph, text, node info)
+- `--embed-cmd <cmd>` — external embedding command for semantic `SEARCH` (see `ingest`)
+- `--automata` — run background Cannistraci-Hebb link-prediction scans on the loaded graph (arena sessions only); hallucinated edges show up as you navigate
+- `--config <path>` — TOML config file
+
 **Navigation:** Arrow keys ← → cycle through nodes, `q` quits, `Enter` runs commands.
 
 ### Headless Braille Render (Phase 3)
 
 ```bash
-aprn render [-w WIDTH] [-h HEIGHT] [--no-color]
+aprn render [<path>] [-w WIDTH] [-h HEIGHT] [--no-color]
 ```
 
-Render a graph to Unicode Braille characters on stdout. Useful for scripting, piping to files, or terminals without FTXUI support.
+Render a graph to Unicode Braille characters on stdout. With `<path>`, the
+real arena graph is rendered (the k-NN graph built from the HNSW index; the
+arena is opened read-only). Without a path — or when the arena cannot be
+loaded — a demo graph is rendered instead. Useful for scripting, piping to
+files, or terminals without FTXUI support.
 
 **Example:**
 ```bash
-$ aprn render -w 80 -h 40 --no-color
+$ aprn render knowledge.aprn -w 80 -h 40 --no-color
 ⠀⠀⡏⠙⡻⠛⠭⠿⣫⣍⣉⠉⣉⣭⣛⡩⠭⠝⠛⠛⠉⠉...
 ⠀⠀⡗⠉⠀⠀⠀⠀⠀⠀⠈⠹⡫⡀⠀⠀⠀⠀⠀⠀⠀...
 ```

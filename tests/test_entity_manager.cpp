@@ -115,6 +115,77 @@ TEST_F(EntityManagerTest, ReallocateAfterDestroy) {
     EXPECT_TRUE(em.is_alive(*e2));
 }
 
+// ---- Free-stack reuse ------------------------------------------------------
+
+TEST_F(EntityManagerTest, DestroyPushesAllOntoFreeStack) {
+    auto& em = arena_->entities();
+
+    auto a = em.allocate();
+    auto b = em.allocate();
+    auto c = em.allocate();
+    ASSERT_TRUE(a.has_value());
+    ASSERT_TRUE(b.has_value());
+    ASSERT_TRUE(c.has_value());
+
+    // Destroy out of allocation order: B then A.
+    ASSERT_TRUE(em.destroy(*b));
+    ASSERT_TRUE(em.destroy(*a));
+
+    // free_list_head mirrors the stack top (last destroyed).
+    EXPECT_EQ(arena_->superblock().free_list_head, *a);
+
+    // LIFO: the most recently destroyed ID is reused first.
+    auto n0 = em.allocate();
+    auto n1 = em.allocate();
+    ASSERT_TRUE(n0.has_value());
+    ASSERT_TRUE(n1.has_value());
+    EXPECT_EQ(*n0, *a);
+    EXPECT_EQ(*n1, *b);
+
+    // Stack now empty — head resets, and the next allocation comes from
+    // the first-fit scan.
+    EXPECT_EQ(arena_->superblock().free_list_head, kInvalidEntity);
+    auto n2 = em.allocate();
+    ASSERT_TRUE(n2.has_value());
+    EXPECT_EQ(*n2, 3u);
+    EXPECT_TRUE(em.is_alive(*c)); // C was never destroyed.
+}
+
+TEST_F(EntityManagerTest, FreeStackRebuiltOnReopen) {
+    EntityId freed_id;
+    {
+        auto& em = arena_->entities();
+        auto e0 = em.allocate();
+        auto e1 = em.allocate();
+        auto e2 = em.allocate();
+        ASSERT_TRUE(e0.has_value());
+        ASSERT_TRUE(e1.has_value());
+        ASSERT_TRUE(e2.has_value());
+
+        freed_id = *e1;
+        ASSERT_TRUE(em.destroy(freed_id));
+        arena_->flush(false);
+        arena_.reset(); // Unmap; the file persists.
+    }
+
+    HyperArena reopened(ArenaOptions{
+        .path = tmp_.path(),
+        .size_mb = 4,
+        .entity_capacity = 1024,
+        .create_if_missing = false,
+    });
+
+    auto& em = reopened.entities();
+    EXPECT_EQ(em.count(), 2u); // e0 and e2 are still live.
+
+    // The hole from the previous session is immediately reusable
+    // (the only hole — the stack rebuild must find it).
+    auto reused = em.allocate();
+    ASSERT_TRUE(reused.has_value());
+    EXPECT_EQ(*reused, freed_id);
+    EXPECT_TRUE(em.is_alive(freed_id));
+}
+
 // ---- Capacity limits ------------------------------------------------------
 
 TEST_F(EntityManagerTest, AllocateFailsWhenFull) {

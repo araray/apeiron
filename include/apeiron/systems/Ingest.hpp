@@ -38,6 +38,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace apeiron::systems {
@@ -133,24 +134,54 @@ private:
 
 /// Calls an external subprocess to produce real embedding vectors.
 ///
-/// Protocol (line-oriented, one embedding per invocation):
-///   - Apeiron writes the text chunk as a single line to the process's stdin.
-///   - The process writes `dim` space-separated floats to stdout.
-///   - The process exits with code 0 on success.
+/// Two protocols are supported:
 ///
-/// Example usage:
-///   aprn ingest docs.txt --embed-cmd "python3 scripts/embed.py --dim 384"
+/// ONE-SHOT MODE (default; one subprocess per embed() call):
+///   - Apeiron writes the text chunk as a single line to the process's stdin
+///     (newlines/CRs in the text are replaced with spaces).
+///   - The process writes `dim` space-separated decimal floats to stdout.
+///   - The process exits with code 0 on success; a non-zero exit or a
+///     partial/insufficient float list is a failure.
+///   Example:
+///     aprn ingest docs.txt --embed-cmd "python3 scripts/embed.py --dim 384"
 ///
-/// The external command is invoked once per chunk. For batch efficiency,
-/// the command should ideally keep a persistent model loaded (e.g., via
-/// a long-running server mode). A reference Python script is provided
-/// in scripts/embed.py.
+/// SERVER MODE (one long-lived subprocess for the whole run; selected by
+/// passing `server_mode = true` OR by the command string containing the
+/// token `--server`, so `--embed-cmd "... --server"` gets it for free):
+///   Length-prefixed binary protocol, binary-safe (chunk text may contain
+///   arbitrary bytes, including newlines and NULs). All integers are
+///   unsigned 32-bit little-endian.
+///     Request  (Apeiron -> server stdin):
+///       u32 byte-length N, followed by N bytes of raw UTF-8 text.
+///     Response (server stdout -> Apeiron):
+///       u32 byte-length M, followed by M bytes holding M/4 little-endian
+///       float32 values; M MUST equal `dim * 4` exactly.
+///   The server keeps running across embed() calls and reads text from its
+///   stdin; EOF on stdin means "shut down cleanly". The subprocess is
+///   spawned lazily on the first embed() and is stopped by the destructor
+///   (stdin closed, then a bounded wait, then SIGKILL if still alive). If the
+///   server dies mid-run it is restarted exactly once and the failed embed()
+///   retried; a second failure surfaces as a failed embed() with details
+///   (including the server's captured stderr) in last_error(). The server's
+///   stderr is captured into a buffer and NEVER mixed into the response
+///   stream. A reference implementation of the server protocol is provided
+///   in scripts/embed.py (`--server`).
 class ExternalEmbeddingProvider final : public EmbeddingProvider {
 public:
-    /// @param command  Shell command to invoke (must accept text on stdin,
-    ///                 produce floats on stdout).
-    /// @param dim      Expected embedding dimension.
-    explicit ExternalEmbeddingProvider(std::string command, uint32_t dim);
+    /// @param command      Shell command to invoke (must accept text on
+    ///                     stdin, produce floats on stdout).
+    /// @param dim          Expected embedding dimension.
+    /// @param server_mode  Keep the subprocess alive across embed() calls
+    ///                     (length-prefixed protocol). Also enabled
+    ///                     automatically when `command` contains "--server".
+    /// @throws std::runtime_error on empty command or zero dimension.
+    explicit ExternalEmbeddingProvider(std::string command, uint32_t dim,
+                                       bool server_mode = false);
+
+    ~ExternalEmbeddingProvider() override;
+
+    ExternalEmbeddingProvider(const ExternalEmbeddingProvider&) = delete;
+    ExternalEmbeddingProvider& operator=(const ExternalEmbeddingProvider&) = delete;
 
     [[nodiscard]] bool embed(std::string_view text,
                              std::span<float> out) override;
@@ -162,10 +193,57 @@ public:
     /// Number of successful embeddings produced so far.
     [[nodiscard]] uint32_t count() const noexcept { return count_; }
 
+    /// True when server mode is active (explicit or auto-detected).
+    [[nodiscard]] bool server_mode() const noexcept { return server_mode_; }
+
+    /// Diagnostic message describing the most recent failure (empty when the
+    /// last operation succeeded). In server mode includes the server's
+    /// captured stderr output. One-shot mode failures carry only the static
+    /// reason.
+    [[nodiscard]] const std::string& last_error() const noexcept {
+        return last_error_;
+    }
+
 private:
+    /// One-shot popen path (legacy behavior, unchanged).
+    bool embed_oneshot(std::string_view text, std::span<float> out);
+
+    /// Server-mode exchange: one request/response round trip on the live
+    /// subprocess. Returns false on EOF, write/read error, or protocol
+    /// violation (the subprocess is then considered dead and will be reaped).
+    bool server_exchange(std::string_view text, std::span<float> out);
+
+    /// Spawn the server subprocess if it is not running.
+    bool start_server(std::string& err);
+
+    /// Close the server's stdin, wait up to ~2s for it to exit, then SIGKILL
+    /// and reap it. Closes all pipe descriptors.
+    void stop_server();
+
+    /// Kill and reap the server subprocess immediately (mid-run failure path).
+    void reap_server();
+
+    /// Drain whatever the server has written to stderr into server_stderr_
+    /// (non-blocking; bounded buffer).
+    void drain_server_stderr();
+
+    /// Compose last_error_ from a failure phase and the captured stderr.
+    void record_server_error(const char* phase);
+
     std::string command_;
     uint32_t dim_;
     uint32_t count_ = 0;
+    bool server_mode_ = false;
+    std::string last_error_;
+
+    // Server-mode process state (POSIX). All descriptors/pid are -1 when the
+    // server is not running.
+    int server_pid_   = -1;
+    int server_in_fd_ = -1;   ///< Parent -> server stdin (request bytes).
+    int server_out_fd_ = -1;  ///< Server stdout -> parent (response bytes).
+    int server_err_fd_ = -1;  ///< Server stderr -> parent (diagnostics).
+    std::string server_stderr_;  ///< Bounded capture of server stderr.
+    bool restarted_ = false;    ///< One automatic restart is allowed.
 };
 
 // ---- Document Chunker -------------------------------------------------------
@@ -211,6 +289,7 @@ enum class InputFormat : uint8_t {
     Markdown,    ///< Markdown file (formatting stripped to plain text)
     HTML,        ///< HTML file (tags stripped, text content extracted)
     JSON,        ///< JSON file (text fields extracted from nested structure)
+    PDF,         ///< PDF file (text extracted via pdftotext, poppler-utils)
 };
 
 /// Detect input file format from extension.
@@ -220,6 +299,8 @@ enum class InputFormat : uint8_t {
 /// For PlainText: returns a single document (the file content).
 /// For CSV: returns one document per row (using the first text column).
 /// For JSONL: returns one document per line (the "text" field).
+/// For PDF: runs `pdftotext -layout` (poppler-utils) and returns one
+/// document; fails with an error if the tool is unavailable.
 ///
 /// @param path     File path.
 /// @param format   File format.
@@ -319,6 +400,14 @@ private:
 
     /// Base offset in the blob heap where text starts.
     uint64_t text_blob_base_ = 0;
+
+    /// Entity ids allocated during the current ingest run, in chunk order.
+    std::vector<EntityId> entity_ids_;
+
+    /// Maps an entity id to its chunk slot (index into the contiguous
+    /// vector block). Entity ids may be non-contiguous after recycling,
+    /// so slots must never be derived from ids arithmetically.
+    std::unordered_map<EntityId, uint32_t> entity_slot_;
 
     /// Build the kNN graph from HNSW layer-0 edges.
     void build_graph_from_hnsw();

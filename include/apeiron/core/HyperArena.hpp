@@ -120,6 +120,13 @@ public:
     /// Total mapped size in bytes.
     [[nodiscard]] std::size_t mapped_size() const { return mmap_.size(); }
 
+    /// True when the arena was opened read-only: any write into the
+    /// mapping faults, so metadata maintenance (e.g. graph_used sync)
+    /// must be skipped.
+    [[nodiscard]] bool read_only() const noexcept {
+        return mmap_.access() == platform::MapAccess::ReadOnly;
+    }
+
 private:
     platform::MemoryMap               mmap_;
     Superblock*                       sb_ = nullptr;

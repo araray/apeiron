@@ -22,6 +22,7 @@
 #include <cmath>
 #include <iomanip>
 #include <numeric>
+#include <queue>
 #include <set>
 #include <sstream>
 #include <unordered_map>
@@ -37,7 +38,7 @@ namespace {
 class UnionFind {
 public:
     explicit UnionFind(uint32_t n)
-        : parent_(n), rank_(n, 0), birth_(n, 0.0f) {
+        : parent_(n), rank_(n, 0) {
         std::iota(parent_.begin(), parent_.end(), 0u);
     }
 
@@ -78,7 +79,6 @@ public:
 private:
     std::vector<uint32_t> parent_;
     std::vector<uint32_t> rank_;
-    std::vector<float>    birth_;
 };
 
 /// Filtration edge: (distance, vertex_i, vertex_j).
@@ -364,35 +364,10 @@ static std::vector<PersistenceInterval> compute_dim1(
         }
     }
 
-    // Find unpaired positive edges (infinite dim-1 bars = essential cycles).
-    // An edge is positive for dim-1 if:
-    //   1. Its boundary reduced to zero (no low[x] references it as a killer)
-    //   2. It created a cycle (both endpoints were already connected)
-    for (uint32_t ei = 0; ei < num_edges; ++ei) {
-        uint32_t simplex_idx = n + ei;
-        // Check if this edge is NOT paired as a negative (not stored in low)
-        // and IS a cycle-creating edge
-        bool is_negative = reduced_columns.count(simplex_idx) > 0;
-        if (is_negative) continue; // This edge killed a dim-0 feature
-
-        // Check if any triangle paired with this edge (low[simplex_idx] set)
-        if (low[simplex_idx] != UINT32_MAX) continue; // Killed by a triangle
-
-        // This edge creates a cycle that was never filled → infinite bar
-        // But only if it actually creates a cycle.
-        // We need to check: at the time this edge enters, are its endpoints
-        // already connected? We reconstruct this by checking if the edge's
-        // boundary reduced to zero in the persistence algorithm.
-        // Since we didn't track which edges reduced to zero, we use a
-        // simpler criterion: if the edge's boundary reduced to empty above,
-        // it's a cycle-creator. We need to re-check...
-        //
-        // Actually, a cleaner approach: an edge creates a dim-1 cycle if
-        // and only if adding it does NOT reduce the number of components.
-        // We track this with a separate union-find pass.
-    }
-
-    // Simpler approach for infinite dim-1 bars: re-process edges with UF
+    // Find unpaired positive edges (infinite dim-1 bars = essential
+    // cycles): an edge creates a dim-1 cycle if and only if adding it does
+    // NOT reduce the number of components, which we track with a separate
+    // union-find pass.
     {
         UnionFind uf_check(n);
         for (uint32_t ei = 0; ei < num_edges; ++ei) {
@@ -436,25 +411,38 @@ std::vector<PersistenceInterval> compute_persistence(
         return {};
     }
 
-    // Step 1: Build and sort the edge filtration.
+    // Step 1: Build and sort the edge filtration. When the number of
+    // candidate pairs exceeds max_edges, retain the globally smallest
+    // max_edges distances via a bounded max-heap keyed by distance;
+    // lexicographic-first truncation would bias the filtration toward
+    // low-index vertices and can split tight clusters.
     uint64_t total_edges = static_cast<uint64_t>(n) * (n - 1) / 2;
     auto safe_edge_count = std::min(
         total_edges, static_cast<uint64_t>(config.max_edges));
 
-    std::vector<FiltEdge> edges;
-    edges.reserve(static_cast<std::size_t>(safe_edge_count));
-
-    float auto_threshold = 0.0f;
+    std::priority_queue<FiltEdge> retained;
 
     for (uint32_t i = 0; i < n; ++i) {
         for (uint32_t j = i + 1; j < n; ++j) {
             float d = distance_fn(i, j);
             if (config.max_threshold > 0.0f && d > config.max_threshold) continue;
-            edges.push_back(FiltEdge{.dist = d, .i = i, .j = j});
-            auto_threshold = std::max(auto_threshold, d);
-            if (edges.size() >= safe_edge_count) break;
+            if (retained.size() < safe_edge_count) {
+                retained.push(FiltEdge{.dist = d, .i = i, .j = j});
+            } else if (d < retained.top().dist) {
+                retained.pop();
+                retained.push(FiltEdge{.dist = d, .i = i, .j = j});
+            }
         }
-        if (edges.size() >= safe_edge_count) break;
+    }
+
+    std::vector<FiltEdge> edges;
+    edges.reserve(retained.size());
+
+    float auto_threshold = 0.0f;
+    while (!retained.empty()) {
+        auto_threshold = std::max(auto_threshold, retained.top().dist);
+        edges.push_back(retained.top());
+        retained.pop();
     }
 
     std::sort(edges.begin(), edges.end());

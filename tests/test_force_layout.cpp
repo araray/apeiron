@@ -9,6 +9,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <numeric>
 #include <set>
@@ -388,4 +389,171 @@ TEST(ForceLayout, TotalEnergy_Positive) {
     ForceLayout layout;
     layout.compute(g);
     EXPECT_GT(layout.total_energy(), 0.0f);
+}
+
+// ============================================================================
+// Barnes-Hut Acceleration
+// ============================================================================
+
+/// Create two disconnected cliques of `size` nodes each (no edges between
+/// them): a two-cluster structure for layout sanity checks.
+static Graph make_two_clusters(uint32_t size) {
+    Graph g(size * 2);
+    for (uint32_t c = 0; c < 2; c++) {
+        for (uint32_t i = 0; i < size; i++) {
+            for (uint32_t j = i + 1; j < size; j++) {
+                g.add_edge(c * size + i, c * size + j);
+            }
+        }
+    }
+    return g;
+}
+
+TEST(ForceLayout, BarnesHut_TwoClusters_StaySeparated) {
+    // Same seed, same graph: the approximate layout (theta = 0.9) should
+    // preserve the structural properties of the exact one — the two
+    // clusters end up in separate spatial regions and the total energy
+    // stays in a sane range relative to the exact result.
+    const uint32_t cluster = 30;
+    auto g = make_two_clusters(cluster);
+
+    ForceLayoutParams params;
+    params.iterations = 200;
+    params.seed = 42;
+
+    ForceLayoutParams bh_params = params;
+    bh_params.barnes_hut_theta = 0.9;
+
+    ForceLayout bh(bh_params), exact(params);
+    bh.compute(g);
+    exact.compute(g);
+
+    const auto& pos = bh.positions();
+    ASSERT_EQ(pos.size(), 2u * cluster);
+
+    std::vector<uint32_t> ids_a(cluster), ids_b(cluster);
+    std::iota(ids_a.begin(), ids_a.end(), 0u);
+    std::iota(ids_b.begin(), ids_b.end(), cluster);
+
+    // Cluster centroids stay separated relative to the cluster diameter
+    // (the criterion used by DisconnectedComponents_SeparateSpatially).
+    auto ca = centroid(pos, ids_a);
+    auto cb = centroid(pos, ids_b);
+    float max_intra = 0;
+    for (uint32_t i = 0; i < cluster; i++) {
+        for (uint32_t j = i + 1; j < cluster; j++) {
+            max_intra = std::max(max_intra, dist(pos[i], pos[j]));
+            max_intra = std::max(max_intra, dist(pos[cluster + i], pos[cluster + j]));
+        }
+    }
+    EXPECT_GT(dist(ca, cb), max_intra * 0.5f);
+
+    // total_energy() is always computed exactly; the approximate layout
+    // should land in a comparable energy range. Measured spread across
+    // seeds is within ~±2% of the exact energy, so this band catches
+    // gross approximation errors without being platform-sensitive.
+    const float e_bh = bh.total_energy();
+    const float e_exact = exact.total_energy();
+    EXPECT_GT(e_bh, 0.0f);
+    EXPECT_GT(e_bh, e_exact * 0.5f);
+    EXPECT_LT(e_bh, e_exact * 1.5f);
+}
+
+TEST(ForceLayout, BarnesHut_SmallTheta_MatchesExact) {
+    // At a small opening angle (theta = 0.1) almost every cell fails the
+    // s/d < theta test, so the traversal degenerates to exact leaf
+    // interactions: the layout must reproduce the exact one. Measured
+    // deviation is < 1e-5 units; the tolerance only guards against gross
+    // force-model errors (wrong sign, missing self-skip, ...).
+    Graph g(6);
+    g.add_edge(0, 1);
+    g.add_edge(1, 2);
+    g.add_edge(2, 0);
+    g.add_edge(3, 4);
+    g.add_edge(4, 5);
+    g.add_edge(5, 3);
+
+    ForceLayoutParams params;
+    params.iterations = 60;
+    params.seed = 42;
+
+    ForceLayoutParams bh_params = params;
+    bh_params.barnes_hut_theta = 0.1;
+
+    ForceLayout bh(bh_params), exact(params);
+    bh.compute(g);
+    exact.compute(g);
+
+    ASSERT_EQ(bh.positions().size(), exact.positions().size());
+    for (size_t i = 0; i < exact.positions().size(); i++) {
+        EXPECT_NEAR(bh.positions()[i].x, exact.positions()[i].x, 0.1f);
+        EXPECT_NEAR(bh.positions()[i].y, exact.positions()[i].y, 0.1f);
+    }
+}
+
+TEST(ForceLayout, BarnesHut_PerfSmoke_LargeGraph) {
+    // N = 8000 with a sparse graph so repulsion dominates: the exact path
+    // evaluates ~32M pairs per iteration while Barnes-Hut visits only a
+    // small fraction of the tree per body. Iterations are kept low so the
+    // whole test stays well under 30s even on loaded CI machines.
+    constexpr uint32_t kN = 8000;
+    Graph g(kN);
+    for (uint32_t i = 0; i + 1 < kN; i++) {
+        g.add_edge(i, i + 1);
+    }
+
+    ForceLayoutParams params;
+    params.width = 1000.0f;
+    params.height = 1000.0f;
+    params.iterations = 10;
+    params.seed = 7;
+
+    ForceLayout exact(params);
+    const auto t0 = std::chrono::steady_clock::now();
+    exact.compute(g);
+    const auto t1 = std::chrono::steady_clock::now();
+
+    ForceLayoutParams bh_params = params;
+    bh_params.barnes_hut_theta = 0.5;
+    ForceLayout bh(bh_params);
+    const auto t2 = std::chrono::steady_clock::now();
+    bh.compute(g);
+    const auto t3 = std::chrono::steady_clock::now();
+
+    const double t_exact = std::chrono::duration<double>(t1 - t0).count();
+    const double t_bh = std::chrono::duration<double>(t3 - t2).count();
+
+    // The approximate layout must still be valid
+    ASSERT_EQ(bh.positions().size(), kN);
+    for (const auto& p : bh.positions()) {
+        ASSERT_TRUE(std::isfinite(p.x) && std::isfinite(p.y));
+    }
+
+    // Barnes-Hut should be at least ~2x faster; the measured margin is
+    // much larger, so this stays robust under CI timing variance.
+    EXPECT_LT(t_bh, t_exact * 0.5);
+}
+
+TEST(ForceLayout, BarnesHut_NegativeTheta_UsesExactPath) {
+    // Negative theta is documented as equivalent to 0.0: same seed must
+    // produce bit-identical positions to the exact layout.
+    auto g = make_path(12);
+
+    ForceLayoutParams zero;
+    zero.iterations = 30;
+    zero.seed = 5;
+    zero.barnes_hut_theta = 0.0;
+
+    ForceLayoutParams negative = zero;
+    negative.barnes_hut_theta = -1.0;
+
+    ForceLayout l_zero(zero), l_negative(negative);
+    l_zero.compute(g);
+    l_negative.compute(g);
+
+    ASSERT_EQ(l_negative.positions().size(), l_zero.positions().size());
+    for (size_t i = 0; i < l_zero.positions().size(); i++) {
+        EXPECT_FLOAT_EQ(l_negative.positions()[i].x, l_zero.positions()[i].x);
+        EXPECT_FLOAT_EQ(l_negative.positions()[i].y, l_zero.positions()[i].y);
+    }
 }

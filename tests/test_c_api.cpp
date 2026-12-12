@@ -11,12 +11,55 @@
 #include "apeiron/bindings/apeiron_c.h"
 #include "test_helpers.hpp"
 
+// The C ABI exposes no blob writer, so fixtures are laid down through the
+// C++ engine side and then read back through the C API.
+#include "apeiron/core/HyperArena.hpp"
+
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstring>
+#include <fstream>
+#include <span>
 #include <string>
+#include <vector>
 
 using apeiron::test::TempFile;
+
+namespace {
+
+/// Deterministic prose-like filler (word-separated, so the chunker's
+/// word-boundary logic behaves like real text).
+std::string make_prose_text(std::size_t approx_chars) {
+    static const char* const kWords[] = {
+        "arena", "vector", "graph",  "entity",  "cluster", "node",
+        "edge",  "search", "embed",  "index",   "chunk",   "blob",
+        "query", "hnsw",   "community"};
+    std::string text;
+    uint32_t seed = 1234567u;
+    while (text.size() < approx_chars) {
+        seed = seed * 1103515245u + 12345u;
+        text += kWords[(seed >> 16) % 15];
+        text += ' ';
+    }
+    return text;
+}
+
+std::span<const std::byte> as_float_bytes(const std::vector<float>& v) {
+    return std::as_bytes(std::span<const float>{v.data(), v.size()});
+}
+
+apeiron::core::ArenaOptions fixture_opts(const std::filesystem::path& p,
+                                         std::size_t size_mb) {
+    apeiron::core::ArenaOptions opts{};
+    opts.path = p;
+    opts.size_mb = size_mb;
+    opts.entity_capacity = 1024;
+    opts.create_if_missing = true;
+    return opts;
+}
+
+} // anonymous namespace
 
 // ============================================================================
 // Version
@@ -173,4 +216,311 @@ TEST(CApi, HNSWNullSafe) {
     EXPECT_EQ(aprn_hnsw_node_count(nullptr), 0u);
     EXPECT_EQ(aprn_hnsw_insert(nullptr, 0), UINT32_MAX);
     aprn_hnsw_destroy(nullptr);
+}
+
+// ============================================================================
+// Blob Heap — happy path
+// ============================================================================
+
+TEST(CApi, BlobReadRoundTrip) {
+    TempFile tf(".aprn");
+    const std::string payload =
+        "apeiron-blob-heap-round-trip-payload-0123456789";
+    {
+        apeiron::core::HyperArena arena(fixture_opts(tf.path(), 4));
+        auto off = arena.blob_append(payload);
+        ASSERT_TRUE(off.has_value());
+        EXPECT_EQ(*off, 0u); // first append starts at blob-heap offset 0
+        arena.flush();
+    }
+
+    auto* arena = aprn_arena_open(tf.path().c_str(), 4, 1024, 0, 0);
+    ASSERT_NE(arena, nullptr);
+
+    const void* out = nullptr;
+    auto n = aprn_blob_read(arena, 0,
+                            static_cast<uint32_t>(payload.size()), &out);
+    ASSERT_EQ(n, payload.size());
+    EXPECT_EQ(std::memcmp(out, payload.data(), payload.size()), 0);
+
+    // Out-of-range read reports failure instead of crashing.
+    EXPECT_EQ(aprn_blob_read(arena, 1ull << 40, 16, &out), 0u);
+
+    aprn_arena_destroy(arena);
+}
+
+// ============================================================================
+// Vector access — superblock base correction
+// ============================================================================
+
+TEST(CApi, GetVectorLegacyBaseZero) {
+    TempFile tf(".aprn");
+    const uint32_t dim = 4;
+    {
+        apeiron::core::HyperArena arena(fixture_opts(tf.path(), 4));
+        std::vector<float> v0 = {1.f, 2.f, 3.f, 4.f};
+        std::vector<float> v1 = {5.f, 6.f, 7.f, 8.f};
+        ASSERT_TRUE(arena.blob_append(as_float_bytes(v0)).has_value());
+        ASSERT_TRUE(arena.blob_append(as_float_bytes(v1)).has_value());
+        for (int i = 0; i < 2; ++i) {
+            ASSERT_TRUE(arena.entities().allocate().has_value());
+        }
+        // Legacy layout: vectors at blob-heap offset 0.
+        EXPECT_EQ(arena.superblock().vector_base_offset, 0u);
+        arena.flush();
+    }
+
+    auto* arena = aprn_arena_open(tf.path().c_str(), 4, 1024, 0, 0);
+    ASSERT_NE(arena, nullptr);
+
+    const float* out = nullptr;
+    ASSERT_EQ(aprn_get_vector(arena, 0, dim, &out), 1);
+    EXPECT_FLOAT_EQ(out[0], 1.f);
+    EXPECT_FLOAT_EQ(out[3], 4.f);
+
+    ASSERT_EQ(aprn_get_vector(arena, 1, dim, &out), 1);
+    EXPECT_FLOAT_EQ(out[0], 5.f);
+    EXPECT_FLOAT_EQ(out[3], 8.f);
+
+    // Past the written block: unavailable.
+    EXPECT_EQ(aprn_get_vector(arena, 2, dim, &out), 0);
+    // Null-safety.
+    EXPECT_EQ(aprn_get_vector(nullptr, 0, dim, &out), 0);
+
+    aprn_arena_destroy(arena);
+}
+
+TEST(CApi, GetVectorHonorsSuperblockBase) {
+    TempFile tf(".aprn");
+    const uint32_t dim = 4;
+    constexpr uint64_t kBase = 64; // padding region precedes the vectors
+    {
+        apeiron::core::HyperArena arena(fixture_opts(tf.path(), 4));
+        std::vector<std::byte> pad(kBase, std::byte{0xAB});
+        ASSERT_TRUE(arena.blob_append(pad).has_value());
+        std::vector<std::vector<float>> vecs = {
+            {1.f, 2.f, 3.f, 4.f},
+            {5.f, 6.f, 7.f, 8.f},
+            {9.f, 10.f, 11.f, 12.f},
+        };
+        for (const auto& v : vecs) {
+            ASSERT_TRUE(arena.blob_append(as_float_bytes(v)).has_value());
+        }
+        arena.superblock().vector_base_offset = kBase;
+        for (int i = 0; i < 3; ++i) {
+            ASSERT_TRUE(arena.entities().allocate().has_value());
+        }
+        arena.flush();
+    }
+
+    auto* arena = aprn_arena_open(tf.path().c_str(), 4, 1024, 0, 0);
+    ASSERT_NE(arena, nullptr);
+
+    const float* out = nullptr;
+    // Entity 2 lives at base + 2*dim*4; without base correction the read
+    // would land in the 0xAB padding region.
+    ASSERT_EQ(aprn_get_vector(arena, 2, dim, &out), 1);
+    EXPECT_FLOAT_EQ(out[0], 9.f);
+    EXPECT_FLOAT_EQ(out[3], 12.f);
+
+    ASSERT_EQ(aprn_get_vector(arena, 0, dim, &out), 1);
+    EXPECT_FLOAT_EQ(out[0], 1.f);
+
+    // Past the written block: unavailable.
+    EXPECT_EQ(aprn_get_vector(arena, 3, dim, &out), 0);
+
+    aprn_arena_destroy(arena);
+}
+
+// ============================================================================
+// HNSW — insert / search happy path
+// ============================================================================
+
+TEST(CApi, HNSWInsertSearchRoundTrip) {
+    TempFile tf(".aprn");
+    const uint32_t dim = 4;
+    constexpr uint64_t kBase = 32;
+    {
+        apeiron::core::HyperArena arena(fixture_opts(tf.path(), 8));
+        std::vector<std::byte> pad(kBase, std::byte{0xCD});
+        ASSERT_TRUE(arena.blob_append(pad).has_value());
+        // Two entities per one-hot direction; entity i's vector is vecs[i].
+        std::vector<std::vector<float>> vecs = {
+            {1.f, 0.f, 0.f, 0.f}, {1.f, 0.f, 0.f, 0.f},
+            {0.f, 1.f, 0.f, 0.f}, {0.f, 1.f, 0.f, 0.f},
+            {0.f, 0.f, 1.f, 0.f}, {0.f, 0.f, 1.f, 0.f},
+            {0.f, 0.f, 0.f, 1.f}, {0.f, 0.f, 0.f, 1.f},
+        };
+        for (const auto& v : vecs) {
+            ASSERT_TRUE(arena.blob_append(as_float_bytes(v)).has_value());
+        }
+        arena.superblock().vector_base_offset = kBase;
+        for (int i = 0; i < 8; ++i) {
+            ASSERT_TRUE(arena.entities().allocate().has_value());
+        }
+        arena.flush();
+    }
+
+    auto* arena = aprn_arena_open(tf.path().c_str(), 8, 1024, 0, 0);
+    ASSERT_NE(arena, nullptr);
+
+    auto* idx = aprn_hnsw_create(arena, dim, 0, 0, 0);
+    ASSERT_NE(idx, nullptr);
+
+    // Insert out of entity order so node ids and entity ids diverge:
+    // node i holds entity order[i].
+    const std::vector<uint64_t> order = {4, 5, 6, 7, 0, 1, 2, 3};
+    for (uint32_t i = 0; i < order.size(); ++i) {
+        EXPECT_EQ(aprn_hnsw_insert(idx, order[i]), i);
+    }
+    EXPECT_EQ(aprn_hnsw_node_count(idx), 8u);
+
+    // Query with entity 4's vector (one-hot along dim 2).
+    std::vector<float> query = {0.f, 0.f, 1.f, 0.f};
+    aprn_search_result_t results[3] = {};
+    auto n = aprn_hnsw_search(idx, query.data(), 3, results);
+    ASSERT_EQ(n, 3u);
+    EXPECT_LT(results[0].distance, 0.01f); // identical vector
+    // The two entities sharing that direction occupy the top two slots and
+    // are reported as REAL entity ids (4 and 5), not internal node ids.
+    std::vector<uint64_t> top2 = {results[0].entity_id, results[1].entity_id};
+    std::sort(top2.begin(), top2.end());
+    EXPECT_EQ(top2[0], 4u);
+    EXPECT_EQ(top2[1], 5u);
+    EXPECT_GT(results[2].distance, 0.5f); // orthogonal direction
+
+    aprn_hnsw_destroy(idx);
+    aprn_arena_destroy(arena);
+}
+
+// ============================================================================
+// Pipeline — file-backed embeddings
+// ============================================================================
+
+TEST(CApi, PipelineCreateFileNullAndDimChecks) {
+    EXPECT_EQ(aprn_pipeline_create_file(nullptr, "x.bin", 0, 256, 5), nullptr);
+    EXPECT_NE(aprn_last_error(), nullptr);
+
+    TempFile tf(".aprn");
+    auto* arena = aprn_arena_open(tf.path().c_str(), 4, 1024, 1, 0);
+    ASSERT_NE(arena, nullptr);
+
+    EXPECT_EQ(aprn_pipeline_create_file(arena, nullptr, 0, 256, 5), nullptr);
+    EXPECT_NE(aprn_last_error(), nullptr);
+
+    EXPECT_EQ(aprn_pipeline_create_file(arena, "/nonexistent/apeiron_vecs.bin",
+                                        0, 256, 5),
+              nullptr);
+    EXPECT_NE(aprn_last_error(), nullptr);
+
+    aprn_arena_destroy(arena);
+}
+
+TEST(CApi, PipelineCreateFileAndIngest) {
+    // Documented binary format: u32 count, u32 dim, count*dim row-major
+    // little-endian floats.
+    TempFile vecs(".bin");
+    {
+        std::ofstream out(vecs.path(), std::ios::binary);
+        const uint32_t count = 128;
+        const uint32_t dim = 8;
+        out.write(reinterpret_cast<const char*>(&count), sizeof(count));
+        out.write(reinterpret_cast<const char*>(&dim), sizeof(dim));
+        for (uint32_t j = 0; j < count * dim; ++j) {
+            float v = static_cast<float>(static_cast<int>(j % 17) - 8) * 0.125f;
+            out.write(reinterpret_cast<const char*>(&v), sizeof(v));
+        }
+    }
+    TempFile txt(".txt");
+    {
+        std::ofstream out(txt.path());
+        out << make_prose_text(4000);
+    }
+    TempFile tf(".aprn");
+    auto* arena = aprn_arena_open(tf.path().c_str(), 8, 1024, 1, 0);
+    ASSERT_NE(arena, nullptr);
+
+    // Non-zero dim disagreeing with the file header must be rejected.
+    EXPECT_EQ(aprn_pipeline_create_file(arena, vecs.path().c_str(), 16, 256, 5),
+              nullptr);
+    EXPECT_NE(aprn_last_error(), nullptr);
+
+    auto* pipeline = aprn_pipeline_create_file(arena, vecs.path().c_str(), 8, 256, 5);
+    ASSERT_NE(pipeline, nullptr);
+
+    uint32_t chunks = 0, nodes = 0;
+    ASSERT_EQ(aprn_pipeline_ingest_file(pipeline, txt.path().c_str(),
+                                        &chunks, &nodes),
+              0);
+    EXPECT_GT(chunks, 0u);
+    EXPECT_EQ(nodes, chunks); // one HNSW node per chunk
+    EXPECT_EQ(aprn_arena_entity_count(arena), static_cast<uint64_t>(chunks));
+    EXPECT_EQ(aprn_arena_embedding_dim(arena), 8u); // persisted by pipeline
+
+    aprn_pipeline_destroy(pipeline);
+    aprn_arena_destroy(arena);
+}
+
+// ============================================================================
+// CQL over the C ABI — vector-aware wiring end-to-end
+// ============================================================================
+
+TEST(CApi, CQLWithHnswEndToEnd) {
+    TempFile tf(".aprn");
+    auto* arena = aprn_arena_open(tf.path().c_str(), 8, 1024, 1, 0);
+    ASSERT_NE(arena, nullptr);
+
+    TempFile txt(".txt");
+    {
+        std::ofstream out(txt.path());
+        out << make_prose_text(4000);
+    }
+
+    auto* pipeline = aprn_pipeline_create_stub(arena, 16, 256, 5);
+    ASSERT_NE(pipeline, nullptr);
+    uint32_t chunks = 0, nodes = 0;
+    ASSERT_EQ(aprn_pipeline_ingest_file(pipeline, txt.path().c_str(),
+                                        &chunks, &nodes),
+              0);
+    ASSERT_GE(chunks, 6u); // room for k=5 neighbours
+    aprn_pipeline_destroy(pipeline);
+
+    const uint64_t n = aprn_arena_entity_count(arena);
+    ASSERT_GE(n, 6u);
+
+    // Attach to the index the pipeline built; its nodes already exist.
+    auto* idx = aprn_hnsw_create(arena, 16, 0, 0, 0);
+    ASSERT_NE(idx, nullptr);
+    EXPECT_EQ(aprn_hnsw_node_count(idx), static_cast<uint32_t>(n));
+
+    auto* g = aprn_graph_create(static_cast<uint32_t>(n));
+    ASSERT_NE(g, nullptr);
+
+    // STATS is unaffected by the vector wiring.
+    char* stats = aprn_cql_execute("STATS", g, idx);
+    ASSERT_NE(stats, nullptr);
+    std::string stats_out(stats);
+    EXPECT_NE(stats_out.find("Nodes:"), std::string::npos);
+    aprn_free_string(stats);
+
+    // NEAREST must go through the wired HNSW nn_search callback: the graph
+    // has no edges, so the unwired fallback would report "0 neighbor(s)".
+    char* nearest = aprn_cql_execute("NEAREST 0 k=5", g, idx);
+    ASSERT_NE(nearest, nullptr);
+    std::string nearest_out(nearest);
+    EXPECT_EQ(nearest_out.substr(0, 14), "5 nearest of 0");
+    EXPECT_EQ(nearest_out.find("neighbor(s)"), std::string::npos);
+    aprn_free_string(nearest);
+
+    // SEARCH degrades gracefully: the C ABI has no embedding callback yet.
+    char* search = aprn_cql_execute("SEARCH \"cluster collapse\" k=3", g, idx);
+    ASSERT_NE(search, nullptr);
+    std::string search_out(search);
+    EXPECT_NE(search_out.find("Error:"), std::string::npos);
+    EXPECT_NE(search_out.find("embedding"), std::string::npos);
+    aprn_free_string(search);
+
+    aprn_graph_destroy(g);
+    aprn_hnsw_destroy(idx);
+    aprn_arena_destroy(arena);
 }

@@ -116,6 +116,45 @@ TEST(CQLLexer, FloatLeadingZero) {
     EXPECT_EQ(tokens[0].lexeme, "0.5");
 }
 
+// ---- Negative numbers ---------------------------------------------------------
+
+TEST(CQLLexer, NegativeInteger) {
+    auto tokens = tokenize("-1");
+    EXPECT_EQ(tokens[0].type, TokenType::Integer);
+    EXPECT_EQ(tokens[0].lexeme, "-1");
+    EXPECT_EQ(tokens[0].offset, 0u);
+}
+
+TEST(CQLLexer, NegativeFloat) {
+    auto tokens = tokenize("-0.5");
+    EXPECT_EQ(tokens[0].type, TokenType::Float);
+    EXPECT_EQ(tokens[0].lexeme, "-0.5");
+}
+
+TEST(CQLLexer, NegativeNumberInStatement) {
+    auto tokens = tokenize("PATHFIND 1 TO 2 decay=-0.5");
+    ASSERT_GE(tokens.size(), 8u);
+    EXPECT_EQ(tokens[0].type, TokenType::Pathfind);
+    EXPECT_EQ(tokens[4].type, TokenType::Identifier);
+    EXPECT_EQ(tokens[4].lexeme, "decay");
+    EXPECT_EQ(tokens[5].type, TokenType::Eq);
+    EXPECT_EQ(tokens[6].type, TokenType::Float);
+    EXPECT_EQ(tokens[6].lexeme, "-0.5");
+}
+
+TEST(CQLLexer, MinusNotBeforeDigitStaysError) {
+    auto tokens = tokenize("-x");
+    ASSERT_GE(tokens.size(), 2u);
+    EXPECT_EQ(tokens[0].type, TokenType::Error);
+
+    auto tokens2 = tokenize("a - 5");
+    bool has_error = false;
+    for (auto& t : tokens2) {
+        if (t.type == TokenType::Error) has_error = true;
+    }
+    EXPECT_TRUE(has_error);
+}
+
 // ---- Strings ----------------------------------------------------------------
 
 TEST(CQLLexer, DoubleQuotedString) {

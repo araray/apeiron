@@ -6,8 +6,10 @@
 #include "apeiron/systems/Ingest.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -16,6 +18,14 @@
 #include <random>
 #include <sstream>
 #include <stdexcept>
+
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
 
 namespace apeiron::systems {
 
@@ -101,21 +111,133 @@ bool FileEmbeddingProvider::embed([[maybe_unused]] std::string_view text,
 // ExternalEmbeddingProvider
 // ============================================================================
 
+namespace {
+
+/// Write exactly `n` bytes to fd, retrying on EINTR. The caller must block
+/// SIGPIPE around the call so a dead server yields EPIPE, not a signal.
+bool write_fully(int fd, const void* data, std::size_t n) {
+    const char* p = static_cast<const char*>(data);
+    std::size_t off = 0;
+    while (off < n) {
+        auto w = ::write(fd, p + off, n - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        off += static_cast<std::size_t>(w);
+    }
+    return true;
+}
+
+/// Read exactly `n` bytes from fd, retrying on EINTR. Returns false on EOF
+/// (server died) or read error.
+bool read_fully(int fd, void* dst, std::size_t n) {
+    char* p = static_cast<char*>(dst);
+    std::size_t off = 0;
+    while (off < n) {
+        auto r = ::read(fd, p + off, n - off);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;  // EOF
+        off += static_cast<std::size_t>(r);
+    }
+    return true;
+}
+
+/// Byte-order-independent u32 little-endian codecs (the wire protocol is
+/// defined little-endian regardless of host byte order).
+void put_u32_le(char dst[4], uint32_t v) {
+    dst[0] = static_cast<char>(v & 0xFFu);
+    dst[1] = static_cast<char>((v >> 8) & 0xFFu);
+    dst[2] = static_cast<char>((v >> 16) & 0xFFu);
+    dst[3] = static_cast<char>((v >> 24) & 0xFFu);
+}
+
+uint32_t get_u32_le(const char src[4]) {
+    return static_cast<uint32_t>(static_cast<unsigned char>(src[0])) |
+           (static_cast<uint32_t>(static_cast<unsigned char>(src[1])) << 8) |
+           (static_cast<uint32_t>(static_cast<unsigned char>(src[2])) << 16) |
+           (static_cast<uint32_t>(static_cast<unsigned char>(src[3])) << 24);
+}
+
+} // anonymous namespace
+
 ExternalEmbeddingProvider::ExternalEmbeddingProvider(std::string command,
-                                                     uint32_t dim)
-    : command_(std::move(command)), dim_(dim) {
+                                                     uint32_t dim,
+                                                     bool server_mode)
+    : command_(std::move(command)), dim_(dim), server_mode_(server_mode) {
     if (command_.empty()) {
         throw std::runtime_error("ExternalEmbeddingProvider: empty command");
     }
     if (dim_ == 0) {
         throw std::runtime_error("ExternalEmbeddingProvider: dimension must be > 0");
     }
+    // Auto-detect: a command carrying the `--server` token opts into the
+    // persistent-protocol mode, so `--embed-cmd "... --server"` gets server
+    // mode with no change at the call sites.
+    if (!server_mode_ && command_.find("--server") != std::string::npos) {
+        server_mode_ = true;
+    }
+}
+
+ExternalEmbeddingProvider::~ExternalEmbeddingProvider() {
+    stop_server();
 }
 
 bool ExternalEmbeddingProvider::embed(std::string_view text,
                                       std::span<float> out) {
     if (out.size() < dim_) return false;
+    if (!server_mode_) return embed_oneshot(text, out);
 
+    // Lazy start on first use.
+    if (server_pid_ <= 0) {
+        std::string err;
+        if (!start_server(err)) {
+            last_error_ = "ExternalEmbeddingProvider: failed to spawn server: " +
+                          err;
+            return false;
+        }
+    }
+
+    if (server_exchange(text, out)) {
+        last_error_.clear();
+        ++count_;
+        return true;
+    }
+
+    // The exchange failed: the server died mid-run (or violated the
+    // protocol). Reap it, then allow exactly one restart + retry.
+    drain_server_stderr();
+    record_server_error(restarted_ ? "server died again after restart"
+                                   : "server died or violated the protocol");
+    reap_server();
+
+    if (restarted_) {
+        return false;
+    }
+
+    restarted_ = true;
+    std::string err;
+    if (!start_server(err)) {
+        last_error_ = "ExternalEmbeddingProvider: server restart failed to spawn: " +
+                      err;
+        return false;
+    }
+    if (!server_exchange(text, out)) {
+        drain_server_stderr();
+        record_server_error("server died again after restart");
+        reap_server();
+        return false;
+    }
+    last_error_.clear();
+    ++count_;
+    return true;
+}
+
+bool ExternalEmbeddingProvider::embed_oneshot(std::string_view text,
+                                              std::span<float> out) {
     // Sanitize input: replace newlines with spaces for line protocol
     std::string sanitized(text);
     for (char& c : sanitized) {
@@ -164,6 +286,196 @@ bool ExternalEmbeddingProvider::embed(std::string_view text,
 
     ++count_;
     return true;
+}
+
+bool ExternalEmbeddingProvider::server_exchange(std::string_view text,
+                                                std::span<float> out) {
+    drain_server_stderr();
+
+    // Request: u32-LE byte length + raw text bytes (binary-safe; no
+    // sanitization, no temp files). SIGPIPE is blocked around the write so a
+    // dead server yields EPIPE instead of killing the process.
+    char header[4];
+    put_u32_le(header, static_cast<uint32_t>(text.size()));
+
+    sigset_t block;
+    sigset_t previous;
+    sigemptyset(&block);
+    sigaddset(&block, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &block, &previous);
+    bool ok = write_fully(server_in_fd_, header, sizeof(header)) &&
+              (text.empty() ||
+               write_fully(server_in_fd_, text.data(), text.size()));
+    pthread_sigmask(SIG_SETMASK, &previous, nullptr);
+
+    if (!ok) return false;
+
+    // Response: u32-LE byte length + exactly dim*4 bytes of float32-LE.
+    char resp_header[4];
+    if (!read_fully(server_out_fd_, resp_header, sizeof(resp_header))) {
+        return false;
+    }
+    uint32_t payload_len = get_u32_le(resp_header);
+    uint32_t expected = dim_ * 4u;
+    if (payload_len != expected) {
+        server_stderr_ += "protocol error: expected " +
+                          std::to_string(expected) + " response bytes, got " +
+                          std::to_string(payload_len) + "\n";
+        return false;
+    }
+
+    std::string payload(expected, '\0');
+    if (!read_fully(server_out_fd_, payload.data(), expected)) {
+        return false;
+    }
+    std::memcpy(out.data(), payload.data(), expected);
+    return true;
+}
+
+bool ExternalEmbeddingProvider::start_server(std::string& err) {
+    if (server_pid_ > 0) return true;
+
+    int in_pipe[2] = {-1, -1};
+    int out_pipe[2] = {-1, -1};
+    int err_pipe[2] = {-1, -1};
+    auto cleanup = [&]() {
+        for (int fd : {in_pipe[0], in_pipe[1], out_pipe[0], out_pipe[1],
+                       err_pipe[0], err_pipe[1]}) {
+            if (fd >= 0) ::close(fd);
+        }
+    };
+    auto fail = [&](const char* what) {
+        err = std::string(what) + ": " + std::strerror(errno);
+        cleanup();
+        return false;
+    };
+
+    if (::pipe(in_pipe) != 0) return fail("pipe");
+    if (::pipe(out_pipe) != 0) return fail("pipe");
+    if (::pipe(err_pipe) != 0) return fail("pipe");
+
+    // Non-blocking stderr pipe so drain_server_stderr() can poll it.
+    int err_flags = ::fcntl(err_pipe[0], F_GETFL, 0);
+    if (err_flags >= 0) {
+        ::fcntl(err_pipe[0], F_SETFL, err_flags | O_NONBLOCK);
+    }
+
+    pid_t pid = ::fork();
+    if (pid < 0) return fail("fork");
+
+    if (pid == 0) {
+        // Child: rewire stdio onto the pipes and exec the shell command.
+        ::dup2(in_pipe[0], STDIN_FILENO);
+        ::dup2(out_pipe[1], STDOUT_FILENO);
+        ::dup2(err_pipe[1], STDERR_FILENO);
+        ::close(in_pipe[0]);
+        ::close(in_pipe[1]);
+        ::close(out_pipe[0]);
+        ::close(out_pipe[1]);
+        ::close(err_pipe[0]);
+        ::close(err_pipe[1]);
+        ::signal(SIGPIPE, SIG_IGN);
+        ::execl("/bin/sh", "sh", "-c", command_.c_str(),
+                static_cast<char*>(nullptr));
+        ::_exit(127);  // exec failed — sh reports the reason on stderr
+    }
+
+    // Parent
+    ::close(in_pipe[0]);
+    ::close(out_pipe[1]);
+    ::close(err_pipe[1]);
+    server_pid_ = static_cast<int>(pid);
+    server_in_fd_ = in_pipe[1];
+    server_out_fd_ = out_pipe[0];
+    server_err_fd_ = err_pipe[0];
+    server_stderr_.clear();
+    return true;
+}
+
+void ExternalEmbeddingProvider::stop_server() {
+    if (server_pid_ <= 0) {
+        reap_server();
+        return;
+    }
+
+    // Ask the server to exit: closing its stdin delivers EOF.
+    if (server_in_fd_ >= 0) {
+        ::close(server_in_fd_);
+        server_in_fd_ = -1;
+    }
+
+    // Bounded wait (~2 s) for a clean exit, then SIGKILL.
+    bool exited = false;
+    for (int i = 0; i < 200 && !exited; ++i) {
+        pid_t r = ::waitpid(static_cast<pid_t>(server_pid_), nullptr, WNOHANG);
+        if (r == static_cast<pid_t>(server_pid_) || r < 0) {
+            exited = true;
+        } else {
+            struct timespec ts {0, 10 * 1000 * 1000};  // 10 ms
+            ::nanosleep(&ts, nullptr);
+        }
+    }
+    if (!exited) {
+        ::kill(static_cast<pid_t>(server_pid_), SIGKILL);
+        ::waitpid(static_cast<pid_t>(server_pid_), nullptr, 0);
+    }
+
+    drain_server_stderr();
+    if (server_out_fd_ >= 0) ::close(server_out_fd_);
+    if (server_err_fd_ >= 0) ::close(server_err_fd_);
+    server_pid_ = -1;
+    server_out_fd_ = -1;
+    server_err_fd_ = -1;
+}
+
+void ExternalEmbeddingProvider::reap_server() {
+    if (server_pid_ > 0) {
+        ::kill(static_cast<pid_t>(server_pid_), SIGKILL);
+        int status = 0;
+        ::waitpid(static_cast<pid_t>(server_pid_), &status, 0);
+    }
+    if (server_in_fd_ >= 0) ::close(server_in_fd_);
+    if (server_out_fd_ >= 0) ::close(server_out_fd_);
+    if (server_err_fd_ >= 0) ::close(server_err_fd_);
+    server_pid_ = -1;
+    server_in_fd_ = -1;
+    server_out_fd_ = -1;
+    server_err_fd_ = -1;
+}
+
+void ExternalEmbeddingProvider::drain_server_stderr() {
+    if (server_err_fd_ < 0) return;
+
+    struct pollfd pfd {server_err_fd_, POLLIN, 0};
+    if (::poll(&pfd, 1, 0) <= 0 || (pfd.revents & POLLIN) == 0) return;
+
+    constexpr std::size_t kKeepBytes = 4096;
+    char buf[512];
+    for (;;) {
+        auto r = ::read(server_err_fd_, buf, sizeof(buf));
+        if (r > 0) {
+            server_stderr_.append(buf, static_cast<std::size_t>(r));
+            if (server_stderr_.size() > kKeepBytes * 2) {
+                server_stderr_.erase(0, server_stderr_.size() - kKeepBytes);
+            }
+        } else if (r < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;  // EAGAIN (non-blocking) or EOF
+        }
+    }
+}
+
+void ExternalEmbeddingProvider::record_server_error(const char* phase) {
+    std::string msg = "ExternalEmbeddingProvider: ";
+    msg += phase;
+    if (server_pid_ > 0) {
+        msg += " (pid " + std::to_string(server_pid_) + ")";
+    }
+    if (!server_stderr_.empty()) {
+        msg += "; server stderr: " + server_stderr_;
+    }
+    last_error_ = std::move(msg);
 }
 
 // ============================================================================
@@ -244,6 +556,7 @@ InputFormat detect_format(const std::filesystem::path& path) {
     if (ext == ".md" || ext == ".markdown") return InputFormat::Markdown;
     if (ext == ".html" || ext == ".htm") return InputFormat::HTML;
     if (ext == ".json") return InputFormat::JSON;
+    if (ext == ".pdf") return InputFormat::PDF;
     return InputFormat::PlainText;
 }
 
@@ -283,6 +596,20 @@ std::vector<std::string> parse_csv_line(std::string_view line) {
     }
     fields.push_back(std::move(field));
     return fields;
+}
+
+/// Wrap a string in single quotes for safe use inside a POSIX shell command
+/// (embedded single quotes are escaped via the '"'"' idiom).
+std::string shell_single_quote(std::string_view s) {
+    std::string quoted;
+    quoted.reserve(s.size() + 2);
+    quoted += '\'';
+    for (char c : s) {
+        if (c == '\'') quoted += "'\\''";
+        else quoted += c;
+    }
+    quoted += '\'';
+    return quoted;
 }
 
 /// Trim leading/trailing whitespace.
@@ -447,61 +774,226 @@ std::string strip_html(std::string_view input) {
     return cleaned;
 }
 
+/// Recursive-descent JSON scanner. Walks objects and arrays and records the
+/// unescaped string values found under any of a set of text-like keys, at
+/// any nesting depth. Hand-rolled to avoid an external JSON dependency;
+/// malformed input stops the scan at the point of failure (keeping the
+/// values found so far).
+class JsonScanner {
+public:
+    JsonScanner(std::string_view json,
+                const std::vector<std::string>& keys,
+                std::vector<std::pair<std::string, std::string>>& out)
+        : json_(json), keys_(keys), out_(out) {}
+
+    void run() { parse_value(std::string_view{}); }
+
+private:
+    static constexpr std::size_t kMaxDepth = 128;
+
+    [[nodiscard]] bool is_text_key(std::string_view key) const {
+        for (const auto& k : keys_) {
+            if (key == k) return true;
+        }
+        return false;
+    }
+
+    void skip_ws() noexcept {
+        while (pos_ < json_.size() &&
+               std::isspace(static_cast<unsigned char>(json_[pos_]))) {
+            ++pos_;
+        }
+    }
+
+    /// Scan the JSON string at pos_ (which points at the opening quote),
+    /// appending the unescaped value to `value`.
+    /// @returns true on success (pos_ advanced past the closing quote).
+    bool scan_string(std::string& value) {
+        ++pos_;  // consume opening '"'
+        while (pos_ < json_.size()) {
+            char c = json_[pos_];
+            if (c == '"') { ++pos_; return true; }
+            if (c != '\\') { value += c; ++pos_; continue; }
+            ++pos_;
+            if (pos_ >= json_.size()) return false;
+            switch (json_[pos_]) {
+                case '"':  value += '"';  ++pos_; break;
+                case '\\': value += '\\'; ++pos_; break;
+                case '/':  value += '/';  ++pos_; break;
+                case 'b':  value += '\b'; ++pos_; break;
+                case 'f':  value += '\f'; ++pos_; break;
+                case 'n':  value += '\n'; ++pos_; break;
+                case 'r':  value += '\r'; ++pos_; break;
+                case 't':  value += '\t'; ++pos_; break;
+                case 'u':  if (!scan_unicode_escape(value)) return false; break;
+                default:   value += json_[pos_]; ++pos_; break;
+            }
+        }
+        return false;  // unterminated string
+    }
+
+    /// Decode a \uXXXX escape (pos_ points at 'u'), combining a surrogate
+    /// pair when present, and append the UTF-8 encoding of the code point.
+    bool scan_unicode_escape(std::string& value) {
+        uint32_t cp = 0;
+        if (!read_hex4(pos_ + 1, cp)) return false;
+        pos_ += 5;  // consume "\uXXXX"
+        // High surrogate followed by a low surrogate?
+        if (cp >= 0xD800 && cp <= 0xDBFF &&
+            pos_ + 1 < json_.size() && json_[pos_] == '\\' &&
+            json_[pos_ + 1] == 'u') {
+            uint32_t lo = 0;
+            if (read_hex4(pos_ + 2, lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                pos_ += 6;  // consume the low-surrogate escape
+            }
+        }
+        append_utf8(value, cp);
+        return true;
+    }
+
+    /// Read four hex digits at `at` (bounds-checked).
+    [[nodiscard]] bool read_hex4(std::size_t at, uint32_t& cp) const {
+        if (at + 4 > json_.size()) return false;
+        cp = 0;
+        for (std::size_t i = 0; i < 4; ++i) {
+            char h = json_[at + i];
+            cp <<= 4;
+            if (h >= '0' && h <= '9')      cp |= static_cast<uint32_t>(h - '0');
+            else if (h >= 'a' && h <= 'f') cp |= static_cast<uint32_t>(h - 'a' + 10);
+            else if (h >= 'A' && h <= 'F') cp |= static_cast<uint32_t>(h - 'A' + 10);
+            else return false;
+        }
+        return true;
+    }
+
+    static void append_utf8(std::string& out, uint32_t cp) {
+        if (cp < 0x80) {
+            out += static_cast<char>(cp);
+        } else if (cp < 0x800) {
+            out += static_cast<char>(0xC0 | (cp >> 6));
+            out += static_cast<char>(0x80 | (cp & 0x3F));
+        } else if (cp < 0x10000) {
+            out += static_cast<char>(0xE0 | (cp >> 12));
+            out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+            out += static_cast<char>(0x80 | (cp & 0x3F));
+        } else {
+            out += static_cast<char>(0xF0 | (cp >> 18));
+            out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+            out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+            out += static_cast<char>(0x80 | (cp & 0x3F));
+        }
+    }
+
+    /// Parse a JSON value. String values found under a text-like key are
+    /// recorded; containers recurse, scalars are skipped.
+    void parse_value(std::string_view key) {
+        skip_ws();
+        if (pos_ >= json_.size()) return;
+        switch (json_[pos_]) {
+            case '{':
+                parse_object();
+                break;
+            case '[':
+                parse_array(key);
+                break;
+            case '"': {
+                std::string value;
+                if (scan_string(value) && !value.empty() && is_text_key(key)) {
+                    out_.emplace_back(key, std::move(value));
+                }
+                break;
+            }
+            default:
+                // number / true / false / null — skip to the next delimiter
+                while (pos_ < json_.size() && json_[pos_] != ',' &&
+                       json_[pos_] != '}' && json_[pos_] != ']' &&
+                       !std::isspace(static_cast<unsigned char>(json_[pos_]))) {
+                    ++pos_;
+                }
+                break;
+        }
+    }
+
+    void parse_object() {
+        if (depth_ >= kMaxDepth) return;
+        ++depth_;
+        ++pos_;  // consume '{'
+        skip_ws();
+        while (pos_ < json_.size() && json_[pos_] != '}') {
+            skip_ws();
+            if (pos_ >= json_.size() || json_[pos_] != '"') break;
+            std::string key;
+            if (!scan_string(key)) break;
+            skip_ws();
+            if (pos_ >= json_.size() || json_[pos_] != ':') break;
+            ++pos_;
+            parse_value(key);
+            skip_ws();
+            if (pos_ < json_.size() && json_[pos_] == ',') {
+                ++pos_;
+                continue;
+            }
+            break;
+        }
+        if (pos_ < json_.size() && json_[pos_] == '}') ++pos_;
+        --depth_;
+    }
+
+    void parse_array(std::string_view key) {
+        if (depth_ >= kMaxDepth) return;
+        ++depth_;
+        ++pos_;  // consume '['
+        skip_ws();
+        while (pos_ < json_.size() && json_[pos_] != ']') {
+            // Elements inherit the containing key, so strings inside an
+            // array under a text-like key are captured too.
+            parse_value(key);
+            skip_ws();
+            if (pos_ < json_.size() && json_[pos_] == ',') {
+                ++pos_;
+                continue;
+            }
+            break;
+        }
+        if (pos_ < json_.size() && json_[pos_] == ']') ++pos_;
+        --depth_;
+    }
+
+    std::string_view json_;
+    const std::vector<std::string>& keys_;
+    std::vector<std::pair<std::string, std::string>>& out_;
+    std::size_t pos_ = 0;
+    std::size_t depth_ = 0;
+};
+
 /// Extract string values from a JSON structure (simple recursive descent).
 /// Finds all string values associated with common text keys
-/// ("text", "content", "body", "description", "title", "message").
+/// ("text", "content", "body", "description", "title", "message"),
+/// at any nesting depth.
 void extract_json_strings(std::string_view json,
                           std::vector<std::string>& out,
                           const std::string& text_col) {
-    // Simple extraction: find all "key": "value" pairs where key is text-like
     static const std::vector<std::string> text_keys = {
         "text", "content", "body", "description", "title", "message"
     };
 
-    // If text_col is non-default, prioritize it
+    // Keys to match; text_col is always matched and comes first.
     std::vector<std::string> search_keys;
-    if (text_col != "text") {
-        search_keys.push_back(text_col);
-    }
+    search_keys.push_back(text_col);
     for (const auto& k : text_keys) {
         if (k != text_col) search_keys.push_back(k);
     }
 
-    for (const auto& key : search_keys) {
-        std::string search_str = "\"" + key + "\"";
-        std::size_t pos = 0;
-        while ((pos = json.find(search_str, pos)) != std::string_view::npos) {
-            pos += search_str.size();
-            // Skip to colon
-            while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
-            if (pos >= json.size() || json[pos] != ':') continue;
-            ++pos;
-            while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
-            if (pos >= json.size() || json[pos] != '"') continue;
-            ++pos;
+    // Structure-aware walk: captures text-like string values at any depth.
+    std::vector<std::pair<std::string, std::string>> found;
+    JsonScanner scanner{json, search_keys, found};
+    scanner.run();
 
-            // Extract string value
-            std::string value;
-            while (pos < json.size() && json[pos] != '"') {
-                if (json[pos] == '\\' && pos + 1 < json.size()) {
-                    ++pos;
-                    switch (json[pos]) {
-                        case 'n':  value += '\n'; break;
-                        case 't':  value += '\t'; break;
-                        case '\\': value += '\\'; break;
-                        case '"':  value += '"';  break;
-                        default:   value += json[pos]; break;
-                    }
-                } else {
-                    value += json[pos];
-                }
-                ++pos;
-            }
-            if (!value.empty()) {
-                out.push_back(std::move(value));
-            }
-            if (pos < json.size()) ++pos; // Skip closing quote
-        }
+    std::stable_partition(found.begin(), found.end(),
+                          [&text_col](const auto& kv) { return kv.first == text_col; });
+    for (auto& kv : found) {
+        out.push_back(std::move(kv.second));
     }
 }
 
@@ -647,6 +1139,33 @@ read_documents(const std::filesystem::path& path,
         return docs;
     }
 
+    if (format == InputFormat::PDF) {
+        // Text extraction delegates to poppler's pdftotext (subprocess)
+        // to avoid pulling in a PDF library dependency.
+        in.close();
+        std::string cmd = "pdftotext -layout " +
+                          shell_single_quote(path.string()) +
+                          " - 2>/dev/null";
+        FILE* pipe = popen(cmd.c_str(), "r");
+        if (!pipe) {
+            return std::unexpected("PDF extraction requires pdftotext (poppler-utils)");
+        }
+        std::string content;
+        char buf[4096];
+        std::size_t n;
+        while ((n = std::fread(buf, 1, sizeof(buf), pipe)) > 0) {
+            content.append(buf, n);
+        }
+        int status = pclose(pipe);
+        if (status != 0) {
+            return std::unexpected("PDF extraction requires pdftotext (poppler-utils)");
+        }
+        if (!content.empty()) {
+            docs.push_back(std::move(content));
+        }
+        return docs;
+    }
+
     return std::unexpected("Unsupported file format");
 }
 
@@ -766,20 +1285,57 @@ IngestPipeline::ingest_documents(const std::vector<std::string>& documents) {
         sb.embedding_dim = dim;
         sb.text_offset_count = total_chunks;
         sb.text_offset_table = table_blob_offset;
+        sb.vector_base_offset = vec_blob_base_;
     }
 
-    // Step 4: Allocate entities (one per chunk)
+    // Step 4: Allocate entities (one per chunk). Record the actual entity
+    //         ids: after allocate+destroy recycling they are not necessarily
+    //         contiguous, so every id→slot translation goes through these
+    //         maps rather than arithmetic.
+    entity_ids_.clear();
+    entity_slot_.clear();
+    entity_ids_.reserve(total_chunks);
     for (uint32_t i = 0; i < total_chunks; ++i) {
         auto eid = arena_.entities().allocate();
         if (!eid) {
             return std::unexpected("Entity capacity exceeded at chunk " +
                                    std::to_string(i));
         }
+        entity_ids_.push_back(*eid);
+        entity_slot_[*eid] = i;
         ++result.entities_stored;
 
         // Report progress
         if (progress_cb_ && ((i + 1) % 100 == 0 || i + 1 == total_chunks)) {
             progress_cb_(i + 1, total_chunks);
+        }
+    }
+
+    // Publish the entity-indexed vector base (the `aprn index` convention):
+    // when this run's entity ids are strictly ascending and contiguous,
+    // shift the block base so entity E's vector sits at
+    // vector_base_offset + E * vec_bytes for readers outside the pipeline
+    // (ArenaSession, C API, cmd_query). Fresh-arena ingests (first id 0)
+    // are unaffected. With recycled/non-contiguous ids — or when the shift
+    // would run below the blob-heap origin — a linear block cannot satisfy
+    // the convention; the raw block base is kept and such arenas must be
+    // read through IngestPipeline::vector_accessor().
+    if (!entity_ids_.empty()) {
+        const uint64_t first_id = entity_ids_.front();
+        bool contiguous = true;
+        for (size_t i = 1; i < entity_ids_.size(); ++i) {
+            if (entity_ids_[i] != first_id + i) {
+                contiguous = false;
+                break;
+            }
+        }
+        if (contiguous) {
+            const uint64_t vec_bytes =
+                static_cast<uint64_t>(dim) * sizeof(float);
+            const uint64_t shift = first_id * vec_bytes;
+            if (shift <= vec_blob_base_) {
+                arena_.superblock().vector_base_offset = vec_blob_base_ - shift;
+            }
         }
     }
 
@@ -789,9 +1345,9 @@ IngestPipeline::ingest_documents(const std::vector<std::string>& documents) {
     hnsw_ = std::make_unique<core::HNSWIndex>(
         arena_, config_.hnsw, get_vec);
 
-    // Insert all entities into the HNSW index
+    // Insert all entities into the HNSW index (keyed by arena entity id)
     for (uint32_t i = 0; i < result.entities_stored; ++i) {
-        auto node = hnsw_->insert(static_cast<EntityId>(i));
+        auto node = hnsw_->insert(entity_ids_[i]);
         if (!node) {
             // Index full — stop inserting
             break;
@@ -819,11 +1375,15 @@ IngestPipeline::vector_accessor() const {
     std::size_t vec_bytes = static_cast<std::size_t>(dim) * sizeof(float);
     uint64_t base = vec_blob_base_;
 
-    // Vectors are stored contiguously: entity i's vector is at
-    // vec_blob_base_ + i * vec_bytes.
-    return [&arena = arena_, base, vec_bytes](EntityId eid) -> const float* {
+    // Vectors are stored contiguously in chunk order: the vector for the
+    // entity at chunk slot i is at vec_blob_base_ + i * vec_bytes. Entity
+    // ids may be non-contiguous (recycled), so translate id → slot.
+    return [&arena = arena_, base, vec_bytes,
+            slots = entity_slot_](EntityId eid) -> const float* {
+        auto it = slots.find(eid);
+        if (it == slots.end()) return nullptr;
         auto data = arena.blob_read(
-            base + static_cast<uint64_t>(eid) * vec_bytes,
+            base + static_cast<uint64_t>(it->second) * vec_bytes,
             static_cast<uint32_t>(vec_bytes));
         if (data.empty()) return nullptr;
         return reinterpret_cast<const float*>(data.data());
@@ -852,9 +1412,12 @@ void IngestPipeline::build_graph_from_hnsw() {
 
         auto results = hnsw_->search(vec, k);
         for (auto& r : results) {
-            // Find the node ID for this entity
-            // Since we insert sequentially, node i = entity i
-            uint32_t target_node = static_cast<uint32_t>(r.entity_id);
+            // Translate the result's entity id to a graph node index —
+            // entity ids are not contiguous, so node i ≠ entity i in
+            // general. Slots map back to the order entities were inserted.
+            auto it = entity_slot_.find(r.entity_id);
+            if (it == entity_slot_.end()) continue;
+            uint32_t target_node = it->second;
             if (target_node == i) continue;  // Skip self
             if (target_node >= n) continue;
 

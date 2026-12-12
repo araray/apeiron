@@ -8,9 +8,12 @@
 // live Graph as EdgeType::Hallucinated edges.
 //
 // Thread-safety contract:
-//   - The runner holds a std::mutex that serialises each scan.
+//   - The runner holds a std::mutex that serialises each scan: the
+//     background loop and user run_once() calls never interleave scans.
 //   - Callers may read scan results (last_result()) at any time; a copy
 //     is returned under the lock.
+//   - Scan callbacks are invoked without the lock held, on a snapshot
+//     copy, so they may call back into the runner (e.g. last_result()).
 //   - The Graph& reference must remain valid for the runner's lifetime.
 //     Concurrent reads of the graph by other threads are safe (Graph's
 //     adjacency list is append-only for add_edge); however, graph mutation
@@ -102,7 +105,8 @@ public:
     /// Request stop and join.  Safe to call multiple times.
     void stop();
 
-    /// @return true while the background thread is active.
+    /// @return true from start() until the background thread has exited
+    /// (stop() joins, so it is false once stop() returns).
     [[nodiscard]] bool running() const noexcept;
 
     // -----------------------------------------------------------------------
@@ -140,6 +144,7 @@ private:
     mutable std::mutex    mu_;
     AutomataSnapshot      snapshot_;
     std::atomic<uint64_t> scan_count_{0};
+    std::atomic<bool>     running_{false};
     AutomataScanCallback  callback_;
 
     std::jthread          thread_;

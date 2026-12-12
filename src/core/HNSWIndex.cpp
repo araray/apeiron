@@ -35,6 +35,7 @@ namespace apeiron::core {
 HNSWIndex::HNSWIndex(HyperArena &arena, const HNSWConfig &config,
                      std::function<const float *(EntityId)> get_vector)
     : get_vector_(std::move(get_vector)), rng_(std::random_device{}()) {
+  arena_ = &arena;
   std::byte *base = arena.graph_base();
   std::size_t capacity = arena.graph_capacity();
 
@@ -90,8 +91,8 @@ HNSWIndex::HNSWIndex(HyperArena &arena, const HNSWConfig &config,
     std::memset(nodes_base_, 0,
                 static_cast<std::size_t>(max_n) * node_entry_size_);
 
-    // Record used graph space
-    arena.set_graph_used(capacity);
+    // Record used graph space (header only — nodes/pool start empty)
+    sync_graph_used();
   } else {
     // ---- Reopen existing HNSW index ----
     if (header_->magic != kHNSWMagic) {
@@ -105,7 +106,25 @@ HNSWIndex::HNSWIndex(HyperArena &arena, const HNSWConfig &config,
     upper_base_ = nodes_base_ + static_cast<std::size_t>(header_->max_nodes) *
                                     node_entry_size_;
     upper_capacity_ = capacity - static_cast<std::size_t>(upper_base_ - base);
+
+    // Recompute used graph space from the persisted header (also repairs
+    // arenas written by older builds that recorded full capacity).
+    sync_graph_used();
   }
+}
+
+void HNSWIndex::sync_graph_used() noexcept {
+  // A read-only mapping faults on ANY write — even a same-value write —
+  // so never touch the superblock when the arena was opened read-only.
+  if (arena_->read_only()) return;
+  const std::size_t used =
+      sizeof(HNSWHeader) +
+      static_cast<std::size_t>(header_->node_count) * node_entry_size_ +
+      static_cast<std::size_t>(header_->upper_pool_used);
+  // Skip the write when the persisted value is already current: re-attaching
+  // to an up-to-date arena must not dirty the mapping.
+  if (static_cast<std::size_t>(arena_->graph_used()) == used) return;
+  arena_->set_graph_used(used);
 }
 
 // ============================================================================
@@ -484,6 +503,7 @@ std::optional<uint32_t> HNSWIndex::insert(EntityId eid) {
   if (new_id == 0) {
     header_->entry_point = 0;
     header_->current_max_layer = new_level;
+    sync_graph_used();
     return new_id;
   }
 
@@ -544,6 +564,7 @@ std::optional<uint32_t> HNSWIndex::insert(EntityId eid) {
     header_->current_max_layer = new_level;
   }
 
+  sync_graph_used();
   return new_id;
 }
 

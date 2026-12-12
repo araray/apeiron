@@ -63,6 +63,14 @@ struct DBSCANConfig {
     /// Minimum number of neighbors (including self) for a point to be
     /// classified as a core point.
     uint32_t min_points = 5;
+
+    /// k in the k-th-nearest-neighbor heuristic, used when epsilon ==
+    /// kAutoEpsilon (point-based clustering only).
+    uint32_t auto_epsilon_k = 5;
+
+    /// Percentile of the sorted k-distances used when epsilon ==
+    /// kAutoEpsilon (point-based clustering only).
+    float auto_epsilon_percentile = 0.9f;
 };
 
 // ---- Result ---------------------------------------------------------------
@@ -148,6 +156,12 @@ public:
     /// Each inner vector is a point; all must have the same dimensionality.
     /// Uses SIMD distance kernels for performance.
     ///
+    /// When config.epsilon == kAutoEpsilon, the neighborhood radius is
+    /// estimated from the data via estimate_epsilon() using
+    /// config.auto_epsilon_k / config.auto_epsilon_percentile. This is the
+    /// only entry that honors the sentinel (the graph-based entries treat
+    /// epsilon as an edge-weight threshold).
+    ///
     /// @param points  Vector of points (each point is a vector of floats).
     /// @return        Clustering result with one label per point.
     [[nodiscard]] DBSCANResult cluster_points(
@@ -158,12 +172,20 @@ public:
 private:
     DBSCANConfig config_;
 
+    /// Internal: cluster items with an explicit epsilon. Used to inject
+    /// the auto-estimated epsilon when config.epsilon == kAutoEpsilon.
+    [[nodiscard]] DBSCANResult cluster_with_epsilon(
+        uint32_t num_items,
+        DistanceFunction dist_fn,
+        float epsilon) const;
+
     /// Internal: expand a cluster from a core point.
     /// @param cluster_id  Current cluster being built.
     /// @param point_idx   Index of the core point to expand from.
     /// @param neighbors   Neighbor indices of point_idx.
     /// @param num_items   Total number of items.
     /// @param dist_fn     Distance function.
+    /// @param epsilon     Neighborhood radius.
     /// @param labels      Label array (modified in-place).
     /// @param visited     Visited flags (modified in-place).
     void expand_cluster(
@@ -172,6 +194,7 @@ private:
         std::vector<uint32_t>& neighbors,
         uint32_t num_items,
         const DistanceFunction& dist_fn,
+        float epsilon,
         std::vector<int32_t>& labels,
         std::vector<bool>& visited) const;
 
@@ -179,7 +202,8 @@ private:
     [[nodiscard]] std::vector<uint32_t> range_query(
         uint32_t item_idx,
         uint32_t num_items,
-        const DistanceFunction& dist_fn) const;
+        const DistanceFunction& dist_fn,
+        float epsilon) const;
 };
 
 // ---------------------------------------------------------------------------
@@ -198,6 +222,9 @@ private:
 // ---------------------------------------------------------------------------
 
 /// Sentinel value: pass as `DBSCANConfig::epsilon` to request auto-estimation.
+/// Honored by the point-based entry (DBSCAN::cluster_points) only; the
+/// graph-based entries treat epsilon as an edge-weight threshold, where a
+/// k-NN distance heuristic is not meaningful.
 inline constexpr float kAutoEpsilon = -1.0f;
 
 /// Estimate a suitable DBSCAN epsilon using the k-th nearest neighbor

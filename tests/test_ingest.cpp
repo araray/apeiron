@@ -20,7 +20,9 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -274,7 +276,7 @@ TEST(Chunker, MinLengthFiltersShortChunks) {
 
 TEST(FormatDetect, PlainText) {
     EXPECT_EQ(detect_format("notes.txt"), InputFormat::PlainText);
-    EXPECT_EQ(detect_format("readme.md"), InputFormat::PlainText);
+    EXPECT_EQ(detect_format("readme.md"), InputFormat::Markdown);
     EXPECT_EQ(detect_format("file"), InputFormat::PlainText);
 }
 
@@ -535,6 +537,141 @@ TEST_F(IngestTest, VectorAccessorReturnsValidPointers) {
     }
 }
 
+TEST_F(IngestTest, GraphUsesRealEntityIdsWhenNonContiguous) {
+    // Pre-allocate and destroy entities so the ids handed out during ingest
+    // are non-contiguous (free-list pop first, then first-free scan).
+    std::vector<EntityId> pre;
+    for (int i = 0; i < 4; ++i) {
+        auto eid = arena_->entities().allocate();
+        ASSERT_TRUE(eid.has_value());
+        pre.push_back(*eid);
+    }
+    // Destroy ids 1 and 3; ids 0 and 2 stay alive.
+    ASSERT_TRUE(arena_->entities().destroy(pre[1]));
+    ASSERT_TRUE(arena_->entities().destroy(pre[3]));
+
+    std::vector<EntityId> alive_before;
+    for (EntityId e = 0; e < arena_->entities().capacity(); ++e) {
+        if (arena_->entities().is_alive(e)) alive_before.push_back(e);
+    }
+
+    // Five chunks; docs 0 and 1 are identical so they must end up connected.
+    std::vector<std::string> docs = {
+        "Identical twin document for neighbor testing.",
+        "Identical twin document for neighbor testing.",
+        "Completely unrelated content about quantum flux capacitors.",
+        "Another distinct document about marine biology today.",
+        "Yet another distinct document about compiler design.",
+    };
+
+    IngestConfig cfg;
+    cfg.chunk.chunk_size = 256;
+    cfg.chunk.min_chunk_len = 5;
+    cfg.build_graph = true;
+    cfg.graph_k = 3;
+
+    auto pipeline = make_pipeline(cfg);
+    auto result = pipeline.ingest_documents(docs);
+    ASSERT_TRUE(result.has_value()) << result.error();
+    ASSERT_EQ(result->entities_stored, 5u);
+    ASSERT_EQ(result->hnsw_nodes, 5u);
+
+    // Entity ids allocated during this ingest run.
+    std::vector<EntityId> new_ids;
+    for (EntityId e = 0; e < arena_->entities().capacity(); ++e) {
+        if (arena_->entities().is_alive(e) &&
+            std::find(alive_before.begin(), alive_before.end(), e) ==
+                alive_before.end()) {
+            new_ids.push_back(e);
+        }
+    }
+    ASSERT_EQ(new_ids.size(), 5u);
+
+    // Every graph node must map to one of the entities allocated during
+    // ingest — not to a synthetic chunk index — and the mapping must be a
+    // bijection onto those ids.
+    auto& graph = pipeline.graph();
+    ASSERT_EQ(graph.num_nodes(), 5u);
+    std::vector<EntityId> mapped;
+    for (uint32_t i = 0; i < graph.num_nodes(); ++i) {
+        EntityId eid = graph.node_entity(i);
+        EXPECT_NE(std::find(new_ids.begin(), new_ids.end(), eid), new_ids.end())
+            << "Graph node " << i << " maps to entity " << eid
+            << ", which was not allocated during ingest";
+        mapped.push_back(eid);
+    }
+    for (EntityId id : new_ids) {
+        EXPECT_NE(std::find(mapped.begin(), mapped.end(), id), mapped.end())
+            << "Entity " << id << " has no graph node";
+    }
+
+    // The HNSW index must agree with the graph's entity mapping.
+    for (uint32_t i = 0; i < graph.num_nodes(); ++i) {
+        EXPECT_EQ(pipeline.hnsw()->node_entity(i), graph.node_entity(i));
+    }
+
+    // Identical docs 0 and 1 are nearest neighbors: their nodes must be
+    // connected.
+    bool connected = false;
+    for (const auto& he : graph.neighbors(0)) {
+        if (he.target == 1) { connected = true; break; }
+    }
+    EXPECT_TRUE(connected) << "Identical documents not connected";
+}
+
+TEST_F(IngestTest, VectorBaseOffsetPersisted) {
+    // Occupy the head of the blob heap so the pipeline's vector block
+    // starts at a non-zero base.
+    std::string filler(64, 'x');
+    ASSERT_TRUE(arena_->blob_append(filler).has_value());
+    uint64_t expected_base = arena_->superblock().blob_heap_used;
+    ASSERT_GT(expected_base, 0u);
+
+    std::vector<std::string> docs = {"Document one for base offset test."};
+    auto pipeline = make_pipeline();
+    auto result = pipeline.ingest_documents(docs);
+    ASSERT_TRUE(result.has_value()) << result.error();
+
+    // The superblock must record where the vector block starts so that
+    // later sessions can find the vectors.
+    EXPECT_EQ(arena_->superblock().vector_base_offset, expected_base);
+}
+
+TEST_F(IngestTest, MultiBatchIngestPublishesShiftedEntityBase) {
+    const std::size_t vec_bytes = kDim * sizeof(float);
+
+    // Batch 1 on a fresh arena: entity ids 0..1, first id 0 -> the
+    // published base is the raw block origin (no shift).
+    auto p1 = make_pipeline();
+    ASSERT_TRUE(p1.ingest_documents({"Batch one doc alpha.",
+                                     "Batch one doc beta."})
+                    .has_value());
+    ASSERT_EQ(arena_->superblock().vector_base_offset, 0u);
+
+    // Batch 2: entity ids 2..3 — strictly ascending and contiguous — so
+    // the published base shifts by first_id * vec_bytes and readers using
+    // the entity-indexed convention (base + E * vec_bytes) find batch 2's
+    // vectors. Earlier batches remain slot-accessor-only (same semantics
+    // as `aprn index` re-basing).
+    auto p2 = make_pipeline();
+    ASSERT_TRUE(p2.ingest_documents({"Batch two doc gamma.",
+                                     "Batch two doc delta."})
+                    .has_value());
+    const uint64_t base2 = arena_->superblock().vector_base_offset;
+    ASSERT_GT(base2, 0u);
+
+    for (uint64_t eid : {2u, 3u}) {
+        auto raw = arena_->blob_read(base2 + eid * vec_bytes,
+                                     static_cast<uint32_t>(vec_bytes));
+        ASSERT_FALSE(raw.empty()) << "entity " << eid << " out of bounds";
+        const float* acc = p2.vector_accessor()(static_cast<EntityId>(eid));
+        ASSERT_NE(acc, nullptr) << "pipeline accessor lost entity " << eid;
+        const float* actual = reinterpret_cast<const float*>(raw.data());
+        EXPECT_EQ(actual[0], acc[0]);
+        EXPECT_EQ(actual[kDim - 1], acc[kDim - 1]);
+    }
+}
+
 TEST_F(IngestTest, ProgressCallbackFires) {
     std::vector<std::string> docs;
     for (int i = 0; i < 5; ++i) {
@@ -658,6 +795,11 @@ TEST(FormatDetect, JSONExtension) {
     EXPECT_EQ(detect_format("data.json"), InputFormat::JSON);
 }
 
+TEST(FormatDetect, PDFExtension) {
+    EXPECT_EQ(detect_format("paper.pdf"), InputFormat::PDF);
+    EXPECT_EQ(detect_format("PAPER.PDF"), InputFormat::PDF);
+}
+
 TEST(ReadDocs, Markdown) {
     TempFile tf(".md");
     {
@@ -732,6 +874,105 @@ TEST(ReadDocs, JSON) {
     }
     EXPECT_TRUE(found_first);
     EXPECT_TRUE(found_second);
+}
+
+TEST(ReadDocs, JSONNestedAndEscapes) {
+    TempFile tf(".json");
+    {
+        std::ofstream out(tf.path());
+        out << R"({
+            "meta": {"title": "Top title", "tags": ["alpha", "beta"]},
+            "items": [
+                {"body": "Line one\nwith a \"quoted\" word and back\\slash"},
+                {"nested": {"deep": {"content": "Buried content"}}},
+                {"text": 42, "note": "not a string key value"}
+            ]
+        })";
+    }
+    auto result = read_documents(tf.path(), InputFormat::JSON);
+    ASSERT_TRUE(result.has_value());
+    // text-like keys at any depth: title, body, content
+    ASSERT_EQ(result->size(), 3u);
+    bool found_title = false, found_body = false, found_content = false;
+    for (const auto& doc : *result) {
+        if (doc == "Top title") found_title = true;
+        if (doc == "Line one\nwith a \"quoted\" word and back\\slash") found_body = true;
+        if (doc == "Buried content") found_content = true;
+    }
+    EXPECT_TRUE(found_title);
+    EXPECT_TRUE(found_body);
+    EXPECT_TRUE(found_content);
+}
+
+TEST(ReadDocs, PDF) {
+    // Minimal valid one-page PDF with a text content stream (xref offsets
+    // verified against poppler pdftotext).
+    static const char kMinimalPdf[] = R"PDF(%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>
+endobj
+4 0 obj
+<< /Length 58 >>
+stream
+BT /F1 24 Tf 72 720 Td (Apeiron PDF ingestion works) Tj ET
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000241 00000 n 
+0000000349 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+419
+%%EOF
+)PDF";
+
+    TempFile tf(".pdf");
+    {
+        std::ofstream out(tf.path(), std::ios::binary);
+        out.write(kMinimalPdf, sizeof(kMinimalPdf) - 1);
+    }
+
+    // Skip gracefully when the extraction tooling is absent.
+    if (std::system("pdftotext -v > /dev/null 2>&1") != 0) {
+        GTEST_SKIP() << "pdftotext (poppler-utils) not available";
+    }
+
+    auto result = read_documents(tf.path(), InputFormat::PDF);
+    ASSERT_TRUE(result.has_value()) << result.error();
+    ASSERT_EQ(result->size(), 1u);
+    EXPECT_NE(result->at(0).find("Apeiron PDF ingestion works"),
+              std::string::npos);
+}
+
+TEST(ReadDocs, PDFInvalidFile) {
+    TempFile tf(".pdf");
+    {
+        std::ofstream out(tf.path());
+        out << "this is definitely not a PDF file";
+    }
+
+    if (std::system("pdftotext -v > /dev/null 2>&1") != 0) {
+        GTEST_SKIP() << "pdftotext (poppler-utils) not available";
+    }
+
+    auto result = read_documents(tf.path(), InputFormat::PDF);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_NE(result.error().find("pdftotext"), std::string::npos);
 }
 
 TEST_F(IngestTest, MarkdownIngestion) {
@@ -833,4 +1074,197 @@ TEST(ExternalEmbed, FailingCommand) {
     std::vector<float> out(dim);
     bool ok = provider.embed("test", out);
     EXPECT_FALSE(ok);
+}
+
+// ============================================================================
+// ExternalEmbeddingProvider server-mode Tests (T1E-05)
+// ============================================================================
+
+namespace {
+
+/// Deterministic test double for the length-prefixed server protocol.
+/// Output mirrors: values[i] = ((sum(text_bytes) * (i+1) + i) % 8) * 0.125
+/// (multiples of 0.125 are exact in float32 and float64, so the C++ side can
+/// reproduce them bit-for-bit). Appends one line to the marker file per
+/// startup. With --die-after N it crashes (exit 3, message on stderr) when
+/// the (N+1)-th request arrives, before responding.
+const char* const kServerDoubleScript = R"PY(
+import argparse
+import struct
+import sys
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--dim", type=int, required=True)
+ap.add_argument("--marker", type=str, required=True)
+ap.add_argument("--die-after", type=int, default=-1)
+ap.add_argument("--server", action="store_true")  # accepted, ignored
+args = ap.parse_args()
+
+with open(args.marker, "a") as f:
+    f.write("start\n")
+
+served = 0
+rbuf = sys.stdin.buffer
+wbuf = sys.stdout.buffer
+while True:
+    header = rbuf.read(4)
+    if header == b"":
+        break
+    if len(header) != 4:
+        sys.exit(1)
+    (n,) = struct.unpack("<I", header)
+    data = rbuf.read(n)
+    if len(data) != n:
+        sys.exit(1)
+    if args.die_after >= 0 and served >= args.die_after:
+        print("simulated server crash", file=sys.stderr)
+        sys.stderr.flush()
+        sys.exit(3)
+    total = sum(data)
+    values = [float(((total * (i + 1) + i) % 8)) * 0.125
+              for i in range(args.dim)]
+    payload = struct.pack("<%df" % len(values), *values)
+    wbuf.write(struct.pack("<I", len(payload)))
+    wbuf.write(payload)
+    wbuf.flush()
+    served += 1
+)PY";
+
+/// Recompute the double's deterministic output for a chunk of text.
+std::vector<float> expected_double_vector(const std::string& text,
+                                          uint32_t dim) {
+    uint64_t total = 0;
+    for (char c : text) total += static_cast<unsigned char>(c);
+    std::vector<float> out(dim);
+    for (uint32_t i = 0; i < dim; ++i) {
+        out[i] = static_cast<float>(
+                     (total * (static_cast<uint64_t>(i) + 1) + i) % 8) *
+                 0.125f;
+    }
+    return out;
+}
+
+int count_lines(const std::filesystem::path& path) {
+    std::ifstream in(path);
+    if (!in) return 0;
+    int n = 0;
+    std::string line;
+    while (std::getline(in, line)) ++n;
+    return n;
+}
+
+} // anonymous namespace
+
+class ExternalServerTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        if (std::system("python3 --version > /dev/null 2>&1") != 0) {
+            GTEST_SKIP() << "python3 not available";
+        }
+        {
+            std::ofstream out(script_.path(), std::ios::trunc);
+            out << kServerDoubleScript;
+        }
+    }
+
+    std::string make_command(uint32_t dim,
+                             const std::string& extra = "") const {
+        return "python3 " + script_.path().string() +
+               " --server --dim " + std::to_string(dim) +
+               " --marker " + marker_.path().string() +
+               (extra.empty() ? std::string() : " " + extra);
+    }
+
+    TempFile script_{".py"};
+    TempFile marker_{".txt"};
+};
+
+TEST_F(ExternalServerTest, AutoDetectedServerModeStartsProcessExactlyOnce) {
+    constexpr uint32_t dim = 16;
+    // server_mode is left false; the "--server" token in the command must
+    // auto-enable server mode.
+    ExternalEmbeddingProvider provider(make_command(dim), dim);
+    ASSERT_TRUE(provider.server_mode());
+
+    std::vector<float> out(dim);
+    for (int i = 0; i < 5; ++i) {
+        std::string text = "chunk number " + std::to_string(i) +
+                           " with enough bytes to be meaningful";
+        ASSERT_TRUE(provider.embed(text, out)) << provider.last_error();
+        auto expected = expected_double_vector(text, dim);
+        for (uint32_t d = 0; d < dim; ++d) {
+            ASSERT_FLOAT_EQ(out[d], expected[d])
+                << "chunk " << i << ", dim " << d;
+        }
+    }
+    EXPECT_EQ(provider.count(), 5u);
+    EXPECT_EQ(count_lines(marker_.path()), 1)
+        << "server mode must reuse a single subprocess";
+}
+
+TEST_F(ExternalServerTest, ExplicitServerModeParameter) {
+    constexpr uint32_t dim = 8;
+    // No --server token in the command: only the constructor flag opts in.
+    std::string cmd = "python3 " + script_.path().string() +
+                      " --dim " + std::to_string(dim) +
+                      " --marker " + marker_.path().string();
+    ExternalEmbeddingProvider provider(cmd, dim, /*server_mode=*/true);
+    ASSERT_TRUE(provider.server_mode());
+
+    std::vector<float> out(dim);
+    ASSERT_TRUE(provider.embed("explicit mode chunk", out))
+        << provider.last_error();
+    auto expected = expected_double_vector("explicit mode chunk", dim);
+    for (uint32_t d = 0; d < dim; ++d) {
+        ASSERT_FLOAT_EQ(out[d], expected[d]) << "dim " << d;
+    }
+    EXPECT_EQ(count_lines(marker_.path()), 1);
+}
+
+TEST_F(ExternalServerTest, MultiLineAndUnicodeSurviveLengthPrefixProtocol) {
+    constexpr uint32_t dim = 12;
+    ExternalEmbeddingProvider provider(make_command(dim), dim);
+
+    const std::string text =
+        "line one\nline two\r\n\tünïcödé — emoji 🚀\ttabbed \"quotes\"";
+    std::vector<float> out(dim);
+    ASSERT_TRUE(provider.embed(text, out)) << provider.last_error();
+    auto expected = expected_double_vector(text, dim);
+    for (uint32_t d = 0; d < dim; ++d) {
+        ASSERT_FLOAT_EQ(out[d], expected[d]) << "dim " << d;
+    }
+
+    // Empty text is legal (zero-length payload).
+    std::vector<float> out2(dim);
+    ASSERT_TRUE(provider.embed("", out2)) << provider.last_error();
+    auto expected2 = expected_double_vector("", dim);
+    for (uint32_t d = 0; d < dim; ++d) {
+        ASSERT_FLOAT_EQ(out2[d], expected2[d]) << "dim " << d;
+    }
+
+    // The process is still the same one.
+    EXPECT_EQ(count_lines(marker_.path()), 1);
+}
+
+TEST_F(ExternalServerTest, RestartsOnceThenSurfacesErrorWithStderr) {
+    constexpr uint32_t dim = 8;
+    ExternalEmbeddingProvider provider(make_command(dim, "--die-after 2"), dim);
+
+    std::vector<float> out(dim);
+    // Calls 1-2 are served; call 3 kills the server, triggering the single
+    // allowed restart; call 3 is retried on the fresh server (served), call 4
+    // is served; call 5 hits the crash again -> no more restarts -> hard
+    // error carrying the server's stderr.
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_TRUE(provider.embed("payload " + std::to_string(i), out))
+            << "call " << i << ": " << provider.last_error();
+    }
+    EXPECT_FALSE(provider.embed("final payload", out));
+    EXPECT_NE(provider.last_error().find("simulated server crash"),
+              std::string::npos)
+        << "stderr of the dead server must be surfaced";
+    EXPECT_NE(provider.last_error().find("died again"), std::string::npos);
+    EXPECT_EQ(provider.count(), 4u);
+    EXPECT_EQ(count_lines(marker_.path()), 2)
+        << "exactly one automatic restart";
 }
