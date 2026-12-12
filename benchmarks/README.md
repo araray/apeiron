@@ -2,7 +2,7 @@
 
 [Documentation](../docs/README.md) · [Build guide](../docs/guides/build.md) · [Recorded results](BENCHMARKS.md)
 
-Measure HNSW recall and latency, ingestion throughput, parallel link prediction and Braille rendering on generated data. No input corpus is required.
+Measure HNSW recall and latency, ingestion throughput, parallel link prediction, Braille rendering, force layout (exact and Barnes-Hut), Louvain community detection, snapshot persistence and IPC delta throughput on generated data. No input corpus is required.
 
 ## Building and running
 
@@ -27,7 +27,7 @@ aprn_bench [--threads N] [--hnsw-1m] [--filter NAME] [--quick] [--out PATH]
 |---|---|
 | `--threads N` | Worker threads for the threaded CH scan. Default: auto = `min(16, hardware_concurrency)`. The `APRN_BENCH_THREADS` environment variable is honored when the flag is absent. |
 | `--hnsw-1m` | Also run the optional 1M-vector HNSW scenario (see "The 1M scenario" below). |
-| `--filter NAME` | Run only scenarios whose name contains `NAME` (`hnsw`, `ingest`, `ch`, `render`). |
+| `--filter NAME` | Run only scenarios whose name contains `NAME` (`hnsw`, `ingest`, `ch`, `render`, `layout`, `louvain`, `snapshot`, `ipc`). |
 | `--quick` | Reduced sizes for a fast smoke pass. The quick CH scenario chooses its own worker count. Consult the row’s `threads` metric even when the report header shows a requested count. |
 | `--out PATH` | Report output path (default `benchmarks/BENCHMARKS.md`). |
 
@@ -59,6 +59,43 @@ candidates evaluated, proposals emitted, wall time, speedup, and a
 (240×160 dots) of a 10K-node force layout, 300 frames after a warmup frame
 that computes the layout. Reports ms/frame and fps, and checks the 60 FPS
 target.
+
+**layout** — force-directed layout ms/iteration on the §9.3 rows: exact
+O(N²) repulsion at 1K nodes (target < 10 ms/iter) and the Barnes-Hut
+approximation at 10K and 50K nodes (targets < 20 ms / < 100 ms), 20 timed
+iterations per row after a two-step warmup on the seeded ring-plus-random
+graph (5 undirected edges per node). The Barnes-Hut rows drive the
+EXISTING ForceLayout's core approximation path
+(`ForceLayoutParams::barnes_hut_theta = 0.5`) — the standalone
+ForceLayoutBH engine is wave-11 sibling work; each row's `path` metric
+records which engine ran, so a post-merge rerun on ForceLayoutBH is a
+comparable row.
+
+**louvain** — the full Louvain method (seeded local-moving order,
+aggregation levels until convergence) on the 10K-node / 50K-edge seeded
+graph. Reports total ms (target < 100 ms), community count, modularity
+and aggregation levels.
+
+**snapshot** — GraphSnapshot msgpack persistence of the canonical
+large-snapshot shape (tests/test_graph_snapshot.cpp's builder scaled to
+10K nodes: ring backbone, per-node label + snippet, seeded float content,
+no embedding vectors). Reports write ms (target < 50 ms), file size
+(target < 1 MB) and read ms (target < 30 ms), plus a round-trip
+node/edge count check. Note on the size target: the schema-evolution
+format stores every node as a msgpack map with 9 string keys (~68 B of
+key bytes per node before any content), so a 10K-node snapshot with ring
+edges lands around 2 MB — the file-size miss is format overhead, not I/O
+cost; a compact array-based encoding is the lever if the target must be
+met.
+
+**ipc** — framed EdgeDelta throughput over an in-process
+UnixSocketServer ↔ IpcClient loopback (target > 10,000 messages/s): the
+engine side encodes + frames + sends 50K deltas; a drain thread receives
+them through `IpcClient::poll` — the real §6.4 viz-side path (frame
+stitching, msgpack decode, apply into a live snapshot). The stream uses
+distinct (source, target) pairs, so the snapshot's edge count is exactly
+the applied-message count; throughput = timed deltas / wall time from
+first send to last apply.
 
 ## Parallel CH predict: design and determinism
 
@@ -130,14 +167,36 @@ and 1M extrapolates to roughly 20–30 minutes of build time, over the
 ## Measured results
 
 Full pass, 2026-12-12 — AMD Ryzen 7 3800X (16 hardware threads), GCC 13.4,
-Release build, 16 CH workers, total runtime 149 s. Regenerated on every run
+Release build, 16 CH workers, total runtime 98 s. Regenerated on every run
 in `benchmarks/BENCHMARKS.md`.
 
 | Scenario | Configuration | Time (s) | Metrics |
 |---|---|---|---|
-| hnsw | N=10K dim=128 (L2, M=16) | 4.126 | build 4.034 s · mean 240.4 µs · p99 359.3 µs · recall@10 0.714 |
-| hnsw | N=100K dim=128 (L2, M=16) | 135.879 | build 134.869 s · mean 661.0 µs · p99 837.1 µs · recall@10 0.361 |
-| ingest | ~2K chunks, dim=128 (stub provider) | 0.930 | 2050 chunks · 2205 chunks/s · 1.0 MB/s · 10884 graph edges |
-| ch-predict | N=10K E=50K, sequential | 0.092 | 1 thread · 486686 candidates · 485104 proposals |
-| ch-predict | N=10K E=50K, threaded | 0.027 | 16 threads · same counts · speedup 3.39× · matches-seq yes |
-| render | 120×40 cells, N=10K | 3.701 | 300 frames · 12.34 ms/frame · 81.1 fps · 60 FPS target met |
+| hnsw | N=10K dim=128 (L2, M=16) | 1.956 | build: 1.885 s · mean: 83.0 µs · p99: 170.7 µs · recall@10: 0.714 |
+| hnsw | N=100K dim=128 (L2, M=16) | 80.033 | build: 79.049 s · mean: 410.3 µs · p99: 718.9 µs · recall@10: 0.361 |
+| ingest | ~2K chunks, dim=128 (stub provider) | 0.646 | chunks: 2050 · 3176 chunks/s · 1.4 MB/s · 10884 graph edges |
+| ch-predict | N=10K E=50K, sequential | 0.092 | threads: 1 · 486686 candidates · 485104 proposals |
+| ch-predict | N=10K E=50K, threaded | 0.025 | threads: 16 · same counts · speedup: 3.64x · matches-seq: yes |
+| render | 120x40 cells, N=10K | 3.608 | frames: 300 · ms/frame: 12.03 · fps: 83.1 · 60fps-target: met |
+| layout | N=1K O(N^2) exact | 0.040 | ms/iter: 2.01 · iters: 20 · edges: 5000 · path: ForceLayout exact O(N^2) · ms/iter-target: met |
+| layout | N=10K Barnes-Hut theta=0.50 | 0.758 | ms/iter: 37.89 · iters: 20 · edges: 50000 · path: ForceLayout Barnes-Hut (core) · ms/iter-target: NOT met |
+| layout | N=50K Barnes-Hut theta=0.50 | 5.189 | ms/iter: 259.46 · iters: 20 · edges: 250000 · path: ForceLayout Barnes-Hut (core) · ms/iter-target: NOT met |
+| louvain | N=10K E=50K | 0.066 | total-ms: 66.28 · communities: 20 · modularity: 0.2621 · levels: 4 · 100ms-target: met |
+| snapshot | N=10K msgpack (ring E=N) | 0.012 | write-ms: 3.44 · size-KB: 1698.0 · read-ms: 8.31 · nodes: 10000 · edges: 10000 · 50ms-write-target: met · 1MB-size-target: NOT met · 30ms-read-target: met |
+| ipc | N=50K EdgeDelta frames, loopback | 0.483 | msgs/s: 103441 · applied: 50256 · path: UnixSocketServer->IpcClient poll drain · 10K/s-target: met |
+
+§9.3 target verdicts on this machine, measured honestly:
+
+- **Met**: exact layout 1K (2.01 ms/iter vs < 10), Louvain 10K
+  (66.3 ms vs < 100), snapshot write/read (3.4 ms / 8.3 ms vs < 50 / < 30),
+  IPC delta throughput (103K msgs/s vs > 10K).
+- **Not met, existing core path**: the Barnes-Hut rows measured on
+  ForceLayout's in-class approximation (37.9 ms/iter at 10K vs < 20;
+  259 ms/iter at 50K vs < 100). The phase-8b success criterion —
+  "Barnes-Hut layout handles 50k nodes at < 1 second per iteration" —
+  IS met with a ~3.9× margin; the tighter §9.3 numbers are the target
+  for the standalone ForceLayoutBH engine (wave-11 sibling work — rerun
+  this row on it post-merge for the comparable number).
+- **Not met, format property**: snapshot file size (1698 KB vs < 1 MB) —
+  msgpack map-key overhead per node (see the snapshot note above), not I/O
+  cost; write/read timings are comfortably inside their targets.

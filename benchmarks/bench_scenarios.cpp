@@ -63,6 +63,13 @@ std::string fmt_us(double us) {
     return buf;
 }
 
+/// Latency cell in milliseconds.
+std::string fmt_ms(double ms) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.2f ms", ms);
+    return buf;
+}
+
 /// Percentile of a sorted-or-unsorted sample (sorts a copy).
 double percentile(std::vector<double> sample, double q) {
     if (sample.empty())
@@ -118,6 +125,17 @@ TempArenaFile::TempArenaFile() {
 }
 
 TempArenaFile::~TempArenaFile() { std::filesystem::remove(path_); }
+
+// ---- TempSocketPath ----------------------------------------------------------
+
+TempSocketPath::TempSocketPath() {
+    path_ = std::filesystem::temp_directory_path() /
+            ("aprn_bench_" + std::to_string(::getpid()) + "_" +
+             std::to_string(g_arena_counter.fetch_add(1u)) + ".sock");
+    std::filesystem::remove(path_);
+}
+
+TempSocketPath::~TempSocketPath() { std::filesystem::remove(path_); }
 
 // ---- Seeded generators --------------------------------------------------------
 
@@ -535,6 +553,375 @@ std::vector<ScenarioReport> run_render(const RenderParams& p) {
     row.error = "skipped: this binary was built without TUI "
                 "(APEIRON_BUILD_TUI=OFF)";
 #endif
+
+    return {row};
+}
+
+// ---- Scenario: force layout (§9.3 rows 1-3) --------------------------------
+//
+// One measured row: `iterations` timed ForceLayout steps after a two-step
+// warmup on a seeded graph. The cooling schedule spans warmup + timed
+// steps, so every timed step does full work. theta 0 selects the exact
+// O(N²) repulsion; theta > 0 the Barnes-Hut approximation inside the
+// existing ForceLayout (the "path" metric records which one ran — the
+// standalone ForceLayoutBH engine is sibling wave-11 work, reconciled
+// post-merge by rerunning this row on it).
+
+namespace {
+
+ScenarioReport layout_row(uint32_t nodes, uint32_t edges_per_node,
+                          double theta, double target_ms,
+                          const LayoutParams& p) {
+    ScenarioReport row;
+    row.scenario = "layout";
+    {
+        char tbuf[16];
+        std::snprintf(tbuf, sizeof(tbuf), "%.2f", theta);
+        row.label = theta > 0.0
+                       ? "N=" + human_count(nodes) + " Barnes-Hut theta=" + tbuf
+                       : "N=" + human_count(nodes) + " O(N^2) exact";
+    }
+
+    const auto graph =
+        make_benchmark_graph(nodes, nodes * edges_per_node, p.seed);
+
+    ui::ForceLayoutParams fp;
+    fp.barnes_hut_theta = theta;
+    fp.iterations = 2 + p.iterations;
+    fp.seed = p.seed;
+
+    ui::ForceLayout layout(fp);
+    layout.init(graph);
+    layout.step();  // warmup: primes allocators and page faults
+    layout.step();
+
+    const auto t0 = Clock::now();
+    const uint32_t done = layout.step_n(p.iterations);
+    row.seconds = elapsed_s(t0);
+
+    const double ms_per_iter =
+        row.seconds * 1000.0 / static_cast<double>(std::max(done, 1u));
+
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.2f", ms_per_iter);
+    row.metrics.push_back({"ms/iter", buf});
+    row.metrics.push_back({"iters", std::to_string(done)});
+    row.metrics.push_back({"edges",
+                           std::to_string(graph.num_edges() / 2)});
+    row.metrics.push_back(
+        {"path", theta > 0.0 ? "ForceLayout Barnes-Hut (core)"
+                              : "ForceLayout exact O(N^2)"});
+    row.metrics.push_back({"ms/iter-target",
+                           ms_per_iter < target_ms ? "met" : "NOT met"});
+    return row;
+}
+
+} // namespace
+
+std::vector<ScenarioReport> run_layout(const LayoutParams& p) {
+    return {
+        layout_row(p.exact_nodes, p.edges_per_node, 0.0, 10.0, p),
+        layout_row(p.bh_nodes_10k, p.edges_per_node, p.bh_theta, 20.0, p),
+        layout_row(p.bh_nodes_50k, p.edges_per_node, p.bh_theta, 100.0, p),
+    };
+}
+
+// ---- Scenario: Louvain community detection (§9.3 row 4) -----------------------
+
+std::vector<ScenarioReport> run_louvain(const LouvainParams& p) {
+    ScenarioReport row;
+    row.scenario = "louvain";
+    row.label = "N=" + human_count(p.nodes) + " E=" + human_count(p.edges);
+
+    try {
+        const auto graph = make_benchmark_graph(p.nodes, p.edges, p.seed);
+
+        systems::LouvainConfig cfg;
+        cfg.seed = p.seed;  // fixed visit order: the run is reproducible
+
+        const auto t0 = Clock::now();
+        const auto result = systems::louvain(graph, cfg);
+        row.seconds = elapsed_s(t0);
+
+        row.metrics.push_back({"total-ms", fmt_ms(row.seconds * 1000.0)});
+        row.metrics.push_back(
+            {"communities", std::to_string(result.num_communities)});
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.4f", result.modularity);
+        row.metrics.push_back({"modularity", buf});
+        row.metrics.push_back({"levels", std::to_string(result.levels)});
+        row.metrics.push_back({"100ms-target",
+                               row.seconds * 1000.0 < 100.0 ? "met"
+                                                            : "NOT met"});
+    } catch (const std::exception& e) {
+        row.ok = false;
+        row.error = e.what();
+    }
+
+    return {row};
+}
+
+// ---- Scenario: snapshot msgpack persistence (§9.3 rows 5-6) ------------------
+
+std::vector<ScenarioReport> run_snapshot(const SnapshotParams& p) {
+    ScenarioReport row;
+    row.scenario = "snapshot";
+    row.label = "N=" + human_count(p.nodes) + " msgpack (ring E=N)";
+
+    TempArenaFile file;  // fresh throwaway path, auto-removed
+
+    try {
+        // The canonical large-snapshot shape (tests/test_graph_snapshot.cpp's
+        // thousand_node_snapshot, scaled): ring backbone, per-node label +
+        // snippet, seeded float content, no embedding vectors (the
+        // "session without vectors" file shape).
+        core::GraphSnapshot snap;
+        snap.arena_path = "bench.aprn";
+        snap.timestamp = 42;
+
+        std::mt19937_64 rng(p.seed);
+        std::uniform_real_distribution<float> unit(0.0f, 1.0f);
+
+        snap.nodes.reserve(p.nodes);
+        for (uint32_t i = 0; i < p.nodes; ++i) {
+            core::GraphSnapshot::Node node{};
+            node.id = i;
+            node.community = i / 100u;
+            node.sheaf_score = unit(rng);
+            node.pos_x = static_cast<float>(i % 160u);
+            node.pos_y = static_cast<float>(i / 160u);
+            node.degree = 2;
+            node.label = "node " + std::to_string(i);
+            node.snippet = "content of node " + std::to_string(i);
+            snap.nodes.push_back(node);
+        }
+
+        snap.edges.reserve(p.nodes);
+        for (uint32_t i = 0; i < p.nodes; ++i) {  // ring backbone
+            snap.edges.push_back(core::GraphSnapshot::Edge{
+                i, (i + 1) % p.nodes, unit(rng), 0.0f, 1.0f,
+                static_cast<uint8_t>(i % 5u)});
+        }
+
+        const auto t0 = Clock::now();
+        snap.write_msgpack(file.path());
+        const double write_s = elapsed_s(t0);
+
+        const auto bytes = std::filesystem::file_size(file.path());
+
+        const auto t1 = Clock::now();
+        auto back = core::GraphSnapshot::read_msgpack(file.path());
+        const double read_s = elapsed_s(t1);
+
+        if (!back.has_value()) {
+            row.ok = false;
+            row.error = back.error();
+            return {row};
+        }
+        if (back->nodes.size() != snap.nodes.size() ||
+            back->edges.size() != snap.edges.size()) {
+            row.ok = false;
+            row.error = "round-trip lost data: " +
+                        std::to_string(back->nodes.size()) + "/" +
+                        std::to_string(back->edges.size()) + " of " +
+                        std::to_string(snap.nodes.size()) + "/" +
+                        std::to_string(snap.edges.size());
+            return {row};
+        }
+
+        row.seconds = write_s + read_s;
+        row.metrics.push_back({"write-ms", fmt_ms(write_s * 1000.0)});
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.1f",
+                      static_cast<double>(bytes) / 1024.0);
+        row.metrics.push_back({"size-KB", buf});
+        row.metrics.push_back({"read-ms", fmt_ms(read_s * 1000.0)});
+        row.metrics.push_back({"nodes", std::to_string(snap.nodes.size())});
+        row.metrics.push_back({"edges", std::to_string(snap.edges.size())});
+        row.metrics.push_back({"50ms-write-target",
+                               write_s * 1000.0 < 50.0 ? "met"
+                                                        : "NOT met"});
+        row.metrics.push_back(
+            {"1MB-size-target",
+             bytes < static_cast<std::uintmax_t>(1u << 20) ? "met"
+                                                            : "NOT met"});
+        row.metrics.push_back({"30ms-read-target",
+                               read_s * 1000.0 < 30.0 ? "met" : "NOT met"});
+    } catch (const std::exception& e) {
+        row.ok = false;
+        row.error = e.what();
+    }
+
+    return {row};
+}
+
+// ---- Scenario: IPC delta throughput (§9.3 row 7) -----------------------------
+//
+// In-process loopback over the real §6.4 wire: the engine side frames and
+// sends N EdgeDelta messages (encode + append + send syscall each, the
+// broadcast cost); a drain thread — the viz side — receives them through
+// IpcClient::poll, which stitches frames, decodes each payload and
+// applies it to a live snapshot. Throughput = timed deltas / wall time
+// from first timed send to the last apply (the join is the barrier).
+//
+// Distinct-pair scheme: with V nodes and index i < V*(V-1),
+// source = i % V, t = i / V, target = (source + 1 + t) % V is injective
+// and never a self-loop, so every Add inserts exactly one edge and the
+// snapshot's edge count IS the applied-message count.
+
+std::vector<ScenarioReport> run_ipc(const IpcParams& p) {
+    ScenarioReport row;
+    row.scenario = "ipc";
+    row.label = "N=" + human_count(p.deltas) + " EdgeDelta frames, loopback";
+
+    const uint64_t total =
+        static_cast<uint64_t>(p.deltas) + p.warmup_deltas;
+    uint32_t v = std::max<uint32_t>(p.nodes, 2u);
+    while (static_cast<uint64_t>(v) * (v - 1u) < total) {
+        ++v;
+    }
+
+    TempSocketPath sock;
+
+    try {
+        ipc::UnixSocketServer server(sock.path());
+
+        // Viz-side state: V nodes, no edges yet.
+        core::GraphSnapshot snap;
+        snap.arena_path = "bench.aprn";
+        for (uint32_t i = 0; i < v; ++i) {
+            snap.nodes.push_back({i, 0, 0.0f, 0.0f, 0.0f, 0u,
+                                 "node " + std::to_string(i), "", {}});
+        }
+        core::EventLog replay;
+
+        std::mt19937_64 rng(p.seed);
+        std::uniform_real_distribution<float> unit(0.0f, 1.0f);
+        const auto make_delta = [&](uint64_t i) {
+            const uint32_t source = static_cast<uint32_t>(i % v);
+            const uint32_t target =
+                (source + 1u + static_cast<uint32_t>(i / v)) % v;
+            ipc::EdgeDelta d;
+            d.kind = ipc::EdgeDeltaKind::Add;
+            d.source = source;
+            d.target = target;
+            d.weight = unit(rng);
+            d.length = 1.0f;
+            d.conductivity = unit(rng);
+            d.edge_type = static_cast<uint8_t>(i % 5u);
+            return d;
+        };
+
+        // Viz-side drain thread. Its verdict (viz_ok / viz_error / snap)
+        // is read by main only after the join barrier below.
+        std::atomic<bool> viz_ok{true};
+        std::string viz_error;
+        std::thread viz_thread([&]() {
+            ipc::IpcClient client(sock.path());
+            if (!client.connect()) {
+                viz_error = "viz-side connect failed";
+                viz_ok = false;
+                return;
+            }
+            const auto deadline =
+                Clock::now() + std::chrono::seconds(p.deadline_s);
+            while (snap.edges.size() < total) {
+                if (Clock::now() >= deadline) {
+                    viz_error = "drain stalled at " +
+                                std::to_string(snap.edges.size()) + "/" +
+                                std::to_string(total) + " deltas";
+                    viz_ok = false;
+                    return;
+                }
+                client.poll(p.poll_budget_ms, snap, replay, {});
+                if (!client.is_connected()) {
+                    viz_error = "viz-side link dropped mid-drain";
+                    viz_ok = false;
+                    return;
+                }
+            }
+        });
+
+        bool ok = true;
+        std::string error;
+        {
+            // Joins the drain thread on every path out of this scope,
+            // including exception unwinding.
+            struct ScopedJoin {
+                std::thread& t;
+                ~ScopedJoin() {
+                    if (t.joinable()) {
+                        t.join();
+                    }
+                }
+            } join{viz_thread};
+
+            auto engine = server.accept_connection(2000);
+            if (engine == nullptr) {
+                ok = false;
+                error = "loopback accept timed out";
+            }
+
+            // Untimed priming stream.
+            for (uint64_t i = 0; ok && i < p.warmup_deltas; ++i) {
+                if (!ipc::send_frame(
+                        *engine,
+                        ipc::encode_edge_delta(make_delta(i)))) {
+                    ok = false;
+                    error = "engine send failed during warmup";
+                }
+            }
+
+            // Timed stream: encode + frame + send per delta.
+            if (ok) {
+                const auto t0 = Clock::now();
+                for (uint32_t i = 0; i < p.deltas; ++i) {
+                    if (!ipc::send_frame(
+                            *engine,
+                            ipc::encode_edge_delta(
+                                make_delta(p.warmup_deltas + i)))) {
+                        ok = false;
+                        error =
+                            "engine send failed at delta " +
+                            std::to_string(i);
+                        break;
+                    }
+                }
+                if (ok) {
+                    row.seconds = elapsed_s(t0);
+                }
+            }
+
+            if (!ok) {
+                // Drop the held client so the drain thread sees the
+                // disconnect and exits now instead of at its deadline.
+                server.close_client();
+            }
+        }
+
+        if (!ok) {
+            row.ok = false;
+            row.error = error;
+        } else if (!viz_ok.load()) {
+            row.ok = false;
+            row.error = viz_error;
+        } else {
+            const double mps =
+                static_cast<double>(p.deltas) / row.seconds;
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%.0f", mps);
+            row.metrics.push_back({"msgs/s", buf});
+            row.metrics.push_back(
+                {"applied", std::to_string(snap.edges.size())});
+            row.metrics.push_back(
+                {"path", "UnixSocketServer->IpcClient poll drain"});
+            row.metrics.push_back({"10K/s-target",
+                                   mps > 10'000.0 ? "met" : "NOT met"});
+        }
+    } catch (const std::exception& e) {
+        row.ok = false;
+        row.error = e.what();
+    }
 
     return {row};
 }
