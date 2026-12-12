@@ -12,6 +12,7 @@
 
 #include "apeiron/viz/VizEngine.hpp"
 
+#include "apeiron/viz/GraphExport.hpp"
 #include "apeiron/viz/Theme.hpp"
 
 // SDL3 + ImGui under the project's -Wconversion/-Wsign-conversion regime:
@@ -35,6 +36,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstddef>
+#include <cstdint>
+#include <vector>
 
 namespace apeiron::viz {
 
@@ -175,6 +180,17 @@ void VizEngine::run(FrameFn per_frame) {
 
         ImGui::Render();
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+        // Phase 10 item 4: flush a queued screenshot now — the back
+        // buffer holds the complete frame (canvas + every window) and
+        // the swap would leave it undefined.
+        if (!pending_screenshot_.empty()) {
+            if (!screenshot_png(pending_screenshot_)) {
+                std::fprintf(stderr,
+                              "aprn-viz: screenshot '%s' failed\n",
+                              pending_screenshot_.c_str());
+            }
+            pending_screenshot_.clear();
+        }
         SDL_GL_SwapWindow(window_);
 
         if (cap_fps) {
@@ -220,6 +236,35 @@ void VizEngine::set_clear_color(float r, float g, float b, float a) {
     clear_color_[1] = g;
     clear_color_[2] = b;
     clear_color_[3] = a;
+}
+
+bool VizEngine::screenshot_png(const std::string& path) {
+    if (!window_ || !gl_context_) return false;
+    int pw = 0;
+    int ph = 0;
+    SDL_GetWindowSizeInPixels(window_, &pw, &ph);
+    if (pw <= 0 || ph <= 0) return false;
+
+    // 3 bytes per pixel, tightly packed: GL's default PACK_ALIGNMENT of 4
+    // would pad every row whose byte width is not a multiple of 4.
+    std::vector<std::uint8_t> pixels(
+        static_cast<std::size_t>(pw) * static_cast<std::size_t>(ph) * 3u);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, pw, ph, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
+
+    // GL's origin is bottom-left; PNG rows run top-down. Flip in place.
+    const std::size_t row_bytes = static_cast<std::size_t>(pw) * 3u;
+    const std::size_t rows = static_cast<std::size_t>(ph);
+    for (std::size_t y = 0; y < rows / 2; ++y) {
+        const auto front = pixels.begin() +
+                         static_cast<std::ptrdiff_t>(y * row_bytes);
+        const auto back =
+            pixels.begin() +
+            static_cast<std::ptrdiff_t>((rows - 1u - y) * row_bytes);
+        std::swap_ranges(front, front + static_cast<std::ptrdiff_t>(row_bytes),
+                         back);
+    }
+    return apeiron::viz::write_png(pixels, pw, ph, path);
 }
 
 } // namespace apeiron::viz

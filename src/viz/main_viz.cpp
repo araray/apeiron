@@ -16,7 +16,8 @@
 // loop stays responsive. Camera: drag pans, wheel zooms on the cursor,
 // click selects; double-click fits the clicked node's 2-hop neighborhood
 // and right-click opens the node context menu (§4.1.5); T cycles the
-// theme (§4.7), L re-runs the layout, F fits all nodes. The 8d panels —
+// theme (§4.7), L re-runs the layout, F fits all nodes, E opens the
+// export window and F10 captures a PNG (phase 10). The 8d panels —
 // Inspector (§4.2, right), Lens controls (§4.1.5, left), Command bar
 // (§4.6, bottom) — float over the canvas; their CQL runs against the
 // loaded snapshot and the results land in the bar. The 9a persistence
@@ -29,6 +30,24 @@
 // menu paints Viridis pressure discs + conductivity rivers + flow
 // particles with the primary path on top, fading over 5 s. ESC /
 // window close exits.
+//
+// Phase 10: the §5.5 replay transport (left column, below the §4.3
+// persistence pane) time-lapses the drained EventLog — play/pause,
+// speed, scrub — by re-applying the recorded event prefix over a base
+// snapshot copy each engaged frame (the live snapshot is never mutated;
+// the canvas shows the reconstruction while the transport is engaged,
+// and hands it back when the movie runs to its end). The consistency
+// drill-down pane (left column, below the replay transport) ranks the
+// drilled node's incident coboundaries worst-first; a row pick
+// highlights the edge on the canvas and flies the camera to its far
+// endpoint. Shift+left-drag lassos a multi-selection (the canvas
+// highlight whenever no panel pick outranks it), and the context menu
+// gains "Drill down consistency", "Extract subgraph (2-hop)" — an
+// independent floating canvas with its own camera — and "Run CH on
+// selection" — Cannistraci-Hebb proposals in their own window. The
+// item-4 export: the E window writes GraphML/GEXF/native
+// snapshot/PNG files named after the arena path into the working
+// directory; F10 captures the completed frame straight to PNG.
 //
 // Configuration comes from the [viz] section of the TOML config (§7.1),
 // located like the aprn CLI does it: explicit --config path, else
@@ -60,13 +79,18 @@
 #include "apeiron/ipc/IpcClient.hpp"
 
 #include "apeiron/viz/CommandBar.hpp"
+#include "apeiron/viz/DrilldownPanel.hpp"
+#include "apeiron/viz/GraphExport.hpp"
 #include "apeiron/viz/GraphRenderer.hpp"
 #include "apeiron/viz/InspectorPanel.hpp"
 #include "apeiron/viz/LensControls.hpp"
 #include "apeiron/viz/MapperPanel.hpp"
 #include "apeiron/viz/PersistencePanel.hpp"
+#include "apeiron/viz/ReplayPanel.hpp"
+#include "apeiron/viz/Selection.hpp"
 #include "apeiron/viz/panels.hpp"
 #include "apeiron/viz/SnapshotQuery.hpp"
+#include "apeiron/viz/SubgraphModel.hpp"
 #include "apeiron/viz/Theme.hpp"
 #include "apeiron/viz/VizEngine.hpp"
 
@@ -90,7 +114,10 @@
 #include <cstdio>
 #include <expected>
 #include <filesystem>
+#include <fstream>
 #include <optional>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -352,6 +379,35 @@ std::expected<GraphSnapshot, std::string> load_snapshot(
     return *snap;
 }
 
+// ---- phase-10 export (item 4) ------------------------------------------------
+
+/// A filesystem-safe export basename from the snapshot's arena path —
+/// alphanumerics and _ - . pass, every other byte collapses to a
+/// single '_', and no leading dot (a hidden file) or leading/trailing
+/// '_'/'.' survives. The demo snapshot's "<demo>" comes out "demo";
+/// an empty arena path also stays "demo" — every export needs a name.
+std::string export_basename(const GraphSnapshot& snap) {
+    std::string out;
+    for (const char ch : snap.arena_path) {
+        const bool keep = (ch >= 'a' && ch <= 'z') ||
+                          (ch >= 'A' && ch <= 'Z') ||
+                          (ch >= '0' && ch <= '9') || ch == '_' ||
+                          ch == '-' || ch == '.';
+        if (keep) {
+            out.push_back(ch);
+        } else if (!out.empty() && out.back() != '_') {
+            out.push_back('_');
+        }
+    }
+    while (!out.empty() && (out.front() == '.' || out.front() == '_')) {
+        out.erase(out.begin());
+    }
+    while (!out.empty() && (out.back() == '_' || out.back() == '.')) {
+        out.pop_back();
+    }
+    return out.empty() ? "demo" : out;
+}
+
 // ---- progressive layout (§3.2: ≤2 ms per frame) -----------------------------
 
 /// §3.2 progressive layout state. The Graph is owned here because
@@ -505,6 +561,8 @@ constexpr float kPersistenceWidth = 340.0f;   // §4.3 diagram pane
 constexpr float kPersistenceHeight = 420.0f;
 constexpr float kMapperWidth = 320.0f;   // §4.5 skeleton pane (right column, below the inspector)
 constexpr float kMapperHeight = 280.0f;
+constexpr float kReplayHeight = 110.0f;     // §5.5 replay transport (left column, below the persistence pane)
+constexpr float kDrilldownHeight = 300.0f; // phase-10 drill-down (left column, below the replay transport)
 constexpr float kOverlayFadeSeconds = 5.0f;  // §4.4: "fades over 5 seconds" (mirrors the renderer's duration)
 constexpr uint32_t kIpcPollBudgetMs = 2;  // §6.4: per-frame IPC drain budget (ms), the §3.2 pattern
 
@@ -544,6 +602,35 @@ struct AppState {
     std::optional<apeiron::ipc::IpcClient> ipc;
     uint32_t next_cmd_id = 1;  // CommandRequest ids, echoed by the engine
     apeiron::core::EventLog replay;
+    // Phase 10, item 1 (§5.5): the replay seam — the frozen timeline
+    // (rebuilt whenever the drained log grew), the app-owned transport
+    // state, and the reconstruction pair: replay_base is the live
+    // snapshot captured ONCE on engage, replay_working is base + the
+    // applied event prefix. replay_showing gates the canvas and picking
+    // to the reconstruction; app.snap itself is never mutated.
+    apeiron::viz::ReplayPanel replay_panel;
+    apeiron::viz::ReplayPanelState replay_state;
+    std::optional<apeiron::viz::ReplayTimeline> replay_timeline;
+    std::size_t replay_events_seen = 0;
+    GraphSnapshot replay_base;
+    GraphSnapshot replay_working;
+    bool replay_showing = false;
+    float replay_last_t = 0.0f;
+    // Item 2: the drill-down pane and the node it examines.
+    apeiron::viz::DrilldownPanel drilldown_panel;
+    uint32_t drilldown_node = apeiron::core::kInvalidNode;
+    // Items 3+5: the multi-selection set, the in-progress lasso polygon
+    // (screen space), the extracted subgraph window with its own
+    // camera, and the CH proposal window.
+    apeiron::viz::Selection selection;
+    std::vector<apeiron::viz::Vec2> lasso_points;
+    std::optional<GraphSnapshot> subgraph;
+    apeiron::viz::Camera2D sub_camera;
+    bool sub_fitted = false;
+    std::vector<apeiron::viz::LinkProposal> ch_proposals;
+    bool ch_open = false;
+    // Item 4: the export window toggle (E).
+    bool export_open = false;
 };
 
 /// §4.7 runtime selection: T cycles dark → light → solarized.
@@ -583,6 +670,13 @@ void relayout(AppState& app) {
     write_layout_positions(app.snap, app.layout.layout);
 }
 
+/// The snapshot the canvas, picking and hover read this frame: the
+/// replay reconstruction while the §5.5 transport is engaged (the live
+/// snapshot is never mutated by replay), the live snapshot otherwise.
+const GraphSnapshot& canvas_snapshot(const AppState& app) {
+    return app.replay_showing ? app.replay_working : app.snap;
+}
+
 /// §3.2 step 3 + §4.1.5: camera input — wheel zooms on the cursor, drag
 /// pans, click selects; hover picking tracks the mouse every frame and
 /// uses the same renderer options as the canvas itself.
@@ -595,30 +689,55 @@ void update_camera(AppState& app, int pw, int ph) {
     const apeiron::viz::Vec2 viewport{w, h};
 
     if (!io.WantCaptureMouse) {
+        // Phase 10 item 3: Shift + left-drag is the lasso gesture — it
+        // suppresses pan and click-select for its duration and collects
+        // the polygon in screen space. Release with a real polygon
+        // (≥3 points) classifies the enclosed nodes of the effective
+        // snapshot (world space through the same camera transform
+        // picking uses) and REPLACES the multi-selection; a Shift-click
+        // without a polygon changes nothing.
+        const bool lasso = ImGui::IsKeyDown(ImGuiKey_LeftShift) ||
+                            ImGui::IsKeyDown(ImGuiKey_RightShift);
         if (io.MouseWheel != 0.0f) {
             const float factor =
                 std::pow(1.0f + app.camera.zoom_speed, io.MouseWheel);
             app.camera.zoom_at(factor, mx, my, viewport);
         }
-        if (io.MouseDown[ImGuiMouseButton_Left]) {
+        if (lasso && io.MouseDown[ImGuiMouseButton_Left]) {
+            app.lasso_points.push_back({mx, my});
+        } else if (!lasso && io.MouseDown[ImGuiMouseButton_Left]) {
             app.camera.pan_by(io.MouseDelta.x, io.MouseDelta.y);
         }
-        if (io.MouseClicked[ImGuiMouseButton_Left]) {
+        if (!lasso && io.MouseClicked[ImGuiMouseButton_Left]) {
             app.selected = apeiron::viz::GraphRenderer::pick_node(
-                app.snap, app.camera, 0.0f, 0.0f, w, h, mx, my,
+                canvas_snapshot(app), app.camera, 0.0f, 0.0f, w, h, mx, my,
                 app.renderer.options());
+        }
+        if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+            if (app.lasso_points.size() >= 3) {
+                std::vector<apeiron::viz::Vec2> world;
+                world.reserve(app.lasso_points.size());
+                for (const apeiron::viz::Vec2& p : app.lasso_points) {
+                    world.push_back(
+                        app.camera.screen_to_world(p.x, p.y, viewport));
+                }
+                app.selection.replace(apeiron::viz::lasso_classify(
+                    canvas_snapshot(app), world));
+            }
+            app.lasso_points.clear();
         }
         // §4.1.5: double-click flies to the clicked node's 2-hop
         // neighborhood (the fitted copy is the flight target).
         if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
             const uint32_t picked = apeiron::viz::GraphRenderer::pick_node(
-                app.snap, app.camera, 0.0f, 0.0f, w, h, mx, my,
+                canvas_snapshot(app), app.camera, 0.0f, 0.0f, w, h, mx, my,
                 app.renderer.options());
             if (picked != apeiron::core::kInvalidNode) {
                 const std::vector<uint32_t> hood =
-                    apeiron::viz::neighborhood_2hop(app.snap, picked);
+                    apeiron::viz::neighborhood_2hop(canvas_snapshot(app),
+                                                    picked);
                 const apeiron::viz::Camera2D fitted =
-                    app.camera.fit_nodes(app.snap, hood, w, h);
+                    app.camera.fit_nodes(canvas_snapshot(app), hood, w, h);
                 app.camera.animate_to(fitted.center_x, fitted.center_y,
                                      fitted.zoom);
             }
@@ -627,7 +746,7 @@ void update_camera(AppState& app, int pw, int ph) {
         // closes it); draw_node_context_menu() renders it.
         if (ImGui::IsMouseReleased(ImGuiMouseButton_Right)) {
             const uint32_t picked = apeiron::viz::GraphRenderer::pick_node(
-                app.snap, app.camera, 0.0f, 0.0f, w, h, mx, my,
+                canvas_snapshot(app), app.camera, 0.0f, 0.0f, w, h, mx, my,
                 app.renderer.options());
             app.menu_node = picked;
             app.menu_open = picked != apeiron::core::kInvalidNode;
@@ -636,7 +755,8 @@ void update_camera(AppState& app, int pw, int ph) {
         }
     }
     app.hovered = apeiron::viz::GraphRenderer::pick_node(
-        app.snap, app.camera, 0.0f, 0.0f, w, h, mx, my, app.renderer.options());
+        canvas_snapshot(app), app.camera, 0.0f, 0.0f, w, h, mx, my,
+        app.renderer.options());
     app.camera.step_animation();
 }
 
@@ -648,11 +768,25 @@ void update_camera(AppState& app, int pw, int ph) {
 /// its transient flow layers while the 5 s fade lasts. Empty picks or an
 /// expired fade → nullptr / null data → zero overlay work.
 void draw_graph_canvas(AppState& app, int pw, int ph) {
+    // §5.4 highlight precedence (phase 10 extends it): persistence >
+    // drill-down > selection > mapper. All four fill the same overlay
+    // style through the renderer; the drill-down's picked edge outranks
+    // the bare selection, and the selection outranks the mapper while
+    // set — a persistence pick still wins over everything.
     const apeiron::viz::FeatureHighlight& persistence_hl =
         app.persistence_panel.current_highlight();
+    const apeiron::viz::FeatureHighlight& drilldown_hl =
+        app.drilldown_panel.current_highlight();
+    const apeiron::viz::FeatureHighlight selection_hl =
+        app.selection.as_highlight();
     const apeiron::viz::FeatureHighlight* hl =
-        persistence_hl.empty() ? &app.mapper_panel.current_highlight()
-                               : &persistence_hl;
+        !persistence_hl.empty()
+            ? &persistence_hl
+            : !drilldown_hl.empty()
+                  ? &drilldown_hl
+                  : !selection_hl.empty()
+                        ? &selection_hl
+                        : &app.mapper_panel.current_highlight();
 
     // §4.4: report the clocks, let the renderer fade; once the fade is
     // spent, retire the overlay state so later frames pay nothing.
@@ -673,7 +807,22 @@ void draw_graph_canvas(AppState& app, int pw, int ph) {
         }
     }
 
-    app.renderer.render(ImGui::GetBackgroundDrawList(), app.snap,
+    // Phase 10 item 3: the in-progress lasso polygon (screen space) as
+    // a closed amber polyline on the canvas.
+    if (app.lasso_points.size() >= 2) {
+        ImDrawList* dl = ImGui::GetBackgroundDrawList();
+        std::vector<ImVec2> pts;
+        pts.reserve(app.lasso_points.size());
+        for (const apeiron::viz::Vec2& p : app.lasso_points) {
+            pts.push_back(ImVec2(p.x, p.y));
+        }
+        dl->AddPolyline(pts.data(), static_cast<int>(pts.size()),
+                       IM_COL32(255, 209, 102, 200), ImDrawFlags_Closed,
+                       2.0f);
+    }
+
+    app.renderer.render(ImGui::GetBackgroundDrawList(),
+                      canvas_snapshot(app),
                        app.camera, 0.0f, 0.0f, static_cast<float>(pw),
                        static_cast<float>(ph), app.selected, app.hovered, hl,
                        pf);
@@ -734,7 +883,15 @@ void draw_status_overlay(const AppState& app, const VizConfig& cfg,
                              n.id, n.community, n.label.c_str());
             }
         }
-        ImGui::TextUnformatted("ESC quits");
+        // Phase 10: live multi-selection / replay / export state.
+        if (!app.selection.empty()) {
+            ImGui::Text("selection: %zu nodes (Shift+drag lassos)",
+                        app.selection.size());
+        }
+        if (app.replay_showing) {
+            ImGui::TextUnformatted("replay: viewing history");
+        }
+        ImGui::TextUnformatted("E export, F10 screenshot  —  ESC quits");
     }
     ImGui::End();
 }
@@ -802,6 +959,28 @@ void draw_node_context_menu(AppState& app,
             ImGui::SetClipboardText(pathfind_cql.c_str());
             app.menu_open = false;
         }
+
+        // Phase 10 items 2/3/5: drill into this node's coboundary, open
+        // its 2-hop subgraph in its own window, or run Cannistraci-Hebb
+        // over the lasso selection's induced subgraph.
+        ImGui::Separator();
+        if (ImGui::MenuItem("Drill down consistency")) {
+            app.drilldown_node = app.menu_node;
+            app.menu_open = false;
+        }
+        if (ImGui::MenuItem("Extract subgraph (2-hop)")) {
+            app.subgraph = apeiron::viz::extract_k_hop(app.snap,
+                                                       app.menu_node, 2);
+            app.sub_fitted = false;
+            app.menu_open = false;
+        }
+        if (ImGui::MenuItem("Run CH on selection", nullptr, false,
+                            !app.selection.empty())) {
+            app.ch_proposals = apeiron::viz::predict_links(
+                apeiron::viz::extract_induced(app.snap, app.selection));
+            app.ch_open = true;
+            app.menu_open = false;
+        }
     }
     ImGui::End();
 }
@@ -831,6 +1010,44 @@ bool frame(AppState& app, apeiron::viz::VizEngine& engine,
                           apeiron::viz::append_result_lines(app.command_bar, qr);
                       });
     }
+
+    // Phase 10 item 1 (§5.5): rebuild the frozen timeline whenever the
+    // drained log grew, then reconstruct the replay view while the
+    // transport is engaged — playing, or the scrub head moved since
+    // last frame. Engagement captures the base image ONCE (the live
+    // state at that instant); every engaged frame re-applies the sorted
+    // event prefix over a copy of it. A degenerate timeline (nothing
+    // recorded, or one shared instant) never engages — there is no
+    // movie to watch. When the movie runs to its end the canvas hands
+    // back to the live snapshot (replay_showing -> false).
+    if (!app.replay_timeline ||
+        app.replay.events().size() != app.replay_events_seen) {
+        app.replay_timeline.emplace(app.replay);
+        app.replay_events_seen = app.replay.events().size();
+    }
+    const bool replay_engaged =
+        !app.replay_timeline->degenerate() &&
+        (app.replay_state.playing ||
+         app.replay_state.t_normalized != app.replay_last_t);
+    if (replay_engaged && !app.replay_showing) {
+        app.replay_base = app.snap;
+        app.replay_showing = true;
+    }
+    if (app.replay_showing && replay_engaged) {
+        app.replay_working = app.replay_base;
+        const std::span<const apeiron::core::GraphEvent> events =
+            app.replay_timeline->events();
+        const std::size_t upto = app.replay_timeline->index_at(
+            app.replay_timeline->time_at(app.replay_state.t_normalized));
+        for (std::size_t i = 0; i < upto; ++i) {
+            apeiron::viz::apply_graph_event(app.replay_working, events[i]);
+        }
+    }
+    if (app.replay_showing && !app.replay_state.playing &&
+        app.replay_state.t_normalized >= 1.0f) {
+        app.replay_showing = false;  // ran to its end: back to the live view
+    }
+    app.replay_last_t = app.replay_state.t_normalized;
 
     // §3.2 step 2: layout stepping (progressive, ≤2 ms budget).
     step_layout(app.snap, app.layout, cfg, app.single_frame);
@@ -871,6 +1088,20 @@ bool frame(AppState& app, apeiron::viz::VizEngine& engine,
         }
         app.camera = app.camera.fit_nodes(app.snap, ids, fw, fh);
     }
+    // Phase 10 item 4: E toggles the export window; F10 captures the
+    // completed frame to PNG (the engine flushes the capture after
+    // ImGui's draw data is submitted, so the file holds what the user
+    // saw — canvas plus every floating window).
+    if (!io.WantCaptureKeyboard && ImGui::IsKeyPressed(ImGuiKey_E, false)) {
+        app.export_open = !app.export_open;
+    }
+    if (!io.WantCaptureKeyboard &&
+        ImGui::IsKeyPressed(ImGuiKey_F10, false)) {
+        const std::string shot = export_basename(app.snap) + ".png";
+        engine.request_screenshot(shot);
+        app.command_bar.output_lines.push_back("screenshot → " + shot);
+        app.command_bar.scroll_to_bottom = true;
+    }
 
     // §3.2 step 3: camera input.
     update_camera(app, pw, ph);
@@ -883,6 +1114,35 @@ bool frame(AppState& app, apeiron::viz::VizEngine& engine,
     // above it visually).
     app.persistence_panel.render(app.snap, kLensWidth + 10.0f, 10.0f,
                                 kPersistenceWidth, kPersistenceHeight);
+
+    // §5.5 replay transport (phase 10 item 1; left column, below the
+    // persistence pane). render() advances the play head itself; the
+    // reconstruction block above the layout step reads the head each
+    // frame. An empty log draws the pane's honest "no events" state —
+    // always rendered.
+    app.replay_panel.render(*app.replay_timeline, app.replay_state,
+                            kLensWidth + 10.0f,
+                            10.0f + kPersistenceHeight + 10.0f,
+                            kPersistenceWidth, kReplayHeight, io.DeltaTime);
+
+    // Phase 10 item 2: the consistency drill-down (left column, below
+    // the replay transport). A row pick fills the canvas highlight
+    // (the precedence chain in draw_graph_canvas) and hands the far
+    // endpoint back through the go-to hook — the camera flight is
+    // wired here; the pane never touches the camera.
+    {
+        uint32_t drill_go_to = apeiron::core::kInvalidNode;
+        app.drilldown_panel.render(
+            app.snap, app.drilldown_node, kLensWidth + 10.0f,
+            10.0f + kPersistenceHeight + 10.0f + kReplayHeight + 10.0f,
+            kPersistenceWidth, kDrilldownHeight, &drill_go_to);
+        if (drill_go_to != apeiron::core::kInvalidNode) {
+            const apeiron::viz::Camera2D fitted = app.camera.fit_nodes(
+                app.snap, {drill_go_to}, fw, fh);
+            app.camera.animate_to(fitted.center_x, fitted.center_y,
+                                 fitted.zoom);
+        }
+    }
 
     // §4.5 Mapper skeleton panel (9b; right column, below the inspector):
     // the snapshot's Reeb graph as draggable boxes; a box/edge click
@@ -972,6 +1232,141 @@ bool frame(AppState& app, apeiron::viz::VizEngine& engine,
 
     // §4.1.5 right-click context menu.
     draw_node_context_menu(app, cql_sink, fw, fh);
+
+    // Phase 10 item 3: the extracted subgraph in its own floating window
+    // with an independent camera (fitted once per extraction; a viewing
+    // pane — no picking or selection of its own).
+    if (app.subgraph) {
+        bool sub_open = true;
+        ImGui::SetNextWindowPos(ImVec2(fw * 0.5f - 310.0f, fh * 0.15f),
+                               ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(620.0f, 460.0f),
+                                ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Subgraph", &sub_open)) {
+            const ImVec2 rmin = ImGui::GetCursorScreenPos();
+            const ImVec2 avail = ImGui::GetContentRegionAvail();
+            if (!app.sub_fitted && avail.x > 1.0f && avail.y > 1.0f) {
+                std::vector<uint32_t> ids;
+                ids.reserve(app.subgraph->nodes.size());
+                for (std::size_t i = 0; i < app.subgraph->nodes.size();
+                     ++i) {
+                    ids.push_back(static_cast<uint32_t>(i));
+                }
+                app.sub_camera = app.sub_camera.fit_nodes(
+                    *app.subgraph, ids, avail.x, avail.y);
+                app.sub_fitted = true;
+            }
+            app.renderer.render(ImGui::GetWindowDrawList(), *app.subgraph,
+                                app.sub_camera, rmin.x, rmin.y, avail.x,
+                                avail.y, apeiron::core::kInvalidNode,
+                                apeiron::core::kInvalidNode, nullptr,
+                                apeiron::viz::PhysarumFrame{});
+        }
+        ImGui::End();
+        if (!sub_open) app.subgraph.reset();
+    }
+
+    // Phase 10 item 5: CH link proposals over the induced subgraph of
+    // the selection. A row click centers the camera on the proposing
+    // node (zoom untouched) and selects it.
+    if (app.ch_open) {
+        ImGui::SetNextWindowPos(ImVec2(fw - 540.0f, 60.0f),
+                               ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(520.0f, 300.0f),
+                                ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("CH proposals", &app.ch_open)) {
+            if (app.ch_proposals.empty()) {
+                ImGui::TextUnformatted(
+                    "no proposals — the selection induced no candidate "
+                    "links (CH3-L3 finds none)");
+            } else {
+                ImGui::Text("%zu proposals (CH3-L3 over the selection)",
+                            app.ch_proposals.size());
+                ImGui::Separator();
+                for (std::size_t i = 0; i < app.ch_proposals.size(); ++i) {
+                    const apeiron::viz::LinkProposal& p =
+                        app.ch_proposals[i];
+                    ImGui::PushID(static_cast<int>(i));
+                    char row[96];
+                    std::snprintf(row, sizeof row, "%u → %u   (%.3f)",
+                                  p.source_id, p.target_id, p.ch_score);
+                    if (ImGui::Selectable(row)) {
+                        const std::size_t idx =
+                            apeiron::viz::node_index_of(app.snap,
+                                                         p.source_id);
+                        if (idx < app.snap.nodes.size()) {
+                            app.camera.animate_to(app.snap.nodes[idx].pos_x,
+                                                 app.snap.nodes[idx].pos_y,
+                                                 app.camera.zoom);
+                            app.selected = p.source_id;
+                        }
+                    }
+                    ImGui::PopID();
+                }
+            }
+        }
+        ImGui::End();
+    }
+
+    // Phase 10 item 4: the export window (E). Files are named after the
+    // sanitized arena path and land in the working directory; the PNG
+    // button and F10 share the engine's end-of-frame capture, and
+    // every failure is reported honestly in the command bar.
+    if (app.export_open) {
+        bool keep_open = true;
+        ImGui::SetNextWindowPos(ImVec2(fw - 440.0f, fh * 0.5f),
+                               ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(420.0f, 200.0f),
+                                ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Export", &keep_open)) {
+            const std::string base = export_basename(app.snap);
+            ImGui::Text("Files land in the working directory, named "
+                        "after the arena path: '%.*s'",
+                        static_cast<int>(base.size()), base.c_str());
+            const auto report = [&app](const std::string& line) {
+                app.command_bar.output_lines.push_back(line);
+                app.command_bar.scroll_to_bottom = true;
+            };
+            if (ImGui::Button("GraphML (.graphml)")) {
+                const std::string path = base + ".graphml";
+                std::ofstream out(path, std::ios::binary);
+                if (out) {
+                    out << apeiron::viz::to_graphml(app.snap);
+                    report("wrote " + path);
+                } else {
+                    report("cannot write " + path);
+                }
+            }
+            if (ImGui::Button("GEXF (.gexf)")) {
+                const std::string path = base + ".gexf";
+                std::ofstream out(path, std::ios::binary);
+                if (out) {
+                    out << apeiron::viz::to_gexf(app.snap);
+                    report("wrote " + path);
+                } else {
+                    report("cannot write " + path);
+                }
+            }
+            if (ImGui::Button("Snapshot (.aprn-snap)")) {
+                const std::string path = base + ".aprn-snap";
+                try {
+                    apeiron::viz::save_snapshot(app.snap, path);
+                    report("wrote " + path);
+                } catch (const std::exception& e) {
+                    report(std::string("export failed: ") + e.what());
+                }
+            }
+            if (ImGui::Button("Screenshot (.png)")) {
+                const std::string path = base + ".png";
+                engine.request_screenshot(path);
+                report("screenshot → " + path);
+            }
+            ImGui::TextUnformatted(
+                "F10 captures a screenshot without this window.");
+        }
+        ImGui::End();
+        app.export_open = keep_open;
+    }
 
     // §3.2 step 5: selection/hover — picked in update_camera; the
     // inspector consumes the selection, the overlay reports it.

@@ -21,6 +21,7 @@
 #pragma once
 
 #include <functional>
+#include <string>
 
 struct SDL_Window;
 
@@ -66,6 +67,26 @@ public:
     /// GL clear color (the theme's canvas background, §4.7).
     void set_clear_color(float r, float g, float b, float a);
 
+    /// Capture the current default framebuffer to `path` as a PNG
+    /// (viz spec phase 10 item 4): glReadPixels of the whole drawable,
+    /// rows flipped to PNG's top-down order, encoded through
+    /// apeiron::viz::write_png. Reads the framebuffer AS IT IS NOW —
+    /// for a complete frame (canvas + every floating window) use
+    /// request_screenshot(), which run() flushes at the right point in
+    /// the frame. false when the engine is down, the drawable is
+    /// degenerate, or the write refuses (see write_png). With MSAA
+    /// granted, the read resolves one sample per pixel — good enough
+    /// for a screenshot.
+    [[nodiscard]] bool screenshot_png(const std::string& path);
+
+    /// Queue `path` for capture: run() performs it at the end of the
+    /// next completed frame — after ImGui's draw data is submitted,
+    /// before the buffer swap — so the PNG holds exactly the frame the
+    /// user just saw. A new request replaces an older unflushed one.
+    void request_screenshot(const std::string& path) {
+        pending_screenshot_ = path;
+    }
+
     /// Failure reason of the last init() ("" on success).
     [[nodiscard]] const char* last_error() const { return error_; }
 
@@ -75,6 +96,7 @@ private:
     bool imgui_up_ = false;
     int target_fps_ = 0;
     float clear_color_[4] = {0.039f, 0.055f, 0.102f, 1.0f};
+    std::string pending_screenshot_;  // request_screenshot() → run()'s flush
     const char* error_ = "";
 };
 
