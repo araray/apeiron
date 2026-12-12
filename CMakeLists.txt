@@ -429,6 +429,7 @@ if(APEIRON_BUILD_VIZ)
     add_library(apeiron_viz STATIC
         src/viz/GraphRenderer.cpp
         src/viz/InspectorPanel.cpp
+        src/viz/DrilldownPanel.cpp
         src/viz/VizEngine.cpp
         src/viz/LensControls.cpp
         src/viz/PersistencePanel.cpp
@@ -552,6 +553,7 @@ if(BUILD_TESTING)
         tests/test_ipc_transport.cpp
         # T2-02/T2-03: durability (CoW superblock + resize)
         tests/test_durability.cpp
+        tests/test_drilldown_model.cpp
         # 9c: engine-side IPC server over a real arena (viz spec §6.4)
         tests/test_ipc_engine.cpp
         # T2-07/T2-08: structured-field ingestion + ingest ergonomics tests
