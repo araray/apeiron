@@ -229,14 +229,43 @@ def test_unknown_export_format(chained):
         chained.export("out.parquet", format="parquet")
 
 
-def test_reingest_into_populated_arena_refused(chained, docs_jsonl):
-    """The guard: a second ingest over the arena the chain just built
-    raises PipelineError instead of reaching the engine (plain ingest
-    would clobber the canonical vector base for entities from earlier
-    runs — see Pipeline._guard_reingest)."""
-    with pytest.raises(PipelineError, match="re-ingest"):
-        Pipeline(chained.path).ingest(
-            str(docs_jsonl), provider="stub", dim=8, chunk_size=64)
+def test_reingest_into_populated_arena_merges(tmp_path, chained):
+    """Re-ingest merges: a second ingest over the arena the chain just
+    built succeeds — the engine appends this run's chunks, repacks the
+    canonical vector block and rebuilds texts and graph around run 1 —
+    and run-1 vectors stay findable through HNSW after the write."""
+    v0 = np.asarray(chained.session.get_vector(0)).copy()
+    v_last = np.asarray(chained.session.get_vector(N_DOCS - 1)).copy()
+    chained.close()  # one mapping at a time: release before the ctypes write
+
+    # run 2 ingests different text, so run-1 and run-2 vectors differ
+    # and a nearest-neighbour hit is unambiguous
+    more = tmp_path / "more.jsonl"
+    lines = [json.dumps({"text": f"second {i}: ".ljust(48, ".")})
+             for i in range(N_DOCS)]
+    more.write_text("\n".join(lines) + "\n")
+    pipe = Pipeline(chained.path).ingest(
+        str(more), provider="stub", dim=8, chunk_size=64)
+    assert pipe.results[0] == {"chunks": N_DOCS, "hnsw_nodes": N_DOCS,
+                              "provider": "stub"}  # run-scoped counts
+
+    # the merged arena holds both runs' entities, all indexed
+    session = ap.ArenaSession.open(chained.path)
+    assert session.node_count == 2 * N_DOCS
+    assert session.hnsw().node_count == 2 * N_DOCS
+    assert len(session.live_entities()) == 2 * N_DOCS
+
+    # run-1 vectors resolve through the repacked canonical base, and
+    # run-1 text survived the text-region rebuild
+    assert np.array_equal(np.asarray(session.get_vector(0)), v0)
+    assert np.array_equal(np.asarray(session.get_vector(N_DOCS - 1)),
+                          v_last)
+    assert "note 0" in session.get_text(0)
+
+    # run-1 entity 0 is its own nearest neighbour at distance ~0
+    hits = session.hnsw().search(v0.tolist(), k=1, ef=64)
+    assert hits[0][0] == 0
+    assert hits[0][1] == pytest.approx(0.0, abs=1e-6)
 
 
 def test_ingest_into_empty_precreated_arena(tmp_path, docs_jsonl):
