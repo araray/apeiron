@@ -1,28 +1,41 @@
 // src/viz/main_viz.cpp
 // ============================================================================
-// Apeiron — aprn-viz entry point (viz spec §3.2, phase 8c groundwork)
+// Apeiron — aprn-viz entry point (viz spec §3.2, §4.7, §7.1, phase 8c)
 // ============================================================================
 //
 // Usage:
-//   aprn-viz [snapshot.aprn-snap] [--width N --height N]
-//   aprn-viz --check
+//   aprn-viz [snapshot.aprn-snap] [--config PATH]
+//           [--width N --height N] [--check]
 //
 // Loads a GraphSnapshot (.aprn-snap msgpack or .aprn-snap.json JSON,
 // auto-detected by extension) and renders it; with no argument a
 // deterministic 30-node demo snapshot renders instead (spec §8c success
-// criteria). Positions absent from the snapshot are computed with the
-// core ForceLayout. Camera: drag pans, wheel zooms on the cursor,
-// click selects. ESC / window close exits.
+// criteria). Snapshots without stored positions get a progressive
+// ForceLayout that steps ≤ layout_steps_per_frame iterations per frame
+// under a ≤2 ms budget (§3.2), so the graph visibly settles while the
+// loop stays responsive. Camera: drag pans, wheel zooms on the cursor,
+// click selects; T cycles the theme (§4.7). ESC / window close exits.
+//
+// Configuration comes from the [viz] section of the TOML config (§7.1),
+// located like the aprn CLI does it: explicit --config path, else
+// ./apeiron.toml, else ./config/apeiron.toml, else defaults + APRN_VIZ_*
+// environment overrides. Absent or wrongly-typed keys fall back to the
+// pre-config behavior — a missing [viz] section never fails startup.
+// CLI --width/--height override the config's window size.
 //
 // --check: integration self-test — init SDL/OpenGL/ImGui, render exactly
-// one frame, tear down, exit 0 (nonzero + reason on a headless host).
+// one frame (at most one bounded layout step), tear down, exit 0 (nonzero
+// + reason on a headless host).
 //
 // ============================================================================
 
 #include "apeiron/Apeiron.hpp"
 
 #include "apeiron/viz/GraphRenderer.hpp"
+#include "apeiron/viz/Theme.hpp"
 #include "apeiron/viz/VizEngine.hpp"
+
+#include <confy/Config.hpp>
 
 #if defined(__GNUC__)
 #pragma GCC diagnostic push
@@ -35,17 +48,190 @@
 #pragma GCC diagnostic pop
 #endif
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <expected>
+#include <filesystem>
 #include <string>
+#include <string_view>
 
 namespace {
 
 using apeiron::core::GraphSnapshot;
 
+// ---- [viz] configuration (spec §7.1) ---------------------------------------
+
+/// Every §7.1 [viz] key. The defaults are the pre-config seed behavior
+/// (window 1280×800, dark theme, vsync, exact Fruchterman-Reingold layout,
+/// the seed GraphRenderer constants); each key falls back individually so
+/// a partial or missing section never fails startup.
+struct VizConfig {
+    std::string backend = "imgui_sdl3";  // only backend (reserved key)
+    int window_width = 1280;
+    int window_height = 800;
+    int target_fps = 0;  // 0 = vsync; > 0 = cap via delay (vsync off)
+    std::string theme = "dark";
+    int msaa_samples = 0;  // 0 = off; 2/4/8 = MSAA
+
+    // §2.5 seam: Barnes-Hut is a later wave; default_layout = "barnes_hut"
+    // only selects the core ForceLayout's existing quadtree approximation.
+    std::string default_layout = "fruchterman_reingold";
+    double layout_theta = 0.0;
+
+    int layout_steps_per_frame = 1;  // clamped to ≥ 1 on load
+
+    // §4.1.4 semantic zoom + LOD caps (renderer seam — see below).
+    double zoom_threshold_overview = 0.1;
+    double zoom_threshold_labels = 2.0;
+    double zoom_threshold_detail = 10.0;
+    int max_visible_nodes = 50000;
+    int max_visible_edges = 100000;
+
+    // §4.1.2 edge rendering.
+    double edge_width_base = 1.0;
+    double edge_width_physarum_scale = 2.0;
+    double edge_dash_length = 4.0;
+    double edge_dash_gap = 2.0;
+
+    // §4.1.1 node rendering (defaults = the seed GraphRenderer values).
+    double node_radius_base = 4.0;
+    double node_radius_degree_scale = 1.6;
+    double node_border_width = 2.0;
+    double node_border_width_selected = 4.0;
+
+    std::string export_format = "msgpack";  // §5.1 EXPORT (core-side seam)
+};
+
+/// Locate the config file (mirrors the aprn CLI rule in src/main.cpp):
+///   1. explicit --config path
+///   2. ./apeiron.toml
+///   3. ./config/apeiron.toml
+///   4. none — defaults + APRN_VIZ_* env only
+std::string find_config_path(const std::string& explicit_path) {
+    if (!explicit_path.empty()) return explicit_path;
+    if (std::filesystem::exists("apeiron.toml")) return "apeiron.toml";
+    if (std::filesystem::exists("config/apeiron.toml"))
+        return "config/apeiron.toml";
+    return {};
+}
+
+/// Typed [viz] readers: fall back on absent OR wrongly-typed keys.
+int conf_int(const confy::Config& cfg, const char* path, int fallback) {
+    const auto v = cfg.get_optional(path);
+    return v && v->is_number_integer() ? v->get<int>() : fallback;
+}
+
+double conf_double(const confy::Config& cfg, const char* path,
+                  double fallback) {
+    const auto v = cfg.get_optional(path);
+    return v && v->is_number() ? v->get<double>() : fallback;
+}
+
+std::string conf_string(const confy::Config& cfg, const char* path,
+                        std::string fallback) {
+    const auto v = cfg.get_optional(path);
+    return v && v->is_string() ? v->get<std::string>() : fallback;
+}
+
+VizConfig load_viz_config(const std::string& config_path_arg) {
+    confy::LoadOptions opts;
+    // Defaults mirror the seed behavior (see VizConfig); they also enable
+    // APRN_VIZ_* env overrides when no file exists (§7.2).
+    opts.defaults = {
+        {"viz",
+         {{"backend", "imgui_sdl3"},
+          {"window_width", 1280},
+          {"window_height", 800},
+          {"target_fps", 0},
+          {"theme", "dark"},
+          {"msaa_samples", 0},
+          {"default_layout", "fruchterman_reingold"},
+          {"layout_theta", 0.0},
+          {"layout_steps_per_frame", 1},
+          {"zoom_threshold_overview", 0.1},
+          {"zoom_threshold_labels", 2.0},
+          {"zoom_threshold_detail", 10.0},
+          {"max_visible_nodes", 50000},
+          {"max_visible_edges", 100000},
+          {"edge_width_base", 1.0},
+          {"edge_width_physarum_scale", 2.0},
+          {"edge_dash_length", 4.0},
+          {"edge_dash_gap", 2.0},
+          {"node_radius_base", 4.0},
+          {"node_radius_degree_scale", 1.6},
+          {"node_border_width", 2.0},
+          {"node_border_width_selected", 4.0},
+          {"export_format", "msgpack"}}},
+    };
+    opts.prefix = "APRN";
+    opts.load_dotenv_file = false;
+
+    const std::string path = find_config_path(config_path_arg);
+    if (!path.empty()) {
+        if (std::filesystem::exists(path)) {
+            opts.file_path = path;
+        } else {
+            std::fprintf(stderr,
+                          "aprn-viz: config file '%s' not found; "
+                          "using defaults\n",
+                          path.c_str());
+        }
+    }
+
+    const confy::Config cfg = confy::Config::load(opts);
+    VizConfig v;
+    v.backend = conf_string(cfg, "viz.backend", v.backend);
+    v.window_width = conf_int(cfg, "viz.window_width", v.window_width);
+    v.window_height = conf_int(cfg, "viz.window_height", v.window_height);
+    v.target_fps = conf_int(cfg, "viz.target_fps", v.target_fps);
+    v.theme = conf_string(cfg, "viz.theme", v.theme);
+    v.msaa_samples = conf_int(cfg, "viz.msaa_samples", v.msaa_samples);
+    v.default_layout = conf_string(cfg, "viz.default_layout", v.default_layout);
+    v.layout_theta = conf_double(cfg, "viz.layout_theta", v.layout_theta);
+    v.layout_steps_per_frame =
+        conf_int(cfg, "viz.layout_steps_per_frame", v.layout_steps_per_frame);
+    v.zoom_threshold_overview =
+        conf_double(cfg, "viz.zoom_threshold_overview", v.zoom_threshold_overview);
+    v.zoom_threshold_labels =
+        conf_double(cfg, "viz.zoom_threshold_labels", v.zoom_threshold_labels);
+    v.zoom_threshold_detail =
+        conf_double(cfg, "viz.zoom_threshold_detail", v.zoom_threshold_detail);
+    v.max_visible_nodes =
+        conf_int(cfg, "viz.max_visible_nodes", v.max_visible_nodes);
+    v.max_visible_edges =
+        conf_int(cfg, "viz.max_visible_edges", v.max_visible_edges);
+    v.edge_width_base =
+        conf_double(cfg, "viz.edge_width_base", v.edge_width_base);
+    v.edge_width_physarum_scale = conf_double(
+        cfg, "viz.edge_width_physarum_scale", v.edge_width_physarum_scale);
+    v.edge_dash_length =
+        conf_double(cfg, "viz.edge_dash_length", v.edge_dash_length);
+    v.edge_dash_gap = conf_double(cfg, "viz.edge_dash_gap", v.edge_dash_gap);
+    v.node_radius_base =
+        conf_double(cfg, "viz.node_radius_base", v.node_radius_base);
+    v.node_radius_degree_scale = conf_double(
+        cfg, "viz.node_radius_degree_scale", v.node_radius_degree_scale);
+    v.node_border_width =
+        conf_double(cfg, "viz.node_border_width", v.node_border_width);
+    v.node_border_width_selected = conf_double(
+        cfg, "viz.node_border_width_selected", v.node_border_width_selected);
+    v.export_format = conf_string(cfg, "viz.export_format", v.export_format);
+
+    // Sanitize: degenerate values would stall the loop or the window.
+    if (v.window_width < 1) v.window_width = 1280;
+    if (v.window_height < 1) v.window_height = 800;
+    if (v.target_fps < 0) v.target_fps = 0;
+    if (v.msaa_samples < 0) v.msaa_samples = 0;
+    if (v.layout_steps_per_frame < 1) v.layout_steps_per_frame = 1;
+    return v;
+}
+
+// ---- snapshot + demo graph --------------------------------------------------
+
 /// Deterministic demo snapshot (spec §8c: "renders the demo graph
-/// (30 nodes)" colored by community with typed edges).
+/// (30 nodes)" colored by community with typed edges.
 GraphSnapshot make_demo_snapshot() {
     GraphSnapshot snap;
     snap.arena_path = "<demo>";
@@ -55,10 +241,10 @@ GraphSnapshot make_demo_snapshot() {
     constexpr float kAngleStep = 2.0f * 3.14159265f / kCommunities;
 
     for (uint32_t c = 0; c < kCommunities; ++c) {
-        const float cx = std::cos(kAngleStep * c) * 160.0f;
-        const float cy = std::sin(kAngleStep * c) * 160.0f;
+        const float cx = std::cos(kAngleStep * static_cast<float>(c)) * 160.0f;
+        const float cy = std::sin(kAngleStep * static_cast<float>(c)) * 160.0f;
         for (uint32_t i = 0; i < kPerCommunity; ++i) {
-            const float t = static_cast<float>(i) / kPerCommunity;
+            const float t = static_cast<float>(i) / static_cast<float>(kPerCommunity);
             GraphSnapshot::Node node{};
             node.id = c * kPerCommunity + i;
             node.community = c;
@@ -114,32 +300,6 @@ bool has_positions(const GraphSnapshot& snap) {
     return false;
 }
 
-/// §8c item 3: "computes layout if positions are absent" — map the
-/// snapshot onto a core::Graph and reuse the core ForceLayout, then copy
-/// the pixel positions back as world coordinates.
-void ensure_layout(GraphSnapshot& snap) {
-    if (has_positions(snap) || snap.nodes.size() < 2) return;
-
-    apeiron::core::Graph graph(snap.nodes.size());
-    for (const auto& e : snap.edges) {
-        if (e.source < snap.nodes.size() && e.target < snap.nodes.size()) {
-            graph.add_edge(e.source, e.target, e.weight, e.length,
-                           static_cast<apeiron::core::EdgeType>(e.type));
-        }
-    }
-    apeiron::ui::ForceLayoutParams params;
-    params.width = 1024.0f;
-    params.height = 768.0f;
-    apeiron::ui::ForceLayout layout(params);
-    layout.compute(graph);
-    const auto pixels =
-        layout.to_pixels(1024, 768, 40);
-    for (uint32_t i = 0; i < snap.nodes.size() && i < pixels.size(); ++i) {
-        snap.nodes[i].pos_x = static_cast<float>(pixels[i].first);
-        snap.nodes[i].pos_y = static_cast<float>(pixels[i].second);
-    }
-}
-
 std::expected<GraphSnapshot, std::string> load_snapshot(
     const std::string& path) {
     const bool json = path.size() > 5 &&
@@ -154,23 +314,291 @@ std::expected<GraphSnapshot, std::string> load_snapshot(
     return *snap;
 }
 
+// ---- progressive layout (§3.2: ≤2 ms per frame) -----------------------------
+
+/// §3.2 progressive layout state. The Graph is owned here because
+/// ForceLayout keeps a pointer into it across step() calls.
+struct LayoutRunner {
+    apeiron::core::Graph graph;
+    apeiron::ui::ForceLayout layout;
+    bool active = false;  // stepping this frame?
+    bool ran = false;     // did the layout ever run? (overlay state)
+    double last_ms = 0.0;  // ms spent stepping last frame
+    double total_ms = 0.0;  // ms spent stepping overall
+    uint32_t iteration = 0;
+    uint32_t max_iterations = 0;
+    float min_temp = 0.0f;
+};
+
+/// Copy the live layout positions into the snapshot (node i ↔ node i), so
+/// render() keeps consuming GraphSnapshot and the canvas animates.
+void write_layout_positions(GraphSnapshot& snap,
+                            const apeiron::ui::ForceLayout& layout) {
+    const auto& pos = layout.positions();
+    const uint32_t n = std::min<uint32_t>(
+        static_cast<uint32_t>(snap.nodes.size()),
+        static_cast<uint32_t>(pos.size()));
+    for (uint32_t i = 0; i < n; ++i) {
+        snap.nodes[i].pos_x = pos[i].x;
+        snap.nodes[i].pos_y = pos[i].y;
+    }
+}
+
+/// §8c: "computes layout if positions are absent" — seeds the layout
+/// engine when the snapshot carries no positions; the actual iterations
+/// then run progressively inside the frame loop.
+void init_layout(GraphSnapshot& snap, LayoutRunner& lr,
+                 const VizConfig& cfg) {
+    if (has_positions(snap) || snap.nodes.size() < 2) return;
+
+    lr.graph = apeiron::core::Graph(
+        static_cast<uint32_t>(snap.nodes.size()));
+    for (const auto& e : snap.edges) {
+        if (e.source < snap.nodes.size() && e.target < snap.nodes.size()) {
+            lr.graph.add_edge(e.source, e.target, e.weight, e.length,
+                              static_cast<apeiron::core::EdgeType>(e.type));
+        }
+    }
+    apeiron::ui::ForceLayoutParams params;
+    params.width = 1024.0f;
+    params.height = 768.0f;
+    // §2.5 seam: Barnes-Hut lands in a later wave; selecting it here only
+    // sets the core ForceLayout's existing theta parameter.
+    if (cfg.default_layout == "barnes_hut") {
+        params.barnes_hut_theta = cfg.layout_theta > 0.0 ? cfg.layout_theta : 0.8;
+    }
+    lr.layout.set_params(params);
+    lr.layout.init(lr.graph);  // random seed positions, published below
+    lr.active = true;
+    lr.ran = true;
+    lr.iteration = 0;
+    lr.max_iterations = params.iterations;
+    lr.min_temp = params.min_temp;
+    write_layout_positions(snap, lr.layout);
+}
+
+/// One frame's layout budget: up to layout_steps_per_frame iterations
+/// (one, in --check's single-frame mode), stopping mid-batch when the
+/// 2 ms §3.2 budget runs out and marking convergence when the layout
+/// temperature bottoms out.
+void step_layout(GraphSnapshot& snap, LayoutRunner& lr,
+                 const VizConfig& cfg, bool single_frame) {
+    if (!lr.active) return;
+
+    constexpr double kBudgetMs = 2.0;  // §3.2: layout step ≤ 2 ms per frame
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto spent_ms = [&t0] {
+        return std::chrono::duration<double, std::milli>(
+                   std::chrono::steady_clock::now() - t0)
+            .count();
+    };
+
+    const int wanted = single_frame ? 1 : cfg.layout_steps_per_frame;
+    int steps = 0;
+    while (steps < wanted) {
+        // At least one step per frame while converging (§3.2); after
+        // that, stop mid-batch when the budget is exhausted.
+        if (steps > 0 && spent_ms() >= kBudgetMs) break;
+        lr.layout.step();
+        ++steps;
+        lr.iteration = lr.layout.iteration();
+        write_layout_positions(snap, lr.layout);
+        const float temp = lr.layout.temperature();
+        if (temp <= lr.min_temp || lr.iteration >= lr.max_iterations) {
+            lr.active = false;  // converged: stop stepping
+            break;
+        }
+    }
+    lr.last_ms = spent_ms();
+    lr.total_ms += lr.last_ms;
+}
+
+// ---- renderer options from config -------------------------------------------
+
+/// Requires-guarded wiring of the §4.1.4/§7.1 LOD-ladder keys.
+/// GraphRenderer is reworked in a parallel worktree; each assignment
+/// activates automatically when its field exists at merge time (the
+/// discarded branch is not instantiated when it doesn't).
+template <typename OptionsT>
+void apply_lod_options(OptionsT& opts, const VizConfig& cfg) {
+    if constexpr (requires { opts.zoom_threshold_overview; }) {
+        opts.zoom_threshold_overview =
+            static_cast<decltype(opts.zoom_threshold_overview)>(
+                cfg.zoom_threshold_overview);
+    }
+    if constexpr (requires { opts.zoom_threshold_detail; }) {
+        opts.zoom_threshold_detail =
+            static_cast<decltype(opts.zoom_threshold_detail)>(
+                cfg.zoom_threshold_detail);
+    }
+    if constexpr (requires { opts.max_visible_nodes; }) {
+        opts.max_visible_nodes =
+            static_cast<decltype(opts.max_visible_nodes)>(
+                cfg.max_visible_nodes);
+    }
+    if constexpr (requires { opts.max_visible_edges; }) {
+        opts.max_visible_edges =
+            static_cast<decltype(opts.max_visible_edges)>(
+                cfg.max_visible_edges);
+    }
+    if constexpr (requires { opts.edge_width_base; }) {
+        opts.edge_width_base =
+            static_cast<decltype(opts.edge_width_base)>(
+                cfg.edge_width_base);
+    }
+    if constexpr (requires { opts.edge_width_physarum_scale; }) {
+        opts.edge_width_physarum_scale =
+            static_cast<decltype(opts.edge_width_physarum_scale)>(
+                cfg.edge_width_physarum_scale);
+    }
+}
+
+/// GraphRenderer options from the [viz] keys: the fields the 8c renderer
+/// exposes are assigned directly; the LOD ladder rides the guarded path.
+apeiron::viz::GraphRenderer::Options build_renderer_options(
+    const VizConfig& cfg) {
+    apeiron::viz::GraphRenderer::Options opts;
+    opts.base_radius = static_cast<float>(cfg.node_radius_base);
+    opts.radius_scale = static_cast<float>(cfg.node_radius_degree_scale);
+    opts.border_width = static_cast<float>(cfg.node_border_width);
+    opts.selected_border =
+        static_cast<float>(cfg.node_border_width_selected);
+    opts.label_zoom_threshold =
+        static_cast<float>(cfg.zoom_threshold_labels);
+    opts.dash_length = static_cast<float>(cfg.edge_dash_length);
+    opts.dash_gap = static_cast<float>(cfg.edge_dash_gap);
+    apply_lod_options(opts, cfg);
+    return opts;
+}
+
+// ---- themes (§4.7) --------------------------------------------------------
+
+/// Index of a theme name in the built-in cycle (unknown → dark).
+int theme_index_of(std::string_view name) {
+    for (int i = 0; i < apeiron::viz::kThemeCount; ++i) {
+        if (name == apeiron::viz::kThemeNames[i]) return i;
+    }
+    return 0;
+}
+
+// ---- app state + per-frame UI regions (§3.2 step 2–5) ----------------------
+
 struct AppState {
     GraphSnapshot snap;
     apeiron::viz::Camera2D camera;
     apeiron::viz::GraphRenderer renderer;
+    LayoutRunner layout;
     uint32_t selected = apeiron::core::kInvalidNode;
     uint32_t hovered = apeiron::core::kInvalidNode;
+    int theme_index = 0;
     bool fitted = false;
+    bool single_frame = false;  // --check: render exactly one frame
 };
 
-/// Per-frame hook: canvas + overlay + camera input (viz spec §3.2 step 3/5).
-bool frame(AppState& app, apeiron::viz::VizEngine& engine) {
+/// §4.7 runtime selection: T cycles dark → light → solarized.
+void cycle_theme(AppState& app, apeiron::viz::VizEngine& engine) {
+    app.theme_index = (app.theme_index + 1) % apeiron::viz::kThemeCount;
+    const apeiron::viz::Theme& t = apeiron::viz::theme_by_name(
+        apeiron::viz::kThemeNames[static_cast<size_t>(app.theme_index)]);
+    apeiron::viz::apply_theme(t);
+    engine.set_clear_color(t.background.x, t.background.y, t.background.z,
+                          t.background.w);
+}
+
+/// §3.2 step 3 + §4.1.5: camera input — wheel zooms on the cursor, drag
+/// pans, click selects; hover picking tracks the mouse every frame and
+/// uses the same renderer options as the canvas itself.
+void update_camera(AppState& app, int pw, int ph) {
+    ImGuiIO& io = ImGui::GetIO();
+    const float mx = io.MousePos.x;
+    const float my = io.MousePos.y;
+    const float w = static_cast<float>(pw);
+    const float h = static_cast<float>(ph);
+    const apeiron::viz::Vec2 viewport{w, h};
+
+    if (!io.WantCaptureMouse) {
+        if (io.MouseWheel != 0.0f) {
+            const float factor =
+                std::pow(1.0f + app.camera.zoom_speed, io.MouseWheel);
+            app.camera.zoom_at(factor, mx, my, viewport);
+        }
+        if (io.MouseDown[ImGuiMouseButton_Left]) {
+            app.camera.pan_by(io.MouseDelta.x, io.MouseDelta.y);
+        }
+        if (io.MouseClicked[ImGuiMouseButton_Left]) {
+            app.selected = apeiron::viz::GraphRenderer::pick_node(
+                app.snap, app.camera, 0.0f, 0.0f, w, h, mx, my,
+                app.renderer.options());
+        }
+    }
+    app.hovered = apeiron::viz::GraphRenderer::pick_node(
+        app.snap, app.camera, 0.0f, 0.0f, w, h, mx, my, app.renderer.options());
+    app.camera.step_animation();
+}
+
+/// §3.2 step 4a: the graph canvas on the background draw list (overlay
+/// windows render on top of it).
+void draw_graph_canvas(AppState& app, int pw, int ph) {
+    app.renderer.render(ImGui::GetBackgroundDrawList(), app.snap,
+                       app.camera, 0.0f, 0.0f, static_cast<float>(pw),
+                       static_cast<float>(ph), app.selected, app.hovered);
+}
+
+/// Status overlay: live layout/theme/pacing state (8c item 5).
+void draw_status_overlay(const AppState& app, const VizConfig& cfg) {
+    ImGui::SetNextWindowPos(ImVec2(10, 10), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowBgAlpha(0.85f);
+    if (ImGui::Begin("Apeiron-Viz", nullptr,
+                    ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextUnformatted(app.snap.arena_path.c_str());
+        ImGui::Text("%zu nodes, %zu edges",
+                    app.snap.nodes.size(), app.snap.edges.size());
+
+        if (app.layout.active) {
+            ImGui::Text("layout: converging — iter %u/%u (%.2f ms)",
+                        app.layout.iteration, app.layout.max_iterations,
+                        app.layout.last_ms);
+        } else if (app.layout.ran) {
+            ImGui::Text("layout: done (%.2f ms total)", app.layout.total_ms);
+        } else {
+            ImGui::TextUnformatted("layout: snapshot positions");
+        }
+
+        ImGui::Text("theme: %s (T cycles)",
+                    apeiron::viz::kThemeNames[static_cast<size_t>(
+                        app.theme_index)]);
+        if (cfg.target_fps > 0) {
+            ImGui::Text("frame pacing: %d fps cap (vsync off)",
+                        cfg.target_fps);
+        } else {
+            ImGui::TextUnformatted("frame pacing: vsync");
+        }
+
+        ImGui::Text("zoom %.2fx  —  drag pans, wheel zooms, click selects",
+                    app.camera.zoom);
+        if (app.selected != apeiron::core::kInvalidNode) {
+            const auto& n = app.snap.nodes[app.selected];
+            ImGui::Text("selected node %u (community %u): %s",
+                         n.id, n.community, n.label.c_str());
+        }
+        ImGui::TextUnformatted("ESC quits");
+    }
+    ImGui::End();
+}
+
+/// Per-frame hook (viz spec §3.2): layout stepping, camera, canvas, overlay.
+bool frame(AppState& app, apeiron::viz::VizEngine& engine,
+          const VizConfig& cfg) {
     int pw = 0;
     int ph = 0;
     engine.drawable_size(pw, ph);
     if (pw <= 0 || ph <= 0) return true;
 
-    // Fit the camera once the drawable size is known.
+    // §3.2 step 2: layout stepping (progressive, ≤2 ms budget).
+    step_layout(app.snap, app.layout, cfg, app.single_frame);
+
+    // Fit the camera once the drawable size is known (positions may still
+    // be settling; the layout canvas box keeps them inside frame).
     if (!app.fitted) {
         float min_x = 1e30f, min_y = 1e30f, max_x = -1e30f, max_y = -1e30f;
         for (const auto& n : app.snap.nodes) {
@@ -186,57 +614,25 @@ bool frame(AppState& app, apeiron::viz::VizEngine& engine) {
         app.fitted = true;
     }
 
+    // §3.2 step 1: IPC check for updates — detached-engine seam (§6 wave).
+    // §4.7: T cycles the theme at runtime.
     ImGuiIO& io = ImGui::GetIO();
-    const float mx = io.MousePos.x;
-    const float my = io.MousePos.y;
-
-    // Camera input (canvas owns the mouse when ImGui does not).
-    if (!io.WantCaptureMouse) {
-        if (io.MouseWheel != 0.0f) {
-            const float factor =
-                std::pow(1.0f + app.camera.zoom_speed, io.MouseWheel);
-            app.camera.zoom_at(factor, mx, my,
-                                apeiron::viz::Vec2{
-                                    static_cast<float>(pw),
-                                    static_cast<float>(ph)});
-        }
-        if (io.MouseDown[ImGuiMouseButton_Left]) {
-            app.camera.pan_by(io.MouseDelta.x, io.MouseDelta.y);
-        }
-        if (io.MouseClicked[ImGuiMouseButton_Left]) {
-            app.selected = apeiron::viz::GraphRenderer::pick_node(
-                app.snap, app.camera, 0.0f, 0.0f,
-                static_cast<float>(pw), static_cast<float>(ph), mx, my);
-        }
+    if (!io.WantCaptureKeyboard && ImGui::IsKeyPressed(ImGuiKey_T, false)) {
+        cycle_theme(app, engine);
     }
-    app.hovered = apeiron::viz::GraphRenderer::pick_node(
-        app.snap, app.camera, 0.0f, 0.0f, static_cast<float>(pw),
-        static_cast<float>(ph), mx, my);
-    app.camera.step_animation();
 
-    // Graph canvas on the background draw list (overlay windows on top).
-    app.renderer.render(ImGui::GetBackgroundDrawList(), app.snap,
-                         app.camera, 0.0f, 0.0f, static_cast<float>(pw),
-                         static_cast<float>(ph), app.selected, app.hovered);
+    // §3.2 step 3: camera input.
+    update_camera(app, pw, ph);
 
-    // Status overlay.
-    ImGui::SetNextWindowPos(ImVec2(10, 10), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowBgAlpha(0.85f);
-    if (ImGui::Begin("Apeiron-Viz", nullptr,
-                    ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::Text("%s", app.snap.arena_path.c_str());
-        ImGui::Text("%zu nodes, %zu edges",
-                    app.snap.nodes.size(), app.snap.edges.size());
-        ImGui::Text("zoom %.2fx  —  drag pans, wheel zooms, click selects",
-                    app.camera.zoom);
-        if (app.selected != apeiron::core::kInvalidNode) {
-            const auto& n = app.snap.nodes[app.selected];
-            ImGui::Text("selected node %u (community %u): %s",
-                         n.id, n.community, n.label.c_str());
-        }
-        ImGui::Text("ESC quits");
-    }
-    ImGui::End();
+    // §3.2 step 4a: graph canvas. The 4b–f regions — Inspector panel,
+    // Persistence diagram, Lens controls, Command bar, Mapper view — are
+    // the 8d wave; each slots in here as its own draw_* function.
+    draw_graph_canvas(app, pw, ph);
+
+    // §3.2 step 5: selection/hover — picked in update_camera; the
+    // inspector panel consumes the selection when it lands (8d).
+
+    draw_status_overlay(app, cfg);
     return true;
 }
 
@@ -244,18 +640,26 @@ bool frame(AppState& app, apeiron::viz::VizEngine& engine) {
 
 int main(int argc, char* argv[]) {
     std::string snapshot_path;
+    std::string config_path_arg;
     bool check_only = false;
-    apeiron::viz::VizEngine::Options options;
+    bool have_width = false;
+    bool have_height = false;
+    int cli_width = 0;
+    int cli_height = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--check") {
             check_only = true;
+        } else if (arg == "--config" && i + 1 < argc) {
+            config_path_arg = argv[++i];
         } else if (arg == "--width" && i + 1 < argc) {
-            options.width = std::atoi(argv[++i]);
+            cli_width = std::atoi(argv[++i]);
+            have_width = true;
         } else if (arg == "--height" && i + 1 < argc) {
-            options.height = std::atoi(argv[++i]);
+            cli_height = std::atoi(argv[++i]);
+            have_height = true;
         } else if (arg == "--help" || arg == "-h") {
-            std::puts("usage: aprn-viz [snapshot.aprn-snap] "
+            std::puts("usage: aprn-viz [snapshot.aprn-snap] [--config PATH] "
                       "[--width N --height N] [--check]");
             return 0;
         } else {
@@ -263,7 +667,10 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    const VizConfig cfg = load_viz_config(config_path_arg);
+
     AppState app;
+    app.theme_index = theme_index_of(cfg.theme);
     if (!snapshot_path.empty()) {
         auto snap = load_snapshot(snapshot_path);
         if (!snap) {
@@ -275,7 +682,18 @@ int main(int argc, char* argv[]) {
     } else {
         app.snap = make_demo_snapshot();
     }
-    ensure_layout(app.snap);
+    init_layout(app.snap, app.layout, cfg);
+    app.renderer.set_options(build_renderer_options(cfg));
+    app.single_frame = check_only;
+
+    apeiron::viz::VizEngine::Options options;
+    options.width = cfg.window_width;
+    options.height = cfg.window_height;
+    if (have_width) options.width = cli_width;  // CLI beats the file
+    if (have_height) options.height = cli_height;
+    options.theme = cfg.theme.c_str();
+    options.target_fps = cfg.target_fps;
+    options.msaa_samples = cfg.msaa_samples;
 
     apeiron::viz::VizEngine engine;
     if (!engine.init(options)) {
@@ -285,9 +703,8 @@ int main(int argc, char* argv[]) {
     }
 
     if (check_only) {
-        engine.run([&app, &engine]() -> bool {
-            (void)app;
-            (void)engine;
+        engine.run([&app, &engine, &cfg]() -> bool {
+            (void)frame(app, engine, cfg);
             return false;  // render exactly one frame, then stop
         });
         engine.shutdown();
@@ -296,8 +713,8 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
-    engine.run([&app, &engine]() -> bool {
-        return frame(app, engine);
+    engine.run([&app, &engine, &cfg]() -> bool {
+        return frame(app, engine, cfg);
     });
     engine.shutdown();
     return 0;
