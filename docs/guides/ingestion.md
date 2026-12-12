@@ -177,7 +177,7 @@ EOF
 
 Paths inside the steps file resolve against the working directory of the `aprn` process, which is why the example bakes `$work` in through the unquoted heredoc. See the [command reference](../reference/cli.md#pipeline) for every step key and the semantics notes.
 
-The Python front adds the notebook hook the CLI lacks: grab the zero-copy vector block, project it yourself — UMAP, t-SNE, anything — store the 2-D result through `Pipeline.set_embed2d(coords)` (the registered `Embed2D` component column), and `export` then emits `x`/`y` columns alongside the node rows:
+The Python front adds the notebook hook the CLI lacks: grab the zero-copy vector block, project it yourself — UMAP, t-SNE, anything — store the 2-D result through `Pipeline.set_embed2d(coords)` (the registered `Embed2D` component column), and `export` — CLI and Python alike — then emits `x`/`y` columns alongside the node rows:
 
 ```python
 from apeiron.pipeline import Pipeline
@@ -189,4 +189,4 @@ pipe.set_embed2d(coords)
 pipe.export("layout.json", format="json")
 ```
 
-One engine limitation shapes every pipeline run: the `ingest` step refuses an arena that already holds an HNSW index. A second plain ingest would clobber the arena's canonical vector base for entities from earlier runs — the merge that restores the base only runs for CQL `LOAD` — so point each run at a **fresh** arena path, or merge more documents into an existing arena with CQL `LOAD`. Plain `aprn ingest` over an occupied arena hits the same limitation; the pipeline guard turns it into a clean refusal instead.
+Re-ingest is safe everywhere — `aprn ingest`, the pipeline `ingest` step and `Pipeline.ingest()` alike merge into an arena that already holds an HNSW index: this run's chunks are appended, the canonical vector block is repacked, and the texts and graph are rebuilt around the earlier runs, so their vectors, texts and HNSW hits stay findable. The one refusal left is an arena whose earlier `DELETE` calls destroyed an entity below the highest live id, leaving the id range non-contiguous — the same arena a CQL `LOAD` refuses — so rebuild such an arena before ingesting into it again.

@@ -28,7 +28,7 @@ Use `./build/bin/aprn` from the project root or put `build/bin` on `PATH`. Run `
 | `pipeline STEPS.toml` | Write | A declarative ingest → index → edges → analyze → export chain over one arena |
 | `aprn-viz [SNAPSHOT]` | Snapshot only | The SDL3 + Dear ImGui graph window — a separate binary, see [`aprn-viz`](#aprn-viz) |
 
-Use a fresh path for a new build. Writers can open existing files. Re-ingestion or indexing an occupied arena can change the vector base and break earlier row associations. Read [rebuild and recovery](../guides/operations.md#rebuild-and-recovery) first.
+Use a fresh path for a new build. Writers can open existing files. Ingesting into an occupied arena merges with what is already there — vectors repacked, texts and graph rebuilt around the earlier runs — and is refused only when earlier deletions have left the live entity ids non-contiguous. Read [rebuild and recovery](../guides/operations.md#rebuild-and-recovery) first.
 
 ## init
 
@@ -145,10 +145,11 @@ Opens the arena read-only through a session and dumps the loaded graph. Without 
 
 CSV output is two blocks: a nodes block, a blank line, then an edges block, each with its own header. JSON output is one object, `{"nodes":{"columns":[...],"rows":[...]},"edges":{"columns":[...],"rows":[...]}}`, with the same columns as the CSV headers.
 
-Node rows carry `node_id`, `entity`, `degree`, the optional `community`, and `text`; edge rows carry `source`, `target`, `weight`, `conductivity`, `length`, `type`. Details:
+Node rows carry `node_id`, `entity`, `degree`, the optional `community`, the optional `x`/`y`, and `text`; edge rows carry `source`, `target`, `weight`, `conductivity`, `length`, `type`. Details:
 
 - `entity` is the arena entity id, which diverges from the node index once entity ids have been recycled.
 - The `community` column appears only when any persisted label is non-zero; otherwise it is omitted entirely.
+- The `x`/`y` columns appear only when any live entity carries a stored `Embed2D` point; entities outside the stored range export empty CSV cells / JSON `null`, and never-written entities inside the range export the column's zero-filled `(0, 0)`.
 - `text` is the node's stored chunk clipped to `query.snippet_max_len` characters on a UTF-8 boundary; empty when the node has no text.
 - Every undirected link appears as two symmetric edge rows, mirroring the graph's half-edge storage, so the edge count equals the directed count reported by `STATS`.
 - `type` is the edge-class name — `Original`, `HNSW`, `Hallucinated`, `Physarum`, `Manual`; any other value prints `Unknown`.
@@ -325,10 +326,10 @@ format = "json"
 Semantics worth knowing:
 
 - The `ingest` step mirrors [`ingest`](#ingest): configuration defaults first (`ingest.*`, `[hnsw]`), then the step table. A nested `hnsw` table overrides each present key, canonical names only (`M`, `ef_construction`, `ef_search`, `max_layers`, `seed`). Construction-time parameters apply when this run creates a **fresh** index; `ef_search` is the runtime knob the `index` step can adjust later.
-- The `ingest` step refuses an arena that already holds a populated HNSW index — a second plain ingest would clobber the arena's canonical vector base for entities from earlier runs (the merge that restores it only runs for CQL `LOAD`). Point each run at a fresh arena path, or merge more documents into an existing arena with CQL `LOAD`. Plain [`ingest`](#ingest) over an occupied arena hits the same engine limitation; the guard here turns it into a clean refusal instead.
+- The `ingest` step merges into an arena that already holds a populated HNSW index: this run's chunks are appended, the canonical vector block is repacked, and the texts and graph are rebuilt around the earlier runs, so their vectors and HNSW hits stay findable — the run reports its own counts, then the arena totals after the merge. The step is refused only when earlier `DELETE` calls left the live entity ids non-contiguous — the same arena a CQL `LOAD` refuses.
 - `create = false` turns a missing arena into an error instead of creating it.
 - `index`, `edges`, `analyze` and `export` open the arena through a session and need a populated index — run `ingest` first in the chain, otherwise the step errors.
-- The `export` step is [`export`](#export) as-is: `node_id`, `entity`, `degree`, `text` node rows, no 2-D coordinates. The Python layer (`apeiron.pipeline.Pipeline`, the same steps schema through `from_toml`) adds the stored `Embed2D` `x`/`y` columns to its export; see [ingestion](../guides/ingestion.md#programmable-pipelines).
+- The `export` step is [`export`](#export) as-is: `node_id`, `entity`, `degree`, `text` node rows, plus the optional `community` and `x`/`y` columns under the same presence rules as the main command. The Python layer (`apeiron.pipeline.Pipeline`, the same steps schema through `from_toml`) exports the same columns; see [ingestion](../guides/ingestion.md#programmable-pipelines).
 - Unknown step keys are tolerated; a wrong-typed value — including inside the `hnsw` table — fails the step. The only command-line option is `--config`.
 
 ## aprn-viz
