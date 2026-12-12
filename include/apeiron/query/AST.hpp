@@ -24,12 +24,16 @@
 //   - DescribeStmt: DESCRIBE
 //   - MatchStmt:    MATCH (n)-[r[:TYPE]]->(m) [WHERE cond] [LIMIT n]
 //   - ExportStmt:    EXPORT <select> INTO "path" [FORMAT csv|json]
+//   - SnapshotExportStmt: EXPORT SNAPSHOT [INTO "path"]
+//                     [format=msgpack|json] [layout=B] [persistence=B] [mapper=B]
 //   - LoadStmt:      LOAD "path" [AS label] [MAPPING "toml"] [DIM n]
 //   - LinkStmt:      LINK a b [WEIGHT w] [TYPE name]
 //   - UnlinkStmt:    UNLINK a b
 //   - DeleteStmt:    DELETE id
 //   - InsertStmt:    INSERT NODE "text" [VECTOR [f,...]] [METADATA "json"]
 //   - UpdateStmt:    UPDATE id SET METADATA "json" | TAG "s" | NOTE "s"
+//   - SubgraphStmt:  SUBGRAPH node_id [depth=N]
+//   - LayoutStmt:    LAYOUT [algorithm=fr|bh] [iterations=N] [theta=F]
 //
 // Condition types (for WHERE clauses):
 //   - Comparison:   field op value | metadata["key"] op value
@@ -270,6 +274,38 @@ struct ExportStmt {
     std::string format;        ///< "csv" or "json" (normalized lowercase)
 };
 
+/// EXPORT SNAPSHOT [INTO "path"] [format=msgpack|json] [layout=B]
+/// [persistence=B] [mapper=B] — writes an Apeiron-Viz interchange
+/// snapshot of the live session (spec §5.1). Flags carry the spec
+/// defaults; a missing INTO uses the executor's format-derived default
+/// path ("snapshot.aprn-snap", spec §2.2.4).
+struct SnapshotExportStmt {
+    bool        has_path = false;
+    std::string path;              ///< Destination ("" → executor default)
+    bool        has_format = false;
+    std::string format = "msgpack"; ///< "msgpack" or "json" (normalized lowercase)
+    bool        layout = true;       ///< Include pre-computed layout positions
+    bool        persistence = false; ///< Include persistence barcodes (expensive)
+    bool        mapper = false;      ///< Include Mapper skeleton
+};
+
+/// SUBGRAPH node_id [depth=N] — k-hop neighborhood extraction (spec §5.2).
+struct SubgraphStmt {
+    uint32_t node_id = 0;
+    uint32_t depth = 1;    ///< Hop radius (spec §5.2 default; parser enforces ≥ 1)
+};
+
+/// LAYOUT [algorithm=fr|bh] [iterations=N] [theta=F] — force-directed
+/// layout over the whole graph (spec §5.3). `algorithm=bh` selects the
+/// Barnes-Hut approximation (theta defaults to 0.5); `fr` keeps the
+/// exact all-pairs path with barnes_hut_theta 0.
+struct LayoutStmt {
+    bool        barnes_hut = false;  ///< algorithm=bh requested
+    uint32_t    iterations = 100;    ///< Cooling iterations (ForceLayoutParams default)
+    bool        has_theta = false;    ///< theta= given explicitly
+    double      theta = 0.5;        ///< Barnes-Hut opening angle (bh default 0.5)
+};
+
 /// LOAD "path" [AS label] [MAPPING "toml"] [DIM n]
 struct LoadStmt {
     std::string path;
@@ -340,12 +376,15 @@ using Statement = std::variant<
     DescribeStmt,
     MatchStmt,
     ExportStmt,
+    SnapshotExportStmt,
     LoadStmt,
     LinkStmt,
     UnlinkStmt,
     DeleteStmt,
     InsertStmt,
-    UpdateStmt
+    UpdateStmt,
+    SubgraphStmt,
+    LayoutStmt
 >;
 
 /// Human-readable dump of an AST statement (for debugging/testing).

@@ -72,6 +72,14 @@ std::string_view token_type_name(TokenType type) noexcept {
         case TokenType::Format:      return "FORMAT";
         case TokenType::Node:        return "NODE";
         case TokenType::Vector:      return "VECTOR";
+        case TokenType::Snapshot:    return "SNAPSHOT";
+        case TokenType::Subgraph:     return "SUBGRAPH";
+        case TokenType::Layout:       return "LAYOUT";
+        case TokenType::Depth:        return "DEPTH";
+        case TokenType::Algorithm:    return "ALGORITHM";
+        case TokenType::Iterations:   return "ITERATIONS";
+        case TokenType::Theta:        return "THETA";
+        case TokenType::Persistence:  return "PERSISTENCE";
         case TokenType::Star:       return "STAR";
         case TokenType::Comma:      return "COMMA";
         case TokenType::Lparen:     return "LPAREN";
@@ -172,6 +180,14 @@ TokenType Lexer::classify_keyword(std::string_view word) {
         {"FORMAT",    TokenType::Format},
         {"NODE",      TokenType::Node},
         {"VECTOR",    TokenType::Vector},
+        {"SNAPSHOT",    TokenType::Snapshot},
+        {"SUBGRAPH",    TokenType::Subgraph},
+        {"LAYOUT",      TokenType::Layout},
+        {"DEPTH",       TokenType::Depth},
+        {"ALGORITHM",    TokenType::Algorithm},
+        {"ITERATIONS",   TokenType::Iterations},
+        {"THETA",       TokenType::Theta},
+        {"PERSISTENCE",  TokenType::Persistence},
     };
 
     std::string upper(word);

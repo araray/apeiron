@@ -33,6 +33,9 @@ These use a demo graph. To work with your own index, use `aprn cql -f FILE 'STAT
 | [HELP](#help) | None | No change |
 | [MATCH](#match) | Graph | No change |
 | [EXPORT](#export) | Any SELECT and a writable path | No change in the session; a file on disk |
+| [EXPORT SNAPSHOT](#export-snapshot) | An arena-backed session and a writable path | No change in the session; a snapshot file on disk |
+| [SUBGRAPH](#subgraph) | Graph | No change |
+| [LAYOUT](#layout) | Graph | No change |
 | [LOAD](#load) | Documents and the session's embedder | New entities, chunks and kNN edges |
 | [LINK](#link) | Two nodes | New edge and a provenance line |
 | [UNLINK](#unlink) | Two nodes | Severed edges and a provenance line |
@@ -42,7 +45,7 @@ These use a demo graph. To work with your own index, use `aprn cql -f FILE 'STAT
 
 ### Writable sessions
 
-`aprn cql -f FILE` and `aprn shell -f FILE` open the arena read-only by default; pass `--write` on the command line to enable mutation. `LOAD`, `LINK`, `UNLINK`, `DELETE`, `INSERT` and `UPDATE` then run through the Curation system, which appends a JSON provenance line for every operation to the arena's `.log` file. Without `--write` each of them fails with `arena opened read-only: use --write to enable DML`. Reading statements — including `MATCH` and `EXPORT`, which writes only its target file — never need `--write`. Deletion is a rewrite in place: destroying an entity that is not the highest live id leaves the id range non-contiguous, and a later `LOAD` then fails with a hint to reopen the arena.
+`aprn cql -f FILE` and `aprn shell -f FILE` open the arena read-only by default; pass `--write` on the command line to enable mutation. `LOAD`, `LINK`, `UNLINK`, `DELETE`, `INSERT` and `UPDATE` then run through the Curation system, which appends a JSON provenance line for every operation to the arena's `.log` file. Without `--write` each of them fails with `arena opened read-only: use --write to enable DML`. Reading statements — including `MATCH`, `EXPORT` and `EXPORT SNAPSHOT`, which write only their target files — never need `--write`. Deletion is a rewrite in place: destroying an entity that is not the highest live id leaves the id range non-contiguous, and a later `LOAD` then fails with a hint to reopen the arena.
 
 ### SELECT
 
@@ -218,6 +221,39 @@ EXPORT SELECT * FROM nodes WHERE degree >= 3 INTO "nodes.json" FORMAT json
 
 Runs the embedded `SELECT` and writes its rows to the given path. An explicit `FORMAT` wins; otherwise a `.csv` extension means CSV and any other extension means JSON. CSV carries the table headers — `source,target,weight,conductivity,type` for edges, `node_id,degree,community,ch_score,text_snippet` for nodes — and JSON is the structured result in compact form. Aggregate output carries no rows and exports as its message text. The path must open for writing; a failure reports `cannot write '<path>'`. `EXPORT` reads the session only, so it needs no `--write`.
 
+### EXPORT SNAPSHOT
+
+```sql
+EXPORT SNAPSHOT INTO "run.aprn-snap"
+EXPORT SNAPSHOT format=json layout=true persistence=true mapper=true
+```
+
+Writes the live session to a viz snapshot file — the interchange payload an external viewer loads. `format=msgpack` (the default) is the compact form, `format=json` the readable one. Without `INTO` the path follows the format — `snapshot.aprn-snap` or `snapshot.aprn-snap.json` — and a path that already carries one of those two extensions must agree with the requested format; any other extension passes through. The flags pick optional blocks, defaulting to `layout=true`, `persistence=false`, `mapper=false`.
+
+The statement reads the session and writes only its target file, so it needs no `--write`. It does need an arena session behind the executor's snapshot hook: without one — the C ABI surface, graph-only contexts — it fails with `Snapshot export unavailable in this context: EXPORT SNAPSHOT requires a live arena session`. With a hook bound, the hook's own message reports the outcome, so a path that cannot open fails honestly.
+
+### SUBGRAPH
+
+```sql
+SUBGRAPH 3
+SUBGRAPH 0 depth=2
+```
+
+Default `depth=1`. Breadth-first reachability from one node over the open graph: the result holds the nodes within `depth` hops and the edges among them. Node rows carry `degree` and the community label when one is attached; edge rows follow the `SELECT * FROM edges` rule — each undirected pair once, lower endpoint first. Text output prints a node table then an edge table, each capped at 50 rows. The structured result carries two columns, `nodes` and `edges`, one row holding the two nested arrays.
+
+A node id outside the graph fails with the graph's node count; a context without a graph fails with `No graph loaded`. `depth` must be an integer of at least 1.
+
+### LAYOUT
+
+```sql
+LAYOUT iterations=50
+LAYOUT algorithm=bh theta=0.7
+```
+
+Runs the force-directed layout over the open graph and reports one coordinate row per node. Defaults `algorithm=fr`, `iterations=100`. `fr` is the exact all-pairs Fruchterman-Reingold path; `algorithm=bh` switches to Barnes-Hut approximated repulsion, opening cells at `theta=0.5` unless given. `theta` with `fr` fails with a reminder that fr keeps the exact path. Coordinates land on a 200×200 canvas, and runs are deterministic — the solver seeds its RNG with a fixed default, so the same graph with the same arguments always yields the same positions. Text output is a `NODE`/`X`/`Y` table (50-row cap); the structured result carries one column, `positions`, one row holding `(node_id, x, y)` triples.
+
+A graph with no nodes fails with `Need at least 1 node for layout`; `iterations` must be an integer of at least 1.
+
 ### LOAD
 
 ```sql
@@ -285,6 +321,7 @@ statement     = select | predict | pathfind | nearest | mapper | search
               | "HELP" | "DESCRIBE"
               | match | export | load | link | unlink | delete
               | insert | update
+              | snapshot_export | subgraph | layout_cmd
 select        = "SELECT" select_list "FROM" source
               ["WHERE" condition] ["GROUP" "BY" field]
               ["LIMIT" integer ["OFFSET" integer]]
@@ -307,6 +344,9 @@ match        = "MATCH" "(" identifier ")" edge "(" identifier ")"
               ["WHERE" condition] ["LIMIT" integer]
 edge         = ("->" | "-") "[" identifier [":" identifier] "]" ("->" | "-")
 export      = "EXPORT" select "INTO" string ["FORMAT" ("csv" | "json")]
+snapshot_export = "EXPORT" "SNAPSHOT" ["INTO" string] {named_arg}
+subgraph    = "SUBGRAPH" integer {named_arg}
+layout_cmd  = "LAYOUT" {named_arg}
 load        = "LOAD" string ["AS" identifier] ["MAPPING" string] ["DIM" integer]
 link        = "LINK" integer integer ["WEIGHT" float] ["TYPE" identifier]
 unlink      = "UNLINK" integer integer
@@ -327,4 +367,4 @@ op            = "=" | "!=" | "<" | ">" | "<=" | ">=" | "<>" | "CONTAINS"
 value         = integer | float | string | identifier
 ```
 
-The words `count`, `avg`, `sum`, `min`, `max`, `group`, `by`, `limit`, `offset`, `contains`, `filter`, `in`, `describe`, `match`, `export`, `into`, `format`, `load`, `as`, `mapping`, `dim`, `link`, `unlink`, `delete`, `insert`, `node`, `vector`, `update`, `set`, `tag`, `note`, `type` and `weight` are reserved keywords. They still parse wherever a name is expected — field names, function names, MATCH variables and named-argument names — so `PREDICT max=100`, `SELECT * FROM edges WHERE type = "HNSW"` and `MATCH (type)-[e]->(m)` keep working; `metadata` deliberately stays a plain identifier and doubles as a field name. A legacy lone `*` or target word still parses as a one-item select list. Dotted names other than the `metadata.key` synonym parse but have no field resolver. The implementation is split across the [lexer](../src/query/Lexer.cpp), [parser](../src/query/Parser.cpp), [statement types](../include/apeiron/query/AST.hpp) and [executor](../src/query/Executor.cpp).
+The words `count`, `avg`, `sum`, `min`, `max`, `group`, `by`, `limit`, `offset`, `contains`, `filter`, `in`, `describe`, `match`, `export`, `into`, `format`, `load`, `as`, `mapping`, `dim`, `link`, `unlink`, `delete`, `insert`, `node`, `vector`, `update`, `set`, `tag`, `note`, `type`, `weight`, `snapshot`, `subgraph`, `layout`, `depth`, `algorithm`, `iterations`, `theta` and `persistence` are reserved keywords. They still parse wherever a name is expected — field names, function names, MATCH variables and named-argument names — so `PREDICT max=100`, `SELECT * FROM edges WHERE type = "HNSW"` and `MATCH (type)-[e]->(m)` keep working; `metadata` deliberately stays a plain identifier and doubles as a field name. A legacy lone `*` or target word still parses as a one-item select list. Dotted names other than the `metadata.key` synonym parse but have no field resolver. The implementation is split across the [lexer](../src/query/Lexer.cpp), [parser](../src/query/Parser.cpp), [statement types](../include/apeiron/query/AST.hpp) and [executor](../src/query/Executor.cpp).

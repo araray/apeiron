@@ -124,6 +124,24 @@ struct ConsistencyQueryResult {
     std::string report_text;          ///< Full formatted report
 };
 
+/// SUBGRAPH result (Apeiron-Viz spec §5.2): the k-hop neighborhood
+/// as node rows first, then edge rows (the `SELECT * FROM edges` rule:
+/// each undirected pair once, lower endpoint first).
+struct SubgraphResult {
+    std::vector<NodeRow> nodes;
+    std::vector<EdgeRow> edges;
+};
+
+/// LAYOUT result (Apeiron-Viz spec §5.3): one coordinate row per node.
+struct LayoutResult {
+    struct Position {
+        uint32_t node_id = 0;
+        float    x        = 0.0f;
+        float    y        = 0.0f;
+    };
+    std::vector<Position> positions;
+};
+
 /// Structured query result.
 struct QueryResult {
     bool    success = true;
@@ -138,7 +156,9 @@ struct QueryResult {
         PathResult,                ///< Pathfind result
         PredictionResult,          ///< Predict result
         HomologyResult,            ///< Persistent homology barcodes
-        ConsistencyQueryResult     ///< Sheaf consistency analysis
+        ConsistencyQueryResult,    ///< Sheaf consistency analysis
+        SubgraphResult,            ///< SUBGRAPH k-hop neighborhood
+        LayoutResult                ///< LAYOUT coordinates
     > data;
 
     /// Format the result as a human-readable string for the TUI.
@@ -334,6 +354,27 @@ struct ExecutorContext {
                          const std::string& mapping_path, bool has_dim,
                          uint32_t dim)>;
     LoadHook load = nullptr;
+
+    // -- Session hook (Apeiron-Viz interchange surface) ----------------------
+    //
+    // EXPORT SNAPSHOT dispatches through this hook so the query layer
+    // stays independent of the session layer (the include graph runs
+    // Executor.hpp → ArenaSession.hpp, so session types cannot appear
+    // here). The real binding builds a core::GraphSnapshot via
+    // GraphSnapshot::from_session() and writes it with
+    // write_msgpack/write_json; tests bind a stub. Unlike the DML hooks
+    // this is a read of the session that writes only its target file, so an
+    // unset hook is a context limitation, not a --write refusal.
+
+    /// EXPORT SNAPSHOT — serialize the live session to a viz snapshot
+    /// file. `format` is "msgpack" or "json" (parser-normalized
+    /// lowercase); the three flags mirror the AST statement (spec §5.1
+    /// defaults: layout=true, persistence=false, mapper=false).
+    using SnapshotExportHook = std::function<
+        MutationResult(const std::string& path, const std::string& format,
+                         bool include_layout, bool include_persistence,
+                         bool include_mapper)>;
+    SnapshotExportHook export_snapshot = nullptr;
 };
 
 // ---- Executor --------------------------------------------------------------
@@ -384,6 +425,9 @@ private:
     [[nodiscard]] QueryResult exec_describe(const DescribeStmt& stmt);
     [[nodiscard]] QueryResult exec_match(const MatchStmt& stmt);
     [[nodiscard]] QueryResult exec_export(const ExportStmt& stmt);
+    [[nodiscard]] QueryResult exec_snapshot_export(const SnapshotExportStmt& stmt);
+    [[nodiscard]] QueryResult exec_subgraph(const SubgraphStmt& stmt);
+    [[nodiscard]] QueryResult exec_layout(const LayoutStmt& stmt);
     [[nodiscard]] QueryResult exec_load(const LoadStmt& stmt);
     [[nodiscard]] QueryResult exec_link(const LinkStmt& stmt);
     [[nodiscard]] QueryResult exec_unlink(const UnlinkStmt& stmt);

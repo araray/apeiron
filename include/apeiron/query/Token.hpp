@@ -95,6 +95,16 @@ enum class TokenType : uint8_t {
     Node,           ///< NODE      (insert node marker)
     Vector,         ///< VECTOR    (insert explicit vector literal)
 
+    // --- Viz keywords (Apeiron-Viz interchange surface) ---
+    Snapshot,       ///< SNAPSHOT    (EXPORT SNAPSHOT target)
+    Subgraph,       ///< SUBGRAPH    (k-hop neighborhood query)
+    Layout,         ///< LAYOUT      (force layout computation)
+    Depth,          ///< DEPTH       (SUBGRAPH hop radius argument)
+    Algorithm,      ///< ALGORITHM   (LAYOUT algorithm argument)
+    Iterations,     ///< ITERATIONS  (LAYOUT iteration count argument)
+    Theta,          ///< THETA       (LAYOUT Barnes-Hut opening angle)
+    Persistence,    ///< PERSISTENCE (EXPORT SNAPSHOT barcode flag)
+
     // --- Operators ---
     Star,           ///< *
     Comma,          ///< ,
@@ -131,7 +141,7 @@ struct Token {
 
     /// Check if this is a keyword token.
     [[nodiscard]] bool is_keyword() const noexcept {
-        return type >= TokenType::Select && type <= TokenType::Vector;
+        return type >= TokenType::Select && type <= TokenType::Persistence;
     }
 
     /// Check if this is a comparison operator.

@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <fstream>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -1592,4 +1593,366 @@ TEST_F(CQLDmlTest, DmlUnknownNodeRejected) {
     auto update = exec.run("UPDATE 999 SET TAG \"x\"");
     EXPECT_FALSE(update.success);
     EXPECT_EQ(update.message, "no such node: 999");
+}
+
+// ---- T3: SUBGRAPH (k-hop neighborhood, Apeiron-Viz spec §5.2) -------------------
+
+TEST_F(CQLExecutorTest, SubgraphDefaultDepthOne) {
+    Executor exec(ctx);
+    auto result = exec.run("SUBGRAPH 3");
+    EXPECT_TRUE(result.success);
+    auto* sg = std::get_if<SubgraphResult>(&result.data);
+    ASSERT_NE(sg, nullptr);
+    // Ring neighbors of 3: 2 and 4 only.
+    std::set<uint32_t> ids;
+    for (auto& n : sg->nodes) ids.insert(n.node_id);
+    EXPECT_EQ(ids, (std::set<uint32_t>{2, 3, 4}));
+    EXPECT_EQ(sg->edges.size(), 2u);
+}
+
+TEST_F(CQLExecutorTest, SubgraphDepthOneHubNode) {
+    Executor exec(ctx);
+    auto result = exec.run("SUBGRAPH 0 depth=1");
+    EXPECT_TRUE(result.success);
+    auto* sg = std::get_if<SubgraphResult>(&result.data);
+    ASSERT_NE(sg, nullptr);
+    // Node 0 touches 1, 9 (ring) and 5 (hallucinated).
+    std::set<uint32_t> ids;
+    for (auto& n : sg->nodes) ids.insert(n.node_id);
+    EXPECT_EQ(ids, (std::set<uint32_t>{0, 1, 5, 9}));
+    EXPECT_EQ(sg->edges.size(), 3u);
+}
+
+TEST_F(CQLExecutorTest, SubgraphDepthTwo) {
+    Executor exec(ctx);
+    auto result = exec.run("SUBGRAPH 0 depth=2");
+    EXPECT_TRUE(result.success);
+    auto* sg = std::get_if<SubgraphResult>(&result.data);
+    ASSERT_NE(sg, nullptr);
+    // 2 hops from 0: the ring wing plus the hallucinated bridge.
+    // Nodes 3 and 7 stay outside.
+    std::set<uint32_t> ids;
+    for (auto& n : sg->nodes) ids.insert(n.node_id);
+    EXPECT_EQ(ids, (std::set<uint32_t>{0, 1, 2, 4, 5, 6, 8, 9}));
+    EXPECT_EQ(sg->edges.size(), 7u);
+}
+
+TEST_F(CQLExecutorTest, SubgraphDeepRadiusReachesEverything) {
+    Executor exec(ctx);
+    // A depth beyond the diameter is not an error: it returns the
+    // whole connected component.
+    auto result = exec.run("SUBGRAPH 0 depth=50");
+    EXPECT_TRUE(result.success);
+    auto* sg = std::get_if<SubgraphResult>(&result.data);
+    ASSERT_NE(sg, nullptr);
+    EXPECT_EQ(sg->nodes.size(), 10u);
+    EXPECT_EQ(sg->edges.size(), 12u);
+}
+
+TEST_F(CQLExecutorTest, SubgraphRowsCarryDegreeAndCommunity) {
+    Executor exec(ctx);
+    auto result = exec.run("SUBGRAPH 3");
+    ASSERT_TRUE(result.success);
+    auto* sg = std::get_if<SubgraphResult>(&result.data);
+    ASSERT_NE(sg, nullptr);
+    ASSERT_EQ(sg->nodes.size(), 3u);
+    // Fixture communities: {0,0,0,0,1,1,1,2,2,2} → node 3 is in 0,
+    // nodes 2 in 0, node 4 in 1.
+    for (auto& n : sg->nodes) {
+        EXPECT_EQ(n.degree, graph.degree(n.node_id));
+        EXPECT_EQ(n.community, communities[n.node_id]);
+    }
+}
+
+TEST_F(CQLExecutorTest, SubgraphEdgeRowShape) {
+    Executor exec(ctx);
+    auto result = exec.run("SUBGRAPH 2 depth=2");
+    ASSERT_TRUE(result.success);
+    auto* sg = std::get_if<SubgraphResult>(&result.data);
+    ASSERT_NE(sg, nullptr);
+    // Undirected pairs once, lower endpoint first — the FROM edges rule.
+    for (auto& e : sg->edges) {
+        EXPECT_LE(e.source, e.target);
+        EXPECT_TRUE(graph.has_edge(e.source, e.target));
+    }
+    // The physarum bridge 2-7 is inside this radius.
+    bool saw_bridge = false;
+    for (auto& e : sg->edges)
+        if (e.source == 2 && e.target == 7) saw_bridge = true;
+    EXPECT_TRUE(saw_bridge);
+}
+
+TEST_F(CQLExecutorTest, SubgraphUnknownNodeRejected) {
+    Executor exec(ctx);
+    auto result = exec.run("SUBGRAPH 99");
+    EXPECT_FALSE(result.success);
+    EXPECT_NE(result.message.find("Node out of range"), std::string::npos);
+    EXPECT_NE(result.message.find("10 nodes"), std::string::npos);
+}
+
+TEST_F(CQLExecutorTest, SubgraphParseErrorForZeroDepth) {
+    Executor exec(ctx);
+    auto result = exec.run("SUBGRAPH 0 depth=0");
+    EXPECT_FALSE(result.success);
+    EXPECT_NE(result.message.find("depth must be an integer of at least 1"),
+              std::string::npos);
+}
+
+TEST_F(CQLExecutorTest, SubgraphWithoutGraphRejected) {
+    ExecutorContext empty;
+    Executor exec(empty);
+    auto result = exec.run("SUBGRAPH 0");
+    EXPECT_FALSE(result.success);
+    EXPECT_EQ(result.message, "No graph loaded");
+}
+
+TEST_F(CQLExecutorTest, SubgraphFormatTextAndJson) {
+    Executor exec(ctx);
+    auto result = exec.run("SUBGRAPH 3");
+    ASSERT_TRUE(result.success);
+    // Text: a node table then an edge table under one message.
+    EXPECT_NE(result.format().find("NODE"), std::string::npos);
+    EXPECT_NE(result.format().find("SRC"), std::string::npos);
+    // JSON: columns nodes/edges with nested row arrays.
+    EXPECT_NE(result.format_json().find(
+                  "\"columns\":[\"nodes\",\"edges\"]"),
+              std::string::npos);
+    EXPECT_NE(result.format_json().find("\"success\":true"), std::string::npos);
+}
+
+// ---- T3: LAYOUT (force layout, Apeiron-Viz spec §5.3) ------------------------
+
+TEST_F(CQLExecutorTest, LayoutBasicRows) {
+    Executor exec(ctx);
+    auto result = exec.run("LAYOUT");
+    EXPECT_TRUE(result.success);
+    auto* lr = std::get_if<LayoutResult>(&result.data);
+    ASSERT_NE(lr, nullptr);
+    ASSERT_EQ(lr->positions.size(), 10u);
+
+    std::vector<uint32_t> ids;
+    ids.reserve(lr->positions.size());
+    float x0 = lr->positions.empty() ? 0.0f : lr->positions[0].x;
+    float y0 = lr->positions.empty() ? 0.0f : lr->positions[0].y;
+    bool distinct = false;
+    for (auto& p : lr->positions) {
+        ids.push_back(p.node_id);
+        // ForceLayout clamps positions into [0, width] × [0, height].
+        EXPECT_GE(p.x, 0.0f);
+        EXPECT_LE(p.x, 200.0f);
+        EXPECT_GE(p.y, 0.0f);
+        EXPECT_LE(p.y, 200.0f);
+        if (p.x != x0 || p.y != y0) distinct = true;
+    }
+    std::sort(ids.begin(), ids.end());
+    for (uint32_t i = 0; i < 10; ++i) EXPECT_EQ(ids[i], i);
+    EXPECT_TRUE(distinct);  // all-coincident positions would be a bug
+    EXPECT_NE(result.message.find("algorithm=fr"), std::string::npos);
+    EXPECT_EQ(result.message.find("theta="), std::string::npos);
+}
+
+TEST_F(CQLExecutorTest, LayoutDeterministicSameGraphSameParams) {
+    Executor exec_a(ctx);
+    Executor exec_b(ctx);
+    auto ra = exec_a.run("LAYOUT iterations=40");
+    auto rb = exec_b.run("LAYOUT iterations=40");
+    ASSERT_TRUE(ra.success);
+    ASSERT_TRUE(rb.success);
+    auto* la = std::get_if<LayoutResult>(&ra.data);
+    auto* lb = std::get_if<LayoutResult>(&rb.data);
+    ASSERT_NE(la, nullptr);
+    ASSERT_NE(lb, nullptr);
+    ASSERT_EQ(la->positions.size(), lb->positions.size());
+    for (std::size_t i = 0; i < la->positions.size(); ++i) {
+        EXPECT_EQ(la->positions[i].node_id, lb->positions[i].node_id);
+        EXPECT_EQ(la->positions[i].x, lb->positions[i].x);
+        EXPECT_EQ(la->positions[i].y, lb->positions[i].y);
+    }
+}
+
+TEST_F(CQLExecutorTest, LayoutBarnesHut) {
+    Executor exec(ctx);
+    auto result = exec.run("LAYOUT algorithm=bh iterations=30 theta=0.9");
+    EXPECT_TRUE(result.success);
+    auto* lr = std::get_if<LayoutResult>(&result.data);
+    ASSERT_NE(lr, nullptr);
+    EXPECT_EQ(lr->positions.size(), 10u);
+    EXPECT_NE(result.message.find("algorithm=bh"), std::string::npos);
+    EXPECT_NE(result.message.find("theta="), std::string::npos);
+}
+
+TEST_F(CQLExecutorTest, LayoutIterationsRespected) {
+    Executor exec(ctx);
+    auto result = exec.run("LAYOUT iterations=5");
+    EXPECT_TRUE(result.success);
+    EXPECT_NE(result.message.find("iterations=5"), std::string::npos);
+}
+
+TEST_F(CQLExecutorTest, LayoutEmptyGraphRejected) {
+    Graph empty;
+    ExecutorContext c2;
+    c2.graph = &empty;
+    Executor exec(c2);
+    auto result = exec.run("LAYOUT");
+    EXPECT_FALSE(result.success);
+    EXPECT_EQ(result.message, "Need at least 1 node for layout");
+}
+
+TEST_F(CQLExecutorTest, LayoutWithoutGraphRejected) {
+    ExecutorContext empty;
+    Executor exec(empty);
+    auto result = exec.run("LAYOUT");
+    EXPECT_FALSE(result.success);
+    EXPECT_EQ(result.message, "No graph loaded");
+}
+
+// ---- T3: EXPORT SNAPSHOT (session hook, Apeiron-Viz spec §5.1) --------------
+
+TEST_F(CQLExecutorTest, SnapshotExportStubSuccess) {
+    TempFile marker(".aprn-snap");
+    std::string seen_path, seen_format;
+    bool seen_layout = false, seen_persistence = false, seen_mapper = false;
+    int calls = 0;
+    ctx.export_snapshot =
+        [&](const std::string& path, const std::string& format,
+            bool layout, bool persistence, bool mapper) -> ExecutorContext::MutationResult {
+        ++calls;
+        seen_path = path;
+        seen_format = format;
+        seen_layout = layout;
+        seen_persistence = persistence;
+        seen_mapper = mapper;
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out << "aprn-snap-stub";
+        return "Snapshot written to " + path + " (" + format + ")";
+    };
+    Executor exec(ctx);
+    auto result = exec.run(
+        "EXPORT SNAPSHOT INTO \"" + marker.string() + "\"");
+    EXPECT_TRUE(result.success);
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(seen_path, marker.string());
+    EXPECT_EQ(seen_format, "msgpack");
+    EXPECT_TRUE(seen_layout);
+    EXPECT_FALSE(seen_persistence);
+    EXPECT_FALSE(seen_mapper);
+    EXPECT_NE(result.message.find("Snapshot written to"), std::string::npos);
+
+    std::ifstream in(marker.path());
+    ASSERT_TRUE(in.good());
+}
+
+TEST_F(CQLExecutorTest, SnapshotExportStubReceivesAllFlags) {
+    TempFile out(".aprn-snap.json");
+    std::string seen_format;
+    bool seen_layout = false, seen_persistence = false, seen_mapper = false;
+    ctx.export_snapshot =
+        [&](const std::string&, const std::string& format,
+            bool layout, bool persistence, bool mapper) -> ExecutorContext::MutationResult {
+        seen_format = format;
+        seen_layout = layout;
+        seen_persistence = persistence;
+        seen_mapper = mapper;
+        return "ok";
+    };
+    Executor exec(ctx);
+    auto result = exec.run(
+        "EXPORT SNAPSHOT INTO \"" + out.string() +
+        "\" format=json layout=false persistence=true mapper=true");
+    EXPECT_TRUE(result.success);
+    EXPECT_EQ(seen_format, "json");
+    EXPECT_FALSE(seen_layout);
+    EXPECT_TRUE(seen_persistence);
+    EXPECT_TRUE(seen_mapper);
+}
+
+TEST_F(CQLExecutorTest, SnapshotExportDefaultPathsFollowFormat) {
+    // Without INTO the executor picks the format-derived spec §2.2.4
+    // default; the stub only captures, nothing is written.
+    std::vector<std::string> seen_paths;
+    ctx.export_snapshot =
+        [&](const std::string& path, const std::string&,
+            bool, bool, bool) -> ExecutorContext::MutationResult {
+        seen_paths.push_back(path);
+        return "ok";
+    };
+    Executor exec(ctx);
+    EXPECT_TRUE(exec.run("EXPORT SNAPSHOT").success);
+    EXPECT_TRUE(exec.run("EXPORT SNAPSHOT format=json").success);
+    ASSERT_EQ(seen_paths.size(), 2u);
+    EXPECT_EQ(seen_paths[0], "snapshot.aprn-snap");
+    EXPECT_EQ(seen_paths[1], "snapshot.aprn-snap.json");
+}
+
+TEST_F(CQLExecutorTest, SnapshotExportHookErrorPropagates) {
+    ctx.export_snapshot =
+        [](const std::string&, const std::string&,
+            bool, bool, bool) -> ExecutorContext::MutationResult {
+        return std::unexpected(std::string("disk full while writing snapshot"));
+    };
+    Executor exec(ctx);
+    auto result = exec.run("EXPORT SNAPSHOT INTO \"x.aprn-snap\"");
+    EXPECT_FALSE(result.success);
+    EXPECT_EQ(result.message, "disk full while writing snapshot");
+}
+
+TEST_F(CQLExecutorTest, SnapshotExportUnsetHookRefused) {
+    Executor exec(ctx);  // fixture context: no snapshot hook bound
+    auto result = exec.run("EXPORT SNAPSHOT INTO \"x.aprn-snap\"");
+    EXPECT_FALSE(result.success);
+    EXPECT_EQ(result.message,
+              "Snapshot export unavailable in this context: "
+              "EXPORT SNAPSHOT requires a live arena session");
+}
+
+TEST_F(CQLExecutorTest, SnapshotExportExtensionMismatchRejected) {
+    int calls = 0;
+    ctx.export_snapshot =
+        [&](const std::string&, const std::string&,
+            bool, bool, bool) -> ExecutorContext::MutationResult {
+        ++calls;
+        return "ok";
+    };
+    Executor exec(ctx);
+    auto json_path = exec.run(
+        "EXPORT SNAPSHOT INTO \"a.aprn-snap\" format=json");
+    EXPECT_FALSE(json_path.success);
+    EXPECT_NE(json_path.message.find(
+                  "ends with .aprn-snap, the msgpack snapshot convention"),
+              std::string::npos);
+
+    auto msgpack_path = exec.run(
+        "EXPORT SNAPSHOT INTO \"b.aprn-snap.json\" format=msgpack");
+    EXPECT_FALSE(msgpack_path.success);
+    EXPECT_NE(msgpack_path.message.find(
+                  "ends with .aprn-snap.json, the JSON snapshot convention"),
+              std::string::npos);
+
+    // Mismatches fail before the hook runs.
+    EXPECT_EQ(calls, 0);
+}
+
+TEST_F(CQLExecutorTest, SnapshotExportOtherExtensionPassesThrough) {
+    // A path outside the two conventions is the caller's choice.
+    std::string seen_path;
+    ctx.export_snapshot =
+        [&](const std::string& path, const std::string&,
+            bool, bool, bool) -> ExecutorContext::MutationResult {
+        seen_path = path;
+        return "ok";
+    };
+    Executor exec(ctx);
+    auto result = exec.run("EXPORT SNAPSHOT INTO \"out.bin\" format=json");
+    EXPECT_TRUE(result.success);
+    EXPECT_EQ(seen_path, "out.bin");
+}
+
+TEST_F(CQLExecutorTest, SelectExportStillWorksAfterSnapshotAddition) {
+    // The legacy EXPORT <select> grammar is untouched by the new form.
+    TempFile out(".csv");
+    Executor exec(ctx);
+    auto result = exec.run(
+        "EXPORT SELECT * FROM edges INTO \"" + out.string() + "\"");
+    EXPECT_TRUE(result.success);
+    EXPECT_NE(result.message.find("Exported 12 row(s)"), std::string::npos);
 }
