@@ -1,0 +1,78 @@
+# CI build matrix — viz spec §10.3 "Suggested CI matrix" (GitHub Actions
+# format), translated verbatim: ubuntu gcc-13/clang-17, macos-15
+# apple-clang, windows-2022 msvc; every leg builds TUI ON, VIZ OFF ("No GPU
+# in CI" — the spec's own note; visual testing is local, see BENCHMARKS.md).
+#
+# HONEST SCOPE: no remote or CI infrastructure exists on this machine, so
+# this file has never been executed end-to-end — it is syntax-checked
+# (python3 yaml.safe_load) and its Linux/gcc-13 leg mirrors the exact
+# configure/build/ctest commands verified locally on this host. The
+# macos and windows legs are best-effort translations that follow the
+# spec's suggested matrix; treat their first real run as their first
+# test. All dependencies are CMake FetchContent (confy, msgpack-c,
+# ftxui) — no vendored system packages beyond cmake, git and the
+# compiler toolchain; CMake >= 3.25 and C++23 are required
+# (CMakeLists.txt pins both).
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-test:
+    name: ${{ matrix.os }} / ${{ matrix.compiler }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            compiler: gcc-13
+            cc: gcc-13
+            cxx: g++-13
+            build_tui: ON
+            build_viz: OFF
+          - os: ubuntu-24.04
+            compiler: clang-17
+            cc: clang-17
+            cxx: clang++-17
+            build_tui: ON
+            build_viz: OFF
+          - os: macos-15
+            compiler: apple-clang
+            cc: cc
+            cxx: c++
+            build_tui: ON
+            build_viz: OFF
+          - os: windows-2022
+            compiler: msvc
+            cc: cl
+            cxx: cl
+            build_tui: ON
+            build_viz: OFF
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-13 clang-17
+
+      - name: Configure
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: >
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=Release
+          -DAPEIRON_BUILD_TUI=${{ matrix.build_tui }}
+          -DAPEIRON_BUILD_VIZ=${{ matrix.build_viz }}
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -C Release --parallel 4
