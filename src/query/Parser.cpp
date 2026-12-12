@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <optional>
 #include <sstream>
 
 namespace apeiron::query {
@@ -846,19 +847,28 @@ ParseResult Parser::parse_snapshot_export() {
 
     SnapshotExportStmt stmt;
 
-    // INTO "path" is optional: without it the executor picks the
-    // format-derived default path (spec §2.2.4).
-    if (match(TokenType::Into)) {
+    // INTO "path" is optional and may appear before or after the named
+    // arguments (both orders appear in the docs); without it the
+    // executor picks the format-derived default path (spec §2.2.4).
+    const auto take_into_path = [&]() -> std::optional<ParseError> {
+        if (!match(TokenType::Into)) return std::nullopt;
         auto path = expect(TokenType::String);
-        if (!path) return std::unexpected(path.error());
+        if (!path) return path.error();
         if (path->lexeme.empty()) {
-            return std::unexpected(ParseError{
+            return ParseError{
                 .message = "EXPORT SNAPSHOT path must not be empty",
-                .offset = path->offset});
+                .offset = path->offset};
+        }
+        if (stmt.has_path) {
+            return ParseError{
+                .message = "duplicate EXPORT SNAPSHOT INTO path",
+                .offset = path->offset};
         }
         stmt.has_path = true;
         stmt.path = path->lexeme;
-    }
+        return std::nullopt;
+    };
+    if (auto e = take_into_path()) return std::unexpected(*e);
 
     bool seen_format = false, seen_layout = false,
          seen_persistence = false, seen_mapper = false;
@@ -909,6 +919,9 @@ ParseResult Parser::parse_snapshot_export() {
                 "' (expected format, layout, persistence or mapper)"));
         }
     }
+
+    // The flags-first ordering (CQL_USAGE example) puts INTO last.
+    if (auto e = take_into_path()) return std::unexpected(*e);
 
     return Statement{std::move(stmt)};
 }
@@ -1070,22 +1083,37 @@ ParseResult Parser::parse_link() {
     if (!b) return std::unexpected(b.error());
     stmt.b = *b;
 
-    if (match(TokenType::Weight)) {
-        // Integer or float literal (WEIGHT 2 means 2.0).
-        if (!check(TokenType::Integer) && !check(TokenType::Float)) {
-            return std::unexpected(error(
-                "expected a number after WEIGHT, got '" +
-                current().lexeme + "'"));
+    // WEIGHT and TYPE may appear in either order (and at most once each).
+    bool seen_weight = false, seen_type = false;
+    for (;;) {
+        if (check(TokenType::Weight)) {
+            if (seen_weight) {
+                return std::unexpected(error("duplicate LINK WEIGHT"));
+            }
+            seen_weight = true;
+            advance();
+            // Integer or float literal (WEIGHT 2 means 2.0).
+            if (!check(TokenType::Integer) && !check(TokenType::Float)) {
+                return std::unexpected(error(
+                    "expected a number after WEIGHT, got '" +
+                    current().lexeme + "'"));
+            }
+            stmt.has_weight = true;
+            stmt.weight = std::stod(current().lexeme);
+            advance();
+        } else if (check(TokenType::Type)) {
+            if (seen_type) {
+                return std::unexpected(error("duplicate LINK TYPE"));
+            }
+            seen_type = true;
+            advance();
+            auto t = expect_var_name();
+            if (!t) return std::unexpected(t.error());
+            stmt.has_type = true;
+            stmt.edge_type = t->lexeme;
+        } else {
+            break;
         }
-        stmt.has_weight = true;
-        stmt.weight = std::stod(current().lexeme);
-        advance();
-    }
-    if (match(TokenType::Type)) {
-        auto t = expect_var_name();
-        if (!t) return std::unexpected(t.error());
-        stmt.has_type = true;
-        stmt.edge_type = t->lexeme;
     }
 
     return Statement{std::move(stmt)};
@@ -1518,7 +1546,17 @@ ParseResult parse(std::string_view input) {
 
 ParseResult parse_tokens(const std::vector<Token>& tokens) {
     Parser parser(tokens);
-    return parser.parse_statement();
+    auto stmt = parser.parse_statement();
+    if (!stmt) return stmt;
+    // Nothing may trail a statement: unconsumed tokens once silently
+    // dropped whole clauses (e.g. EXPORT SNAPSHOT's INTO path).
+    if (!parser.at_end()) {
+        return std::unexpected(ParseError{
+            .message = "unexpected token '" + parser.current().lexeme +
+                        "' after statement",
+            .offset = parser.current().offset});
+    }
+    return stmt;
 }
 
 } // namespace apeiron::query

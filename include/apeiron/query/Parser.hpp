@@ -137,14 +137,18 @@ public:
     /// Parse the complete statement.
     [[nodiscard]] ParseResult parse_statement();
 
+    /// Current token (the at_end() companion for callers checking
+    /// leftover input).
+    [[nodiscard]] const Token& current() const;
+
+    /// Is the parser at the end of the token stream?
+    [[nodiscard]] bool at_end() const;
+
 private:
     std::vector<Token> tokens_;
     std::size_t        pos_ = 0;
 
     // -- Token stream access -------------------------------------------------
-
-    /// Current token.
-    [[nodiscard]] const Token& current() const;
 
     /// Peek ahead by `offset` tokens.
     [[nodiscard]] const Token& peek(std::size_t offset = 0) const;
@@ -160,9 +164,6 @@ private:
 
     /// Consume if current matches, return true; otherwise false.
     bool match(TokenType type);
-
-    /// Is the parser at the end of the token stream?
-    [[nodiscard]] bool at_end() const;
 
     /// Create a parse error at the current position.
     [[nodiscard]] ParseError error(const std::string& msg) const;

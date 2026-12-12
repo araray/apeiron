@@ -933,6 +933,42 @@ TEST(CQLParser, SnapshotExportDuplicateArgRejected) {
               std::string::npos);
 }
 
+TEST(CQLParser, SnapshotExportIntoAfterFlags) {
+    // The flags-first ordering (the CQL_USAGE example) puts INTO last;
+    // both orders must yield the same statement.
+    auto stmt = parse_ok(
+        "EXPORT SNAPSHOT format=json layout=false persistence=true "
+        "mapper=true INTO \"vis.aprn-snap.json\"");
+    auto& s = std::get<SnapshotExportStmt>(stmt);
+    EXPECT_TRUE(s.has_path);
+    EXPECT_EQ(s.path, "vis.aprn-snap.json");
+    EXPECT_TRUE(s.has_format);
+    EXPECT_EQ(s.format, "json");
+    EXPECT_FALSE(s.layout);
+    EXPECT_TRUE(s.persistence);
+    EXPECT_TRUE(s.mapper);
+}
+
+TEST(CQLParser, SnapshotExportDuplicateIntoRejected) {
+    auto result = parse(
+        "EXPORT SNAPSHOT INTO \"a.aprn-snap\" format=json INTO "
+        "\"b.aprn-snap.json\"");
+    EXPECT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find(
+                  "duplicate EXPORT SNAPSHOT INTO path"),
+              std::string::npos);
+}
+
+TEST(CQLParser, TrailingTokensRejected) {
+    // Nothing may trail a statement — leftover tokens once silently
+    // dropped whole clauses (the INTO-after-flags regression).
+    auto result = parse("STATS junk");
+    EXPECT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find(
+                  "unexpected token 'junk' after statement"),
+              std::string::npos);
+}
+
 TEST(CQLParser, SnapshotExportEmptyPathRejected) {
     auto result = parse("EXPORT SNAPSHOT INTO \"\"");
     EXPECT_FALSE(result.has_value());

@@ -1947,6 +1947,28 @@ TEST_F(CQLExecutorTest, SnapshotExportOtherExtensionPassesThrough) {
     EXPECT_EQ(seen_path, "out.bin");
 }
 
+TEST_F(CQLExecutorTest, SnapshotExportFlagsFirstIntoLastReachesHook) {
+    // Regression (found in the 8c wave): with the flags-first ordering
+    // the INTO clause used to be silently dropped, so the export fell
+    // back to ./snapshot.aprn-snap.json in the CWD. The hook must
+    // receive the full path in both orderings.
+    std::vector<std::string> seen_paths;
+    ctx.export_snapshot =
+        [&](const std::string& path, const std::string& format,
+            bool, bool, bool) -> ExecutorContext::MutationResult {
+            seen_paths.push_back(path + ":" + format);
+            return "ok";
+        };
+    Executor exec(ctx);
+    EXPECT_TRUE(exec.run("EXPORT SNAPSHOT INTO \"a/name.aprn-snap.json\" "
+                         "format=json").success);
+    EXPECT_TRUE(exec.run("EXPORT SNAPSHOT format=json INTO "
+                         "\"b/name.aprn-snap.json\"").success);
+    ASSERT_EQ(seen_paths.size(), 2u);
+    EXPECT_EQ(seen_paths[0], "a/name.aprn-snap.json:json");
+    EXPECT_EQ(seen_paths[1], "b/name.aprn-snap.json:json");
+}
+
 TEST_F(CQLExecutorTest, SelectExportStillWorksAfterSnapshotAddition) {
     // The legacy EXPORT <select> grammar is untouched by the new form.
     TempFile out(".csv");
