@@ -42,10 +42,35 @@ namespace apeiron::systems {
 ///   a higher-dimensional simplex that fills the loop)
 ///
 /// Infinite death is represented by `kInfiniteBar`.
+///
+/// Simplex tracking (Apeiron-Viz spec §5.4) links a bar back to the
+/// graph feature that created/killed it, enabling diagram↔graph
+/// selection in the visualizer:
+///   - dim 0 finite bar: birth_simplex = {node_id} (a representative
+///     vertex of the dying component), death_simplex = {u, v} (the
+///     merging edge). All points appear at filtration 0, so no unique
+///     "first" vertex exists; the union-find root of the absorbed
+///     component is recorded (always a member of that component).
+///   - dim 0 infinite bar: birth_simplex = {root vertex} of the
+///     surviving component, death_simplex = {}.
+///   - dim 1 finite bar: birth_simplex = {u, v} (the edge that closed
+///     the loop), death_simplex = {u, v, w} (the triangle that filled
+///     it). If a pairing's creator is not an edge simplex (a
+///     pathological cross-dimension row), birth_simplex stays empty.
+///   - dim 1 infinite bar: birth_simplex = {u, v}, death_simplex = {}.
+/// Both vectors default to empty, so pre-existing aggregate uses and
+/// statistics are unaffected.
 struct PersistenceInterval {
     uint8_t dimension = 0;   ///< Homological dimension (0, 1, or 2)
     float   birth     = 0.0f; ///< Filtration value at birth
     float   death     = 0.0f; ///< Filtration value at death
+
+    /// Vertices of the simplex whose addition created this feature.
+    std::vector<uint32_t> birth_simplex;
+
+    /// Vertices of the simplex whose addition killed this feature.
+    /// Empty for infinite bars (the feature never dies).
+    std::vector<uint32_t> death_simplex;
 
     /// Persistence (lifetime) of this feature.
     [[nodiscard]] float persistence() const noexcept {

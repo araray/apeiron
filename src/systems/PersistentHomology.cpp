@@ -67,13 +67,11 @@ public:
         return {true, ry}; // ry is absorbed (dies)
     }
 
-    /// Number of distinct sets.
-    uint32_t num_components() const {
-        uint32_t count = 0;
-        for (uint32_t i = 0; i < static_cast<uint32_t>(parent_.size()); ++i) {
-            if (parent_[i] == i) ++count;
-        }
-        return count;
+    /// True if x is currently a set root. Roots are vertex IDs, so a root
+    /// names a concrete member of its component (used for dim-0
+    /// birth-simplex tracking, viz spec §5.4).
+    [[nodiscard]] bool is_root(uint32_t x) const {
+        return parent_[x] == x;
     }
 
 private:
@@ -242,23 +240,35 @@ static std::vector<PersistenceInterval> compute_dim0(
 
         auto [merged, dead_root] = uf.unite(e.i, e.j);
         if (merged) {
-            // The dead component was born at 0 and dies at e.dist
+            // The dead component was born at 0 and dies at e.dist.
+            // Simplex tracking (viz spec §5.4): every point is born at
+            // filtration 0, so the reduction tracks no unique "first"
+            // vertex — the absorbed union-find root (a member of the
+            // dying component) is the recorded birth node, and the
+            // merging edge is the death simplex.
             intervals.push_back(PersistenceInterval{
                 .dimension = 0,
                 .birth = 0.0f,
                 .death = e.dist,
+                .birth_simplex = {dead_root},
+                .death_simplex = {e.i, e.j},
             });
         }
     }
 
-    // Remaining components are infinite bars (born at 0, never die)
-    uint32_t remaining = uf.num_components();
-    for (uint32_t c = 0; c < remaining; ++c) {
-        intervals.push_back(PersistenceInterval{
-            .dimension = 0,
-            .birth = 0.0f,
-            .death = kInfiniteBar,
-        });
+    // Remaining components are infinite bars (born at 0, never die). One bar
+    // per surviving set root, in increasing vertex order; the root is
+    // the component's birth representative.
+    for (uint32_t v = 0; v < n; ++v) {
+        if (uf.is_root(v)) {
+            intervals.push_back(PersistenceInterval{
+                .dimension = 0,
+                .birth = 0.0f,
+                .death = kInfiniteBar,
+                .birth_simplex = {v},
+                .death_simplex = {},
+            });
+        }
     }
 
     return intervals;
@@ -445,15 +455,30 @@ static std::vector<PersistenceInterval> compute_dim1(
             reduced_columns[simplex_idx] = std::move(boundary);
 
             // This triangle kills a 1-cycle. The cycle was born at
-            // the filtration value of simplex `lo`.
+            // the filtration value of simplex `lo` — the edge that
+            // closed the loop (viz spec §5.4 birth simplex), captured
+            // here from the pairing row; this triangle is the death
+            // simplex.
             float birth_val = simplex_birth[lo];
             float death_val = simplex_birth[simplex_idx];
             if (death_val > birth_val) { // skip zero-persistence intervals
-                intervals.push_back(PersistenceInterval{
+                PersistenceInterval iv{
                     .dimension = 1,
                     .birth = birth_val,
                     .death = death_val,
-                });
+                    .birth_simplex = {},
+                    .death_simplex = {t.v0, t.v1, t.v2},
+                };
+                // lo is a global simplex index; rows >= n are edges.
+                // (A dim-1 kill always pairs with an edge, but stay
+                // bounds-safe should a reduced boundary ever end on a
+                // vertex row: then no birth edge is available.)
+                if (lo >= n) {
+                    const FiltEdge& birth_edge = edges[lo - n];
+                    iv.birth_simplex.push_back(birth_edge.i);
+                    iv.birth_simplex.push_back(birth_edge.j);
+                }
+                intervals.push_back(std::move(iv));
             }
         }
     }
@@ -474,11 +499,14 @@ static std::vector<PersistenceInterval> compute_dim1(
                 // This edge creates a cycle.
                 // Check if it was killed by a triangle.
                 if (low[simplex_idx] == UINT32_MAX) {
-                    // Infinite dim-1 bar
+                    // Infinite dim-1 bar: the cycle-creating edge is the
+                    // birth simplex (viz spec §5.4); no death simplex.
                     intervals.push_back(PersistenceInterval{
                         .dimension = 1,
                         .birth = edges[ei].dist,
                         .death = kInfiniteBar,
+                        .birth_simplex = {e.i, e.j},
+                        .death_simplex = {},
                     });
                 }
             } else {
@@ -500,7 +528,11 @@ std::vector<PersistenceInterval> compute_persistence(
     if (n < 2) {
         // Single point or empty: one component, no features
         if (n == 1) {
-            return {{.dimension = 0, .birth = 0.0f, .death = kInfiniteBar}};
+            return {{.dimension = 0,
+                     .birth = 0.0f,
+                     .death = kInfiniteBar,
+                     .birth_simplex = {0},
+                     .death_simplex = {}}};
         }
         return {};
     }
