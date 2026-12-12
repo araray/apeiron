@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg role="img" aria-labelledby="title desc" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1120" height="522" viewBox="0 0 1120 522">
+  <title id="title">How a predicted link changes rank</title>
+  <desc id="desc">Example with a weight of 0.15. A link of type Hallucinated promotes candidate C from third to first.</desc>
+  <g id="Layer_1" data-name="Layer 1">
+    <rect x="0" y="0" width="1120" height="522" fill="#0c2333"/>
+    <text transform="matrix(1 0 0 1 44 46)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="16" font-weight="bold" fill="#61dec5"><tspan x="0" y="0">APEIRON / 05 / RETRIEVAL</tspan></text>
+    <text transform="matrix(1 0 0 1 44 101)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="40" font-weight="bold" fill="#faf3dd"><tspan x="0" y="0">How a predicted link changes rank</tspan></text>
+    <line x1="44" y1="128" x2="1076" y2="128" fill="none" stroke="#355161" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="872" y1="42" x2="872" y2="27" fill="none" stroke="#61dec5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="884" y1="42" x2="884" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="896" y1="42" x2="896" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="908" y1="42" x2="908" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="920" y1="42" x2="920" y2="27" fill="none" stroke="#61dec5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="932" y1="42" x2="932" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="944" y1="42" x2="944" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="956" y1="42" x2="956" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="968" y1="42" x2="968" y2="27" fill="none" stroke="#61dec5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="980" y1="42" x2="980" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="992" y1="42" x2="992" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="1004" y1="42" x2="1004" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="1016" y1="42" x2="1016" y2="27" fill="none" stroke="#61dec5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="1028" y1="42" x2="1028" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="1040" y1="42" x2="1040" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="1052" y1="42" x2="1052" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="1064" y1="42" x2="1064" y2="27" fill="none" stroke="#61dec5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="1076" y1="42" x2="1076" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <text transform="matrix(1 0 0 1 44 174)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="16" font-weight="bold" fill="#89bafc"><tspan x="0" y="0">HNSW DISTANCE</tspan></text>
+    <text transform="matrix(1 0 0 1 393 174)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="16" font-weight="bold" fill="#a4bdc6"><tspan x="0" y="0">LINK BONUS</tspan></text>
+    <text transform="matrix(1 0 0 1 797 174)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="16" font-weight="bold" fill="#ffbd6a"><tspan x="0" y="0">SORT KEY</tspan></text>
+    <circle cx="65" cy="222" r="20" fill="#89bafc"/>
+    <text transform="matrix(1 0 0 1 65 229)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="20" font-weight="bold" fill="#0c2333" text-anchor="middle"><tspan x="0" y="0">A</tspan></text>
+    <text transform="matrix(1 0 0 1 112 229)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="22" font-weight="bold" fill="#faf3dd"><tspan x="0" y="0">0.180</tspan></text>
+    <line x1="208" y1="222" x2="266" y2="222" fill="none" stroke="#89bafc" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <text transform="matrix(1 0 0 1 286 229)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="21" font-weight="bold" fill="#89bafc"><tspan x="0" y="0">Unlinked</tspan></text>
+    <text transform="matrix(1 0 0 1 470 229)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="20" font-weight="bold" fill="#faf3dd"><tspan x="0" y="0">0.000</tspan></text>
+    <path d="M558 222 C658 222 670 297 766 297" fill="none" stroke="#0c2333" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M558 222 C658 222 670 297 766 297" fill="none" stroke="#89bafc" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <text transform="matrix(1 0 0 1 797 304)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="22" font-weight="bold" fill="#faf3dd"><tspan x="0" y="0">0.180</tspan></text>
+    <circle cx="933" cy="297" r="20" fill="#89bafc"/>
+    <text transform="matrix(1 0 0 1 933 304)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="20" font-weight="bold" fill="#0c2333" text-anchor="middle"><tspan x="0" y="0">A</tspan></text>
+    <text transform="matrix(1 0 0 1 983 304)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="19" fill="#a4bdc6"><tspan x="0" y="0">#2</tspan></text>
+    <circle cx="65" cy="297" r="20" fill="#61dec5"/>
+    <text transform="matrix(1 0 0 1 65 304)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="20" font-weight="bold" fill="#0c2333" text-anchor="middle"><tspan x="0" y="0">B</tspan></text>
+    <text transform="matrix(1 0 0 1 112 304)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="22" font-weight="bold" fill="#faf3dd"><tspan x="0" y="0">0.260</tspan></text>
+    <line x1="208" y1="297" x2="266" y2="297" fill="none" stroke="#61dec5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <text transform="matrix(1 0 0 1 286 304)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="21" font-weight="bold" fill="#61dec5"><tspan x="0" y="0">HNSW</tspan></text>
+    <text transform="matrix(1 0 0 1 470 304)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="20" font-weight="bold" fill="#faf3dd"><tspan x="0" y="0">0.075</tspan></text>
+    <path d="M558 297 C658 297 670 372 766 372" fill="none" stroke="#0c2333" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M558 297 C658 297 670 372 766 372" fill="none" stroke="#61dec5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <text transform="matrix(1 0 0 1 797 379)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="22" font-weight="bold" fill="#faf3dd"><tspan x="0" y="0">0.185</tspan></text>
+    <circle cx="933" cy="372" r="20" fill="#61dec5"/>
+    <text transform="matrix(1 0 0 1 933 379)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="20" font-weight="bold" fill="#0c2333" text-anchor="middle"><tspan x="0" y="0">B</tspan></text>
+    <text transform="matrix(1 0 0 1 983 379)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="19" fill="#a4bdc6"><tspan x="0" y="0">#3</tspan></text>
+    <circle cx="65" cy="372" r="20" fill="#ffbd6a"/>
+    <text transform="matrix(1 0 0 1 65 379)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="20" font-weight="bold" fill="#0c2333" text-anchor="middle"><tspan x="0" y="0">C</tspan></text>
+    <text transform="matrix(1 0 0 1 112 379)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="22" font-weight="bold" fill="#faf3dd"><tspan x="0" y="0">0.290</tspan></text>
+    <line x1="208" y1="372" x2="266" y2="372" fill="none" stroke="#ffbd6a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <text transform="matrix(1 0 0 1 286 379)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="21" font-weight="bold" fill="#ffbd6a"><tspan x="0" y="0">Hallucinated</tspan></text>
+    <text transform="matrix(1 0 0 1 470 379)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="20" font-weight="bold" fill="#faf3dd"><tspan x="0" y="0">0.150</tspan></text>
+    <path d="M558 372 C658 372 670 222 766 222" fill="none" stroke="#0c2333" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M558 372 C658 372 670 222 766 222" fill="none" stroke="#ffbd6a" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <text transform="matrix(1 0 0 1 797 229)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="22" font-weight="bold" fill="#faf3dd"><tspan x="0" y="0">0.140</tspan></text>
+    <circle cx="933" cy="222" r="20" fill="#ffbd6a"/>
+    <text transform="matrix(1 0 0 1 933 229)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="20" font-weight="bold" fill="#0c2333" text-anchor="middle"><tspan x="0" y="0">C</tspan></text>
+    <text transform="matrix(1 0 0 1 983 229)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="19" fill="#a4bdc6"><tspan x="0" y="0">#1</tspan></text>
+    <line x1="44" y1="454" x2="1076" y2="454" fill="none" stroke="#355161" stroke-linecap="round" stroke-linejoin="round"/>
+    <text transform="matrix(1 0 0 1 44 497)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="20" fill="#a4bdc6"><tspan x="0" y="0">NEAREST sorts by distance minus the link bonus. The stored distances and HNSW links stay intact.</tspan></text>
+  </g>
+</svg>

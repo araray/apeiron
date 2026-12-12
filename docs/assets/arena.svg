@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg role="img" aria-labelledby="title desc" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1120" height="568" viewBox="0 0 1120 568">
+  <title id="title">The anatomy of an arena</title>
+  <desc id="desc">The first page is a 4096-byte superblock. After the bitmask and registry the remaining bytes divide roughly 50%, 20% and 30%.</desc>
+  <g id="Layer_1" data-name="Layer 1">
+    <rect x="0" y="0" width="1120" height="568" fill="#0c2333"/>
+    <text transform="matrix(1 0 0 1 44 46)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="16" font-weight="bold" fill="#61dec5"><tspan x="0" y="0">APEIRON / 04 / FILE FORMAT</tspan></text>
+    <text transform="matrix(1 0 0 1 44 101)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="40" font-weight="bold" fill="#faf3dd"><tspan x="0" y="0">The anatomy of an arena</tspan></text>
+    <line x1="44" y1="128" x2="1076" y2="128" fill="none" stroke="#355161" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="872" y1="42" x2="872" y2="27" fill="none" stroke="#61dec5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="884" y1="42" x2="884" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="896" y1="42" x2="896" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="908" y1="42" x2="908" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="920" y1="42" x2="920" y2="27" fill="none" stroke="#61dec5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="932" y1="42" x2="932" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="944" y1="42" x2="944" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="956" y1="42" x2="956" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="968" y1="42" x2="968" y2="27" fill="none" stroke="#61dec5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="980" y1="42" x2="980" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="992" y1="42" x2="992" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="1004" y1="42" x2="1004" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="1016" y1="42" x2="1016" y2="27" fill="none" stroke="#61dec5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="1028" y1="42" x2="1028" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="1040" y1="42" x2="1040" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="1052" y1="42" x2="1052" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="1064" y1="42" x2="1064" y2="27" fill="none" stroke="#61dec5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="1076" y1="42" x2="1076" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <text transform="matrix(1 0 0 1 44 172)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="16" font-weight="bold" fill="#a4bdc6"><tspan x="0" y="0">FILE START</tspan></text>
+    <text transform="matrix(1 0 0 1 364 172)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="16" font-weight="bold" fill="#a4bdc6"><tspan x="0" y="0">SPACE AFTER METADATA</tspan></text>
+    <path d="M47 199 L109 199 C110.657 199 112 200.343 112 202 L112 264 C112 265.657 110.657 267 109 267 L47 267 C45.343 267 44 265.657 44 264 L44 202 C44 200.343 45.343 199 47 199 Z" fill="#ff866c"/>
+    <text transform="matrix(1 0 0 1 78 241)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="20" font-weight="bold" fill="#0c2333" text-anchor="middle"><tspan x="0" y="0">01</tspan></text>
+    <path d="M119 199 L182 199 C183.657 199 185 200.343 185 202 L185 264 C185 265.657 183.657 267 182 267 L119 267 C117.343 267 116 265.657 116 264 L116 202 C116 200.343 117.343 199 119 199 Z" fill="#ffbd6a"/>
+    <text transform="matrix(1 0 0 1 150.5 241)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="20" font-weight="bold" fill="#0c2333" text-anchor="middle"><tspan x="0" y="0">02</tspan></text>
+    <path d="M192 199 L258 199 C259.657 199 261 200.343 261 202 L261 264 C261 265.657 259.657 267 258 267 L192 267 C190.343 267 189 265.657 189 264 L189 202 C189 200.343 190.343 199 192 199 Z" fill="#faf3dd"/>
+    <text transform="matrix(1 0 0 1 225 241)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="20" font-weight="bold" fill="#0c2333" text-anchor="middle"><tspan x="0" y="0">03</tspan></text>
+    <path d="M268 199 L663 199 C664.657 199 666 200.343 666 202 L666 264 C666 265.657 664.657 267 663 267 L268 267 C266.343 267 265 265.657 265 264 L265 202 C265 200.343 266.343 199 268 199 Z" fill="#89bafc"/>
+    <text transform="matrix(1 0 0 1 465.5 241)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="20" font-weight="bold" fill="#0c2333" text-anchor="middle"><tspan x="0" y="0">04 Dense arrays ~50%</tspan></text>
+    <path d="M673 199 L825 199 C826.657 199 828 200.343 828 202 L828 264 C828 265.657 826.657 267 825 267 L673 267 C671.343 267 670 265.657 670 264 L670 202 C670 200.343 671.343 199 673 199 Z" fill="#61dec5"/>
+    <text transform="matrix(1 0 0 1 749 241)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="20" font-weight="bold" fill="#0c2333" text-anchor="middle"><tspan x="0" y="0">05 ~20%</tspan></text>
+    <path d="M835 199 L1069 199 C1070.657 199 1072 200.343 1072 202 L1072 264 C1072 265.657 1070.657 267 1069 267 L835 267 C833.343 267 832 265.657 832 264 L832 202 C832 200.343 833.343 199 835 199 Z" fill="#b9a5f3"/>
+    <text transform="matrix(1 0 0 1 952 241)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="20" font-weight="bold" fill="#0c2333" text-anchor="middle"><tspan x="0" y="0">06 Blobs ~30%</tspan></text>
+    <text transform="matrix(1 0 0 1 44 320)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="18" font-weight="bold" fill="#ff866c"><tspan x="0" y="0">01</tspan></text>
+    <text transform="matrix(1 0 0 1 96 320)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="21" font-weight="bold" fill="#faf3dd"><tspan x="0" y="0">Superblock</tspan></text>
+    <text transform="matrix(1 0 0 1 96 346)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="19" fill="#a4bdc6"><tspan x="0" y="0">4 KiB of offsets, counts and format fields</tspan></text>
+    <text transform="matrix(1 0 0 1 44 386)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="18" font-weight="bold" fill="#ffbd6a"><tspan x="0" y="0">02</tspan></text>
+    <text transform="matrix(1 0 0 1 96 386)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="21" font-weight="bold" fill="#faf3dd"><tspan x="0" y="0">Alive bits</tspan></text>
+    <text transform="matrix(1 0 0 1 96 412)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="19" fill="#a4bdc6"><tspan x="0" y="0">One bit per possible entity</tspan></text>
+    <text transform="matrix(1 0 0 1 44 452)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="18" font-weight="bold" fill="#faf3dd"><tspan x="0" y="0">03</tspan></text>
+    <text transform="matrix(1 0 0 1 96 452)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="21" font-weight="bold" fill="#faf3dd"><tspan x="0" y="0">Registry</tspan></text>
+    <text transform="matrix(1 0 0 1 96 478)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="19" fill="#a4bdc6"><tspan x="0" y="0">256 descriptors of 64 bytes each</tspan></text>
+    <text transform="matrix(1 0 0 1 578 320)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="18" font-weight="bold" fill="#89bafc"><tspan x="0" y="0">04</tspan></text>
+    <text transform="matrix(1 0 0 1 630 320)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="21" font-weight="bold" fill="#faf3dd"><tspan x="0" y="0">Component arrays</tspan></text>
+    <text transform="matrix(1 0 0 1 630 346)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="19" fill="#a4bdc6"><tspan x="0" y="0">One dense column per registered type</tspan></text>
+    <text transform="matrix(1 0 0 1 578 386)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="18" font-weight="bold" fill="#61dec5"><tspan x="0" y="0">05</tspan></text>
+    <text transform="matrix(1 0 0 1 630 386)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="21" font-weight="bold" fill="#faf3dd"><tspan x="0" y="0">HNSW region</tspan></text>
+    <text transform="matrix(1 0 0 1 630 412)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="19" fill="#a4bdc6"><tspan x="0" y="0">Header, layer zero and upper layers</tspan></text>
+    <text transform="matrix(1 0 0 1 578 452)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="18" font-weight="bold" fill="#b9a5f3"><tspan x="0" y="0">06</tspan></text>
+    <text transform="matrix(1 0 0 1 630 452)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="21" font-weight="bold" fill="#faf3dd"><tspan x="0" y="0">Blob heap</tspan></text>
+    <text transform="matrix(1 0 0 1 630 478)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="19" fill="#a4bdc6"><tspan x="0" y="0">Vector rows, text bytes and offset table</tspan></text>
+    <line x1="44" y1="500" x2="1076" y2="500" fill="none" stroke="#355161" stroke-linecap="round" stroke-linejoin="round"/>
+    <text transform="matrix(1 0 0 1 44 543)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="20" fill="#a4bdc6"><tspan x="0" y="0">Read the offsets from the file. The drawing enlarges metadata and rounds region sizes.</tspan></text>
+  </g>
+</svg>

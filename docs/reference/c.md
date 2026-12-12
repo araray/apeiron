@@ -1,0 +1,101 @@
+# C ABI reference
+
+[Documentation](../README.md) · [Header and signatures](../../include/apeiron/bindings/apeiron_c.h) · [Implementation](../../src/bindings/apeiron_c.cpp) · [Python and Rust](bindings.md)
+
+Include `<apeiron/bindings/apeiron_c.h>`. The shared library exports `aprn_*` functions with C linkage. The four opaque pointer types represent arenas, HNSW indexes, graphs and ingestion pipelines. A pipeline or index borrows its arena. Destroy both before destroying the arena. A graph created through this API owns separate adjacency storage.
+
+## Compile a reader
+
+The [complete C11 reader](../examples/search.c) expects the 16 MiB, 12-entity [walkthrough arena](../../USAGE.md). It checks the file size and dimension, attaches to the index and queries with entity 0's vector. Compile the source as C and link with the C++ driver so the runtime matches the engine.
+
+```sh
+cc -std=c11 -Iinclude -c docs/examples/search.c -o "$work/search.o"
+c++ "$work/search.o" -Lbuild -lapeiron -Wl,-rpath,"$PWD/build" -o "$work/search"
+"$work/search" "$arena"
+```
+
+Expect two zero-distance hits because rows 0 and 1 are identical. A raw index search can return the input entity. Copy any borrowed data you need before closing the mapping.
+
+## Version and errors
+
+| Call | Contract |
+| --- | --- |
+| `aprn_version()` | Borrowed, process-lifetime C string with the engine version |
+| `aprn_last_error()` | Borrowed thread-local diagnostic or `NULL`. Copy it immediately after a failed call. |
+
+Many operations clear the thread-local string on entry. Some sentinel returns have no diagnostic. Check the documented return value first. Validate non-null paths, IDs, dimensions and buffer lengths in the caller. Some functions, including graph mutation, do not catch all C++ exceptions.
+
+## Arena and data access
+
+| Call | Return and lifetime |
+| --- | --- |
+| `aprn_arena_open(path, size_mb, entity_cap, create, read_only)` | Owned `aprn_arena_t*` or `NULL`. Flags are integers. Creation is conditional on absence. |
+| `aprn_arena_entity_count(a)` | u64 live count |
+| `aprn_arena_entity_capacity(a)` | u64 slot capacity |
+| `aprn_arena_embedding_dim(a)` | u32 published width, possibly zero before indexing |
+| `aprn_blob_read(a, offset, length, &ptr)` | Byte count. The offset is blob-relative. Out-of-range requests return zero. Read `ptr` only on success. |
+| `aprn_get_vector(a, entity_id, dim, &row)` | 1 on success, 0 otherwise. Borrowed `const float*` with `dim` elements. |
+| `aprn_arena_flush(a)` | Request synchronous writeback after mutations |
+| `aprn_arena_destroy(a)` | Release mapping and owner |
+
+Use the actual file size in MiB when reopening. Although the header describes a size exception, this implementation uses the supplied size for mapping even with `read_only=1`. Pass `create=0` for a required existing file. A successful vector byte lookup does not establish that the entity is alive or the row belongs to it. Use a known valid indexed ID and the published dimension.
+
+## HNSW
+
+| Call | Contract |
+| --- | --- |
+| `aprn_hnsw_create(a, dim, M, ef_con, ef_srch)` | Owned `aprn_hnsw_t*` or `NULL`. Zero tuning values select defaults on creation. Existing headers supply geometry. Match `dim` to the stored width. |
+| `aprn_hnsw_node_count(idx)` | u32 count of indexed nodes |
+| `aprn_hnsw_insert(idx, eid)` | Internal u32 slot or `UINT32_MAX`. Requires writable storage and an existing vector. |
+| `aprn_hnsw_search(idx, query, k, results)` | u32 number written, up to k. Supply `dim` float inputs and storage for k result structures. |
+| `aprn_hnsw_destroy(idx)` | Destroy the index handle before its arena |
+
+Each `aprn_search_result_t` contains `uint64_t entity_id` and `float distance`. Respect native struct alignment in other languages. For a read-only attach, first confirm an initialized index with `aprn info`. The C surface provides no standalone blob append. Ingestion indexes the rows it creates, so normal callers attach and search without reinserting them.
+
+## Graph
+
+| Call | Contract |
+| --- | --- |
+| `aprn_graph_create(n)` | Owned `aprn_graph_t*` with n nodes and no edges |
+| `aprn_graph_add_edge(g, u, v, weight, length)` | Add or replace an undirected link. Require both endpoints below n. The function has no status return. |
+| `aprn_graph_degree(g, node)` | u32 outgoing adjacency count |
+| `aprn_graph_num_nodes(g)` | u32 node count |
+| `aprn_graph_num_edges(g)` | `size_t` half-edge count. An ordinary undirected pair contributes two. |
+| `aprn_graph_destroy(g)` | Release this graph |
+
+When combining a graph with HNSW, use one graph node per live entity in ascending entity order. A graph allocated to match the count still needs explicit edges for topology analysis. No automatic arena graph rebuild occurs here.
+
+## Ingestion
+
+| Call | Contract |
+| --- | --- |
+| `aprn_pipeline_create_stub(a, dim, chunk_size, graph_k)` | Owned pipeline with deterministic test vectors |
+| `aprn_pipeline_create_external(a, command, dim, chunk_size, graph_k)` | Owned pipeline running the [embedding protocol](../guides/ingestion.md#keep-a-model-loaded) |
+| `aprn_pipeline_create_file(a, path, dim, chunk_size, graph_k)` | Owned pipeline consuming a matrix. Width zero accepts the file width. A nonzero mismatch fails. |
+| `aprn_pipeline_ingest_file(p, path, &chunks, &nodes)` | **0 on success**, 1 on failure. Both optional output pointers receive u32 counts on success. |
+| `aprn_pipeline_destroy(p)` | Release provider and pipeline before the arena |
+
+Constructors can return `NULL`. Use a writable arena. Chunk sizes use bytes. Compare the two counts and flush the arena explicitly. The graph built inside the pipeline is not returned by these calls.
+
+## CQL and allocation
+
+`aprn_cql_execute(query, graph, hnsw)` returns an allocated, terminated UTF-8 result or `NULL`. Free each successful allocation exactly once with `aprn_free_string(result)`. A non-null result can contain a formatted query error. The C API does not expose `QueryResult::success` separately.
+
+```c
+#include <apeiron/bindings/apeiron_c.h>
+#include <stdio.h>
+
+int main(void) {
+    aprn_graph_t *graph = aprn_graph_create(3);
+    if (!graph) return 1;
+    aprn_graph_add_edge(graph, 0, 1, 0.9f, 0.5f);
+    char *answer = aprn_cql_execute("STATS", graph, NULL);
+    int status = answer ? 0 : 1;
+    if (answer) puts(answer);
+    aprn_free_string(answer);
+    aprn_graph_destroy(graph);
+    return status;
+}
+```
+
+A null graph supplies an empty graph for commands such as `HELP`. An attached index enables vector access and neighbor callbacks. This callback can include self. `SEARCH` still needs a text encoder unavailable in this ABI. Each call creates a new executor. Graph mutations can survive through the caller's graph handle, while Mapper results and session label state do not.

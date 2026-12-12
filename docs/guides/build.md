@@ -1,0 +1,82 @@
+# Build and test Apeiron
+
+[Documentation](../README.md) · [First run](../../USAGE.md) · [Developer API](../reference/cpp.md)
+
+## Build on Linux
+
+Use CMake 3.25 or newer, Git and a compiler with a C++23 standard library including `std::expected`. GCC 13 or newer is a practical baseline. CMake checks for Clang 17+, Apple Clang 16+ or MSVC 19.37+ on those compilers. The memory mapper contains POSIX and Win32 branches, but the current external embedder includes POSIX process APIs unconditionally. These instructions cover Linux. The compiler checks alone do not establish native Windows compatibility.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel 4
+./build/bin/aprn --version
+./build/bin/aprn cql STATS
+```
+
+The last command should report a 30-node demo. Use a separate build directory for a different compiler or architecture. Reduce parallelism if compilation exhausts memory.
+
+| Target | Typical Linux output | Use |
+| --- | --- | --- |
+| `aprn` | `build/bin/aprn` | CLI, CQL and interactive dashboard |
+| `apeiron_core` | `build/libapeiron_core.a` | Static C++ target for CMake consumers |
+| `apeiron` | `build/libapeiron.so` | Shared library for the C API and bindings |
+| `apeiron_tests` | `build/apeiron_tests` | Project GoogleTest executable |
+| `aprn_bench` | `build/bin/aprn_bench` | Optional performance scenarios |
+
+The [build definition](../../CMakeLists.txt) uses a position-independent object library to build both library variants. Build only a specific target with `cmake --build build --target aprn --parallel 4`. To use Python or Rust as well, build `apeiron`.
+
+## Configure the build
+
+| CMake cache variable | Default | Use |
+| --- | --- | --- |
+| `CMAKE_BUILD_TYPE` | `Release` on single-config generators | Use `Debug` or `RelWithDebInfo` for investigation |
+| `BUILD_TESTING` | `ON` | Enable project tests and GoogleTest discovery |
+| `APEIRON_BUILD_BENCH` | `OFF` | Build the benchmark executable |
+| `APEIRON_EMBED_DIM` | `128` | Width of typed C++ vector components. Keep consumers compiled consistently. |
+
+On x86-64, CMake checks whether the compiler accepts AVX2 and FMA flags for the hot translation units. It does not test the deployment CPU. ARM64 uses baseline NEON. Check the target machine before moving binaries across hosts.
+
+The first configure fetches pinned confy-cpp, FTXUI 5.0.0 and transitive dependencies. CMake first looks for installed GoogleTest, then fetches 1.14.0 when tests are enabled. The [build script](../../scripts/build.sh) is an optional wrapper.
+
+## Reuse a local dependency cache
+
+For an offline build, point CMake to source trees from a compatible prior configure. This example assumes GoogleTest is installed. If needed, supply `-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=/absolute/path/to/googletest` as well.
+
+```sh
+deps="$PWD/build/_deps"
+cmake -S . -B build-offline -DCMAKE_BUILD_TYPE=Release \
+  -DFETCHCONTENT_FULLY_DISCONNECTED=ON \
+  -DFETCHCONTENT_SOURCE_DIR_CONFY="$deps/confy-src" \
+  -DFETCHCONTENT_SOURCE_DIR_FTXUI="$deps/ftxui-src" \
+  -DFETCHCONTENT_SOURCE_DIR_TOMLPLUSPLUS="$deps/tomlplusplus-src" \
+  -DFETCHCONTENT_SOURCE_DIR_CXXOPTS="$deps/cxxopts-src"
+cmake --build build-offline --parallel 4
+```
+
+If a source directory is absent, populate the cache first or configure with network access. Check cached dependency revisions when reproducing a build.
+
+## Run tests
+
+```sh
+ctest --test-dir build --output-on-failure
+./build/apeiron_tests --gtest_brief=1
+./build/apeiron_tests --gtest_filter='Superblock.*'
+```
+
+CTest may also discover dependency tests. The project binary runs the Apeiron suites alone. PDF extraction tests require `pdftotext` from Poppler. External-provider cases use Python 3. To verify the [language bindings](../reference/bindings.md), install NumPy and pytest in your chosen Python environment and have a Rust toolchain available.
+
+```sh
+export APRN_LIB="$PWD/build/libapeiron.so"
+python3 -m pytest -q bindings/python/tests
+cargo test --locked --manifest-path bindings/rust/Cargo.toml
+```
+
+## Run a small benchmark
+
+```sh
+cmake -S . -B build -DAPEIRON_BUILD_BENCH=ON
+cmake --build build --target aprn_bench --parallel 4
+./build/bin/aprn_bench --quick --out build/quick.md
+```
+
+Start with `--quick` before increasing scale. The [benchmark manual](../../benchmarks/README.md) covers scenario selection, recall, parallel prediction, and resource requirements. Keep local output separate from the [published measurements](../../benchmarks/BENCHMARKS.md).

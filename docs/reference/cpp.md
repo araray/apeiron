@@ -1,0 +1,166 @@
+# C++ developer manual
+
+[Documentation](../README.md) · [C ABI](c.md) · [Bindings](bindings.md) · [Design](../design/architecture.md)
+
+Use `apeiron::ArenaSession` to explore a populated arena. Use `apeiron::core::HyperArena` to create storage or manage components. Both are movable, noncopyable owners. Objects returned by reference, callbacks and spans generally borrow from them.
+
+## Build a session client
+
+The complete [session.cpp](../examples/session.cpp) reads the [user manual's arena](../../USAGE.md), runs several queries through one executor and prints the entity and passage for node zero. From the repository root, with `work` and `arena` still set, build against the shared library.
+
+```sh
+c++ -std=c++23 -Iinclude docs/examples/session.cpp -Lbuild -lapeiron \
+  -Wl,-rpath,"$PWD/build" -o "$work/session"
+"$work/session" "$arena"
+```
+
+For a CMake application that adds this source tree as a subdirectory, link the `apeiron_core` target for the static core or `apeiron` for the shared build. Enable C++23 in the application too. The targets propagate include paths and component dimension definitions. If compiling by hand, match the library's `APEIRON_EMBED_DIM` when using typed vector components.
+
+### Save community labels
+
+The example opens read-only unless given `--save`. Test persistence on a private copy of the field notes.
+
+```sh
+cp "$arena" "$work/labels.aprn"
+"$work/session" "$work/labels.aprn" --save
+"$work/session" "$work/labels.aprn"
+```
+
+Look for `persisted to TopologyComponent` on the first run. The second reads the labels before running any community detection. In the reference run nodes 0–3 appeared in community 0. A different partition can change membership. A successful Louvain computation alone does not guarantee a successful column write.
+
+## Sessions and query results
+
+[ArenaSession::open](../../include/apeiron/ArenaSession.hpp) returns an optional and reports common load failures to stderr. It expects an existing, populated index. Its default `Options::read_only` is **false**. Pass true explicitly for inspection. A writable open can register the topology column.
+
+| Member | Contract |
+| --- | --- |
+| `arena()`, `hnsw()`, `graph()`, `communities()` | References owned by the session |
+| `node_count()`, `live_entities()` | Size and ascending entity list of the session graph |
+| `node_of(eid)`, `entity_of(node)` | Optional node, or entity with `kInvalidEntity` on failure |
+| `get_vector(eid)`, `get_node_vector(node)` | Borrowed float pointer or null. Use `embed_dim()` elements. |
+| `get_text(node)` | Copied string, empty if unavailable |
+| `vec_bytes()`, `vector_base_offset()` | Row width in bytes and blob-relative base |
+| `executor_context()` | Graph and callback bundle. Create `query::Executor` while its session is alive. |
+
+Set `graph_k`, `embed_cmd`, `snippet_max_len`, `homology_sample_cap`, `graph_rerank_weight`, `physarum` and `community` on the options before opening. The C++ API does not automatically read the CLI's TOML file.
+
+`query::parse` yields a statement or a parse error. `Executor::run` parses and executes. `execute` accepts a parsed statement. Inspect `success` before using `data`. The formatted view limits node and edge tables to 50 entries and proposal lists to 20. For complete data use [the result variant](../../include/apeiron/query/Executor.hpp).
+
+| CQL | `QueryResult::data` alternative |
+| --- | --- |
+| `SELECT`, `NEAREST`, `SEARCH` | `std::vector<NodeRow>`, `std::vector<EdgeRow>` or `std::vector<ClusterRow>` according to the source. Indexed search stores raw distance in `NodeRow::ch_score`. |
+| `MAPPER` | `std::vector<ClusterRow>` with member IDs |
+| `PATHFIND`, `PREDICT` | `PathResult` or `PredictionResult` |
+| `HOMOLOGY`, `CONSISTENCY` | `HomologyResult` or `ConsistencyQueryResult` |
+| `STATS`, `HELP`, `COMMUNITY` | `std::monostate` with a message. Community detection also updates attached labels. |
+
+## Create an arena and a custom column
+
+This standalone example stores a numeric source key alongside a text blob. It demonstrates storage only. No HNSW index is created. Supply a fresh filename to the program.
+
+```cpp
+#include <apeiron/Apeiron.hpp>
+#include <cstdint>
+#include <iostream>
+
+struct Source { std::uint64_t key; };
+
+int main(int argc, char** argv) {
+    if (argc != 2) return 2;
+    using namespace apeiron;
+    core::HyperArena store({.path = argv[1], .size_mb = 8, .entity_capacity = 1024});
+    auto col = store.components().register_component<Source>("SourceV1");
+    if (!col) return 1;
+    auto id = store.entities().allocate();
+    if (!id) return 1;
+    auto* src = store.components().get<Source>(*col, *id);
+    if (!src) return 1;
+    src->key = 42;
+    auto offset = store.blob_append("ice");
+    if (!offset) return 1;
+    store.flush();
+    std::cout << src->key << " " << store.blob_read_string(*offset, 3) << '\n';
+}
+```
+
+Use trivially copyable records with stable layouts. Keep strings, pointers and owning containers out of mapped columns. Store offsets and lengths for variable-size data. Check registration and allocation results. `get<T>` requires the correct registered type and a valid in-capacity ID. Check `is_alive` for IDs from outside the current allocation path.
+
+| Interface | Operations and constraints |
+| --- | --- |
+| [HyperArena](../../include/apeiron/core/HyperArena.hpp) | `ArenaOptions` takes path, size in MiB, capacity, creation policy and read-only flag. Existing mappings need the actual size. Construction can throw. `flush(false)` requests synchronous writeback. |
+| [EntityManager](../../include/apeiron/core/EntityManager.hpp) | `allocate`, `destroy`, `is_alive`, `count`, `capacity`, `for_each_alive`. Recycled IDs can refer to different data. |
+| [ComponentRegistry](../../include/apeiron/core/ComponentRegistry.hpp) | `register_component<T>`, `find`, `meta`, `get<T>`, `array_span<T>`. Full columns include inactive slots. |
+| [Components](../../include/apeiron/components/Components.hpp) | Typed vectors, topology, automata state and text references. Pipeline vectors and text use the blob heap. |
+| [Blob access](../../src/core/HyperArena.cpp) | `blob_append` returns an optional offset. `blob_read` and `blob_read_string` return borrowed views. Offset zero is valid. |
+
+## Ingest documents and search vectors
+
+The following complete program builds a small test index. Its stub produces deterministic vectors for exercising the API. Use `FileEmbeddingProvider` or `ExternalEmbeddingProvider` for a different source of vectors.
+
+```cpp
+#include <apeiron/Apeiron.hpp>
+#include <iostream>
+#include <memory>
+
+int main(int argc, char** argv) {
+    if (argc != 2) return 2;
+    using namespace apeiron;
+    core::HyperArena arena({.path = argv[1], .size_mb = 8, .entity_capacity = 1024});
+    systems::IngestConfig cfg;
+    cfg.graph_k = 3;
+    systems::IngestPipeline pipeline(
+        arena, std::make_unique<systems::StubEmbeddingProvider>(8), cfg);
+    auto run = pipeline.ingest_documents({"ocean ice", "ice and salt", "forest soil"});
+    if (!run) {
+        std::cerr << run.error() << '\n';
+        return 1;
+    }
+    if (run->hnsw_nodes != run->chunks_created || !pipeline.hnsw()) return 1;
+    auto get = pipeline.vector_accessor();
+    const float* row = get(0);
+    if (!row) return 1;
+    for (const auto& hit : pipeline.hnsw()->search(row, 2))
+        std::cout << hit.entity_id << " " << hit.distance << '\n';
+    arena.flush();
+}
+```
+
+The [pipeline](../../include/apeiron/systems/Ingest.hpp) takes ownership of its provider and borrows the arena. `ingest_file` and `ingest_documents` return `std::expected<IngestResult, std::string>`. `set_progress_callback` receives two counts. Keep the pipeline alive while using its graph, index or vector accessor.
+
+For manual indexing, construct [HNSWIndex](../../include/apeiron/core/HNSWIndex.hpp) with an arena, `HNSWConfig` and an `EntityId → const float*` accessor. Keep backing rows stable. Insert each eligible entity once. `insert` returns an optional internal slot. `search(query, k, ef)` returns entity and distance pairs. Use `node_entity` to translate a slot. A positive explicit beam affects that search only. `set_ef_search` writes header state and requires a writable arena.
+
+## Graph and systems API
+
+[Graph](../../include/apeiron/core/Graph.hpp) uses contiguous node IDs. `add_edge(u, v, weight, length, type, conductivity)` updates both half-edges. Defaults are 1, 1, `Original` and 1 for the last four arguments. `add_directed_edge` updates one direction. `neighbors` borrows adjacency storage. Do not retain a span during graph mutations.
+
+```cpp
+#include <apeiron/Apeiron.hpp>
+#include <iostream>
+
+int main() {
+    using namespace apeiron;
+    core::Graph graph(4);
+    graph.add_edge(0, 1);
+    graph.add_edge(1, 2);
+    graph.add_edge(2, 3);
+    systems::CannistraciHebbSystem predictor;
+    auto proposals = predictor.predict(graph);
+    std::cout << proposals.proposals.size() << " proposals\n";
+    systems::PhysarumSolver flow;
+    auto result = flow.solve(graph, 0, 3);
+    for (auto node : result.primary_path) std::cout << node << ' ';
+    std::cout << '\n' << ui::render_graph(graph, 80, 32, {}, false) << '\n';
+}
+```
+
+| Need | Entry points |
+| --- | --- |
+| Distance kernels | [SimdVec](../../include/apeiron/core/SimdVec.hpp) exposes `distance_l2`, `distance_l2_sq`, `distance_cosine`, `distance_ip`, `dot_product`, `norm_sq`, `normalize` and `simd_backend`. Pass matching float arrays and the element count. |
+| Proposals and routes | [CannistraciHebbSystem](../../include/apeiron/systems/CannistraciHebb.hpp) separates `predict` and `predict_and_insert`. [PhysarumSolver](../../include/apeiron/systems/PhysarumSolver.hpp) mutates conductivity during `solve`. |
+| Background scans | [AutomataRunner](../../include/apeiron/systems/AutomataRunner.hpp) borrows the graph. Use `run_once` or `start`, `last_result`, `scan_count` and `stop`. Coordinate all other graph access. |
+| Communities | [louvain](../../include/apeiron/systems/Louvain.hpp) returns labels and modularity. Use [topology writers](../../include/apeiron/systems/TopologyPersistence.hpp) to save reductions with node-to-entity translation. |
+| Clustering | [DBSCAN](../../include/apeiron/systems/DBSCAN.hpp) provides point, graph and subset modes. [Mapper](../../include/apeiron/systems/Mapper.hpp) takes a graph and scalar lens. |
+| Topology | [PersistentHomology](../../include/apeiron/systems/PersistentHomology.hpp) accepts vectors or distances. [SheafConsistency](../../include/apeiron/systems/SheafConsistency.hpp) accepts vector and neighbor callbacks. |
+| Terminal | [BrailleCanvas](../../include/apeiron/ui/BrailleCanvas.hpp) draws dots and lines. [ForceLayout](../../include/apeiron/ui/ForceLayout.hpp) computes positions. [TuiApp](../../include/apeiron/ui/TuiApp.hpp) binds graph, labels, node resolver and command handler. Keep their owners alive through `run`. |
+
+See the [algorithm guide](../design/algorithms.md) for score interpretation and the [test sources](../../tests/) for smaller API examples.

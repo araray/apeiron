@@ -1,0 +1,100 @@
+# Python and Rust integration
+
+[Documentation](../README.md) · [C ABI](c.md) · [C++](cpp.md) · [Python package](../../bindings/python/README.md) · [Rust crate](../../bindings/rust/README.md)
+
+Both bindings use the same C interface. You can open a file created by the CLI, read vectors and search HNSW without re-ingesting. Use the [walkthrough](../../USAGE.md) to set `arena` and `work`. These examples also assume a Linux [build](../guides/build.md) under `build`.
+
+```sh
+export APRN_LIB="$PWD/build/libapeiron.so"
+```
+
+## Inspect the walkthrough from Python
+
+Use Python 3 with NumPy. Set `PYTHONPATH` to the package root. The package uses ctypes and loads the shared library at runtime.
+
+```sh
+PYTHONPATH=bindings/python python3 docs/examples/read_notes.py "$arena"
+```
+
+[read_notes.py](../examples/read_notes.py) computes the mapping size from the file, opens read-only and prints the `(12, 8)` vector shape and first passage. It then compares raw HNSW results with CQL. Two rows have distance zero to the first vector. The CQL graph in this example has nodes and no links, so its degrees are zero.
+
+### Array ownership
+
+| Call | What the caller receives |
+| --- | --- |
+| `arena.get_vector(eid)` | A copied float32 vector |
+| `arena.blob_read(offset, length)` | Copied bytes |
+| `arena.vector_block()[eid]` | A read-only NumPy row backed by a file mapping |
+| `arena.vector_block().block(start, count)` | A two-dimensional mapped slice |
+| `arena.vector_block().entity_ids` | Entity IDs in index insertion order |
+| `arena.text_block().chunk_bytes(slot)` | Mapped bytes for an insertion slot |
+| `arena.text_block().text(slot)` | Decoded text for a slot |
+| `arena.text_block().entity_text(eid)` | Decoded text resolved through the entity mapping |
+
+Use views on a completed, stable file. Avoid resizing or replacing that file while views exist. Take a copy for an independent snapshot. The superblock view is cached by the Python arena object. Reopen after an external writer publishes new metadata. See [row addressing](../design/storage.md#vector-and-text-addresses) for multi-run limitations.
+
+### Create and search a small test index
+
+```sh
+PYTHONPATH=bindings/python python3 - <<'PY'
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import apeiron_native as ap
+
+with TemporaryDirectory() as tmp:
+    path = Path(tmp) / "test.aprn"
+    with ap.Arena(path, size_mb=16, entity_capacity=4096) as a:
+        with ap.Pipeline.stub(a, embed_dim=8) as pipeline:
+            chunks, indexed = pipeline.ingest_file("docs/examples/fieldnotes.jsonl")
+            assert chunks == indexed == 12
+        a.flush()
+        with ap.Hnsw(a, dim=a.embedding_dim) as idx:
+            print(idx.search(a.get_vector(0), k=3))
+PY
+```
+
+For a Python callable that stays loaded across chunks, use `apeiron_native.embed_server.embed_cmd("package.module:function", dim=384)` as the command passed to `Pipeline.external`. Make the module importable in the subprocess. The callable receives raw bytes and returns exactly the specified number of floats. The [adapter](../../bindings/python/apeiron_native/embed_server.py) handles framing. Query-time CQL through the C API still lacks a Python callback.
+
+## Read the same file from Rust
+
+The crate uses a hand-written [FFI mirror](../../bindings/rust/src/ffi.rs), Rust 2021 and no third-party Rust dependencies. Its manifest declares Rust 1.64 as the minimum. The [example](../examples/read_notes.rs) creates an independent consumer under the walkthrough directory. Use a fresh directory for each `cargo new`.
+
+```sh
+cargo new --quiet --vcs none --edition 2021 "$work/read_notes"
+printf 'apeiron = { path = "%s/bindings/rust" }\n' "$PWD" >> "$work/read_notes/Cargo.toml"
+cp docs/examples/read_notes.rs "$work/read_notes/src/main.rs"
+LD_LIBRARY_PATH="$PWD/build${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  cargo run --quiet --offline --manifest-path "$work/read_notes/Cargo.toml" -- "$arena"
+```
+
+`APRN_LIB` points the build script to the shared object. A separate consumer may also need the library directory on its runtime loader path, as shown above. `Arena::open_read_only` derives the mapping size from file metadata. Index and pipeline types borrow the arena. Drop them before the owner. Rust vectors and blob reads return owned copies.
+
+## API comparison
+
+| Operation | Python | Rust |
+| --- | --- | --- |
+| Create | `Arena(path, size_mb=16, entity_capacity=4096)` | `Arena::create(path, 16, 4096)?` |
+| Read only | `Arena(path, size_mb=mib, create=False, read_only=True)` | `Arena::open_read_only(path)?` |
+| Attach index | `Hnsw(a, dim=a.embedding_dim)` | `Hnsw::create(&a, a.embedding_dim(), 0, 0, 0)?` |
+| Search | `idx.search(row, k=3)` returns pairs | `idx.search(&row, 3)?` returns result records |
+| Create graph | `Graph(n)` | `Graph::create(n)?` |
+| Build pipeline | `Pipeline.stub`, `.file`, `.external` | `Pipeline::create_stub`, `::create_file`, `::create_external` |
+| Ingest | `pipeline.ingest_file(path)` returns a pair | `pipeline.ingest_file(path)?` returns `IngestStats` |
+| Run CQL | `ap.cql("STATS", graph, idx)` | `cql::execute("STATS", Some(&graph), Some(&idx))?` |
+| Handle failures | `ApeironError`, argument errors | `Result` and `Option` |
+
+## Why answers differ from the CLI
+
+- An `ArenaSession` reconstructs adjacency. A C-backed `Graph(n)` begins empty. Construct the edges you need before using graph statistics or analysis.
+- Index-backed CLI `NEAREST` excludes the selected node. The C ABI callback can include it. To control this explicitly, request extra raw hits and filter by **entity ID**. Keep distinct entities at distance zero.
+- Both bindings return formatted CQL strings. A query error can arrive inside that string. `SEARCH` needs an encoder callback. Embed the query externally and pass the vector to the index instead.
+- Each CQL call uses a new executor. For retained Mapper results or writable topology fields use the [C++ API](cpp.md).
+
+## Verify the installation
+
+```sh
+python3 -m pytest -q bindings/python/tests
+cargo test --locked --manifest-path bindings/rust/Cargo.toml
+```
+
+When multiple builds coexist, set `APRN_LIB` explicitly before loading either binding. Python's CLI test fixture also searches for an `aprn` executable under nearby build directories. Confirm that executable matches the library if results disagree.

@@ -1,0 +1,80 @@
+# Configuration reference
+
+[Documentation](../README.md) · [CLI](cli.md) · [Default TOML](../../config/apeiron.toml)
+
+## Resolution order
+
+For commands that load configuration, the CLI starts with built-in defaults, reads one TOML file, then applies `APRN_` environment overrides through confy. Explicit command options take precedence where supported. Named CQL arguments override the corresponding session settings. The CLI disables dotenv loading.
+
+The first candidate wins in this order.
+
+1. Explicit `--config FILE` after the command.
+2. `./apeiron.toml`.
+3. `./config/apeiron.toml`.
+
+Paths are relative to the process working directory. A missing explicit file suppresses automatic discovery and leaves defaults plus environment overrides. `info` and `render` do not use these settings.
+
+```sh
+APRN_PHYSARUM_ITERATIONS=37 ./build/bin/aprn cql 'PATHFIND 0 TO 7'
+```
+
+Look for `Iterations: 37`. Adding `iterations=12` to the statement should produce 12. In a shell, scope environment changes to the intended command.
+
+## Arena and ingestion
+
+| TOML key | Default | Consumer and behavior |
+| --- | --- | --- |
+| `arena.size_mb` | 256 | `init` and `ingest`, in MiB. Allow space in every region. |
+| `arena.entity_capacity` | 1048576 | Maximum entity slots. Typed arrays reserve for the full capacity. |
+| `embedding.dimension` | 128 | Global runtime fallback for ingestion |
+| `ingest.embedding_dim` | 128 | Width before CLI options. When this value equals 128 and the global value differs, the global one wins. |
+| `ingest.embedding_provider` | `"stub"` | `"stub"`, `"file"` or `"external"` |
+| `ingest.embedding_file` | `""` | Matrix path for `file` or shell command for `external`. Empty or unrecognized provider configurations can select the stub. |
+| `ingest.chunk_size` | 512 | Positive target width in bytes |
+| `ingest.chunk_overlap` | 64 | Prefer a value smaller than the shortest typical chunk |
+| `ingest.min_chunk_len` | 32 | Minimum for intermediate chunks. A nonempty final piece is retained. |
+| `ingest.graph_k` | 10 | Number of index hits used to build the graph in `ingest`, `cql` and `tui` |
+
+`--dim` applies after the runtime fallback. A file provider takes its dimension from the file header. `APEIRON_EMBED_DIM` is a separate CMake setting for the typed C++ `VectorComponent`. It does not choose an embedding model or resize the blob vectors.
+
+## HNSW
+
+| Key | Default | Use |
+| --- | ---: | --- |
+| `hnsw.M` | 16 | Upper-layer degree budget. Layer zero reserves twice this. Preserve the uppercase M in TOML. |
+| `hnsw.ef_construction` | 200 | Candidate beam during insertion |
+| `hnsw.ef_search` | 50 | Stored search beam on creation and call-time override in `aprn query` |
+| `hnsw.max_layers` | 6 | Maximum layer count at index creation |
+
+An attached HNSW index uses the persisted header. Rebuild into a fresh arena to change its geometry. CQL uses the attached search settings. Check `aprn info` to see what was saved.
+
+## Analysis and display
+
+| Key | Default | Use |
+| --- | ---: | --- |
+| `physarum.iterations` | 100 | Relaxation and update rounds in `PATHFIND` |
+| `physarum.decay_rate` | 0.5 | CLI conductivity decay. A bare C++ `PhysarumConfig` starts at 0.1. |
+| `physarum.adaptation_step` | 0.1 | Maps to `adapt_rate` |
+| `community.max_iterations` | 20 | Louvain passes and level bound |
+| `community.convergence_theta` | 1e-7 | Minimum gain for continuing aggregation |
+| `community.seed` | 0 | Node visit order seed |
+| `automata.ch_threshold` | 0.3 | Background prediction score cutoff with `tui --automata` |
+| `automata.scan_interval_ms` | 1000 | Background scan interval in milliseconds |
+| `automata.auto_insert` | true | Insert proposals in the session graph |
+| `query.snippet_max_len` | 120 | `SEARCH` byte budget including ellipsis. Values below 3 skip truncation. |
+| `query.homology_sample_cap` | 500 | Maximum automatic sample. A positive explicit `sample` uses its own clamp. |
+| `query.graph_rerank_weight` | 0.15 | Bonus strength for index-backed `NEAREST`. Use 0 to disable. |
+| `tui.command_history_lines` | 4 | Recent history entries, minimum 1. Prompts and responses are separate entries. |
+
+`community.algorithm` defaults to `"louvain"`. Louvain is the only implementation. The CLI reserves `tui.braille_enabled` (true), `tui.color_mode` (`"truecolor"`), `tui.refresh_rate_ms` (16), `dbscan.auto_epsilon_k` (5) and `dbscan.auto_epsilon_percentile` (0.9). Changing these keys currently has no effect on the CLI. Point-mode DBSCAN exposes its own C++ options.
+
+## Compare graph density without rewriting the arena
+
+With the [walkthrough variables](../../USAGE.md) still set, run the two commands against the same file.
+
+```sh
+APRN_INGEST_GRAPH_K=4 "$aprn" cql -f "$arena" --config "$cfg" STATS
+APRN_INGEST_GRAPH_K=8 "$aprn" cql -f "$arena" --config "$cfg" STATS
+```
+
+On the sample run this changed the number of undirected edges from 22 to 47. Each open reconstructs the graph. Raising the width can add incoming links as well as outgoing ones. For comparisons across sessions, save the setting and supply the same file on every open.

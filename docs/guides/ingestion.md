@@ -1,0 +1,119 @@
+# Ingestion and embeddings
+
+[Documentation](../README.md) · [CLI options](../reference/cli.md#ingest) · [Configuration](../reference/configuration.md) · [Storage](../design/storage.md)
+
+Start with a representative sample. Save the original input, its order, the chunking settings, provider and model version. Compare the document, chunk, entity and index counts before promoting an arena.
+
+![Documents become chunks, then vectors and indexed entities.](../assets/workflow.svg)
+
+## Choose an input reader
+
+The [reader](../../src/systems/Ingest.cpp) lowercases the filename extension. Each returned document is chunked independently.
+
+| Input | What becomes a document | Watch for |
+| --- | --- | --- |
+| `.txt` or an unrecognized extension | Entire nonempty file | Binary data is unsuitable for the fallback reader. |
+| `.csv` | Each nonempty `text` field, or the first column if absent | The first line is a header. Quote commas and double embedded quotes. Physical lines delimit rows. |
+| `.tsv` | Routed to the same CSV parser | Convert tabs to CSV first. The parser splits on commas. |
+| `.jsonl`, `.ndjson` | First matching quoted `"text"` string on each line | Use simple flat records with literal UTF-8. This reader supports limited escapes. |
+| `.json` | String values under `text`, `content`, `body`, `description`, `title` or `message` at any depth | `text` matches come first. One object can produce several documents. |
+| `.md`, `.markdown` | Markdown stripped to text | Inspect extracted text when formatting or code carries meaning. |
+| `.html`, `.htm` | Stripped page text | Prepare dynamic page content separately. |
+| `.pdf` | Output of `pdftotext -layout` | Install Poppler utilities and check for a text layer. Scans may require separate OCR. |
+
+For precomputed embeddings, line-oriented JSON with one short text per line is the easiest way to control row order. Other fields such as document URLs are not exposed as CQL metadata. Keep a side table for source attribution.
+
+## Tune chunking
+
+The default target is 512 **bytes**, with 64 bytes of overlap. On intermediate chunks the splitter searches backward for whitespace above the 32-byte minimum. When the overlap would consume the entire chunk, it advances by the chunk length. A nonempty final piece survives even when shorter than the minimum.
+
+Byte boundaries can split a UTF-8 sequence. For precise sentence boundaries or multilingual text, pre-split into complete records, set the target larger than the longest record and use zero overlap. Verify with [Python text views](../reference/bindings.md#inspect-the-walkthrough-from-python).
+
+```sh
+work=$(mktemp -d)
+./build/bin/aprn ingest docs/examples/fieldnotes.jsonl -o "$work/chunks.aprn" \
+  --chunk-size 1024 --chunk-overlap 0 --config docs/examples/fieldnotes.toml
+./build/bin/aprn info "$work/chunks.aprn"
+```
+
+This tests the reader with deterministic stub vectors. A stub checks mechanics. It cannot establish semantic relevance.
+
+## Connect a text encoder
+
+| Method | Use | Query counterpart |
+| --- | --- | --- |
+| Default stub | Pipeline tests | Same built-in stub |
+| `--embed-cmd COMMAND` | Custom encoders and trained models | Repeat the command on `cql` or `tui` |
+| `--embeddings MATRIX` | Existing vectors aligned to extracted chunks | Supply the original encoder for `SEARCH` or use `query` with a compatible matrix |
+| `index` | Vectors without text | `query` or `NEAREST` |
+
+Apeiron runs the command via a shell. Use a command you control. Set the dimension to the encoder's actual output width. Matching widths alone cannot make different models comparable.
+
+### One process per chunk
+
+Read a single line from standard input and write exactly `dim` whitespace-separated floats to standard output. Exit successfully. Apeiron replaces embedded line breaks with spaces. Keep diagnostics off stdout. To debug a failed invocation, test the command separately since this path suppresses stderr.
+
+```sh
+printf 'forest soil' | python3 docs/examples/terms.py
+```
+
+See the [complete example](../../USAGE.md) for how to use that eight-term encoder in both directions.
+
+### Keep a model loaded
+
+The command substring `--server` selects a persistent subprocess. This runnable offline test uses the bundled script's hash mode. It exercises the framing protocol without a trained model.
+
+```sh
+work=$(mktemp -d)
+encoder="python3 scripts/embed.py --server --force-stub --dim 384"
+./build/bin/aprn ingest docs/examples/fieldnotes.jsonl -o "$work/server.aprn" \
+  --config docs/examples/fieldnotes.toml --dim 384 --embed-cmd "$encoder"
+./build/bin/aprn cql -f "$work/server.aprn" --embed-cmd "$encoder" 'SEARCH "forest soil" k=2'
+```
+
+For a trained encoder, make `sentence-transformers` and the desired model available to the Python interpreter. For example, with `all-MiniLM-L6-v2` use `encoder="python3 scripts/embed.py --server --model all-MiniLM-L6-v2 --dim 384"` and repeat the pair of commands using a **new** output file. The model may download on first use. The script can fall back to hashing if import or model loading fails in server mode. Confirm the backend before evaluating quality. `--dim` sets the fallback width and does not project a trained model into a different space.
+
+![The persistent provider receives a byte count and text, then returns a byte count and float32 vector.](../assets/protocol.svg)
+
+Each request is a little-endian unsigned 32-bit length N followed by N bytes. Reply with a little-endian unsigned 32-bit length of `4 × dim` and that many bytes of little-endian float32 data. Flush the output on each reply. Read until EOF. The provider has one restart attempt after a failed exchange. A new CLI invocation starts its own process.
+
+Implementations are available in [scripts/embed.py](../../scripts/embed.py) and the [Python callable adapter](../../bindings/python/apeiron_native/embed_server.py).
+
+## Binary matrices
+
+The matrix used by `index`, `query` and `--embeddings` has **no magic or per-row IDs**. On the supported little-endian path it consists of two unsigned 32-bit integers, `count` and `dim`, followed by row-major float32 data. The expected length is `8 + 4 × count × dim` bytes. Both counts must be positive.
+
+Build an index over three vectors and query it with the first one. The example uses only the Python standard library.
+
+```sh
+work=$(mktemp -d)
+python3 - "$work" <<'PY'
+import pathlib, struct, sys
+base = pathlib.Path(sys.argv[1])
+rows = [(1., 0.), (0., 1.), (-1., 0.)]
+for name, vectors in [("items", rows), ("query", rows[:1])]:
+    with (base / (name + ".bin")).open("wb") as f:
+        f.write(struct.pack("<II", len(vectors), 2))
+        for row in vectors:
+            f.write(struct.pack("<2f", *row))
+PY
+./build/bin/aprn init "$work/vectors.aprn" --config docs/examples/fieldnotes.toml
+./build/bin/aprn index "$work/vectors.aprn" "$work/items.bin"
+./build/bin/aprn info "$work/vectors.aprn"
+./build/bin/aprn query "$work/vectors.aprn" "$work/query.bin" -k 3
+```
+
+Check for entity 0 at distance 0, entity 1 at 1 and entity 2 at 2. The CLI uses cosine distance, so opposite unit vectors are two units apart. These are arena **entity IDs**.
+
+### Pair a matrix with text
+
+Reuse the matrix from the previous block. These three lines represent the same three rows in order.
+
+```sh
+printf '%s\n' '{"text":"East"}' '{"text":"North"}' '{"text":"West"}' > "$work/directions.jsonl"
+./build/bin/aprn ingest "$work/directions.jsonl" --embeddings "$work/items.bin" \
+  -o "$work/paired.aprn" --config docs/examples/fieldnotes.toml
+./build/bin/aprn query "$work/paired.aprn" "$work/query.bin" -k 3
+```
+
+The file provider consumes one row per **chunk** in sequence. It fails if it runs out and can leave extra rows unused. Check the count yourself. Avoid running `index` on top of an ingested file to replace embeddings. Rebuild from the documents plus the new matrix instead.

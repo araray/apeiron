@@ -1,5 +1,7 @@
 # Apeiron Rust bindings
 
+[Documentation](../../docs/README.md) · [Read the sample arena](../../docs/reference/bindings.md#read-the-same-file-from-rust) · [C ABI](../../docs/reference/c.md)
+
 Safe, zero-dependency Rust bindings for the Apeiron engine's C API
 (`libapeiron.so`). Each opaque C handle (`aprn_arena_t`, `aprn_hnsw_t`,
 `aprn_graph_t`, `aprn_pipeline_t`) is wrapped in an owning RAII type; the
@@ -23,7 +25,7 @@ The Rust side links against the shared library produced by the C++ build.
 
 1. `$APRN_LIB` — explicit path to a `libapeiron.so`, if the file exists.
 2. `<crate>/../../build/libapeiron.so` — the in-tree CMake build (i.e.
-   `<snapshot>/build/libapeiron.so`).
+   `<repository>/build/libapeiron.so`).
 
 If neither exists, `cargo` fails in `build.rs` with instructions that name
 `$APRN_LIB` when it is set, else the default lookup path. The resolved directory
@@ -35,23 +37,17 @@ runs at a different build.
 
 ## Build
 
-Build the C++ engine first (from the snapshot root — about 40 s):
+From the repository root, build the shared library, then the crate. The [build guide](../../docs/guides/build.md) also covers local dependency caches.
 
 ```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-  -DFETCHCONTENT_SOURCE_DIR_CONFY=<main-repo>/build/_deps/confy-src \
-  -DFETCHCONTENT_SOURCE_DIR_FTXUI=<main-repo>/build/_deps/ftxui-src \
-  -DFETCHCONTENT_SOURCE_DIR_TOMLPLUSPLUS=<main-repo>/build/_deps/tomlplusplus-src \
-  -DFETCHCONTENT_SOURCE_DIR_CXXOPTS=<main-repo>/build/_deps/cxxopts-src
-cmake --build build -j16     # produces build/libapeiron.so
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target apeiron --parallel 4
+export APRN_LIB="$PWD/build/libapeiron.so"
+cd bindings/rust
+cargo build --locked
 ```
 
-Then, from this directory (`bindings/rust/`):
-
-```sh
-cargo build                # uses ../../build/libapeiron.so
-APRN_LIB=/path/to/libapeiron.so cargo build   # or point elsewhere
-```
+Run the next commands from `bindings/rust`. If you use this crate as a dependency of another executable, make sure that executable's loader can find the library at runtime.
 
 ## Test
 
@@ -78,12 +74,14 @@ path so you can inspect it with `aprn info`.
 
 ## API tour
 
+This excerpt assumes a fresh output path and an input that yields at least two chunks. For a runnable program, see [ingest_and_query.rs](examples/ingest_and_query.rs).
+
 ```rust
 use apeiron::prelude::*;
 
 // Arena: create-or-open, flush, metadata, vector/blob reads.
 let arena = Arena::create("/tmp/demo.aprn".as_ref(), 8, 1024)?;
-assert_eq!(arena.entity_count(), 0);
+assert_eq!(arena.entity_count(), 0);  // use a fresh file
 arena.flush();
 
 // Ingestion pipeline: stub / external-command / file-backed embedders.
@@ -97,7 +95,7 @@ let query = arena.get_vector(0, 16).unwrap();
 let hits: Vec<SearchResult> = hnsw.search(&query, 5)?; // {entity_id, distance}
 
 // Graph: undirected edges; add_edge stores both directions.
-let mut graph = Graph::create(hits.len() as u32 + 1)?;
+let mut graph = Graph::create(arena.entity_count() as u32)?;
 graph.add_edge(0, 1, 1.0, 0.5)?;
 assert_eq!(graph.degree(0), 1);
 assert_eq!(graph.num_edges(), 2);

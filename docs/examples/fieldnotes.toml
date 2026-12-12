@@ -1,0 +1,10 @@
+[arena]
+size_mb = 16
+entity_capacity = 4096
+
+[ingest]
+embedding_dim = 8
+graph_k = 4
+
+[community]
+seed = 7

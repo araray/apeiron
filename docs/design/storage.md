@@ -1,0 +1,94 @@
+# Arena file format
+
+[Documentation](../README.md) · [Architecture](architecture.md) · [Capacity planning](../guides/operations.md#size-a-new-arena)
+
+An `.aprn` arena is a memory-mapped binary file. Format **1** uses the native layouts in the public C++ headers. The offset descriptions below cover the little-endian build used by the examples. Use fixed-width types and byte offsets when writing a reader. Avoid process addresses and compiler-specific object layouts in persistent columns.
+
+![Six regions from the superblock through the blob heap. The post-metadata allocation is roughly 50, 20 and 30 percent.](../assets/arena.svg)
+
+## Superblock
+
+The first 4,096 bytes contain an [aligned Superblock](../../include/apeiron/core/Superblock.hpp). Offsets in the first column are decimal bytes from the beginning of the file. All fields are unsigned 64-bit integers unless explicitly marked.
+
+| Byte | Field | Meaning |
+| ---: | --- | --- |
+| 0 | `magic` (u32) | `APRN`, numeric value `0x4E525041` |
+| 4 | `version` (u32) | Format version 1 |
+| 8 | `creation_timestamp` | Unix seconds |
+| 16 | `entity_capacity` | Number of available slots |
+| 24 | `entity_count` | Live entity count |
+| 32 | `free_list_head` | Recycling hint, invalid entity sentinel when empty |
+| 40, 48 | `bitmask_offset`, `bitmask_size` | Entity liveness |
+| 56, 64 | `registry_offset`, `registry_size` | Component descriptors |
+| 72, 80 | `dense_arrays_offset`, `dense_arrays_size` | Column storage |
+| 88, 96, 104 | `graph_offset`, `graph_size`, `graph_used` | HNSW region and usage |
+| 112, 120, 128 | `blob_heap_offset`, `blob_heap_size`, `blob_heap_used` | Append-only storage |
+| 136, 140 | `embedding_dim`, `text_offset_count` (both u32) | Vector width and number of text records |
+| 144 | `text_offset_table` | Table start relative to blob heap |
+| 152 | `vector_base_offset` | Canonical entity-indexed base relative to blob heap |
+| 160, 168 | `edge_store_offset`, `edge_store_capacity` | Reserved file-absolute edge start and byte budget |
+| 176, 184 | `edge_store_used`, `edge_count` | Reserved bytes in use and record count |
+| 192, 200, 208 | `sb_epoch`, `sb_checksum`, `backup_sb_offset` | Reserved publication and backup metadata |
+| 216, 220 | `edge_record_size`, `sb_flags` (both u32) | Reserved record width and flags |
+| 224–4095 | `reserved` | Remaining 3,872 bytes |
+
+Region offsets are file-absolute. `text_offset_table` and `vector_base_offset` are blob-relative. On older arenas a zero width can trigger lookup in the HNSW header, a zero text count means no table, and vector base zero addresses the start of the blob. The extended fields at bytes 160–223 occupy previously reserved space. A zeroed extension is valid.
+
+[Initialization and validation](../../src/core/Superblock.cpp) check format identity, ordering of regions and several usage bounds. Nonzero edge metadata is checked against the graph region. A nonzero backup offset must meet page-alignment and position checks. These fields describe a proposed layout. There is no active edge store or superblock flip in the documented build. Treat the input as a trusted arena produced by a compatible build.
+
+## Region allocation
+
+`init_superblock` starts after the superblock and aligns region starts to 64 bytes. The bitmask uses `ceil(capacity / 8)` bytes rounded up to a cache line. The registry uses 256 × 64 bytes. The remaining space is split into dense arrays (50%), HNSW (20%) and blobs (remainder), with rounding. Read actual offsets from the header.
+
+An alive bit for entity `e` is at byte `bitmask_offset + floor(e / 8)` with mask `1 << (e % 8)`. [EntityManager](../../src/core/EntityManager.cpp) uses a recycling stack and scans for unset bits. Reopening reconstructs available slots from the bitmask. A live count is not a maximum entity ID.
+
+Each [ComponentMeta](../../include/apeiron/core/ComponentRegistry.hpp) record has a 32-byte terminated name, u32 size and alignment, u64 dense-relative offset and byte size, then u32 flags and reserved space. Flag bit 0 means registered. A column address is
+
+```text
+dense_arrays_offset + array_offset + entity_id × element_size
+```
+
+Registration reserves all slots. Re-registering the same name with identical size and alignment is idempotent. The registry cannot detect semantic changes that preserve those two numbers. Version custom column names when their meaning changes.
+
+## HNSW storage
+
+The [index layout](../../include/apeiron/core/HNSWIndex.hpp) begins at `graph_offset`.
+
+1. A 256-byte header stores `HNSW` magic, capacities, node count, entry point, layer counts, degree budgets, search settings, dimension, metric, level multiplier and bytes used in the upper pool.
+2. Fixed slots begin immediately afterward. Each has 16 bytes of metadata (u64 entity, u32 upper offset, u8 level, u8 neighbor count, padding) followed by `M0` u32 layer-zero neighbor IDs. `M0 = 2 × M`.
+3. The upper pool follows the **full slot capacity**. Higher-level nodes store per-level counts rounded up to four bytes followed by up to `M` neighbor IDs per upper level.
+
+Creation budgets 80% of the post-header region for slots and leaves the rest for the pool. For `M=16` each slot spans 144 bytes. `graph_used` counts the header, occupied slots and occupied upper bytes. It is not the byte offset of the upper pool. Do not truncate the file at the usage counter.
+
+## Vector and text addresses
+
+A normal fresh ingestion appends three contiguous blocks. Let `B = blob_heap_offset`, `D = embedding_dim` and `V = vector_base_offset`.
+
+```text
+vector(entity) = B + V + entity × D × 4
+table          = B + text_offset_table
+entry(slot)    = table + slot × 16
+text_start     = table - (last.offset + last.length)
+text(slot)     = text_start + entry(slot).offset
+```
+
+Each text entry is a u64 relative offset, a u32 byte length and four padding bytes. Read the indicated number of bytes. No terminating zero is required. Derive `text_start` only for a nonempty matching table. The [session](../../src/ArenaSession.cpp) derives it from the last entry so a later change of vector base does not move the text.
+
+A table slot follows **HNSW insertion order**. Resolve its entity from index metadata before translating to a graph node. `vector_base_offset` can be shifted backward by `first_entity × row_bytes` when a new run has contiguous IDs and enough prior blob bytes. With recycled, noncontiguous IDs or insufficient space for that shift, the pipeline's slot map may be needed. A single base cannot represent every sparse assignment. Multiple runs also replace the text-table pointer. Prefer fresh files when building a complete searchable corpus.
+
+## Persisted topology
+
+The 16-byte [TopologyComponent](../../include/apeiron/components/Components.hpp) stores two u32 IDs followed by two float32 values. [Writers](../../src/systems/TopologyPersistence.cpp) check writability, resolve the column and map each node to an entity.
+
+| Field | Writer and reduction |
+| --- | --- |
+| `cluster_id` | Mapper chooses the smallest Reeb ID for a member of several clusters. Unassigned nodes retain their previous value. |
+| `community_id` | Louvain stores the current partition. Session opening reads these labels. |
+| `centrality` | Space is present. The documented executor has no writer for it. |
+| `persistence` | Dimension-zero merge height for sampled nodes. Infinite values use the largest finite height or zero. |
+
+The CLI's `init` attempts upfront registration. A writable session can register on demand. A read-only session can read an existing column. The full Mapper graph, barcodes and predicted links do not fit in these four fields.
+
+## Compatibility checks
+
+When changing the format, review [layout tests](../../tests/test_superblock.cpp), [session reopen tests](../../tests/test_arena_session.cpp), [topology tests](../../tests/test_topology_persistence.cpp) and the [Python offset reader](../../bindings/python/apeiron_native/_layout.py) together. Test fresh files and a preserved prior-version fixture. Verify read-only reopen, exact vector bytes, snippets and ID translation before changing the format version or offsets.

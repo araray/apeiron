@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg role="img" aria-labelledby="title desc" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1120" height="462" viewBox="0 0 1120 462">
+  <title id="title">From a field note to a graph</title>
+  <desc id="desc">Extract text, count terms, persist vectors in HNSW and reconstruct neighbors when the arena opens.</desc>
+  <g id="Layer_1" data-name="Layer 1">
+    <rect x="0" y="0" width="1120" height="462" fill="#0c2333"/>
+    <text transform="matrix(1 0 0 1 44 46)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="16" font-weight="bold" fill="#61dec5"><tspan x="0" y="0">APEIRON / 01 / INGESTION</tspan></text>
+    <text transform="matrix(1 0 0 1 44 101)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="40" font-weight="bold" fill="#faf3dd"><tspan x="0" y="0">From a field note to a graph</tspan></text>
+    <line x1="44" y1="128" x2="1076" y2="128" fill="none" stroke="#355161" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="872" y1="42" x2="872" y2="27" fill="none" stroke="#61dec5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="884" y1="42" x2="884" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="896" y1="42" x2="896" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="908" y1="42" x2="908" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="920" y1="42" x2="920" y2="27" fill="none" stroke="#61dec5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="932" y1="42" x2="932" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="944" y1="42" x2="944" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="956" y1="42" x2="956" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="968" y1="42" x2="968" y2="27" fill="none" stroke="#61dec5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="980" y1="42" x2="980" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="992" y1="42" x2="992" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="1004" y1="42" x2="1004" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="1016" y1="42" x2="1016" y2="27" fill="none" stroke="#61dec5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="1028" y1="42" x2="1028" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="1040" y1="42" x2="1040" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="1052" y1="42" x2="1052" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="1064" y1="42" x2="1064" y2="27" fill="none" stroke="#61dec5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="1076" y1="42" x2="1076" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="241" y1="211" x2="330" y2="211" fill="none" stroke="#a4bdc6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="330,211 319.2,216.2 319.2,205.8" fill="#a4bdc6" stroke="#a4bdc6" stroke-linecap="round" stroke-linejoin="round"/>
+    <text transform="matrix(1 0 0 1 156 311)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="26" font-weight="bold" fill="#faf3dd" text-anchor="middle"><tspan x="0" y="0">Read</tspan></text>
+    <text transform="matrix(1 0 0 1 156 346)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="21" fill="#61dec5" text-anchor="middle"><tspan x="0" y="0">12 JSONL records</tspan></text>
+    <line x1="509" y1="211" x2="598" y2="211" fill="none" stroke="#a4bdc6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="598,211 587.2,216.2 587.2,205.8" fill="#a4bdc6" stroke="#a4bdc6" stroke-linecap="round" stroke-linejoin="round"/>
+    <text transform="matrix(1 0 0 1 424 311)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="26" font-weight="bold" fill="#faf3dd" text-anchor="middle"><tspan x="0" y="0">Embed</tspan></text>
+    <text transform="matrix(1 0 0 1 424 346)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="21" fill="#61dec5" text-anchor="middle"><tspan x="0" y="0">8 term counts</tspan></text>
+    <line x1="777" y1="211" x2="866" y2="211" fill="none" stroke="#a4bdc6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="866,211 855.2,216.2 855.2,205.8" fill="#a4bdc6" stroke="#a4bdc6" stroke-linecap="round" stroke-linejoin="round"/>
+    <text transform="matrix(1 0 0 1 692 311)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="26" font-weight="bold" fill="#faf3dd" text-anchor="middle"><tspan x="0" y="0">Index</tspan></text>
+    <text transform="matrix(1 0 0 1 692 346)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="21" fill="#89bafc" text-anchor="middle"><tspan x="0" y="0">12 HNSW nodes</tspan></text>
+    <text transform="matrix(1 0 0 1 960 311)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="26" font-weight="bold" fill="#faf3dd" text-anchor="middle"><tspan x="0" y="0">Explore</tspan></text>
+    <text transform="matrix(1 0 0 1 960 346)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="21" fill="#ffbd6a" text-anchor="middle"><tspan x="0" y="0">22 unique links</tspan></text>
+    <path d="M132 172 L202 172 C204.761 172 207 174.239 207 177 L207 258 C207 260.761 204.761 263 202 263 L132 263 C129.239 263 127 260.761 127 258 L127 177 C127 174.239 129.239 172 132 172 Z" fill="#143243" stroke="#61dec5" stroke-width="2"/>
+    <line x1="140" y1="189" x2="191" y2="189" fill="none" stroke="#ffbd6a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="140" y1="203" x2="191" y2="203" fill="none" stroke="#a4bdc6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="140" y1="217" x2="191" y2="217" fill="none" stroke="#a4bdc6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="140" y1="231" x2="191" y2="231" fill="none" stroke="#a4bdc6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="140" y1="245" x2="167" y2="245" fill="none" stroke="#a4bdc6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M122 163 L192 163 C194.761 163 197 165.239 197 168 L197 249 C197 251.761 194.761 254 192 254 L122 254 C119.239 254 117 251.761 117 249 L117 168 C117 165.239 119.239 163 122 163 Z" fill="#143243" stroke="#61dec5" stroke-width="2"/>
+    <line x1="130" y1="180" x2="181" y2="180" fill="none" stroke="#ffbd6a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="130" y1="194" x2="181" y2="194" fill="none" stroke="#a4bdc6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="130" y1="208" x2="181" y2="208" fill="none" stroke="#a4bdc6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="130" y1="222" x2="181" y2="222" fill="none" stroke="#a4bdc6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="130" y1="236" x2="157" y2="236" fill="none" stroke="#a4bdc6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M112 154 L182 154 C184.761 154 187 156.239 187 159 L187 240 C187 242.761 184.761 245 182 245 L112 245 C109.239 245 107 242.761 107 240 L107 159 C107 156.239 109.239 154 112 154 Z" fill="#143243" stroke="#61dec5" stroke-width="2"/>
+    <line x1="120" y1="171" x2="171" y2="171" fill="none" stroke="#ffbd6a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="120" y1="185" x2="171" y2="185" fill="none" stroke="#a4bdc6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="120" y1="199" x2="171" y2="199" fill="none" stroke="#a4bdc6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="120" y1="213" x2="171" y2="213" fill="none" stroke="#a4bdc6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="120" y1="227" x2="147" y2="227" fill="none" stroke="#a4bdc6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M358 179 L364 179 C365.657 179 367 180.343 367 182 L367 253 C367 254.657 365.657 256 364 256 L358 256 C356.343 256 355 254.657 355 253 L355 182 C355 180.343 356.343 179 358 179 Z" fill="#61dec5"/>
+    <path d="M376 179 L382 179 C383.657 179 385 180.343 385 182 L385 253 C385 254.657 383.657 256 382 256 L376 256 C374.343 256 373 254.657 373 253 L373 182 C373 180.343 374.343 179 376 179 Z" fill="#61dec5"/>
+    <path d="M394 179 L400 179 C401.657 179 403 180.343 403 182 L403 253 C403 254.657 401.657 256 400 256 L394 256 C392.343 256 391 254.657 391 253 L391 182 C391 180.343 392.343 179 394 179 Z" fill="#61dec5"/>
+    <path d="M412 249 L418 249 C419.657 249 421 250.343 421 252 L421 253 C421 254.657 419.657 256 418 256 L412 256 C410.343 256 409 254.657 409 253 L409 252 C409 250.343 410.343 249 412 249 Z" fill="#355161"/>
+    <path d="M430 249 L436 249 C437.657 249 439 250.343 439 252 L439 253 C439 254.657 437.657 256 436 256 L430 256 C428.343 256 427 254.657 427 253 L427 252 C427 250.343 428.343 249 430 249 Z" fill="#355161"/>
+    <path d="M448 249 L454 249 C455.657 249 457 250.343 457 252 L457 253 C457 254.657 455.657 256 454 256 L448 256 C446.343 256 445 254.657 445 253 L445 252 C445 250.343 446.343 249 448 249 Z" fill="#355161"/>
+    <path d="M466 249 L472 249 C473.657 249 475 250.343 475 252 L475 253 C475 254.657 473.657 256 472 256 L466 256 C464.343 256 463 254.657 463 253 L463 252 C463 250.343 464.343 249 466 249 Z" fill="#355161"/>
+    <path d="M484 249 L490 249 C491.657 249 493 250.343 493 252 L493 253 C493 254.657 491.657 256 490 256 L484 256 C482.343 256 481 254.657 481 253 L481 252 C481 250.343 482.343 249 484 249 Z" fill="#355161"/>
+    <polygon points="627,175 673,153 756,175 710,197" fill="#143243" stroke="#89bafc" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="657" cy="172" r="4" fill="#ffbd6a"/>
+    <circle cx="686" cy="176" r="4" fill="#89bafc"/>
+    <circle cx="715" cy="180" r="4" fill="#89bafc"/>
+    <polygon points="627,213 673,191 756,213 710,235" fill="#143243" stroke="#89bafc" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="657" cy="210" r="4" fill="#ffbd6a"/>
+    <circle cx="686" cy="214" r="4" fill="#89bafc"/>
+    <polygon points="627,251 673,229 756,251 710,273" fill="#143243" stroke="#89bafc" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="657" cy="248" r="4" fill="#ffbd6a"/>
+    <line x1="904" y1="186.36" x2="939.84" y2="163.96" fill="none" stroke="#276a69" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="939.84" y1="163.96" x2="951.04" y2="205.4" fill="none" stroke="#276a69" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="904" y1="186.36" x2="951.04" y2="205.4" fill="none" stroke="#276a69" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="951.04" y1="205.4" x2="912.96" y2="244.6" fill="none" stroke="#276a69" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="912.96" y1="244.6" x2="904" y2="186.36" fill="none" stroke="#276a69" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="912.96" y1="244.6" x2="973.44" y2="256.92" fill="none" stroke="#276a69" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="973.44" y1="256.92" x2="1018.24" y2="224.44" fill="none" stroke="#276a69" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="951.04" y1="205.4" x2="973.44" y2="256.92" fill="none" stroke="#276a69" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="951.04" y1="205.4" x2="1018.24" y2="224.44" fill="none" stroke="#276a69" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="1018.24" y1="224.44" x2="1008.16" y2="177.4" fill="none" stroke="#276a69" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="1008.16" y1="177.4" x2="951.04" y2="205.4" fill="none" stroke="#276a69" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="904" cy="186.4" r="9.72" fill="#0c2333"/>
+    <circle cx="904" cy="186.4" r="6.72" fill="#61dec5"/>
+    <circle cx="939.8" cy="164" r="9.72" fill="#0c2333"/>
+    <circle cx="939.8" cy="164" r="6.72" fill="#61dec5"/>
+    <circle cx="951" cy="205.4" r="13.08" fill="#0c2333"/>
+    <circle cx="951" cy="205.4" r="10.08" fill="#ffbd6a"/>
+    <circle cx="913" cy="244.6" r="9.72" fill="#0c2333"/>
+    <circle cx="913" cy="244.6" r="6.72" fill="#61dec5"/>
+    <circle cx="973.4" cy="256.9" r="9.72" fill="#0c2333"/>
+    <circle cx="973.4" cy="256.9" r="6.72" fill="#61dec5"/>
+    <circle cx="1018.2" cy="224.4" r="9.72" fill="#0c2333"/>
+    <circle cx="1018.2" cy="224.4" r="6.72" fill="#61dec5"/>
+    <circle cx="1008.2" cy="177.4" r="9.72" fill="#0c2333"/>
+    <circle cx="1008.2" cy="177.4" r="6.72" fill="#61dec5"/>
+    <line x1="44" y1="394" x2="1076" y2="394" fill="none" stroke="#355161" stroke-linecap="round" stroke-linejoin="round"/>
+    <text transform="matrix(1 0 0 1 44 437)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="20" fill="#a4bdc6"><tspan x="0" y="0">The arena keeps text, vectors and the index. Each session builds its graph from the index.</tspan></text>
+  </g>
+</svg>

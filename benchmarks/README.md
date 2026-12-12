@@ -1,38 +1,21 @@
 # Apeiron benchmarks
 
-Standalone performance harness for the hot loops identified in T1E-07:
-HNSW vector search at scale, ingest throughput, Cannistraci-Hebb link
-prediction (sequential vs threaded), and Braille rendering. Everything runs
-on seeded synthetic data generated in-process — no corpus files needed — and a
-full pass finishes in well under 10 minutes.
+[Documentation](../docs/README.md) · [Build guide](../docs/guides/build.md) · [Recorded results](BENCHMARKS.md)
+
+Measure HNSW recall and latency, ingestion throughput, parallel link prediction and Braille rendering on generated data. No input corpus is required.
 
 ## Building and running
 
-The benchmark executable is behind a CMake option, off by default:
+Enable the optional executable from the repository root. Use a separate report path to preserve the published results.
 
-```bash
+```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DAPEIRON_BUILD_BENCH=ON
-cmake --build build -j
-./build/bin/aprn_bench          # run from the repo root (see below)
+cmake --build build --target aprn_bench --parallel 4
+./build/bin/aprn_bench --quick --out build/quick.md
+./build/bin/aprn_bench --out build/benchmarks.md
 ```
 
-Run `aprn_bench` from the repository root so the report lands in
-`benchmarks/BENCHMARKS.md`. If the dependency FetchContent sources are already
-on disk (e.g. from a prior build of the main worktree), point the overrides
-at them instead of downloading; GTest resolves system-wide and needs no
-override:
-
-```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DAPEIRON_BUILD_BENCH=ON \
-  -DFETCHCONTENT_SOURCE_DIR_CONFY=/media/araray/kilgharrah/repos/apeiron/build/_deps/confy-src \
-  -DFETCHCONTENT_SOURCE_DIR_FTXUI=/media/araray/kilgharrah/repos/apeiron/build/_deps/ftxui-src \
-  -DFETCHCONTENT_SOURCE_DIR_TOMLPLUSPLUS=/media/araray/kilgharrah/repos/apeiron/build/_deps/tomlplusplus-src \
-  -DFETCHCONTENT_SOURCE_DIR_CXXOPTS=/media/araray/kilgharrah/repos/apeiron/build/_deps/cxxopts-src
-```
-
-That second command is the exact configuration used for the measured numbers
-below. The smoke coverage (`tests/test_bench_harness.cpp`) is part of
-`apeiron_tests` and runs with the normal test suite — no extra flags.
+See [offline configuration](../docs/guides/build.md#reuse-a-local-dependency-cache) to reuse dependency sources. The [test suite](../tests/test_bench_harness.cpp) exercises small scenarios even when the standalone executable is disabled.
 
 ### CLI
 
@@ -45,7 +28,7 @@ aprn_bench [--threads N] [--hnsw-1m] [--filter NAME] [--quick] [--out PATH]
 | `--threads N` | Worker threads for the threaded CH scan. Default: auto = `min(16, hardware_concurrency)`. The `APRN_BENCH_THREADS` environment variable is honored when the flag is absent. |
 | `--hnsw-1m` | Also run the optional 1M-vector HNSW scenario (see "The 1M scenario" below). |
 | `--filter NAME` | Run only scenarios whose name contains `NAME` (`hnsw`, `ingest`, `ch`, `render`). |
-| `--quick` | Reduced sizes for a fast smoke pass (seconds total). |
+| `--quick` | Reduced sizes for a fast smoke pass. The quick CH scenario chooses its own worker count. Consult the row’s `threads` metric even when the report header shows a requested count. |
 | `--out PATH` | Report output path (default `benchmarks/BENCHMARKS.md`). |
 
 Results are printed as a console table and written to the Markdown report with

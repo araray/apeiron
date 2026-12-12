@@ -1,0 +1,81 @@
+# Operate and troubleshoot an arena
+
+[Documentation](../README.md) · [Storage internals](../design/storage.md) · [Configuration](../reference/configuration.md)
+
+## Size a new arena
+
+Three budgets can fill independently. The entity capacity controls ID slots. It does not guarantee enough room for equally many vectors or index entries. After fixed metadata, a new arena allocates approximately half the remaining bytes for dense columns, one fifth for HNSW and three tenths for blobs.
+
+For `N` chunks of dimension `D` and `T` bytes of **post-chunking** text, allow at least the following.
+
+| Budget | Estimate |
+| --- | --- |
+| Blob heap | `N × (4 × D + 16) + T` bytes for one ingest |
+| Layer-zero HNSW entries | `N × (16 + 8 × M)` bytes, plus 256 bytes for the header and space for upper layers |
+| Dense topology column | `16 × entity_capacity` bytes, plus alignment |
+| RAM | Input documents, copied chunks, graph adjacency, HNSW work buffers and algorithm scratch |
+
+For 50,000 chunks, 384 dimensions and 400 text bytes per chunk, the blob alone takes 97,600,000 bytes (about 93.1 MiB). This exceeds the roughly 76.8 MiB blob budget of a default 256 MiB arena. At 512 MiB, the blob budget is around 153.6 MiB. Check the other regions too.
+
+Save a TOML file for the build. Leave headroom for overlap, additional columns and larger-than-expected text.
+
+```toml
+[arena]
+size_mb = 512
+entity_capacity = 100000
+
+[ingest]
+embedding_dim = 384
+chunk_size = 512
+chunk_overlap = 64
+graph_k = 10
+```
+
+## Verify a build
+
+1. Record the input revision, order, model, exact provider command, TOML, CLI options and `aprn --version`.
+2. Compare documents and chunks against the source. More chunks than documents can be normal. Check that entities and indexed rows match the intended chunk count.
+3. Run `aprn info FILE`. Check the index, dimension, region usage and vector base. A nonzero base is valid.
+4. Reopen in a separate process with `aprn cql -f FILE --config CONFIG STATS`. Confirm the node count. Inspect stderr for demo fallback.
+5. Query a known passage with the same encoder. Check returned **text** and spot-check a raw vector before trusting rankings.
+
+## Rebuild and recovery
+
+A writable mapping can change the arena before a command finishes. `flush` requests synchronization of mapped bytes. This revision has no transactional rollback, CLI repair command or active backup-superblock recovery.
+
+- Keep one writer. Stop writers and close active mappings before copying a dataset. Preserve the original until a replacement passes the checks above.
+- For a different model, dimension, corpus or chunking strategy, build a separate file. Reusing a path can append rows, replace the latest text table or publish a new vector base.
+- After an interrupted build, retain the input and logs. Use `info` for diagnosis, then restore a known-good copy or repeat the build at a fresh path. Avoid `init` as a repair operation.
+- A larger mapping does not redistribute an existing header's region budgets. To grow a full region, rebuild with a larger configured size.
+
+For a private snapshot of the finished [tutorial arena](../../USAGE.md), after exiting the dashboard, use a fresh destination.
+
+```sh
+backup=$(mktemp -d)
+cp "$arena" "$backup/notes.aprn"
+cmp "$arena" "$backup/notes.aprn"
+"$aprn" info "$backup/notes.aprn"
+```
+
+## Tune retrieval
+
+Measure answers and latency together. For a held-out set, compare HNSW's top k with exact neighbors under the same metric. Recall at k is the fraction of exact top-k items recovered, averaged over queries. Decide how to handle ties and self-matches before measuring.
+
+Change one variable at a time. Start with `hnsw.ef_search` on `query`. Larger beams can improve recall at additional cost. Vary `M` or `ef_construction` by rebuilding. Measure `NEAREST` separately because its graph bonus changes ordering. `graph_k` changes session graph construction and opening cost. The [published runs](../../benchmarks/BENCHMARKS.md) use synthetic data. See [methodology](../../benchmarks/README.md) before comparing numbers.
+
+## Troubleshooting
+
+| Symptom | Likely explanation | Next check |
+| --- | --- | --- |
+| Unexpected 30 nodes | Demo fallback | Confirm the path, `info` output and nonempty index. |
+| `No text chunks produced` | No matching fields or empty extraction | Inspect the JSONL key or CSV header. Run `pdftotext -layout input.pdf -` for PDF. |
+| `Embedding failed at chunk` | Wrong row count, width, exit status or protocol | Run the encoder alone. Check for stray stdout and verify the frame length. |
+| Results look random | Stub, hash fallback, mismatched model or preprocessing | Verify the encoder on both sides with a known sentence. |
+| `No embedding provider available` | C ABI context without a text callback | Use a query vector or configure a CLI or C++ session. |
+| `No Mapper result` | A new executor was created | Run both statements in the same TUI or C++ executor. |
+| Community labels vanish | The CLI session is read-only | Use [writable C++](../reference/cpp.md#save-community-labels) on a copy and check the persistence message. |
+| Too few indexed rows | HNSW or entity capacity reached | Check ingest counts and warnings. Rebuild with more capacity. |
+| `Blob heap full` | Text or vector budget exhausted | Estimate bytes per chunk, reduce overlap or enlarge the arena. |
+| Layout appears as boxes | Font or terminal lacks Braille | Try a UTF-8 terminal with a Braille-capable font and `--no-color`. |
+| Wrong library or missing symbol | Multiple builds or stale bindings | Set `APRN_LIB` to an absolute path. Rebuild the library and consumer together. |
+| Different numbers in `STATS` and a binding | Different graphs or edge units | C-backed graph handles start empty. Raw graph counts use directed half-edges. |

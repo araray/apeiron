@@ -1,64 +1,43 @@
-# apeiron_native — Python bindings for Apeiron (pure ctypes)
+# apeiron_native — Python bindings for Apeiron
 
-`apeiron_native` wraps the Apeiron engine's stable C API
-(`include/apeiron/bindings/apeiron_c.h`, built as `libapeiron.so`) with
-plain `ctypes` + `numpy`. There is nothing to compile and nothing to
-install: the C API already covers arenas, blob-heap and vector access,
-HNSW insert/search, graphs, the ingestion pipeline and CQL, so the whole
-engine is reachable from Python as-is.
+[Documentation](../../docs/README.md) · [Read the sample arena](../../docs/reference/bindings.md#inspect-the-walkthrough-from-python) · [C ABI](../../docs/reference/c.md)
 
-> **Tier-2 upgrade path:** these bindings are deliberately thin. When an
-> in-process embedding callback (CQL `SEARCH`), GIL-free concurrency or
-> lower per-call overhead is needed, the documented upgrade is
-> **nanobind** (or pybind11) over the same C API — mirrored on the Rust
-> side by `bindings/rust`. Everything in this package is additive, so a
-> nanobind package can land beside it without churn.
+The package uses ctypes to call `libapeiron.so` and NumPy to expose mapped vector rows and text bytes. It needs the shared library and NumPy. No compiled Python extension is required.
 
 ## Install-free usage
 
-```bash
-# build the engine once (repo root):
-cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j16
+From the repository root, build the shared library and CLI, then run the example in the package directory.
 
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target apeiron aprn --parallel 4
+export APRN_LIB="$PWD/build/libapeiron.so"
 cd bindings/python
-PYTHONPATH=. python3 examples/quickstart.py   # auto-finds ../../build/libapeiron.so
+PYTHONPATH=. python3 examples/quickstart.py
 ```
 
-Library lookup order: the `APRN_LIB` environment variable → automatic
-`build*/libapeiron.so` discovery by walking parent directories → system
-loader. Point `APRN_LIB` at the library when several checkouts coexist.
-
-Nothing here pip-installs anything. `pyproject.toml` exists for
-packaging metadata only (`apeiron-native`, dependency `numpy`, pytest
-under the `test` extra); running the tests uses the interpreter's
-already-present `numpy`/`pytest`:
-
-```bash
-cd bindings/python
-PYTHONPATH=. APRN_LIB=<repo>/build/libapeiron.so python3 -m pytest tests/ -q
-```
+The loader checks an explicit `load_library(path)`, then `APRN_LIB`, nearby `build*/libapeiron.so` files and the system loader. Set the environment variable before importing the package when several builds coexist.
 
 ## API tour
 
 ```python
-import numpy as np
+from tempfile import TemporaryDirectory
+from pathlib import Path
 import apeiron_native as ap
 
-ap.version()                                   # engine version string
-ap.load_library("/path/libapeiron.so")         # optional explicit load
-
-with ap.Arena("docs.aprn") as arena:           # create/open (RAII)
+print(ap.version())
+with TemporaryDirectory() as tmp, ap.Arena(Path(tmp) / "docs.aprn") as arena:
     arena.entity_count, arena.capacity, arena.embedding_dim
 
     # ingestion — three embedding providers:
     with ap.Pipeline.stub(arena, embed_dim=8) as pipe:      # random vecs
-        chunks, nodes = pipe.ingest_file("doc.txt")
+        chunks, nodes = pipe.ingest_file("../../docs/examples/fieldnotes.jsonl")
     # ap.Pipeline.external(arena, cmd, embed_dim=384)      # subprocess (below)
     # ap.Pipeline.file(arena, "emb.bin", embed_dim=384)    # precomputed
 
     v = arena.get_vector(0)                      # copying access -> ndarray
     row = arena.vector_block()[0]                 # zero-copy row (see below)
-    chunk0 = arena.text_block().entity_text(0)    # zero-copy text lookup
+    chunk0 = arena.text_block().entity_text(0)    # decoded string
 
     with ap.Hnsw(arena, 8) as index:             # attaches to persisted index
         index.search(v, k=3)                     # [(entity_id, distance), ...]
@@ -71,9 +50,7 @@ with ap.Arena("docs.aprn") as arena:           # create/open (RAII)
             print(ap.cql("NEAREST 0 k=2", graph=graph, hnsw=index))
 ```
 
-All failures raise `ap.ApeironError`, whose `.last_error` carries the text
-of the library's `aprn_last_error()` (and `.api` names the failing
-`aprn_*` function when known).
+Native call failures can raise `ap.ApeironError` with `.last_error` and `.api`. Argument validation can also raise Python exceptions. CQL errors may appear inside the formatted response. An explicit `Graph(n)` starts with no edges. Unlike the CLI session, this C-backed `NEAREST` can include the input node.
 
 | Class | Surface |
 |---|---|
@@ -89,13 +66,7 @@ of the library's `aprn_last_error()` (and `.api` names the failing
 `Arena.vector_block()` returns a `VectorBlockView` backed by one
 read-only `np.memmap` of the arena file; rows are strided `np.ndarray`
 views sharing that mapping (`np.shares_memory` is true, views are
-read-only, pages fault in lazily — no copying). A single whole-file memmap
-is used because `np.memmap` requires page-aligned data offsets while
-blob-heap offsets are arbitrary byte positions.
-
-Every offset is **derived from the repo's own headers, not guessed** —
-the derivation is documented line-by-line in
-`apeiron_native/_layout.py`:
+read-only, pages fault in lazily — no copying). The whole-file mapping allows the package to address arbitrary blob offsets. See [the layout reader](apeiron_native/_layout.py) and [arena format](../../docs/design/storage.md) for details.
 
 - the 4096-byte superblock sits at file offset 0
   (`include/apeiron/core/Superblock.hpp`, `static_assert`-pinned);
@@ -146,32 +117,21 @@ The subprocess must be able to import `apeiron_native` and your module
 (usually just `PYTHONPATH`). `embed_cmd` always embeds the `--server`
 token, which is what switches Apeiron into the persistent-protocol mode.
 
-## Known gaps (honest, by design)
+## Limitations
 
-- **`Hnsw.insert` positive path:** a *fresh* insert of an entity that
-  has a vector but no HNSW node yet is not reachable purely through the C
-  API — there is no `aprn_blob_append`, so vectors can only appear via
-  the pipeline or `aprn index`, and both insert everything they
-  ingest. `insert()` is implemented (it works whenever such vectors
-  exist, e.g. multi-run arenas whose insert stopped early) and its guard
-  paths are tested; full standalone insert coverage arrives with the
-  nanobind upgrade or a future `aprn_blob_append`.
-- **CQL `SEARCH`** requires a text→vector embedding callback the C ABI
-  does not provide yet; it fails gracefully with "No embedding provider
-  available" (the embed-server subprocess above covers ingestion, and a
-  nanobind callback would cover querying).
-- **`Arena.blob_read` returns a copy** (the C pointer's lifetime is
-  tied to the arena handle); the zero-copy path is the vector/text
-  views.
+- The normal ingestion path already indexes the vectors it writes. `Hnsw.insert` requires a preexisting row without an index entry, and the C ABI lacks a standalone blob append function.
+- `SEARCH` requires a text encoder callback that the C ABI does not expose. For a vector you have already computed, call `Hnsw.search`.
+- `Arena.blob_read` and `Arena.get_vector` copy data. For mapped slices use `vector_block` or `text_block().chunk_bytes`.
 
 ## Tests
 
-```bash
-cd bindings/python
-PYTHONPATH=. APRN_LIB=<repo>/build/libapeiron.so python3 -m pytest tests/ -q
+From `bindings/python` with pytest available, run the following.
+
+```sh
+PYTHONPATH=. APRN_LIB="$PWD/../../build/libapeiron.so" python3 -m pytest tests/ -q
 ```
 
-The suite covers: library resolution (`APRN_LIB`, auto-search, bogus path),
+The suite covers library resolution (`APRN_LIB`, auto-search, bogus path),
 arena lifecycle and counts, blob reads vs raw file bytes, stub/file
 ingest (file vectors round-trip **exactly**), the external
 embed-server subprocess end-to-end, HNSW attach/search/guards, CQL

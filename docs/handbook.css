@@ -1,0 +1,50 @@
+* { box-sizing: border-box }
+html { scroll-padding-top: 1.4rem }
+body { margin: 0; background: #fffef9; color: #213e4c; font: 17px/1.62 Lato, Arial, sans-serif }
+a { color: #006e66; text-underline-offset: .18em }
+a:hover, a:focus-visible { color: #a6391c }
+nav { position: fixed; top: 0; bottom: 0; left: 0; background: #0c2333; color: #faf3dd; width: 270px; padding: 30px; overflow: auto }
+nav strong { display: block; font: bold 2.3rem Georgia, serif }
+nav small, nav b { color: #61dec5 }
+nav h2, small { text-transform: uppercase; letter-spacing: .09em; font: bold 12px/1.6 monospace }
+nav h2 { color: #ffbd6a; margin: 1.5rem 0 .45rem }
+nav a { display: block; color: inherit; font-size: 16px; line-height: 2; text-decoration: none }
+nav a:hover, nav a:focus-visible { color: #61dec5; text-decoration: underline }
+nav b { font: 13px monospace; margin-right: .8rem }
+main { margin-left: 270px; padding: 0 50px; padding: 0 clamp(24px, 5vw, 80px) }
+article { padding: 3.3rem 0 3rem; max-width: 920px; margin: auto; border-bottom: 2px solid #c6d8d5 }
+article small { color: #006e66 }
+h1, h2, h3 { color: #0c2333; line-height: 1.15 }
+h1 { font: bold 40px/1.1 Georgia, serif; font: bold clamp(2.2rem, 4vw, 3.25rem)/1.1 Georgia, serif; margin: .5rem 0 1.2rem }
+h2 { font-size: 1.6rem; margin: 2.2rem 0 1rem }
+h3 { margin-top: 1.8rem }
+.outline { display: flex; flex-wrap: wrap; gap: .25rem 1rem; font-size: 15px; border-block: 1px solid #bfd4d2; padding: .8rem 0 }
+.source { color: #465d68; font-weight: bold }
+#ch01 { padding-top: 2.2rem }
+#ch01 h1, #ch01 .outline, #ch01 small { display: none }
+img { width: 100%; height: auto; border-radius: 9px; display: block; margin: 1.6rem auto }
+pre, code { font: .9em/1.55 "DejaVu Sans Mono", monospace }
+code { padding: .09em .2em; background: #e2f0ec; border-radius: .2em; overflow-wrap: anywhere }
+pre { color: #e6f7ef; background: #102c3c; border-left: 4px solid #3abbac; padding: 1rem 1.25rem; border-radius: 5px; overflow: auto }
+pre code { color: inherit; background: none; font: inherit; padding: 0 }
+.scroll { overflow: auto }
+table { width: 100%; border-collapse: collapse; font-size: .94em }
+th, td { padding: .6rem .8rem; text-align: left; vertical-align: top; border-bottom: 1px solid #c6d8d5 }
+th { background: #e4efec }
+li { margin-bottom: .5em }
+@media (max-width: 850px) {
+  nav { position: static; width: 100%; max-height: 15rem }
+  main { margin: 0 }
+  body { font-size: 16px }
+}
+@media print {
+  nav { display: none }
+  main { margin: 0; padding: 0 }
+  body { color: black; font-size: 10pt }
+  article { break-before: page; padding: 0; border: none }
+  h1, h2, h3 { break-after: avoid }
+  pre, tr, img { break-inside: avoid }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; color: black; background: white }
+  .scroll { overflow: visible }
+  a { color: inherit; text-decoration: none }
+}

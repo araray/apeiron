@@ -1,0 +1,89 @@
+# How to interpret the algorithms
+
+[Documentation](../README.md) · [Query reference](../CQL_USAGE.md) · [Field notes exercise](../../USAGE.md)
+
+Apeiron combines vector distances, graph edge attributes and topology summaries. Before interpreting a number, identify its units, which direction is better, and which dataset or session produced it.
+
+| Quantity | Meaning | Direction |
+| --- | --- | --- |
+| Index distance | Separation of two encoded passages under the index metric | Smaller ranks first |
+| HNSW-derived graph weight | `1 / (1 + distance)` in the session graph | Larger means a stronger link |
+| CH score | Evidence from common neighbors | Larger favors proposing a link |
+| Conductivity | Strength of an adaptive tube in the path solver | Changes during a solve |
+| Modularity | Within-group connection weight relative to a degree-based baseline | Larger is the Louvain objective on this graph |
+| Persistence | Distance range over which a topological feature survives | Longer means survival across more scales |
+| Node consistency score | Mean Euclidean difference from adjacent embeddings | Higher means more disagreement |
+
+## Search and graph reconstruction
+
+[HNSW](../../src/core/HNSWIndex.cpp) assigns levels randomly, with exponentially fewer nodes in upper layers. A search descends greedily through the upper layers and explores a beam at layer zero. A zero explicit beam uses the stored `ef_search`, then the search ensures the width is at least `k`. Insertion uses `ef_construction` and keeps the closest candidates up to the layer budget. The implementation truncates a sorted list. Crowded neighborhoods can limit recall. Check the [measured recall](../../benchmarks/BENCHMARKS.md) on your own data before choosing settings.
+
+The [metric dispatcher](../../include/apeiron/core/SimdVec.hpp) uses squared Euclidean distance for `Metric::L2`, one minus cosine similarity for `Cosine`, and negative dot product for `IP`. A near-zero vector norm yields cosine distance 1. The CLI uses cosine for new indexes. Standalone `distance_l2` returns ordinary Euclidean length.
+
+On session open, each available vector asks the index for `graph_k` hits. This can include itself. The builder drops self and unmapped results, converts each remaining distance to a weight and stores that distance as the edge length. It adds both directions and merges duplicate endpoint pairs. A node may receive links from other nodes, so `graph_k` is neither a minimum nor a maximum degree.
+
+In the [sample](../examples/fieldnotes.jsonl), notes 0 and 1 have equal vectors. Their distance is zero and their link weight is 1. Note 2 shares two terms with note 0. Its cosine similarity is `2 / √6`, giving a distance near 0.184 and a weight near 0.845.
+
+## Prediction and reranking
+
+[Cannistraci-Hebb prediction](../../src/systems/CannistraciHebb.cpp) scans two-hop candidates, skipping self, existing neighbors and duplicate unordered pairs. For a candidate pair `u, v`, let `C` be their common neighbors. The implemented contribution from each `x` in `C` is
+
+```text
+external(x) = max(0, degree(x) - count(C))
+score(u,v)  = sum over x in C of 1 / (1 + external(x))
+```
+
+A shared neighbor with relatively few external links contributes more. Candidates meeting the cutoff become proposals. `predict_and_insert` tags new links `Hallucinated`, with default weight 0.1, conductivity 0.5 and length `1 / (1 + score)`. The CH score is not itself the new edge weight. A bounded scan can stop before considering every pair.
+
+**Why rerank?** Inserting a topical shortcut into the navigation index would change the search paths used for unrelated queries. [GraphReranker](../../include/apeiron/core/GraphReranker.hpp) instead changes the ordering of an already retrieved candidate set.
+
+![Candidate C moves from third to first when a predicted link subtracts 0.15 from its sort key.](../assets/rerank.svg)
+
+For positive weight `w` the executor requests `max(k, ef_search)` candidates in an indexed session. The session asks for one extra hit to remove self. The sort key is `distance − w × bonus`. A predicted link has bonus 1, another direct link 0.5 and no link 0. The example uses `w=0.15`. Candidate C's distance stays 0.290 while its sort key becomes 0.140. Ties preserve incoming order. The final list takes at most k entries.
+
+This applies to `NEAREST`. Text `SEARCH` and binary `query` use the index directly. A graph bonus cannot retrieve an item outside the candidate set.
+
+## Pathfinding
+
+[PhysarumSolver](../../src/systems/PhysarumSolver.cpp) treats endpoints as fixed-pressure boundaries, by default 1 and 0. Internal nodes update their pressure from adjacent conductances using Gauss-Seidel sweeps. For length `L`, conductivity `D` and pressures `p`, each directed half-edge follows
+
+```text
+G = D / max(L, 1e-9)
+Q = G × (p_source - p_target)
+D_next = max(min_conductivity, D + adapt_rate × (abs(Q) - decay_rate × D))
+```
+
+The extractor walks toward the lowest-pressure unvisited conductive neighbor, breaking pressure ties by higher conductivity. If it cannot reach the sink, it returns an empty path. This is a flow-based heuristic. It does not guarantee minimum total distance. The path score is the smallest conductivity on the route. Repeated solves can start from previous conductivities. Only eligible `Original` links on the selected path change their tag to `Physarum`.
+
+## Communities and overlapping clusters
+
+[Louvain](../../src/systems/Louvain.cpp) starts with singleton groups, visits nodes in seeded order and tests moves into nearby groups. It favors gains in weighted modularity, comparing observed internal weights to those expected from weighted degrees. It aggregates groups into supernodes and repeats. The iteration limit bounds both local passes and levels. Retain the seed and graph when comparing runs. Numeric community IDs have no inherent rank.
+
+[Mapper](../../src/systems/Mapper.cpp) asks a different question. How does local connectivity change across a scalar measurement, called a **lens**?
+
+![Three lens intervals share two nodes, giving a chain of three summary clusters.](../assets/mapper.svg)
+
+1. Assign a value with `degree` (normalized degree), `density` (local neighbor connectivity), `eccentricity` (breadth-first distances) or `component` (normalized component ID). Eccentricity can require a traversal from every node.
+2. Cover the range with overlapping intervals. Greater overlap allows more shared points. A constant lens yields one interval.
+3. Run [DBSCAN](../../src/systems/DBSCAN.cpp) on each induced subset. A neighbor must have edge weight at least `eps`. The node itself counts toward `min_pts`. If an entire nonempty subset is noise, Mapper keeps it as one fallback group.
+4. Build the summary graph. Each group becomes a Reeb node. Two groups connect when they share original members. Their edge weight counts those members.
+
+Point-mode DBSCAN instead uses a maximum distance and can estimate a radius from a percentile of k-neighbor distances. This has the opposite threshold direction from the graph subset test. A saved cluster ID loses overlapping memberships. Use the full Mapper result for overlap analysis.
+
+## Persistent homology
+
+[PersistentHomology](../../src/systems/PersistentHomology.cpp) builds a filtration by increasing distance. Components begin separately and merge as edges arrive. Cycles can form and later close as triangles fill them. A barcode interval records the birth and death scales. In the report, `β₀` and `β₁` count infinite bars in dimensions zero and one under the computed filtration. A finite loop can appear even with `β₁ = 0`.
+
+For the field notes, `HOMOLOGY sample=12` produced one remaining component, no surviving loops and four finite dimension-one intervals in the reference run. This says no loop survived the full computed range. It does not imply every intermediate graph was acyclic.
+
+The executor measures Euclidean distances on available vectors. Without vectors it substitutes an edge length for directly adjacent nodes and 100 for other pairs. The algorithm examines pairs of the first sampled nodes, with default limits of 500,000 retained edges and 200,000 triangles. It keeps the smallest eligible distances when capped. Automatic threshold uses the largest retained distance. Sampling, caps and the threshold can all change which bars survive. Start small and vary one bound at a time.
+
+## Sheaf consistency
+
+[SheafConsistency](../../src/systems/SheafConsistency.cpp) uses the difference of endpoint embeddings on each undirected edge. Both endpoints must be in the active sample. Edge disagreement is the Euclidean norm of that difference. The node score averages incident disagreements without edge-weight scaling. A score strictly above the threshold flags a node. The global Frobenius statistic is the square root of the sum of squared edge disagreements.
+
+An unusual connection can be a useful bridge, a vocabulary artifact, a document boundary or a bad embedding. Read the source passages. This computation cannot verify a factual claim.
+
+## Layout and display
+
+[ForceLayout](../../src/ui/ForceLayout.cpp) uses Fruchterman-Reingold attraction, repulsion, center gravity and cooling. Exact repulsion is quadratic. A positive C++ `barnes_hut_theta` allows distant quadtree cells to act as a combined mass. Larger angles trade accuracy for speed. The default is 0. [BrailleCanvas](../../include/apeiron/ui/BrailleCanvas.hpp) packs two columns by four rows of dots per character. These coordinates are display state, independent of embedding axes and CQL lens values.

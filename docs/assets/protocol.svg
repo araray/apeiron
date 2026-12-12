@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg role="img" aria-labelledby="title desc" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1120" height="497" viewBox="0 0 1120 497">
+  <title id="title">One process, many chunks</title>
+  <desc id="desc">Server mode uses a four-byte length before each request and response. Both length fields count bytes.</desc>
+  <g id="Layer_1" data-name="Layer 1">
+    <rect x="0" y="0" width="1120" height="497" fill="#0c2333"/>
+    <text transform="matrix(1 0 0 1 44 46)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="16" font-weight="bold" fill="#61dec5"><tspan x="0" y="0">APEIRON / 07 / EMBEDDINGS</tspan></text>
+    <text transform="matrix(1 0 0 1 44 101)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="40" font-weight="bold" fill="#faf3dd"><tspan x="0" y="0">One process, many chunks</tspan></text>
+    <line x1="44" y1="128" x2="1076" y2="128" fill="none" stroke="#355161" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="872" y1="42" x2="872" y2="27" fill="none" stroke="#61dec5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="884" y1="42" x2="884" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="896" y1="42" x2="896" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="908" y1="42" x2="908" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="920" y1="42" x2="920" y2="27" fill="none" stroke="#61dec5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="932" y1="42" x2="932" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="944" y1="42" x2="944" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="956" y1="42" x2="956" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="968" y1="42" x2="968" y2="27" fill="none" stroke="#61dec5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="980" y1="42" x2="980" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="992" y1="42" x2="992" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="1004" y1="42" x2="1004" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="1016" y1="42" x2="1016" y2="27" fill="none" stroke="#61dec5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="1028" y1="42" x2="1028" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="1040" y1="42" x2="1040" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="1052" y1="42" x2="1052" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="1064" y1="42" x2="1064" y2="27" fill="none" stroke="#61dec5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="1076" y1="42" x2="1076" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M54 169 L248 169 C252.418 169 256 172.582 256 177 L256 368 C256 372.418 252.418 376 248 376 L54 376 C49.582 376 46 372.418 46 368 L46 177 C46 172.582 49.582 169 54 169 Z" fill="#143243"/>
+    <text transform="matrix(1 0 0 1 151 213)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="25" font-weight="bold" fill="#61dec5" text-anchor="middle"><tspan x="0" y="0">Apeiron</tspan></text>
+    <path d="M87 245 L214 245 C215.657 245 217 246.343 217 248 L217 253 C217 254.657 215.657 256 214 256 L87 256 C85.343 256 84 254.657 84 253 L84 248 C84 246.343 85.343 245 87 245 Z" fill="#355161"/>
+    <path d="M87 270 L198 270 C199.657 270 201 271.343 201 273 L201 278 C201 279.657 199.657 281 198 281 L87 281 C85.343 281 84 279.657 84 278 L84 273 C84 271.343 85.343 270 87 270 Z" fill="#61dec5"/>
+    <path d="M87 295 L182 295 C183.657 295 185 296.343 185 298 L185 303 C185 304.657 183.657 306 182 306 L87 306 C85.343 306 84 304.657 84 303 L84 298 C84 296.343 85.343 295 87 295 Z" fill="#355161"/>
+    <path d="M87 320 L214 320 C215.657 320 217 321.343 217 323 L217 328 C217 329.657 215.657 331 214 331 L87 331 C85.343 331 84 329.657 84 328 L84 323 C84 321.343 85.343 320 87 320 Z" fill="#355161"/>
+    <path d="M872 169 L1066 169 C1070.418 169 1074 172.582 1074 177 L1074 368 C1074 372.418 1070.418 376 1066 376 L872 376 C867.582 376 864 372.418 864 368 L864 177 C864 172.582 867.582 169 872 169 Z" fill="#143243"/>
+    <text transform="matrix(1 0 0 1 969 213)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="25" font-weight="bold" fill="#ffbd6a" text-anchor="middle"><tspan x="0" y="0">Provider</tspan></text>
+    <path d="M902 292 L910 292 C911.105 292 912 292.895 912 294 L912 335 C912 336.105 911.105 337 910 337 L902 337 C900.895 337 900 336.105 900 335 L900 294 C900 292.895 900.895 292 902 292 Z" fill="#ffbd6a"/>
+    <path d="M920 271 L928 271 C929.105 271 930 271.895 930 273 L930 335 C930 336.105 929.105 337 928 337 L920 337 C918.895 337 918 336.105 918 335 L918 273 C918 271.895 918.895 271 920 271 Z" fill="#ffbd6a"/>
+    <path d="M938 315 L946 315 C947.105 315 948 315.895 948 317 L948 335 C948 336.105 947.105 337 946 337 L938 337 C936.895 337 936 336.105 936 335 L936 317 C936 315.895 936.895 315 938 315 Z" fill="#ffbd6a"/>
+    <path d="M956 282 L964 282 C965.105 282 966 282.895 966 284 L966 335 C966 336.105 965.105 337 964 337 L956 337 C954.895 337 954 336.105 954 335 L954 284 C954 282.895 954.895 282 956 282 Z" fill="#ffbd6a"/>
+    <path d="M974 264 L982 264 C983.105 264 984 264.895 984 266 L984 335 C984 336.105 983.105 337 982 337 L974 337 C972.895 337 972 336.105 972 335 L972 266 C972 264.895 972.895 264 974 264 Z" fill="#ffbd6a"/>
+    <path d="M992 295 L1000 295 C1001.105 295 1002 295.895 1002 297 L1002 335 C1002 336.105 1001.105 337 1000 337 L992 337 C990.895 337 990 336.105 990 335 L990 297 C990 295.895 990.895 295 992 295 Z" fill="#ffbd6a"/>
+    <path d="M1010 310 L1018 310 C1019.105 310 1020 310.895 1020 312 L1020 335 C1020 336.105 1019.105 337 1018 337 L1010 337 C1008.895 337 1008 336.105 1008 335 L1008 312 C1008 310.895 1008.895 310 1010 310 Z" fill="#ffbd6a"/>
+    <path d="M1028 285 L1036 285 C1037.105 285 1038 285.895 1038 287 L1038 335 C1038 336.105 1037.105 337 1036 337 L1028 337 C1026.895 337 1026 336.105 1026 335 L1026 287 C1026 285.895 1026.895 285 1028 285 Z" fill="#ffbd6a"/>
+    <text transform="matrix(1 0 0 1 560 196)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="20" font-weight="bold" fill="#61dec5" text-anchor="middle"><tspan x="0" y="0">Request</tspan></text>
+    <line x1="271" y1="221" x2="849" y2="221" fill="none" stroke="#61dec5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="849,221 838.2,226.2 838.2,215.8" fill="#61dec5" stroke="#61dec5" stroke-linecap="round" stroke-linejoin="round"/>
+    <text transform="matrix(1 0 0 1 560 253)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="20" fill="#faf3dd" text-anchor="middle"><tspan x="0" y="0">uint32 N + N text bytes</tspan></text>
+    <text transform="matrix(1 0 0 1 560 306)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="20" font-weight="bold" fill="#ffbd6a" text-anchor="middle"><tspan x="0" y="0">Response</tspan></text>
+    <line x1="849" y1="330" x2="271" y2="330" fill="none" stroke="#ffbd6a" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="271,330 281.8,324.8 281.8,335.2" fill="#ffbd6a" stroke="#ffbd6a" stroke-linecap="round" stroke-linejoin="round"/>
+    <text transform="matrix(1 0 0 1 560 363)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="20" fill="#faf3dd" text-anchor="middle"><tspan x="0" y="0">uint32 M + M bytes of float32 data</tspan></text>
+    <line x1="44" y1="429" x2="1076" y2="429" fill="none" stroke="#355161" stroke-linecap="round" stroke-linejoin="round"/>
+    <text transform="matrix(1 0 0 1 44 472)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="20" fill="#a4bdc6"><tspan x="0" y="0">Use little-endian values. For 384 dimensions, M is 1,536. Flush after every response.</tspan></text>
+  </g>
+</svg>
