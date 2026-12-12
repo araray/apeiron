@@ -415,6 +415,7 @@ if(APEIRON_BUILD_VIZ)
         src/viz/InspectorPanel.cpp
         src/viz/VizEngine.cpp
         src/viz/LensControls.cpp
+        src/viz/PersistencePanel.cpp
         src/viz/Theme.cpp
         src/viz/CommandBar.cpp
     )
@@ -501,6 +502,8 @@ if(BUILD_TESTING)
         tests/test_cql_parser.cpp
         tests/test_cql_executor.cpp
         tests/test_snapshot_query.cpp
+        # 9a: PersistencePanel §4.3/§5.4 model helpers (header-inline)
+        tests/test_persistence_panel.cpp
         tests/test_ingest.cpp
         # T2-06: schema discovery tests
         tests/test_schema_discoverer.cpp
