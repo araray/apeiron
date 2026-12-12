@@ -12,13 +12,23 @@
 //       · structured vectors reach the blob block, HNSW and Graph
 //       · MetadataRef roundtrips byte-for-byte
 //       · dimension validation rejects input before any writes
-//   - CLI ergonomics via build/bin/aprn (directory, stdin, --dry-run)
+//       · re-ingest into a populated arena (same objects) merges: the
+//         engine repacks vectors and rebuilds texts/graph around the
+//         earlier runs (§18)
+//   - ArenaSession::ingest_documents — the CLI's populated-arena route
+//     end to end: run 1 raw, run 2 through a fresh writable session;
+//     run-1 vectors, texts and HNSW search survive the merge
+//   - CLI ergonomics via build/bin/aprn (directory, stdin, --dry-run,
+//     and the double-ingest merge over one arena)
 //
 // ============================================================================
 
 #include "apeiron/components/Components.hpp"
+#include "apeiron/core/EdgeStore.hpp"
+#include "apeiron/core/HNSWIndex.hpp"
 #include "apeiron/core/HyperArena.hpp"
 #include "apeiron/core/Types.hpp"
+#include "apeiron/ArenaSession.hpp"
 #include "apeiron/systems/Ingest.hpp"
 #include "test_helpers.hpp"
 
@@ -764,6 +774,91 @@ TEST_F(StructuredIngestTest, ReingestIntoPopulatedArenaCompletes) {
     EXPECT_EQ(vec_new[0], docs2[0].embedding[0]);
 }
 
+TEST_F(StructuredIngestTest, SessionIngestDocumentsMergesIntoPopulatedArena) {
+    // The CLI's populated-arena route end to end: run 1 is a raw
+    // pipeline run (the fresh path, its graph persisted the way
+    // cmd_ingest does), then the objects are dropped and run 2 goes
+    // through a fresh writable ArenaSession::ingest_documents — the
+    // adopt merge across a reopen.
+    constexpr uint32_t kCount = 40;
+    std::vector<StructuredDocument> docs;
+    for (uint32_t i = 0; i < kCount; ++i) {
+        const float fi = 0.25f + 0.01f * static_cast<float>(i);
+        docs.push_back({"Session merge document " + std::to_string(i) +
+                           " carrying enough text for a single chunk.",
+                       {fi, 0.5f, -1.0f, 0.125f}, ""});
+    }
+    auto first = pipeline_->ingest_structured(docs);
+    ASSERT_TRUE(first.has_value()) << first.error();
+    ASSERT_EQ(first->entities_stored, kCount);
+    auto saved = EdgeStore::save_graph(*arena_, pipeline_->graph());
+    ASSERT_TRUE(saved.ok) << saved.error;
+    arena_->flush();
+
+    // Run 2 through a fresh writable session over the persisted arena —
+    // different vectors, so a nearest-neighbor hit is unambiguous.
+    std::vector<StructuredDocument> docs2;
+    for (uint32_t i = 0; i < kCount; ++i) {
+        const float fi = 0.25f + 0.01f * static_cast<float>(i);
+        docs2.push_back({"Session merge second batch document " +
+                            std::to_string(i) +
+                            " carrying enough text for a single chunk.",
+                        {-fi, -0.5f, 1.0f, -0.125f}, ""});
+    }
+    IngestConfig icfg;
+    icfg.chunk.chunk_size = 256;
+    icfg.chunk.chunk_overlap = 64;
+    icfg.chunk.min_chunk_len = 8;
+    icfg.graph_k = 10;
+    auto session = ArenaSession::open(arena_file_->path().string());
+    ASSERT_TRUE(session.has_value());
+    auto second =
+        session->ingest_documents(docs2,
+                                  std::make_unique<StubEmbeddingProvider>(
+                                      kDim),
+                                  icfg, "ingest", "{\"input\":\"test\"}");
+    ASSERT_TRUE(second.has_value()) << second.error();
+    EXPECT_EQ(second->entities_stored, kCount);
+
+    // Merged arena: 80 live entities and 80 HNSW nodes; run-1 vectors
+    // and texts are still readable at their pre-merge ids.
+    EXPECT_EQ(session->node_count(), 2u * kCount);
+    EXPECT_EQ(session->hnsw().node_count(), 2u * kCount);
+    EXPECT_EQ(session->live_entities().size(),
+              static_cast<std::size_t>(2u * kCount));
+    const float* v0 = session->get_vector(0);
+    ASSERT_NE(v0, nullptr);
+    EXPECT_EQ(v0[0], docs[0].embedding[0]);
+    EXPECT_EQ(v0[1], docs[0].embedding[1]);
+    const float* v_last = session->get_vector(kCount - 1);
+    ASSERT_NE(v_last, nullptr);
+    EXPECT_EQ(v_last[3], docs[kCount - 1].embedding[3]);
+    EXPECT_NE(session->get_text(0).find("Session merge document 0"),
+              std::string::npos);
+
+    // Run-1 entity 0 stays findable through HNSW at distance ~0.
+    const auto found = session->hnsw().search(docs[0].embedding.data(), 1);
+    ASSERT_EQ(found.size(), 1u);
+    EXPECT_EQ(found[0].entity_id, 0u);
+    EXPECT_NEAR(found[0].distance, 0.0f, 1e-6f);
+
+    // Everything above survives a read-only reopen (the persisted state,
+    // not just the in-memory session).
+    ArenaSession::Options ro_opts;
+    ro_opts.read_only = true;
+    auto ro = ArenaSession::open(arena_file_->path().string(), ro_opts);
+    ASSERT_TRUE(ro.has_value());
+    EXPECT_EQ(ro->node_count(), 2u * kCount);
+    EXPECT_EQ(ro->hnsw().node_count(), 2u * kCount);
+    const float* rv0 = ro->get_vector(0);
+    ASSERT_NE(rv0, nullptr);
+    EXPECT_EQ(rv0[0], docs[0].embedding[0]);
+    const auto refound = ro->hnsw().search(docs[0].embedding.data(), 1);
+    ASSERT_EQ(refound.size(), 1u);
+    EXPECT_EQ(refound[0].entity_id, 0u);
+    EXPECT_NEAR(refound[0].distance, 0.0f, 1e-6f);
+}
+
 // ============================================================================
 // CLI ergonomics (T2-08) — via build/bin/aprn next to the test binary
 // ============================================================================
@@ -829,6 +924,51 @@ TEST(CliIngest, StdinJsonlAndPlainText) {
         ReadOnlyArena ro(arena.path());
         EXPECT_EQ(ro.arena().superblock().entity_count, 1u);
     }
+}
+
+TEST(CliIngest, DoubleIngestMergesIntoPopulatedArena) {
+    if (aprn_binary().empty()) {
+        GTEST_SKIP() << "aprn binary not found next to the test binary";
+    }
+    // The §18 acceptance repro: two plain `aprn ingest` runs over one
+    // arena both exit 0, entities accumulate (run-scoped counts stay
+    // per-run, arena totals double) and the persisted HNSW grows.
+    std::string jsonl;
+    for (uint32_t i = 0; i < 40; ++i) {
+        jsonl += "{\"text\": \"Double ingest regression document " +
+                 std::to_string(i) +
+                 " carrying enough text for a single chunk.\", "
+                 "\"embedding\": [0.25, 0.5, -1.0, 0.125]}\n";
+    }
+    TempFile jf(".jsonl");
+    write_file(jf.path(), jsonl);
+
+    TempFile arena(".aprn");
+    auto first = run_cli("ingest \"" + jf.string() + "\" -o \"" +
+                        arena.string() + "\"");
+    ASSERT_EQ(first.exit_code, 0) << first.output;
+    EXPECT_NE(first.output.find("Entities stored: 40"), std::string::npos)
+        << first.output;
+
+    auto second = run_cli("ingest \"" + jf.string() + "\" -o \"" +
+                         arena.string() + "\"");
+    ASSERT_EQ(second.exit_code, 0) << second.output;
+    EXPECT_NE(second.output.find("Entities stored: 40"), std::string::npos)
+        << second.output;
+    EXPECT_NE(second.output.find("Entities total:  80"), std::string::npos)
+        << second.output;
+    EXPECT_NE(second.output.find("Merged: vectors repacked"),
+              std::string::npos)
+        << second.output;
+
+    // The persisted arena really holds the merge.
+    ReadOnlyArena ro(arena.path());
+    EXPECT_EQ(ro.arena().superblock().entity_count, 80u);
+    ASSERT_GE(ro.arena().graph_capacity(), sizeof(HNSWHeader));
+    const auto* hdr =
+        reinterpret_cast<const HNSWHeader*>(ro.arena().graph_base());
+    EXPECT_EQ(hdr->magic, kHNSWMagic);
+    EXPECT_EQ(hdr->node_count, 80u);
 }
 
 TEST(CliIngest, DryRunWritesNothing) {

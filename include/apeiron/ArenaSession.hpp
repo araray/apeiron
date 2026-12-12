@@ -261,6 +261,31 @@ public:
         const std::string& text, const std::vector<float>& vector,
         bool has_vector, const std::string& metadata, bool has_metadata);
 
+    /// Ingest pre-read structured documents into this open arena and
+    /// re-index the session around the added entities — the same
+    /// snapshot → pipeline → adopt_ingest flow load_file uses, but for
+    /// documents the caller already collected (the `aprn ingest`
+    /// populated-arena route). The pipeline runs with build_graph=false
+    /// (the session graph is rebuilt by the adopt) and
+    /// merge_populated=false (the adopt merges after the run; a double
+    /// merge would only waste blob space); the caller's chunking, HNSW
+    /// and thread settings are kept.
+    ///
+    /// `embedder` supplies vectors for chunks without a structured
+    /// vector; its dimension must match the arena's embedding
+    /// dimension. `provenance_op` / `provenance_args` label the
+    /// adopt's provenance line (args must be a JSON object body; empty
+    /// means `{}`). `progress` (when set) is forwarded to the
+    /// pipeline's per-100-chunks callback.
+    [[nodiscard]] std::expected<systems::IngestResult, std::string>
+    ingest_documents(
+        const std::vector<systems::StructuredDocument>& documents,
+        std::unique_ptr<systems::EmbeddingProvider> embedder,
+        const systems::IngestConfig& config,
+        std::string_view provenance_op,
+        std::string_view provenance_args,
+        systems::IngestPipeline::ProgressCallback progress = {});
+
     // -----------------------------------------------------------------------
     // Embed2D coordinates (T2-18: stored 2-D projections)
     // -----------------------------------------------------------------------

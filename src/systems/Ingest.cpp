@@ -5,6 +5,9 @@
 
 #include "apeiron/systems/Ingest.hpp"
 
+#include "apeiron/core/EdgeStore.hpp"
+#include "apeiron/systems/Curation.hpp"
+
 #include <confy/Config.hpp>
 
 #include <algorithm>
@@ -1914,6 +1917,166 @@ IngestPipeline::ingest_structured(
         }
     }
 
+    // Re-ingest safety: when the arena already holds a populated HNSW
+    // index, the run below publishes THIS run's vector base and text
+    // table, orphaning the earlier runs' vectors and texts. Capture the
+    // pre-run state now (before any writes) and merge after the run —
+    // the same repack / text-merge / graph rebuild
+    // ArenaSession::adopt_ingest runs for CQL LOAD, here at the engine
+    // level so the plain-CLI and ctypes routes are covered too. The
+    // session routes set merge_populated=false: adopt_ingest merges for
+    // them after the run, so a double merge would only waste blob space.
+    //
+    // Populated probe: the persisted HNSW header's magic + node count
+    // (the same read ArenaSession::open performs; no index object is
+    // constructed, so a fresh arena costs nothing).
+    bool merge = false;
+    std::vector<EntityId> old_live;        // ascending, pre-run
+    uint64_t old_vec_base = 0;             // pre-run canonical base
+    std::vector<TextOffsetEntry> old_table; // pre-run table, HNSW-node order
+    uint64_t old_text_base = 0;              // pre-run text region base
+    uint32_t old_hnsw_nodes = 0;              // pre-run HNSW node count
+    struct OldEdge {
+        EntityId src;
+        EntityId dst;
+        float weight;
+        float length;
+        core::EdgeType type;
+        float conductivity;
+    };
+    std::vector<OldEdge> old_edges;
+    if (config_.merge_populated &&
+        arena_.graph_capacity() >= sizeof(core::HNSWHeader)) {
+        const auto* hdr = reinterpret_cast<const core::HNSWHeader*>(
+            arena_.graph_base());
+        if (hdr->magic == core::kHNSWMagic && hdr->node_count > 0) {
+            merge = true;
+            old_hnsw_nodes = hdr->node_count;
+            arena_.entities().for_each_alive(
+                [&old_live](EntityId eid) { old_live.push_back(eid); });
+
+            // Contiguity gate: the post-run repack lays vectors out by
+            // the eid-indexed formula (base + eid * vec_bytes), which
+            // needs a hole-free live range starting at 0. The gate also
+            // guarantees this run's fresh ids extend the range
+            // ascending, so the post-run merge can never fail here.
+            // Refused BEFORE any writes — the caller keeps its arena
+            // exactly as it was (the adopt_ingest gate's posture).
+            for (std::size_t i = 0; i < old_live.size(); ++i) {
+                if (old_live[i] != i) {
+                    return std::unexpected(
+                        "re-ingest refused: live entity ids are not a "
+                        "contiguous 0..N-1 range, so the canonical "
+                        "vector block cannot be repacked for them");
+                }
+            }
+
+            const auto& sb0 = arena_.superblock();
+            old_vec_base = sb0.vector_base_offset;
+
+            // Pre-run text table + base derivation, exactly the rules
+            // ArenaSession::open applies: the table's last entry ends
+            // where the table begins (ingest writes [vectors][texts]
+            // [table] back to back), with the vector-block formula as
+            // the fallback for layouts that violate the invariant.
+            if (sb0.text_offset_count > 0 && sb0.text_offset_table > 0) {
+                auto table_bytes = arena_.blob_read(
+                    sb0.text_offset_table,
+                    static_cast<uint32_t>(
+                        sb0.text_offset_count * sizeof(TextOffsetEntry)));
+                if (!table_bytes.empty()) {
+                    const auto* entries =
+                        reinterpret_cast<const TextOffsetEntry*>(
+                            table_bytes.data());
+                    old_table.assign(entries,
+                                     entries + sb0.text_offset_count);
+                    const auto& last = old_table.back();
+                    const uint64_t text_end = last.offset + last.length;
+                    old_text_base =
+                        text_end <= sb0.text_offset_table
+                            ? sb0.text_offset_table - text_end
+                            : old_vec_base +
+                                  static_cast<uint64_t>(
+                                      sb0.text_offset_count) *
+                                      static_cast<std::size_t>(dim) *
+                                      sizeof(float);
+                }
+            }
+
+            // Old graph half-edges as entity pairs. Priority mirrors
+            // ArenaSession::open: the persisted edge store first
+            // (edges survive restarts), then THIS pipeline's own graph
+            // (a same-object re-ingest — its node indexing matches the
+            // still-attached run-earlier HNSW index), then open()'s
+            // historical k-NN rebuild over the old nodes (only wanted
+            // when graph building is on at all).
+            bool have_old_edges = false;
+            if (core::EdgeStore::present(sb0) && sb0.edge_count > 0) {
+                if (auto store = core::EdgeStore::attach(arena_)) {
+                    core::Graph stored(
+                        static_cast<uint32_t>(old_live.size()));
+                    for (std::size_t i = 0; i < old_live.size(); ++i) {
+                        stored.set_entity_map(
+                            static_cast<uint32_t>(i), old_live[i]);
+                    }
+                    const auto loaded = store->load_into(stored);
+                    stored.for_each_edge(
+                        [&](uint32_t src, const core::HalfEdge& e) {
+                            old_edges.push_back(OldEdge{
+                                old_live[src], old_live[e.target],
+                                e.weight, e.length, e.type, e.conductivity});
+                        });
+                    have_old_edges = loaded.applied > 0 &&
+                                     !old_edges.empty();
+                }
+            }
+            if (!have_old_edges && graph_.num_edges() > 0) {
+                graph_.for_each_edge(
+                    [&](uint32_t src, const core::HalfEdge& e) {
+                        old_edges.push_back(OldEdge{
+                            hnsw_->node_entity(src),
+                            hnsw_->node_entity(e.target),
+                            e.weight, e.length, e.type, e.conductivity});
+                    });
+                have_old_edges = !old_edges.empty();
+            }
+            if (!have_old_edges && config_.build_graph) {
+                const std::size_t vb0 =
+                    static_cast<std::size_t>(dim) * sizeof(float);
+                auto old_get_vec =
+                    [&](EntityId eid) -> const float* {
+                        auto data = arena_.blob_read(
+                            old_vec_base +
+                                static_cast<uint64_t>(eid) * vb0,
+                            static_cast<uint32_t>(vb0));
+                        if (data.empty()) return nullptr;
+                        return reinterpret_cast<const float*>(data.data());
+                    };
+                core::HNSWIndex old_hnsw(arena_, config_.hnsw,
+                                           old_get_vec);
+                for (uint32_t i = 0; i < old_hnsw_nodes; ++i) {
+                    const EntityId e = old_hnsw.node_entity(i);
+                    const float* vec = old_get_vec(e);
+                    if (!vec) continue;
+                    auto results = old_hnsw.search(vec, config_.graph_k);
+                    for (const auto& r : results) {
+                        auto it = std::lower_bound(
+                            old_live.begin(), old_live.end(),
+                            r.entity_id);
+                        if (it == old_live.end() || *it != r.entity_id) {
+                            continue;  // dead or non-live target
+                        }
+                        if (r.entity_id == e) continue;
+                        old_edges.push_back(OldEdge{
+                            e, r.entity_id,
+                            1.0f / (1.0f + r.distance), r.distance,
+                            core::EdgeType::HNSW, 0.0f});
+                    }
+                }
+            }
+        }
+    }
+
     auto t0 = std::chrono::steady_clock::now();
     IngestResult result;
     result.documents_read = static_cast<uint32_t>(documents.size());
@@ -2048,11 +2211,7 @@ IngestPipeline::ingest_structured(
     text_blob_base_ = arena_.superblock().blob_heap_used;
 
     // Track per-chunk text offsets relative to text_blob_base_
-    struct TextOffsetEntry {
-        uint64_t offset;  // Byte offset from text_blob_base_
-        uint32_t length;  // Length of the text in bytes
-        uint32_t _pad;    // Alignment padding
-    };
+    // (core::TextOffsetEntry — the persisted 16-byte table layout).
     std::vector<TextOffsetEntry> text_offsets;
     text_offsets.reserve(total_chunks);
 
@@ -2191,11 +2350,220 @@ IngestPipeline::ingest_structured(
         ++result.hnsw_nodes;
     }
 
-    // Step 6: Build the Graph from HNSW edges
-    if (config_.build_graph && result.hnsw_nodes > 0) {
+    // Step 6: Build the Graph from HNSW edges. In the re-ingest merge
+    // path the graph is rebuilt from the merged edge set below instead
+    // (edges among this run's ids only would drop the old ones).
+    if (config_.build_graph && result.hnsw_nodes > 0 && !merge) {
         build_graph_from_hnsw();
         result.graph_nodes = graph_.num_nodes();
         result.graph_edges = graph_.num_edges() / 2;  // undirected
+    }
+
+    // Step 7 (re-ingest merge): repack the canonical vector block, merge
+    // the text table and rebuild the graph around the surviving old
+    // edges + k-NN edges for the new ids — the run's published
+    // bases above would otherwise orphan the earlier runs' data. Mirrors
+    // ArenaSession::adopt_ingest steps 1-7; the pre-run gate above
+    // keeps every eid-indexed read below in range.
+    if (merge) {
+        auto& sb = arena_.superblock();
+        const uint64_t vb64 =
+            static_cast<uint64_t>(dim) * sizeof(float);
+        const auto vb32 = static_cast<uint32_t>(vb64);
+
+        // 7a. Merged live list: the gate held pre-run (old ids 0..N-1),
+        // and this run's fresh ids extend the range, so live is
+        // ascending and hole-free with old nodes keeping positions.
+        std::vector<EntityId> live;
+        arena_.entities().for_each_alive(
+            [&live](EntityId eid) { live.push_back(eid); });
+        const uint64_t first_id = live.front();
+        const uint64_t block_start = sb.blob_heap_used;
+
+        // 7b. Vector repack: one fresh block with every live entity's
+        //     vector in ascending entity order — old vectors through
+        //     the pre-run base, run vectors through the raw block —
+        //     then the entity-convention base is published.
+        for (EntityId eid : live) {
+            std::span<const std::byte> bytes;
+            if (auto it = entity_slot_.find(eid);
+                it != entity_slot_.end()) {
+                bytes = arena_.blob_read(
+                    vec_blob_base_ +
+                        static_cast<uint64_t>(it->second) * vb64,
+                    vb32);
+            } else {
+                bytes = arena_.blob_read(
+                    old_vec_base + static_cast<uint64_t>(eid) * vb64,
+                    vb32);
+            }
+            if (bytes.empty()) {
+                return std::unexpected(
+                    "vector block for entity " + std::to_string(eid) +
+                    " is unreadable — arena state inconsistent");
+            }
+            if (!arena_.blob_append(bytes)) {
+                return std::unexpected(
+                    std::string{"blob heap full (vector repack)"});
+            }
+        }
+        const uint64_t repack_base = block_start - first_id * vb64;
+        sb.vector_base_offset = repack_base;
+
+        // 7c. Text merge: re-append the old live texts, then this run's
+        //     texts, back to back; one merged table keyed by HNSW node
+        //     order (old nodes keep their slots — this run's inserts
+        //     appended after them; dead old slots keep length-0
+        //     placeholders). Same placeholder pinning as adopt_ingest, so
+        //     open()'s base derivation stays exact.
+        std::vector<TextOffsetEntry> run_table;
+        {
+            auto table_bytes = arena_.blob_read(
+                sb.text_offset_table,
+                static_cast<uint32_t>(
+                    sb.text_offset_count * sizeof(TextOffsetEntry)));
+            if (table_bytes.empty()) {
+                return std::unexpected(
+                    std::string{"text offset table unreadable"});
+            }
+            const auto* entries =
+                reinterpret_cast<const TextOffsetEntry*>(
+                    table_bytes.data());
+            run_table.assign(entries, entries + sb.text_offset_count);
+        }
+        const uint64_t text_start = sb.blob_heap_used;
+
+        std::vector<std::optional<std::pair<uint64_t, uint32_t>>> cells(
+            static_cast<std::size_t>(old_hnsw_nodes) +
+            run_table.size());
+        auto append_text = [&](std::string_view s,
+                               std::size_t slot) -> bool {
+            if (s.empty()) return true;
+            const uint64_t rel = sb.blob_heap_used - text_start;
+            if (!arena_.blob_append(s)) return false;
+            cells[slot] =
+                std::make_pair(rel, static_cast<uint32_t>(s.size()));
+            return true;
+        };
+
+        for (uint32_t i = 0; i < old_hnsw_nodes; ++i) {
+            const EntityId e = hnsw_->node_entity(i);
+            if (!arena_.entities().is_alive(e) ||
+                i >= old_table.size() ||
+                old_table[static_cast<std::size_t>(i)].length == 0) {
+                continue;  // placeholder slot
+            }
+            const auto& ent = old_table[static_cast<std::size_t>(i)];
+            auto sv = arena_.blob_read_string(old_text_base + ent.offset,
+                                             ent.length);
+            if (!append_text(sv, i)) {
+                return std::unexpected(
+                    std::string{"blob heap full (text merge)"});
+            }
+        }
+        for (std::size_t j = 0; j < run_table.size(); ++j) {
+            const auto& ent = run_table[j];
+            if (ent.length == 0) continue;
+            auto sv = arena_.blob_read_string(
+                text_blob_base_ + ent.offset, ent.length);
+            if (!append_text(sv,
+                             static_cast<std::size_t>(old_hnsw_nodes) +
+                                 j)) {
+                return std::unexpected(
+                    std::string{"blob heap full (text merge)"});
+            }
+        }
+
+        const uint64_t pad = sb.blob_heap_used - text_start;
+        std::vector<TextOffsetEntry> merged;
+        merged.reserve(cells.size());
+        for (const auto& cell : cells) {
+            merged.push_back(cell
+                ? TextOffsetEntry{cell->first, cell->second, 0}
+                : TextOffsetEntry{pad, 0, 0});
+        }
+        const uint64_t table_pos = sb.blob_heap_used;
+        auto table_blob = std::as_bytes(
+            std::span<const TextOffsetEntry>{merged.data(),
+                                             merged.size()});
+        if (!arena_.blob_append(table_blob)) {
+            return std::unexpected(
+                std::string{"blob heap full (text table)"});
+        }
+        sb.text_offset_count = static_cast<uint32_t>(merged.size());
+        sb.text_offset_table = table_pos;
+        text_blob_base_ = text_start;
+
+        // 7d. Graph rebuild: surviving old edges keep their entities
+        //     (dead endpoints skipped — the store may predate
+        //     destroys), k-NN edges are added for the NEW entities
+        //     through the repacked base (accepted limitation: older
+        //     nodes gain no new edges — adopt_ingest's posture).
+        if (config_.build_graph) {
+            const uint32_t n2 = static_cast<uint32_t>(live.size());
+            std::unordered_map<EntityId, uint32_t> to_node;
+            to_node.reserve(static_cast<std::size_t>(n2) * 2);
+            graph_ = core::Graph(n2);
+            for (uint32_t p = 0; p < n2; ++p) {
+                to_node.emplace(live[p], p);
+                graph_.set_entity_map(p, live[p]);
+            }
+            for (const auto& oe : old_edges) {
+                auto s = to_node.find(oe.src);
+                auto d = to_node.find(oe.dst);
+                if (s == to_node.end() || d == to_node.end() ||
+                    s->second == d->second) {
+                    continue;
+                }
+                graph_.add_directed_edge(s->second, d->second,
+                                         oe.weight, oe.length, oe.type,
+                                         oe.conductivity);
+            }
+            auto get_packed = [&arena = arena_, repack_base, vb32,
+                              vb64](EntityId eid) -> const float* {
+                auto data = arena.blob_read(
+                    repack_base + static_cast<uint64_t>(eid) * vb64,
+                    vb32);
+                if (data.empty()) return nullptr;
+                return reinterpret_cast<const float*>(data.data());
+            };
+            for (EntityId neid : entity_ids_) {
+                const float* vec = get_packed(neid);
+                if (!vec) continue;
+                const uint32_t src_node = to_node.at(neid);
+                auto results = hnsw_->search(vec, config_.graph_k);
+                for (const auto& r : results) {
+                    auto it = to_node.find(r.entity_id);
+                    if (it == to_node.end() || it->second == src_node) {
+                        continue;
+                    }
+                    graph_.add_edge(src_node, it->second,
+                                    1.0f / (1.0f + r.distance),
+                                    r.distance, core::EdgeType::HNSW);
+                }
+            }
+            result.graph_nodes = graph_.num_nodes();
+            result.graph_edges = graph_.num_edges() / 2;  // undirected
+
+            // 7e. Persist the merged graph (EdgeStore::save_graph,
+            //      the same call cmd_ingest makes after a raw run).
+            auto saved = core::EdgeStore::save_graph(arena_, graph_);
+            if (!saved.ok) {
+                return std::unexpected(
+                    "edge persistence failed: " + saved.error);
+            }
+        }
+
+        // 7f. Flush + provenance line (best-effort, the curation
+        //      rule: a warning, never a failure).
+        arena_.flush();
+        std::string prov_args =
+            "{\"documents\":" + std::to_string(result.documents_read) +
+            ",\"chunks\":" + std::to_string(result.chunks_created) +
+            ",\"entities\":" + std::to_string(result.entities_stored) +
+            "}";
+        (void)systems::append_provenance_line(
+            arena_.path(), "ingest", entity_ids_.front(), prov_args);
     }
 
     auto t1 = std::chrono::steady_clock::now();

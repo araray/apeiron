@@ -792,6 +792,7 @@ ArenaSession::load_file(const std::string& path,
 
     systems::IngestConfig icfg{};
     icfg.build_graph = false;  // the session graph is rebuilt below
+    icfg.merge_populated = false;  // adopt_ingest merges after the run
     icfg.hnsw.dim = provider_dim;
     icfg.hnsw.seed = 42;  // deterministic layer assignment (CLI default)
     systems::IngestPipeline pipeline(
@@ -882,6 +883,7 @@ ArenaSession::insert_node(const std::string& text,
     // full-length chunk once at overlap 0 / min length 0).
     systems::IngestConfig icfg{};
     icfg.build_graph = false;
+    icfg.merge_populated = false;  // adopt_ingest merges after the run
     icfg.chunk.chunk_size = static_cast<uint32_t>(
         std::min<std::uint64_t>(std::numeric_limits<uint32_t>::max(),
                                   text.size()));
@@ -911,6 +913,59 @@ ArenaSession::insert_node(const std::string& text,
                                " entities, expected exactly 1");
     }
     return adopted->front();
+}
+
+std::expected<systems::IngestResult, std::string>
+ArenaSession::ingest_documents(
+    const std::vector<systems::StructuredDocument>& documents,
+    std::unique_ptr<systems::EmbeddingProvider> embedder,
+    const systems::IngestConfig& config, std::string_view provenance_op,
+    std::string_view provenance_args,
+    systems::IngestPipeline::ProgressCallback progress) {
+    if (!arena_) {
+        return std::unexpected(std::string{"session is not initialized"});
+    }
+    if (arena_->read_only()) {
+        return std::unexpected(std::string{"arena is open read-only"});
+    }
+    if (!embedder) {
+        return std::unexpected(
+            std::string{"no embedding provider given"});
+    }
+    if (embed_dim_ == 0) {
+        return std::unexpected(
+            "arena has no embedding dimension; cannot ingest");
+    }
+    if (embedder->dim() != embed_dim_) {
+        return std::unexpected(
+            "embedding dimension " +
+            std::to_string(embedder->dim()) +
+            " does not match arena embedding dimension " +
+            std::to_string(embed_dim_));
+    }
+
+    const IngestSnapshot snap = take_ingest_snapshot();
+
+    systems::IngestConfig icfg = config;
+    icfg.build_graph = false;      // the session graph is rebuilt below
+    icfg.merge_populated = false;  // adopt_ingest merges after the run
+    icfg.hnsw.dim = embed_dim_;
+    systems::IngestPipeline pipeline(*arena_, std::move(embedder),
+                                     icfg);
+    if (progress) {
+        pipeline.set_progress_callback(std::move(progress));
+    }
+    auto result = pipeline.ingest_structured(documents);
+    if (!result) {
+        return std::unexpected("ingest failed: " + result.error());
+    }
+
+    auto adopted = adopt_ingest(pipeline, snap, provenance_op,
+                              provenance_args);
+    if (!adopted) {
+        return std::unexpected(adopted.error());
+    }
+    return result;
 }
 
 std::expected<std::vector<EntityId>, std::string>

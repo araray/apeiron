@@ -490,6 +490,19 @@ struct IngestConfig {
     /// writes a byte-identical arena to a sequential run of the same
     /// input.
     uint32_t threads = 1;
+
+    /// Re-ingest safety: merge after a run into a POPULATED arena —
+    /// repack the canonical vector block, merge the text offset table,
+    /// rebuild the graph around the surviving edges and persist it, the
+    /// same steps ArenaSession::adopt_ingest performs for CQL LOAD,
+    /// done here at the engine level so the plain-CLI and ctypes routes
+    /// are covered too. On by default; the session routes (load_file,
+    /// insert_node, ArenaSession::ingest_documents) turn it off because
+    /// adopt_ingest merges for them after the run (a double merge would
+    /// only waste blob space). The merge refuses up front — before any
+    /// writes — when the live entity ids are not a hole-free 0..N-1
+    /// range, which the repack's eid-indexed layout requires.
+    bool merge_populated = true;
 };
 
 /// Result of an ingestion run.

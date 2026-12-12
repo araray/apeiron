@@ -11,10 +11,10 @@
 //   - end-to-end chain over a FRESH arena via build/bin/aprn
 //     (ingest → index → edges → info → analyze → export), the emodel
 //     provenance record, and the exported JSON shape
-//   - the re-ingest guard: a populated HNSW index refuses a second
-//     ingest before any writes (the engine's ingest pipeline cannot
-//     safely extend an existing index; see inspect_ingest_target in
-//     src/main.cpp)
+//   - re-ingest into a populated arena: the second ingest routes
+//     through a writable session and merges (vectors repacked, texts and
+//     graph rebuilt around the earlier runs; §18 — inspect_ingest_target
+//     in src/main.cpp gates the merge on contiguous live entity ids)
 //   - --emodel / --hnsw-params on plain `aprn ingest` (aliases apply;
 //     unknown keys are rejected before the arena is created)
 //
@@ -260,8 +260,8 @@ TEST(PipelineTomlSchema, AbsentKeysFallBackToRunnerDefaults) {
 }
 
 // ============================================================================
-// End-to-end `aprn pipeline` (always fresh arenas — the engine's ingest
-// path cannot extend a populated HNSW index)
+// End-to-end `aprn pipeline` (fresh-arena chain, then the populated-arena
+// re-ingest through the §18 merge)
 // ============================================================================
 
 TEST(CliPipeline, ChainIngestIndexEdgesInfoAnalyzeExport) {
@@ -304,7 +304,7 @@ TEST(CliPipeline, ChainIngestIndexEdgesInfoAnalyzeExport) {
     EXPECT_NE(log.find("\"dim\":8"), std::string::npos);
 }
 
-TEST(CliPipeline, ReingestIntoPopulatedArenaIsRefused) {
+TEST(CliPipeline, ReingestIntoPopulatedArenaMerges) {
     if (aprn_binary().empty()) {
         GTEST_SKIP() << "aprn binary not found next to the test binary";
     }
@@ -312,21 +312,39 @@ TEST(CliPipeline, ReingestIntoPopulatedArenaIsRefused) {
     TempFile docs(".jsonl");
     write_file(docs.path(), kDocsJsonl);
     TempFile arena(".aprn");
+    TempFile exported(".json");
     const auto steps = write_steps(dir.path(), arena.string(), docs.string(),
-                                  (dir.path() / "out.json").string());
+                                  exported.string());
 
     // First run over the fresh arena: the whole chain succeeds.
     auto first = run_cli("pipeline \"" + steps.string() + "\"");
     ASSERT_EQ(first.exit_code, 0) << first.output;
+    ASSERT_NE(first.output.find("Entities stored: 8"), std::string::npos)
+        << first.output;
 
-    // Second run over the SAME arena: the ingest step must refuse before
-    // any writes (populated HNSW index; plain ingest would clobber the
-    // canonical vector base for entities from earlier runs).
+    // Second run over the SAME arena: the ingest step now merges (§18) —
+    // run-scoped counts stay per-run while the arena totals double, and
+    // every step of the chain still succeeds.
     auto second = run_cli("pipeline \"" + steps.string() + "\"");
-    ASSERT_EQ(second.exit_code, 1) << second.output;
-    EXPECT_NE(second.output.find("re-ingest"), std::string::npos);
-    EXPECT_NE(second.output.find("refused"), std::string::npos);
-    EXPECT_NE(second.output.find("HNSW"), std::string::npos);
+    ASSERT_EQ(second.exit_code, 0) << second.output;
+    EXPECT_NE(second.output.find("Entities stored: 8"), std::string::npos)
+        << second.output;
+    EXPECT_NE(second.output.find("Entities total:  16"), std::string::npos)
+        << second.output;
+    EXPECT_NE(second.output.find("Merged: vectors repacked"),
+              std::string::npos)
+        << second.output;
+
+    // Exported JSON: the session-graph nodes now carry both runs — each
+    // of the eight document texts appears exactly twice.
+    const std::string payload = read_file(exported.path());
+    std::size_t node_rows = 0;
+    for (std::size_t pos = payload.find("\"pipeline chain document");
+         pos != std::string::npos;
+         pos = payload.find("\"pipeline chain document", pos + 1)) {
+        ++node_rows;
+    }
+    EXPECT_EQ(node_rows, 16u) << payload;
 }
 
 // ============================================================================
