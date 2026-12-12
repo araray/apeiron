@@ -352,3 +352,237 @@ TEST(CQLParser, ConditionClone) {
     ASSERT_NE(clone_bop, nullptr);
     EXPECT_EQ(orig_bop->op, clone_bop->op);
 }
+
+// ---- SELECT aggregates / GROUP BY / LIMIT (T2-15) ---------------------------
+
+TEST(CQLParser, SelectCountStar) {
+    auto stmt = parse_ok("SELECT COUNT(*) FROM nodes");
+    auto& sel = std::get<SelectStmt>(stmt);
+    ASSERT_EQ(sel.items.size(), 1u);
+    EXPECT_EQ(sel.items[0].kind, SelectItem::Kind::Count);
+    EXPECT_EQ(sel.items[0].field, "");
+    EXPECT_TRUE(sel.has_aggregates());
+    EXPECT_EQ(sel.source, SelectSource::Nodes);
+    EXPECT_EQ(sel.group_by, "");
+    EXPECT_EQ(sel.limit, 0u);
+    EXPECT_EQ(sel.offset, 0u);
+}
+
+TEST(CQLParser, SelectCountFieldWithGroupBy) {
+    auto stmt = parse_ok(
+        "SELECT COUNT(*), community FROM nodes GROUP BY community");
+    auto& sel = std::get<SelectStmt>(stmt);
+    ASSERT_EQ(sel.items.size(), 2u);
+    EXPECT_EQ(sel.items[0].kind, SelectItem::Kind::Count);
+    EXPECT_EQ(sel.items[1].kind, SelectItem::Kind::Field);
+    EXPECT_EQ(sel.items[1].field, "community");
+    EXPECT_EQ(sel.group_by, "community");
+}
+
+TEST(CQLParser, SelectAggregateFunctions) {
+    struct Case { const char* q; SelectItem::Kind kind; const char* field; };
+    const Case cases[] = {
+        {"SELECT AVG(weight) FROM edges",   SelectItem::Kind::Avg,   "weight"},
+        {"SELECT SUM(degree) FROM nodes",   SelectItem::Kind::Sum,   "degree"},
+        {"SELECT MIN(weight) FROM edges",   SelectItem::Kind::Min,   "weight"},
+        {"SELECT MAX(weight) FROM edges",   SelectItem::Kind::Max,   "weight"},
+        {"SELECT COUNT(degree) FROM nodes", SelectItem::Kind::Count, "degree"},
+    };
+    for (const auto& c : cases) {
+        auto stmt = parse_ok(c.q);
+        auto& sel = std::get<SelectStmt>(stmt);
+        ASSERT_EQ(sel.items.size(), 1u);
+        EXPECT_EQ(sel.items[0].kind, c.kind);
+        EXPECT_EQ(sel.items[0].field, c.field);
+        EXPECT_TRUE(sel.has_aggregates());
+    }
+}
+
+TEST(CQLParser, StarOnlyValidArgumentToCount) {
+    auto result = parse("SELECT AVG(*) FROM edges");
+    EXPECT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find("COUNT"), std::string::npos);
+}
+
+TEST(CQLParser, SelectLimitOffset) {
+    auto stmt = parse_ok("SELECT * FROM nodes LIMIT 3 OFFSET 1");
+    auto& sel = std::get<SelectStmt>(stmt);
+    EXPECT_EQ(sel.limit, 3u);
+    EXPECT_EQ(sel.offset, 1u);
+
+    auto stmt2 = parse_ok("SELECT * FROM nodes LIMIT 5");
+    auto& sel2 = std::get<SelectStmt>(stmt2);
+    EXPECT_EQ(sel2.limit, 5u);
+    EXPECT_EQ(sel2.offset, 0u);
+}
+
+TEST(CQLParser, OffsetRequiresLimit) {
+    auto result = parse("SELECT * FROM nodes OFFSET 1");
+    EXPECT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find("LIMIT"), std::string::npos);
+}
+
+TEST(CQLParser, NegativeLimitRejected) {
+    auto result = parse("SELECT * FROM nodes LIMIT -3");
+    EXPECT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find("non-negative"), std::string::npos);
+}
+
+TEST(CQLParser, FieldWithoutGroupByRejected) {
+    auto result = parse("SELECT community FROM nodes");
+    EXPECT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find("GROUP BY"), std::string::npos);
+}
+
+TEST(CQLParser, FieldMustMatchGroupByKey) {
+    auto result = parse("SELECT community, COUNT(*) FROM nodes GROUP BY degree");
+    EXPECT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find("GROUP BY key"), std::string::npos);
+}
+
+TEST(CQLParser, StarMixedWithItemsRejected) {
+    auto result = parse("SELECT *, community FROM nodes");
+    EXPECT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find("cannot be combined"), std::string::npos);
+}
+
+TEST(CQLParser, StarWithGroupByRejected) {
+    auto result = parse("SELECT * FROM nodes GROUP BY community");
+    EXPECT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find("GROUP BY"), std::string::npos);
+}
+
+// ---- CONTAINS operator (T2-15) ----------------------------------------------
+
+TEST(CQLParser, ContainsOperator) {
+    auto stmt = parse_ok("SELECT * FROM nodes WHERE text CONTAINS \"ice\"");
+    auto& sel = std::get<SelectStmt>(stmt);
+    auto* cmp = std::get_if<Comparison>(&sel.where->node);
+    ASSERT_NE(cmp, nullptr);
+    EXPECT_EQ(cmp->field, "text");
+    EXPECT_EQ(cmp->metadata_key, "");
+    EXPECT_EQ(cmp->op, CompOp::Contains);
+    EXPECT_EQ(std::get<std::string>(cmp->value), "ice");
+}
+
+TEST(CQLParser, ContainsOnEdgeField) {
+    auto stmt = parse_ok("SELECT * FROM edges WHERE type CONTAINS \"hallu\"");
+    auto& sel = std::get<SelectStmt>(stmt);
+    auto* cmp = std::get_if<Comparison>(&sel.where->node);
+    ASSERT_NE(cmp, nullptr);
+    EXPECT_EQ(cmp->field, "type");
+    EXPECT_EQ(cmp->op, CompOp::Contains);
+}
+
+// ---- Metadata predicates (T2-15) --------------------------------------------
+
+TEST(CQLParser, MetadataBracketPredicate) {
+    auto stmt = parse_ok("SELECT * FROM nodes WHERE metadata[\"year\"] > 2020");
+    auto& sel = std::get<SelectStmt>(stmt);
+    auto* cmp = std::get_if<Comparison>(&sel.where->node);
+    ASSERT_NE(cmp, nullptr);
+    EXPECT_EQ(cmp->field, "");
+    EXPECT_EQ(cmp->metadata_key, "year");
+    EXPECT_EQ(cmp->op, CompOp::Gt);
+    ASSERT_TRUE(std::holds_alternative<int64_t>(cmp->value));
+    EXPECT_EQ(std::get<int64_t>(cmp->value), 2020);
+}
+
+TEST(CQLParser, MetadataDottedPredicate) {
+    auto stmt = parse_ok("SELECT * FROM nodes WHERE metadata.year = 2019");
+    auto& sel = std::get<SelectStmt>(stmt);
+    auto* cmp = std::get_if<Comparison>(&sel.where->node);
+    ASSERT_NE(cmp, nullptr);
+    EXPECT_EQ(cmp->metadata_key, "year");
+    EXPECT_EQ(cmp->op, CompOp::Eq);
+}
+
+TEST(CQLParser, MetadataContainsPredicate) {
+    auto stmt = parse_ok(
+        "SELECT * FROM nodes WHERE metadata[\"author\"] CONTAINS \"grace\"");
+    auto& sel = std::get<SelectStmt>(stmt);
+    auto* cmp = std::get_if<Comparison>(&sel.where->node);
+    ASSERT_NE(cmp, nullptr);
+    EXPECT_EQ(cmp->metadata_key, "author");
+    EXPECT_EQ(cmp->op, CompOp::Contains);
+}
+
+TEST(CQLParser, MetadataMissingOperator) {
+    auto result = parse("SELECT * FROM nodes WHERE metadata[\"year\"]");
+    EXPECT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find("comparison operator"),
+              std::string::npos);
+}
+
+// ---- SEARCH FILTER IN community (T2-15) -------------------------------------
+
+TEST(CQLParser, SearchFilterInCommunity) {
+    auto stmt = parse_ok("SEARCH \"ocean\" k=5 FILTER IN community[2]");
+    auto& ss = std::get<SearchStmt>(stmt);
+    EXPECT_EQ(ss.query_text, "ocean");
+    EXPECT_EQ(ss.k, 5u);
+    EXPECT_TRUE(ss.has_community_filter);
+    EXPECT_EQ(ss.community_label, 2u);
+}
+
+TEST(CQLParser, SearchFilterWithoutK) {
+    auto stmt = parse_ok("SEARCH \"ocean\" FILTER IN community[1]");
+    auto& ss = std::get<SearchStmt>(stmt);
+    EXPECT_EQ(ss.k, 10u);  // default
+    EXPECT_TRUE(ss.has_community_filter);
+    EXPECT_EQ(ss.community_label, 1u);
+}
+
+TEST(CQLParser, SearchFilterMissingIn) {
+    auto result = parse("SEARCH \"ocean\" FILTER community[1]");
+    EXPECT_FALSE(result.has_value());
+}
+
+TEST(CQLParser, SearchFilterWrongWord) {
+    auto result = parse("SEARCH \"ocean\" FILTER IN cluster[1]");
+    EXPECT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find("community"), std::string::npos);
+}
+
+// ---- DESCRIBE (T2-15) --------------------------------------------------------
+
+TEST(CQLParser, DescribeStatement) {
+    auto stmt = parse_ok("DESCRIBE");
+    EXPECT_TRUE(std::holds_alternative<DescribeStmt>(stmt));
+}
+
+TEST(CQLParser, DescribeCaseInsensitive) {
+    auto stmt = parse_ok("describe");
+    EXPECT_TRUE(std::holds_alternative<DescribeStmt>(stmt));
+}
+
+// ---- AST dump: new constructs (T2-15) ----------------------------------------
+
+TEST(CQLParser, DumpAstAggregateSelect) {
+    auto stmt = parse_ok(
+        "SELECT COUNT(*), community FROM nodes GROUP BY community LIMIT 2");
+    std::string dump = dump_ast(stmt);
+    EXPECT_NE(dump.find("COUNT(*)"), std::string::npos);
+    EXPECT_NE(dump.find("community"), std::string::npos);
+    EXPECT_NE(dump.find("GROUP BY community"), std::string::npos);
+    EXPECT_NE(dump.find("LIMIT 2"), std::string::npos);
+}
+
+TEST(CQLParser, DumpAstMetadataPredicate) {
+    auto stmt = parse_ok("SELECT * FROM nodes WHERE metadata[\"year\"] > 2020");
+    std::string dump = dump_ast(stmt);
+    EXPECT_NE(dump.find("metadata[\"year\"]"), std::string::npos);
+    EXPECT_NE(dump.find("> 2020"), std::string::npos);
+}
+
+TEST(CQLParser, DumpAstSearchFilter) {
+    auto stmt = parse_ok("SEARCH \"ocean\" FILTER IN community[2]");
+    std::string dump = dump_ast(stmt);
+    EXPECT_NE(dump.find("FILTER IN community[2]"), std::string::npos);
+}
+
+TEST(CQLParser, DumpAstDescribe) {
+    auto stmt = parse_ok("DESCRIBE");
+    std::string dump = dump_ast(stmt);
+    EXPECT_NE(dump.find("DESCRIBE"), std::string::npos);
+}

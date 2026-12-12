@@ -10,9 +10,13 @@
 #include "apeiron/systems/PersistentHomology.hpp"
 #include "apeiron/systems/PhysarumSolver.hpp"
 #include "apeiron/systems/SheafConsistency.hpp"
+#include "apeiron/util/Json.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <iomanip>
+#include <map>
+#include <set>
 #include <sstream>
 
 namespace apeiron::query {
@@ -34,6 +38,7 @@ std::optional<std::string> value_as_string(const Value& v) {
 
 bool compare_double(double lhs, CompOp op, double rhs) {
     switch (op) {
+        case CompOp::Contains: return false;  // handled by the callers
         case CompOp::Eq:  return lhs == rhs;
         case CompOp::Neq: return lhs != rhs;
         case CompOp::Lt:  return lhs < rhs;
@@ -46,6 +51,7 @@ bool compare_double(double lhs, CompOp op, double rhs) {
 
 bool compare_string(const std::string& lhs, CompOp op, const std::string& rhs) {
     switch (op) {
+        case CompOp::Contains: return false;  // handled by the callers
         case CompOp::Eq:  return lhs == rhs;
         case CompOp::Neq: return lhs != rhs;
         case CompOp::Lt:  return lhs < rhs;
@@ -62,6 +68,7 @@ std::string edge_type_str(core::EdgeType type) {
         case core::EdgeType::HNSW:         return "HNSW";
         case core::EdgeType::Hallucinated: return "Hallucinated";
         case core::EdgeType::Physarum:     return "Physarum";
+        case core::EdgeType::Manual:        return "Manual";
     }
     return "Unknown";
 }
@@ -97,6 +104,479 @@ bool eval_func_pred(
         return static_cast<double>(g.degree(node_id)) > avg_deg;
     }
     return false;
+}
+
+// ---- CONTAINS --------------------------------------------------------------
+
+/// ASCII case-insensitive substring test: does `haystack` contain `needle`?
+bool ascii_icontains(std::string_view haystack, std::string_view needle) {
+    if (needle.empty()) return true;
+    if (needle.size() > haystack.size()) return false;
+    const auto eq = [](char a, char b) {
+        const char la = (a >= 'A' && a <= 'Z') ? static_cast<char>(a + ('a' - 'A')) : a;
+        const char lb = (b >= 'A' && b <= 'Z') ? static_cast<char>(b + ('a' - 'A')) : b;
+        return la == lb;
+    };
+    for (std::size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+        std::size_t j = 0;
+        while (j < needle.size() && eq(haystack[i + j], needle[j])) ++j;
+        if (j == needle.size()) return true;
+    }
+    return false;
+}
+
+// ---- Compact JSON: top-level key lookup (no third-party parser) ---------------
+//
+// The metadata blobs written at ingest are compact JSON objects
+// ({"year":2020,"author":"Grace"}). These helpers extract a top-level
+// key's scalar value without pulling a JSON library into the query layer.
+
+/// Skip a JSON string (opening quote already consumed) and return its
+/// unescaped content. Returns nullopt on an unterminated string.
+std::optional<std::string> json_read_string(
+    std::string_view json, std::size_t& pos) {
+    std::string out;
+    while (pos < json.size() && json[pos] != '"') {
+        if (json[pos] == '\\' && pos + 1 < json.size()) {
+            ++pos;
+            switch (json[pos]) {
+                case 'n':  out += '\n'; break;
+                case 't':  out += '\t'; break;
+                case 'r':  out += '\r'; break;
+                case 'b':  out += '\b'; break;
+                case 'f':  out += '\f'; break;
+                case '"':  out += '"';  break;
+                case '\\': out += '\\'; break;
+                case '/': out += '/';  break;
+                default:   out += json[pos]; break;
+            }
+        } else {
+            out += json[pos];
+        }
+        ++pos;
+    }
+    if (pos >= json.size()) return std::nullopt;  // unterminated
+    ++pos;  // closing quote
+    return out;
+}
+
+/// Skip a balanced {...} or [...] value, returning it as raw JSON text.
+std::optional<std::string_view> json_skip_composite(
+    std::string_view json, std::size_t& pos) {
+    const char open = json[pos];
+    const char close = (open == '{') ? '}' : ']';
+    std::size_t depth = 0;
+    const std::size_t start = pos;
+    while (pos < json.size()) {
+        const char c = json[pos];
+        if (c == '"') {
+            // Skip string content (keys or string values inside the composite).
+            ++pos;
+            while (pos < json.size() && json[pos] != '"') {
+                if (json[pos] == '\\' && pos + 1 < json.size()) ++pos;
+                ++pos;
+            }
+            if (pos >= json.size()) return std::nullopt;
+        } else if (c == open) {
+            ++depth;
+        } else if (c == close) {
+            --depth;
+            if (depth == 0) return json.substr(start, pos + 1 - start);
+        }
+        ++pos;
+    }
+    return std::nullopt;  // unbalanced
+}
+
+/// Extract a top-level key's value from a compact JSON object.
+/// Numbers map to int64/double, strings are unescaped, true/false map to the
+/// strings "true"/"false", null and absent keys return nullopt, and nested
+/// objects/arrays are returned as raw JSON text.
+std::optional<Value> json_top_level_value(
+    std::string_view json, std::string_view key) {
+    std::size_t pos = 0;
+    auto skip_ws = [&] {
+        while (pos < json.size() &&
+               (json[pos] == ' ' || json[pos] == '\t' ||
+                json[pos] == '\n' || json[pos] == '\r')) {
+            ++pos;
+        }
+    };
+    skip_ws();
+    if (pos >= json.size() || json[pos] != '{') return std::nullopt;
+    ++pos;
+    while (true) {
+        skip_ws();
+        if (pos < json.size() && json[pos] == '}') return std::nullopt;  // key absent
+        if (pos >= json.size() || json[pos] != '"') return std::nullopt;
+        ++pos;
+        auto k = json_read_string(json, pos);
+        if (!k) return std::nullopt;
+        skip_ws();
+        if (pos >= json.size() || json[pos] != ':') return std::nullopt;
+        ++pos;
+        skip_ws();
+        if (pos >= json.size()) return std::nullopt;
+
+        if (*k == key) {
+            const char c = json[pos];
+            if (c == '"') {
+                ++pos;
+                auto s = json_read_string(json, pos);
+                if (!s) return std::nullopt;
+                return Value{std::move(*s)};
+            }
+            if (c == '{' || c == '[') {
+                auto raw = json_skip_composite(json, pos);
+                if (!raw) return std::nullopt;
+                return Value{std::string(*raw)};
+            }
+            if (json.compare(pos, 4, "true") == 0) {
+                return Value{std::string{"true"}};
+            }
+            if (json.compare(pos, 5, "false") == 0) {
+                return Value{std::string{"false"}};
+            }
+            if (json.compare(pos, 4, "null") == 0) {
+                return std::nullopt;
+            }
+            // Number literal: [print till ,}] terminator.
+            const std::size_t nstart = pos;
+            while (pos < json.size() && json[pos] != ',' && json[pos] != '}')
+                ++pos;
+            const std::string num(json.substr(nstart, pos - nstart));
+            double d = 0.0;
+            const auto res = std::from_chars(
+                num.data(), num.data() + num.size(), d);
+            if (res.ec != std::errc{}) return std::nullopt;
+            if (num.find_first_of(".eE") == std::string::npos) {
+                return Value{static_cast<int64_t>(d)};
+            }
+            return Value{d};
+        }
+
+        // Not the wanted key: skip this value.
+        const char c = json[pos];
+        if (c == '"') {
+            ++pos;
+            if (!json_read_string(json, pos)) return std::nullopt;
+        } else if (c == '{' || c == '[') {
+            if (!json_skip_composite(json, pos)) return std::nullopt;
+        } else if (json.compare(pos, 4, "true") == 0 ||
+                   json.compare(pos, 5, "false") == 0 ||
+                   json.compare(pos, 4, "null") == 0) {
+            // Literal keywords: skip the longest match.
+            pos += static_cast<std::size_t>(
+                (json.compare(pos, 4, "true") == 0 ||
+                 json.compare(pos, 4, "null") == 0)
+                    ? 4 : 5);
+        } else {
+            while (pos < json.size() && json[pos] != ',' && json[pos] != '}')
+                ++pos;
+        }
+        skip_ws();
+        if (pos < json.size() && json[pos] == ',') {
+            ++pos;
+            continue;
+        }
+        if (pos < json.size() && json[pos] == '}') return std::nullopt;
+        return std::nullopt;
+    }
+}
+
+/// Format a double the way the aggregate table renders it (used by
+/// compare_metadata_value's numeric CONTAINS path too).
+std::string format_double(double v) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(3) << v;
+    return oss.str();
+}
+
+/// Compare a metadata/JSON value against a query literal. Numbers compare
+/// numerically (a JSON string that parses as a number coerces); strings
+/// compare exactly, except CONTAINS which is a case-insensitive substring.
+bool compare_metadata_value(const Value& lhs, CompOp op, const Value& rhs) {
+    if (op == CompOp::Contains) {
+        auto ls = value_as_string(lhs);
+        auto rs = value_as_string(rhs);
+        if (ls && rs) return ascii_icontains(*ls, *rs);
+        auto ld = value_as_double(lhs);
+        auto rd = value_as_double(rhs);
+        if (ld && rd) {
+            return ascii_icontains(format_double(*ld), format_double(*rd));
+        }
+        return false;
+    }
+    auto ld = value_as_double(lhs);
+    auto rd = value_as_double(rhs);
+    if (ld && rd) return compare_double(*ld, op, *rd);
+    auto ls = value_as_string(lhs);
+    auto rs = value_as_string(rhs);
+    if (ls && rs) return compare_string(*ls, op, *rs);
+    // Mixed number/string: try coercing the string side to a number.
+    if (ld && rs) {
+        double parsed = 0.0;
+        const auto res = std::from_chars(
+            rs->data(), rs->data() + rs->size(), parsed);
+        if (res.ec == std::errc{}) return compare_double(*ld, op, parsed);
+    }
+    if (ls && rd) {
+        double parsed = 0.0;
+        const auto res = std::from_chars(
+            ls->data(), ls->data() + ls->size(), parsed);
+        if (res.ec == std::errc{}) return compare_double(parsed, op, *rd);
+    }
+    return false;
+}
+
+// ---- SELECT aggregation ------------------------------------------------------
+
+/// Field descriptor for aggregation validation: name + numeric-ness.
+struct FieldSpec {
+    const char* name;
+    bool numeric;
+};
+
+constexpr FieldSpec kNodeAggFields[] = {
+    {"degree", true}, {"community", true}, {"cluster_id", true},
+    {"node_id", true}, {"id", true},
+};
+constexpr FieldSpec kEdgeAggFields[] = {
+    {"weight", true}, {"conductivity", true}, {"length", true},
+    {"source", true}, {"src", true}, {"target", true}, {"dst", true},
+    {"type", false},
+};
+constexpr FieldSpec kClusterAggFields[] = {
+    {"cluster_id", true}, {"member_count", true}, {"center_value", true},
+};
+
+const FieldSpec* find_field_spec(
+    const FieldSpec* specs, std::size_t n, const std::string& field) {
+    for (std::size_t i = 0; i < n; ++i) {
+        if (field == specs[i].name) return &specs[i];
+    }
+    return nullptr;
+}
+
+std::optional<Value> node_row_field(const NodeRow& r, const std::string& f) {
+    if (f == "degree")    return Value{static_cast<int64_t>(r.degree)};
+    if (f == "community" || f == "cluster_id")
+        return Value{static_cast<int64_t>(r.community)};
+    if (f == "node_id" || f == "id")
+        return Value{static_cast<int64_t>(r.node_id)};
+    return std::nullopt;
+}
+
+std::optional<Value> edge_row_field(const EdgeRow& r, const std::string& f) {
+    if (f == "weight")        return Value{static_cast<double>(r.weight)};
+    if (f == "conductivity")  return Value{static_cast<double>(r.conductivity)};
+    if (f == "source" || f == "src")
+        return Value{static_cast<int64_t>(r.source)};
+    if (f == "target" || f == "dst")
+        return Value{static_cast<int64_t>(r.target)};
+    if (f == "type")
+        return Value{edge_type_str(static_cast<core::EdgeType>(r.type))};
+    return std::nullopt;
+}
+
+std::optional<Value> cluster_row_field(
+    const ClusterRow& r, const std::string& f) {
+    if (f == "cluster_id")    return Value{static_cast<int64_t>(r.cluster_id)};
+    if (f == "member_count")  return Value{static_cast<int64_t>(r.member_count)};
+    if (f == "center_value")  return Value{static_cast<double>(r.center_value)};
+    return std::nullopt;
+}
+
+/// Format a Value for the aggregate/group table.
+std::string format_value(const Value& v) {
+    if (auto* i = std::get_if<int64_t>(&v)) return std::to_string(*i);
+    if (auto* d = std::get_if<double>(&v)) return format_double(*d);
+    return std::get<std::string>(v);
+}
+
+/// Uppercase a field name for table headers (ASCII only).
+std::string upper_field(std::string_view f) {
+    std::string out(f);
+    for (char& c : out) {
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
+    }
+    return out;
+}
+
+/// Per-group accumulator state for one aggregate item.
+struct AggState {
+    uint64_t rows = 0;         // Rows in the group (COUNT(*))
+    uint64_t numeric_seen = 0;  // Rows contributing a numeric value
+    double   sum = 0.0;
+    double   min = 0.0;
+    double   max = 0.0;
+};
+
+/// Fold one row's field value into an aggregate accumulator.
+void agg_accumulate(
+    AggState& st, const SelectItem& item, const std::optional<Value>& v) {
+    ++st.rows;
+    if (item.kind == SelectItem::Kind::Count && !item.field.empty()) {
+        // COUNT(field): only rows where the field resolves.
+        if (!v) --st.rows;
+    }
+    if (!v) return;
+    auto d = value_as_double(*v);
+    if (!d) return;  // String field under a numeric aggregate: skipped.
+    ++st.numeric_seen;
+    st.sum += *d;
+    if (st.numeric_seen == 1 || *d < st.min) st.min = *d;
+    if (st.numeric_seen == 1 || *d > st.max) st.max = *d;
+}
+
+/// Render one aggregate's final value for the table.
+std::string agg_finish(const SelectItem& item, const AggState& st) {
+    switch (item.kind) {
+        case SelectItem::Kind::Count:
+            return std::to_string(st.rows);
+        case SelectItem::Kind::Sum:
+            return st.numeric_seen > 0 ? format_double(st.sum) : "0";
+        case SelectItem::Kind::Avg:
+            return st.numeric_seen > 0
+                ? format_double(st.sum / static_cast<double>(st.numeric_seen))
+                : "-";
+        case SelectItem::Kind::Min:
+            return st.numeric_seen > 0 ? format_double(st.min) : "-";
+        case SelectItem::Kind::Max:
+            return st.numeric_seen > 0 ? format_double(st.max) : "-";
+        default:
+            return "?";
+    }
+}
+
+/// Column header for one select item.
+std::string agg_header(const SelectItem& item) {
+    switch (item.kind) {
+        case SelectItem::Kind::Count:
+            return "COUNT(" + (item.field.empty() ? "*" : item.field) + ")";
+        case SelectItem::Kind::Avg:   return "AVG(" + item.field + ")";
+        case SelectItem::Kind::Sum:   return "SUM(" + item.field + ")";
+        case SelectItem::Kind::Min:   return "MIN(" + item.field + ")";
+        case SelectItem::Kind::Max:   return "MAX(" + item.field + ")";
+        default: return "?";
+    }
+}
+
+/// One output row of the aggregate table: group key (optional) + per-item states.
+struct AggGroup {
+    std::optional<Value> key;   // GROUP BY value (nullopt without GROUP BY)
+    std::vector<AggState> cells;
+};
+
+/// Compute and render the aggregate table for a collected row set.
+/// `field_of` maps a row to its value for a field name. Returns a
+/// message-rendered result (data stays monostate, like STATS/HELP).
+template<typename Row, typename FieldFn>
+QueryResult render_aggregates(
+    const std::vector<Row>& rows, const SelectStmt& stmt, FieldFn field_of) {
+
+    // One accumulator column per select item, group order = first appearance.
+    std::vector<AggGroup> groups;
+    for (const auto& row : rows) {
+        std::optional<Value> key;
+        if (!stmt.group_by.empty()) {
+            key = field_of(row, stmt.group_by);
+        }
+        AggGroup* grp = nullptr;
+        for (auto& g : groups) {
+            const bool same = (g.key.has_value() == key.has_value()) &&
+                (!key || format_value(*g.key) == format_value(*key));
+            if (same) { grp = &g; break; }
+        }
+        if (!grp) {
+            groups.push_back(AggGroup{
+                .key = key,
+                .cells = std::vector<AggState>(stmt.items.size())});
+            grp = &groups.back();
+        }
+        for (std::size_t i = 0; i < stmt.items.size(); ++i) {
+            const auto& item = stmt.items[i];
+            if (!item.is_aggregate()) continue;  // GROUP BY column: no cell
+            agg_accumulate(grp->cells[i], item, field_of(row, item.field));
+        }
+    }
+
+    // Paging over groups (LIMIT/OFFSET).
+    const auto total = groups.size();
+    std::size_t begin = std::min<std::size_t>(stmt.offset, total);
+    std::size_t end = total;
+    if (stmt.limit > 0)
+        end = std::min<std::size_t>(begin + stmt.limit, total);
+    const std::size_t shown = (end > begin) ? end - begin : 0;
+
+    std::ostringstream oss;
+    oss << shown << " group(s)";
+    if (total > shown) oss << " of " << total;
+    oss << "\n  ";
+    if (!stmt.group_by.empty())
+        oss << std::left << std::setw(14) << upper_field(stmt.group_by);
+    for (const auto& item : stmt.items) {
+        if (!item.is_aggregate()) continue;
+        oss << std::left << std::setw(14) << agg_header(item);
+    }
+    oss << "\n";
+    for (std::size_t gi = begin; gi < end; ++gi) {
+        const auto& g = groups[gi];
+        oss << "  ";
+        if (!stmt.group_by.empty()) {
+            if (g.key)
+                oss << std::left << std::setw(14) << format_value(*g.key);
+            else
+                oss << std::left << std::setw(14) << "(missing)";
+        }
+        for (std::size_t i = 0; i < stmt.items.size(); ++i) {
+            if (!stmt.items[i].is_aggregate()) continue;
+            oss << std::left << std::setw(14) << agg_finish(stmt.items[i], g.cells[i]);
+        }
+        oss << "\n";
+    }
+
+    return QueryResult{.success = true,
+                      .message = oss.str(),
+                      .data = {}};
+}
+
+/// Validate select items against a field table; returns an error message on
+/// an unknown field or a non-numeric field under AVG/SUM/MIN/MAX.
+std::optional<std::string> validate_agg_items(
+    const SelectStmt& stmt, const FieldSpec* specs, std::size_t n) {
+    for (const auto& item : stmt.items) {
+        if (!item.is_aggregate()) continue;
+        const bool needs_value = item.kind != SelectItem::Kind::Count ||
+                                !item.field.empty();
+        if (needs_value) {
+            const auto* spec = find_field_spec(specs, n, item.field);
+            if (!spec)
+                return "Unknown aggregation field '" + item.field + "'";
+            if (spec->numeric) continue;
+            if (item.kind == SelectItem::Kind::Count) continue;  // COUNT(field) ok
+            return "Aggregate " + agg_header(item) +
+                   " needs a numeric field";
+        }
+    }
+    if (!stmt.group_by.empty()) {
+        if (!find_field_spec(specs, n, stmt.group_by))
+            return "Unknown GROUP BY field '" + stmt.group_by + "'";
+    }
+    return std::nullopt;
+}
+
+/// Apply LIMIT/OFFSET to a collected row vector.
+template<typename Row>
+void apply_paging(std::vector<Row>& rows, uint32_t limit, uint32_t offset) {
+    if (offset > 0) {
+        rows.erase(rows.begin(),
+                  rows.begin() + static_cast<std::ptrdiff_t>(
+                      std::min<std::size_t>(offset, rows.size())));
+    }
+    if (limit > 0 && rows.size() > static_cast<std::size_t>(limit)) {
+        rows.resize(static_cast<std::size_t>(limit));
+    }
 }
 
 } // anonymous namespace
@@ -189,6 +669,178 @@ std::string QueryResult::format() const {
     return oss.str();
 }
 
+// ---- QueryResult::format_json (T2-12 serialization region) ---------------------
+
+namespace {
+
+/// Render one result row as a JSON array (no outer whitespace). Row shapes
+/// mirror the variant's columns; list-shaped fields (members, path,
+/// proposals) nest as arrays.
+std::string node_row_json(const NodeRow& r) {
+    util::JsonWriter w;
+    w.begin_array();
+    w.value(r.node_id);
+    w.value(r.degree);
+    w.value(r.community);
+    w.value(r.ch_score);
+    w.value(r.text_snippet);
+    w.end_array();
+    return w.take();
+}
+
+std::string edge_row_json(const EdgeRow& r) {
+    util::JsonWriter w;
+    w.begin_array();
+    w.value(r.source);
+    w.value(r.target);
+    w.value(r.weight);
+    w.value(r.conductivity);
+    w.value(util::edge_type_name(r.type));
+    w.end_array();
+    return w.take();
+}
+
+std::string cluster_row_json(const ClusterRow& r) {
+    util::JsonWriter w;
+    w.begin_array();
+    w.value(r.cluster_id);
+    w.value(r.member_count);
+    w.value(r.center_value);
+    w.begin_array();
+    for (uint32_t m : r.members) w.value(m);
+    w.end_array();
+    w.end_array();
+    return w.take();
+}
+
+std::string path_row_json(const PathResult& r) {
+    util::JsonWriter w;
+    w.begin_array();
+    w.begin_array();
+    for (uint32_t n : r.path) w.value(n);
+    w.end_array();
+    w.value(r.total_conductivity);
+    w.value(r.alive_edges);
+    w.value(r.iterations);
+    w.end_array();
+    return w.take();
+}
+
+std::string prediction_row_json(const PredictionResult& r) {
+    util::JsonWriter w;
+    w.begin_array();
+    w.begin_array();
+    for (const auto& p : r.proposals) {
+        w.begin_array();
+        w.value(p.source);
+        w.value(p.target);
+        w.value(p.score);
+        w.end_array();
+    }
+    w.end_array();
+    w.value(r.candidates_evaluated);
+    w.value(r.links_inserted);
+    w.end_array();
+    return w.take();
+}
+
+std::string homology_row_json(const HomologyResult& r) {
+    util::JsonWriter w;
+    w.begin_array();
+    w.value(r.betti_0);
+    w.value(r.betti_1);
+    w.value(r.total_intervals);
+    w.value(r.max_persistence_0);
+    w.value(r.max_persistence_1);
+    w.value(r.barcode_text);
+    w.end_array();
+    return w.take();
+}
+
+std::string consistency_row_json(const ConsistencyQueryResult& r) {
+    util::JsonWriter w;
+    w.begin_array();
+    w.value(r.nodes_examined);
+    w.value(r.edges_examined);
+    w.value(r.flagged_count);
+    w.value(r.consistent_components);
+    w.value(r.total_components);
+    w.value(r.inconsistent_edges);
+    w.value(r.mean_delta);
+    w.value(r.max_delta);
+    w.value(r.frobenius_norm);
+    w.value(r.threshold);
+    w.value(r.report_text);
+    w.end_array();
+    return w.take();
+}
+
+} // anonymous namespace
+
+std::string QueryResult::format_json() const {
+    std::vector<std::string_view> columns;
+    std::vector<std::string> rows;
+
+    std::visit([&](auto& d) {
+        using T = std::decay_t<decltype(d)>;
+
+        if constexpr (std::is_same_v<T, std::monostate>) {
+            // STATS / HELP / failures: the message is the payload.
+        } else if constexpr (std::is_same_v<T, std::vector<NodeRow>>) {
+            columns = {"node_id", "degree", "community", "ch_score",
+                       "text_snippet"};
+            rows.reserve(d.size());
+            for (const auto& r : d) rows.push_back(node_row_json(r));
+        } else if constexpr (std::is_same_v<T, std::vector<EdgeRow>>) {
+            columns = {"source", "target", "weight", "conductivity",
+                       "type"};
+            rows.reserve(d.size());
+            for (const auto& r : d) rows.push_back(edge_row_json(r));
+        } else if constexpr (std::is_same_v<T, std::vector<ClusterRow>>) {
+            columns = {"cluster_id", "member_count", "center_value",
+                       "members"};
+            rows.reserve(d.size());
+            for (const auto& r : d) rows.push_back(cluster_row_json(r));
+        } else if constexpr (std::is_same_v<T, PathResult>) {
+            columns = {"path", "total_conductivity", "alive_edges",
+                       "iterations"};
+            if (!d.path.empty()) rows.push_back(path_row_json(d));
+        } else if constexpr (std::is_same_v<T, PredictionResult>) {
+            columns = {"proposals", "candidates_evaluated",
+                       "links_inserted"};
+            rows.push_back(prediction_row_json(d));
+        } else if constexpr (std::is_same_v<T, HomologyResult>) {
+            columns = {"betti_0", "betti_1", "total_intervals",
+                       "max_persistence_0", "max_persistence_1",
+                       "barcode_text"};
+            rows.push_back(homology_row_json(d));
+        } else if constexpr (std::is_same_v<T, ConsistencyQueryResult>) {
+            columns = {"nodes_examined", "edges_examined", "flagged_count",
+                       "consistent_components", "total_components",
+                       "inconsistent_edges", "mean_delta", "max_delta",
+                       "frobenius_norm", "threshold", "report_text"};
+            rows.push_back(consistency_row_json(d));
+        }
+    }, data);
+
+    util::JsonWriter w;
+    w.begin_object();
+    w.key("success");
+    w.value(success);
+    w.key("columns");
+    w.begin_array();
+    for (auto& c : columns) w.value(c);
+    w.end_array();
+    w.key("rows");
+    w.begin_array();
+    for (auto& r : rows) w.raw(r);
+    w.end_array();
+    w.key("message");
+    w.value(message);
+    w.end_object();
+    return w.take();
+}
+
 // ---- Executor ---------------------------------------------------------------
 
 Executor::Executor(ExecutorContext ctx) : ctx_(std::move(ctx)) {}
@@ -213,6 +865,7 @@ QueryResult Executor::execute(const Statement& stmt) {
         if constexpr (std::is_same_v<T, CommunityStmt>) return exec_community(s);
         if constexpr (std::is_same_v<T, StatsStmt>)    return exec_stats(s);
         if constexpr (std::is_same_v<T, HelpStmt>)     return exec_help(s);
+        if constexpr (std::is_same_v<T, DescribeStmt>) return exec_describe(s);
     }, stmt);
 }
 
@@ -229,6 +882,17 @@ QueryResult Executor::exec_select(const SelectStmt& stmt) {
                 .community = (ctx_.communities && i < ctx_.communities->size())
                              ? (*ctx_.communities)[i] : 0u, .text_snippet = {}});
         }
+        if (stmt.has_aggregates() || !stmt.group_by.empty()) {
+            if (auto err = validate_agg_items(
+                    stmt, kNodeAggFields, std::size(kNodeAggFields))) {
+                return QueryResult{.success = false, .message = *err, .data = {}};
+            }
+            return render_aggregates(rows, stmt,
+                [](const NodeRow& r, const std::string& f) {
+                    return node_row_field(r, f);
+                });
+        }
+        apply_paging(rows, stmt.limit, stmt.offset);
         return QueryResult{.success = true,
                            .message = std::to_string(rows.size()) + " node(s) matched",
                            .data = std::move(rows)};
@@ -242,6 +906,17 @@ QueryResult Executor::exec_select(const SelectStmt& stmt) {
                                    .weight = e.weight, .conductivity = e.conductivity,
                                    .type = static_cast<uint8_t>(e.type)});
         });
+        if (stmt.has_aggregates() || !stmt.group_by.empty()) {
+            if (auto err = validate_agg_items(
+                    stmt, kEdgeAggFields, std::size(kEdgeAggFields))) {
+                return QueryResult{.success = false, .message = *err, .data = {}};
+            }
+            return render_aggregates(rows, stmt,
+                [](const EdgeRow& r, const std::string& f) {
+                    return edge_row_field(r, f);
+                });
+        }
+        apply_paging(rows, stmt.limit, stmt.offset);
         return QueryResult{.success = true,
                            .message = std::to_string(rows.size()) + " edge(s) matched",
                            .data = std::move(rows)};
@@ -262,6 +937,17 @@ QueryResult Executor::exec_select(const SelectStmt& stmt) {
                                       .member_count = static_cast<uint32_t>(rn.members.size()),
                                       .center_value = rn.interval_center,
                                       .members = rn.members});
+        if (stmt.has_aggregates() || !stmt.group_by.empty()) {
+            if (auto err = validate_agg_items(
+                    stmt, kClusterAggFields, std::size(kClusterAggFields))) {
+                return QueryResult{.success = false, .message = *err, .data = {}};
+            }
+            return render_aggregates(rows, stmt,
+                [](const ClusterRow& r, const std::string& f) {
+                    return cluster_row_field(r, f);
+                });
+        }
+        apply_paging(rows, stmt.limit, stmt.offset);
         return QueryResult{.success = true,
                            .message = std::to_string(rows.size()) + " cluster(s)",
                            .data = std::move(rows)};
@@ -527,6 +1213,23 @@ QueryResult Executor::exec_search(const SearchStmt& stmt) {
         });
     }
 
+    // FILTER IN community[M]: keep only nodes whose Louvain label is M.
+    // The filter runs over the k candidates HNSW returned, so the result
+    // can hold fewer than k rows (see CQL_USAGE.md for the recall note).
+    if (stmt.has_community_filter) {
+        if (!ctx_.communities) {
+            return QueryResult{.success = false,
+                               .message = "No community labels available. "
+                                          "Run COMMUNITY first.", .data = {}};
+        }
+        std::erase_if(rows, [this, &stmt](const NodeRow& row) {
+            const uint32_t label =
+                (row.node_id < ctx_.communities->size())
+                    ? (*ctx_.communities)[row.node_id] : 0u;
+            return label != stmt.community_label;
+        });
+    }
+
     return QueryResult{.success = true,
                        .message = std::to_string(rows.size()) +
                                   " result(s) for SEARCH \"" + stmt.query_text + "\"",
@@ -747,7 +1450,8 @@ QueryResult Executor::exec_stats([[maybe_unused]] const StatsStmt& stmt) {
     auto m = g.num_edges() / 2;
     uint32_t max_deg = 0, min_deg = (n > 0) ? g.degree(0) : 0;
     double sum_deg = 0.0;
-    uint32_t original = 0, hnsw_e = 0, hallucinated = 0, physarum_e = 0;
+    uint32_t original = 0, hnsw_e = 0, hallucinated = 0, physarum_e = 0,
+             manual = 0;
     for (uint32_t i = 0; i < n; ++i) {
         uint32_t d = g.degree(i);
         max_deg = std::max(max_deg, d);
@@ -761,6 +1465,7 @@ QueryResult Executor::exec_stats([[maybe_unused]] const StatsStmt& stmt) {
             case core::EdgeType::HNSW:         ++hnsw_e; break;
             case core::EdgeType::Hallucinated: ++hallucinated; break;
             case core::EdgeType::Physarum:     ++physarum_e; break;
+            case core::EdgeType::Manual:        ++manual; break;
         }
     });
     double avg_deg = (n > 0) ? sum_deg / static_cast<double>(n) : 0.0;
@@ -774,7 +1479,8 @@ QueryResult Executor::exec_stats([[maybe_unused]] const StatsStmt& stmt) {
         << "  Original:       " << original << "\n"
         << "  HNSW:           " << hnsw_e << "\n"
         << "  Hallucinated:   " << hallucinated << "\n"
-        << "  Physarum:       " << physarum_e;
+        << "  Physarum:       " << physarum_e << "\n"
+        << "  Manual:         " << manual;
     return QueryResult{.success = true, .message = oss.str(), .data = {}};
 }
 
@@ -783,19 +1489,21 @@ QueryResult Executor::exec_help([[maybe_unused]] const HelpStmt& stmt) {
         .message =
         "Apeiron CQL — Categorical Query Language\n\n"
         "Commands:\n"
-        "  SELECT * FROM nodes [WHERE condition]     Query nodes\n"
-        "  SELECT * FROM edges [WHERE condition]     Query edges\n"
-        "  SELECT * FROM clusters                    Query Mapper clusters\n"
+        "  SELECT items FROM source [WHERE cond] [GROUP BY field] [LIMIT n [OFFSET m]]\n"
+        "                                            Query rows or aggregates\n"
+        "  SELECT COUNT(*), community FROM nodes GROUP BY community\n"
+        "  SELECT AVG(weight) FROM edges LIMIT 5\n"
         "  PREDICT [threshold=F] [max=N]             CH link prediction (threshold=0.1, max=1000)\n"
         "  PATHFIND src TO dst [iterations=N] [decay=F]  Physarum pathfinding (defaults: physarum.* config)\n"
         "  NEAREST node_id [k=N]                     k-NN with graph-link rerank (k=5)\n"
-        "  SEARCH \"text\" [k=N]                       Semantic search by text (k=10)\n"
+        "  SEARCH \"text\" [k=N] [FILTER IN community[M]]  Semantic search (k=10)\n"
         "  HOMOLOGY [max_dim=N] [threshold=F] [sample=N]  Persistence barcodes (sample=0 = auto)\n"
         "  CONSISTENCY [threshold=F] [sample=N] [scope=global|local]  Sheaf check (scope reserved)\n"
         "  MAPPER [intervals=N] [overlap=F] [eps=F] [min_pts=N] [lens=degree|eccentricity|density|component]\n"
         "                                            TDA Mapper (intervals=10, overlap=0.3, eps=0.5, min_pts=3)\n"
         "  COMMUNITY [iterations=N] [seed=N]            Louvain communities (persisted when arena writable)\n"
         "  STATS                                     Show graph statistics\n"
+        "  DESCRIBE                                  Schema: components, entities, edges, communities\n"
         "  HELP                                      This help text\n\n"
         "WHERE conditions:\n"
         "  degree > N         Node degree filter\n"
@@ -804,6 +1512,8 @@ QueryResult Executor::exec_help([[maybe_unused]] const HelpStmt& stmt) {
         "  type = Name        Edge type (Original/Hallucinated/Physarum/HNSW)\n"
         "  weight > F         Edge weight filter\n"
         "  conductivity > F   Edge conductivity filter\n"
+        "  text CONTAINS \"s\"   Node text snippet contains s (case-insensitive)\n"
+        "  metadata[\"k\"] > V   Top-level metadata JSON key comparison\n"
         "  connected_to(N)    Node is neighbor of N\n"
         "  has_type(Name)     Node has edge of given type\n"
         "  isolated()         Node has degree 0\n"
@@ -811,7 +1521,64 @@ QueryResult Executor::exec_help([[maybe_unused]] const HelpStmt& stmt) {
         "  cond AND cond      Boolean conjunction\n"
         "  cond OR cond       Boolean disjunction\n"
         "  NOT cond           Boolean negation\n"
-        "  (cond)             Grouping", .data = {}};
+        "  (cond)             Grouping\n\n"
+        "Aggregates: COUNT(*), COUNT(field), AVG/SUM/MIN/MAX(field) over numeric\n"
+        "fields; GROUP BY groups rows by one field. LIMIT/OFFSET page the output.", .data = {}};
+}
+
+QueryResult Executor::exec_describe([[maybe_unused]] const DescribeStmt& stmt) {
+    std::optional<std::pair<uint64_t, uint64_t>> census;
+    if (ctx_.entity_census) census = ctx_.entity_census();
+
+    if (!ctx_.graph && !ctx_.registry && !census)
+        return QueryResult{.success = false,
+            .message = "Nothing to describe: no graph or arena schema loaded",
+            .data = {}};
+
+    std::ostringstream oss;
+    oss << "Schema:";
+
+    if (census)
+        oss << "\n  Entities: " << census->first << " live / " << census->second << " capacity";
+
+    if (ctx_.graph) {
+        auto& g = *ctx_.graph;
+        uint64_t edges = 0;
+        std::map<uint8_t, uint64_t> edge_counts;
+        g.for_each_edge([&](uint32_t src, const core::HalfEdge& e) {
+            if (src > e.target) return;
+            ++edges;
+            ++edge_counts[static_cast<uint8_t>(e.type)];
+        });
+        oss << "\n  Graph: " << g.num_nodes() << " nodes, " << edges << " edges (undirected)";
+        const uint8_t known_max = static_cast<uint8_t>(core::EdgeType::Physarum);
+        for (const auto& [type, count] : edge_counts) {
+            std::string label = (type <= known_max)
+                ? edge_type_str(static_cast<core::EdgeType>(type))
+                : "Type " + std::to_string(type);
+            oss << "\n    " << std::left << std::setw(14) << label << count;
+        }
+        if (ctx_.communities) {
+            std::set<uint32_t> labels(ctx_.communities->begin(), ctx_.communities->end());
+            oss << "\n  Communities: " << labels.size() << " distinct labels";
+        }
+    }
+
+    if (ctx_.registry && ctx_.registry->registered_count() > 0) {
+        oss << "\n  Components:";
+        for (uint32_t id = 0; id < ctx_.registry->registered_count(); ++id) {
+            const auto* m = ctx_.registry->meta(id);
+            if (!m || !(m->flags & core::kComponentRegistered)) continue;
+            uint64_t slots = (m->element_size > 0) ? m->array_size / m->element_size : 0;
+            oss << "\n    " << std::left << std::setw(24) << m->name
+                << std::right << std::setw(6) << m->element_size << " B  align "
+                << std::setw(2) << m->element_alignment << "  ";
+            if (census) oss << census->first << "/" << slots << " slots";
+            else        oss << slots << " slots";
+        }
+    }
+
+    return QueryResult{.success = true, .message = oss.str(), .data = {}};
 }
 
 // ---- Condition evaluation ---------------------------------------------------
@@ -820,6 +1587,26 @@ bool Executor::eval_condition(const Condition& cond, uint32_t node_id) const {
     return std::visit([&](auto& n) -> bool {
         using T = std::decay_t<decltype(n)>;
         if constexpr (std::is_same_v<T, Comparison>) {
+            if (!n.metadata_key.empty()) {
+                if (!ctx_.get_metadata) return false;
+                std::string json = ctx_.get_metadata(node_id);
+                if (json.empty()) return false;
+                auto mv = json_top_level_value(json, n.metadata_key);
+                if (!mv) return false;
+                return compare_metadata_value(*mv, n.op, n.value);
+            }
+            if (n.op == CompOp::Contains) {
+                std::string haystack;
+                if (n.field == "text") {
+                    if (!ctx_.get_text) return false;
+                    haystack = ctx_.get_text(node_id);
+                } else {
+                    auto fv = node_field(node_id, n.field);
+                    if (!fv) return false;
+                    haystack = format_value(*fv);
+                }
+                return ascii_icontains(haystack, format_value(n.value));
+            }
             auto fv = node_field(node_id, n.field);
             if (!fv) return false;
             auto lhs = value_as_double(*fv);
@@ -846,6 +1633,12 @@ bool Executor::eval_edge_condition(
     return std::visit([&](auto& n) -> bool {
         using T = std::decay_t<decltype(n)>;
         if constexpr (std::is_same_v<T, Comparison>) {
+            if (!n.metadata_key.empty()) return false;  // edges carry no metadata
+            if (n.op == CompOp::Contains) {
+                auto fv = edge_field(src, edge, n.field);
+                if (!fv) return false;
+                return ascii_icontains(format_value(*fv), format_value(n.value));
+            }
             auto fv = edge_field(src, edge, n.field);
             if (!fv) return false;
             auto lhs = value_as_double(*fv);

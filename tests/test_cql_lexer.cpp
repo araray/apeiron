@@ -250,7 +250,9 @@ TEST(CQLLexer, NamedArgs) {
     EXPECT_EQ(tokens[1].lexeme, "threshold");
     EXPECT_EQ(tokens[2].type, TokenType::Eq);
     EXPECT_EQ(tokens[3].type, TokenType::Float);
-    EXPECT_EQ(tokens[4].type, TokenType::Identifier);
+    // "max" is a reserved aggregation keyword (T2-15); it still serves
+    // as a named-arg name via its lexeme.
+    EXPECT_EQ(tokens[4].type, TokenType::Max);
     EXPECT_EQ(tokens[4].lexeme, "max");
     EXPECT_EQ(tokens[5].type, TokenType::Eq);
     EXPECT_EQ(tokens[6].type, TokenType::Integer);
@@ -309,4 +311,114 @@ TEST(CQLLexer, PeekDoesNotAdvance) {
 
     auto t2 = lex.next_token();
     EXPECT_EQ(t2.type, TokenType::End);
+}
+
+// ---- Aggregation / paging / metadata keywords (T2-15) ----------------------
+
+TEST(CQLLexer, AggregationAndPagingKeywords) {
+    auto tokens = tokenize(
+        "COUNT AVG SUM MIN MAX GROUP BY LIMIT OFFSET CONTAINS FILTER IN DESCRIBE");
+    EXPECT_EQ(tokens[0].type,  TokenType::Count);
+    EXPECT_EQ(tokens[1].type,  TokenType::Avg);
+    EXPECT_EQ(tokens[2].type,  TokenType::Sum);
+    EXPECT_EQ(tokens[3].type,  TokenType::Min);
+    EXPECT_EQ(tokens[4].type,  TokenType::Max);
+    EXPECT_EQ(tokens[5].type,  TokenType::Group);
+    EXPECT_EQ(tokens[6].type,  TokenType::By);
+    EXPECT_EQ(tokens[7].type,  TokenType::Limit);
+    EXPECT_EQ(tokens[8].type,  TokenType::Offset);
+    EXPECT_EQ(tokens[9].type,  TokenType::Contains);
+    EXPECT_EQ(tokens[10].type, TokenType::Filter);
+    EXPECT_EQ(tokens[11].type, TokenType::In);
+    EXPECT_EQ(tokens[12].type, TokenType::Describe);
+    EXPECT_EQ(tokens[13].type, TokenType::End);
+}
+
+TEST(CQLLexer, NewKeywordsCaseInsensitive) {
+    auto t1 = tokenize("count");
+    EXPECT_EQ(t1[0].type, TokenType::Count);
+    auto t2 = tokenize("contains");
+    EXPECT_EQ(t2[0].type, TokenType::Contains);
+    auto t3 = tokenize("DeScRiBe");
+    EXPECT_EQ(t3[0].type, TokenType::Describe);
+}
+
+TEST(CQLLexer, BracketTokens) {
+    auto tokens = tokenize("[ ]");
+    EXPECT_EQ(tokens[0].type, TokenType::Lbracket);
+    EXPECT_EQ(tokens[0].lexeme, "[");
+    EXPECT_EQ(tokens[1].type, TokenType::Rbracket);
+    EXPECT_EQ(tokens[1].lexeme, "]");
+    EXPECT_EQ(tokens[2].type, TokenType::End);
+}
+
+TEST(CQLLexer, AggregateSelectStatementTokens) {
+    auto tokens = tokenize(
+        "SELECT COUNT(*), community FROM nodes GROUP BY community "
+        "LIMIT 3 OFFSET 1");
+    ASSERT_EQ(tokens.size(), 17u);
+    EXPECT_EQ(tokens[0].type,  TokenType::Select);
+    EXPECT_EQ(tokens[1].type,  TokenType::Count);
+    EXPECT_EQ(tokens[2].type,  TokenType::Lparen);
+    EXPECT_EQ(tokens[3].type,  TokenType::Star);
+    EXPECT_EQ(tokens[4].type,  TokenType::Rparen);
+    EXPECT_EQ(tokens[5].type,  TokenType::Comma);
+    EXPECT_EQ(tokens[6].type,  TokenType::Identifier);
+    EXPECT_EQ(tokens[6].lexeme, "community");
+    EXPECT_EQ(tokens[7].type,  TokenType::From);
+    EXPECT_EQ(tokens[8].type,  TokenType::Nodes);
+    EXPECT_EQ(tokens[9].type,  TokenType::Group);
+    EXPECT_EQ(tokens[10].type, TokenType::By);
+    EXPECT_EQ(tokens[11].type, TokenType::Identifier);
+    EXPECT_EQ(tokens[12].type, TokenType::Limit);
+    EXPECT_EQ(tokens[13].type, TokenType::Integer);
+    EXPECT_EQ(tokens[13].lexeme, "3");
+    EXPECT_EQ(tokens[14].type, TokenType::Offset);
+    EXPECT_EQ(tokens[15].type, TokenType::Integer);
+    EXPECT_EQ(tokens[15].lexeme, "1");
+    EXPECT_EQ(tokens[16].type, TokenType::End);
+}
+
+TEST(CQLLexer, MetadataPredicateTokens) {
+    auto tokens = tokenize("WHERE metadata[\"year\"] > 2020");
+    ASSERT_EQ(tokens.size(), 8u);
+    EXPECT_EQ(tokens[0].type, TokenType::Where);
+    EXPECT_EQ(tokens[1].type, TokenType::Identifier);
+    EXPECT_EQ(tokens[1].lexeme, "metadata");
+    EXPECT_EQ(tokens[2].type, TokenType::Lbracket);
+    EXPECT_EQ(tokens[3].type, TokenType::String);
+    EXPECT_EQ(tokens[3].lexeme, "year");
+    EXPECT_EQ(tokens[4].type, TokenType::Rbracket);
+    EXPECT_EQ(tokens[5].type, TokenType::Gt);
+    EXPECT_EQ(tokens[6].type, TokenType::Integer);
+    EXPECT_EQ(tokens[6].lexeme, "2020");
+    EXPECT_EQ(tokens[7].type, TokenType::End);
+}
+
+TEST(CQLLexer, SearchFilterTokens) {
+    auto tokens = tokenize("SEARCH \"ocean\" k=5 FILTER IN community[2]");
+    ASSERT_EQ(tokens.size(), 12u);
+    EXPECT_EQ(tokens[0].type,  TokenType::Search);
+    EXPECT_EQ(tokens[1].type,  TokenType::String);
+    EXPECT_EQ(tokens[1].lexeme, "ocean");
+    EXPECT_EQ(tokens[2].type,  TokenType::Identifier);
+    EXPECT_EQ(tokens[3].type,  TokenType::Eq);
+    EXPECT_EQ(tokens[4].type,  TokenType::Integer);
+    EXPECT_EQ(tokens[5].type,  TokenType::Filter);
+    EXPECT_EQ(tokens[6].type,  TokenType::In);
+    EXPECT_EQ(tokens[7].type,  TokenType::Identifier);
+    EXPECT_EQ(tokens[7].lexeme, "community");
+    EXPECT_EQ(tokens[8].type,  TokenType::Lbracket);
+    EXPECT_EQ(tokens[9].type,  TokenType::Integer);
+    EXPECT_EQ(tokens[9].lexeme, "2");
+    EXPECT_EQ(tokens[10].type, TokenType::Rbracket);
+    EXPECT_EQ(tokens[11].type, TokenType::End);
+}
+
+TEST(CQLLexer, NewTokenTypeNames) {
+    EXPECT_EQ(token_type_name(TokenType::Count), "COUNT");
+    EXPECT_EQ(token_type_name(TokenType::Contains), "CONTAINS");
+    EXPECT_EQ(token_type_name(TokenType::Describe), "DESCRIBE");
+    EXPECT_EQ(token_type_name(TokenType::Lbracket), "LBRACKET");
+    EXPECT_EQ(token_type_name(TokenType::Rbracket), "RBRACKET");
 }

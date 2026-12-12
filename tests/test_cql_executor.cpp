@@ -6,12 +6,23 @@
 #include "apeiron/query/Executor.hpp"
 #include "apeiron/query/Parser.hpp"
 #include "apeiron/core/Graph.hpp"
+#include "apeiron/core/HNSWIndex.hpp"
+#include "apeiron/core/HyperArena.hpp"
+#include "apeiron/systems/Ingest.hpp"
+#include "apeiron/systems/TopologyPersistence.hpp"
+#include "test_helpers.hpp"
 
 #include <gtest/gtest.h>
+
+#include <algorithm>
+#include <map>
+#include <string>
+#include <vector>
 
 using namespace apeiron;
 using namespace apeiron::query;
 using namespace apeiron::core;
+using apeiron::test::TempFile;
 
 // ---- Test fixture: builds a small graph for executor tests ------------------
 
@@ -517,8 +528,508 @@ TEST(QueryResultFormatTest, NoTextColumnWhenAllSnippetsEmpty) {
     r.success = true;
     r.message = "1 result(s)";
     r.data = std::vector<NodeRow>{
-        NodeRow{.node_id = 3, .degree = 2, .community = 0, .ch_score = 0.1f},
+        NodeRow{.node_id = 3, .degree = 2, .community = 0, .ch_score = 0.1f,
+                .text_snippet = {}},
     };
     auto formatted = r.format();
     EXPECT_EQ(formatted.find("TEXT"), std::string::npos);
+}
+
+// ---- SELECT aggregates (T2-15) ----------------------------------------------
+
+TEST_F(CQLExecutorTest, CountStarNodes) {
+    Executor exec(ctx);
+    auto result = exec.run("SELECT COUNT(*) FROM nodes");
+    EXPECT_TRUE(result.success);
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(result.data));
+    EXPECT_NE(result.message.find("1 group(s)"), std::string::npos);
+    EXPECT_NE(result.message.find("COUNT(*)"), std::string::npos);
+    EXPECT_NE(result.message.find("10"), std::string::npos);
+}
+
+TEST_F(CQLExecutorTest, CountStarWithWhere) {
+    Executor exec(ctx);
+    // Communities are 4/3/3 nodes.
+    auto plain = exec.run("SELECT * FROM nodes WHERE community = 0");
+    ASSERT_TRUE(plain.success);
+    EXPECT_EQ(std::get_if<std::vector<NodeRow>>(&plain.data)->size(), 4u);
+
+    auto r0 = exec.run("SELECT COUNT(*) FROM nodes WHERE community = 0");
+    EXPECT_TRUE(r0.success);
+    EXPECT_NE(r0.message.find("4"), std::string::npos);
+
+    auto r1 = exec.run("SELECT COUNT(*) FROM nodes WHERE community = 1");
+    EXPECT_TRUE(r1.success);
+    EXPECT_NE(r1.message.find("3"), std::string::npos);
+}
+
+TEST_F(CQLExecutorTest, CountStarGroupByCommunity) {
+    Executor exec(ctx);
+    auto result = exec.run(
+        "SELECT COUNT(*), community FROM nodes GROUP BY community");
+    EXPECT_TRUE(result.success);
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(result.data));
+    // 3 groups, all shown (no "of N" suffix).
+    EXPECT_NE(result.message.find("3 group(s)"), std::string::npos);
+    EXPECT_EQ(result.message.find("of 3"), std::string::npos);
+    // Group key column header + first-appearance order 0, 1, 2.
+    EXPECT_NE(result.message.find("COMMUNITY"), std::string::npos);
+}
+
+TEST_F(CQLExecutorTest, AggregateFunctionsOnEdges) {
+    Executor exec(ctx);
+    // 12 edges: 10 ring @ weight 1.0, hallucinated @ 0.5, physarum @ 0.3.
+    auto avg = exec.run("SELECT AVG(weight) FROM edges");
+    EXPECT_TRUE(avg.success);
+    EXPECT_NE(avg.message.find("0.900"), std::string::npos);
+
+    auto min = exec.run("SELECT MIN(weight) FROM edges");
+    EXPECT_TRUE(min.success);
+    EXPECT_NE(min.message.find("0.300"), std::string::npos);
+
+    auto max = exec.run("SELECT MAX(weight) FROM edges");
+    EXPECT_TRUE(max.success);
+    EXPECT_NE(max.message.find("1.000"), std::string::npos);
+}
+
+TEST_F(CQLExecutorTest, AggregateFunctionsOnNodes) {
+    Executor exec(ctx);
+    // Degrees: 0, 2, 5, 7 have 3; the other six have 2 → sum 24, avg 2.4.
+    auto sum = exec.run("SELECT SUM(degree) FROM nodes");
+    EXPECT_TRUE(sum.success);
+    EXPECT_NE(sum.message.find("24.000"), std::string::npos);
+
+    auto avg = exec.run("SELECT AVG(degree) FROM nodes");
+    EXPECT_TRUE(avg.success);
+    EXPECT_NE(avg.message.find("2.400"), std::string::npos);
+}
+
+TEST_F(CQLExecutorTest, CountStringFieldAllowed) {
+    Executor exec(ctx);
+    // COUNT(field) may count string fields (here: every edge has a type).
+    auto result = exec.run("SELECT COUNT(type) FROM edges");
+    EXPECT_TRUE(result.success);
+    EXPECT_NE(result.message.find("12"), std::string::npos);
+}
+
+TEST_F(CQLExecutorTest, AvgOnStringFieldRejected) {
+    Executor exec(ctx);
+    auto result = exec.run("SELECT AVG(type) FROM edges");
+    EXPECT_FALSE(result.success);
+    EXPECT_NE(result.message.find("numeric"), std::string::npos);
+}
+
+TEST_F(CQLExecutorTest, UnknownAggregateFieldRejected) {
+    Executor exec(ctx);
+    auto result = exec.run("SELECT SUM(bogus) FROM nodes");
+    EXPECT_FALSE(result.success);
+    EXPECT_NE(result.message.find("Unknown aggregation field"),
+              std::string::npos);
+}
+
+TEST_F(CQLExecutorTest, CountStarFromClustersAfterMapper) {
+    Executor exec(ctx);
+    auto m = exec.run("MAPPER intervals=5 overlap=0.3");
+    ASSERT_TRUE(m.success);
+    auto result = exec.run("SELECT COUNT(*) FROM clusters");
+    EXPECT_TRUE(result.success);
+    EXPECT_NE(result.message.find("group(s)"), std::string::npos);
+}
+
+// ---- LIMIT / OFFSET (T2-15) ---------------------------------------------------
+
+TEST_F(CQLExecutorTest, SelectLimit) {
+    Executor exec(ctx);
+    auto result = exec.run("SELECT * FROM nodes LIMIT 3");
+    EXPECT_TRUE(result.success);
+    auto* rows = std::get_if<std::vector<NodeRow>>(&result.data);
+    ASSERT_NE(rows, nullptr);
+    ASSERT_EQ(rows->size(), 3u);
+    EXPECT_EQ((*rows)[0].node_id, 0u);
+    EXPECT_EQ((*rows)[1].node_id, 1u);
+    EXPECT_EQ((*rows)[2].node_id, 2u);
+}
+
+TEST_F(CQLExecutorTest, SelectLimitOffset) {
+    Executor exec(ctx);
+    auto result = exec.run("SELECT * FROM nodes LIMIT 3 OFFSET 8");
+    EXPECT_TRUE(result.success);
+    auto* rows = std::get_if<std::vector<NodeRow>>(&result.data);
+    ASSERT_NE(rows, nullptr);
+    ASSERT_EQ(rows->size(), 2u);  // only nodes 8, 9 remain
+    EXPECT_EQ((*rows)[0].node_id, 8u);
+    EXPECT_EQ((*rows)[1].node_id, 9u);
+}
+
+TEST_F(CQLExecutorTest, SelectLimitZeroMeansAll) {
+    Executor exec(ctx);
+    auto result = exec.run("SELECT * FROM nodes LIMIT 0");
+    EXPECT_TRUE(result.success);
+    auto* rows = std::get_if<std::vector<NodeRow>>(&result.data);
+    ASSERT_NE(rows, nullptr);
+    EXPECT_EQ(rows->size(), 10u);
+}
+
+TEST_F(CQLExecutorTest, SelectEdgesLimit) {
+    Executor exec(ctx);
+    auto result = exec.run("SELECT * FROM edges LIMIT 5");
+    EXPECT_TRUE(result.success);
+    auto* rows = std::get_if<std::vector<EdgeRow>>(&result.data);
+    ASSERT_NE(rows, nullptr);
+    EXPECT_EQ(rows->size(), 5u);
+}
+
+TEST_F(CQLExecutorTest, GroupPagingLimit) {
+    Executor exec(ctx);
+    auto result = exec.run(
+        "SELECT COUNT(*), community FROM nodes GROUP BY community LIMIT 2");
+    EXPECT_TRUE(result.success);
+    EXPECT_NE(result.message.find("2 group(s) of 3"), std::string::npos);
+}
+
+TEST_F(CQLExecutorTest, GroupPagingLimitOffset) {
+    Executor exec(ctx);
+    auto result = exec.run(
+        "SELECT COUNT(*), community FROM nodes GROUP BY community "
+        "LIMIT 1 OFFSET 2");
+    EXPECT_TRUE(result.success);
+    // Only the third group (label 2) is shown.
+    EXPECT_NE(result.message.find("1 group(s) of 3"), std::string::npos);
+}
+
+// ---- CONTAINS (T2-15) --------------------------------------------------------
+
+TEST_F(CQLExecutorTest, TextContainsCaseInsensitive) {
+    ctx.get_text = [](uint32_t id) -> std::string {
+        if (id == 0) return "the ice ocean";
+        if (id == 3) return "dry land";
+        return "";
+    };
+    Executor exec(ctx);
+    auto result = exec.run("SELECT * FROM nodes WHERE text CONTAINS \"ICE\"");
+    EXPECT_TRUE(result.success);
+    auto* rows = std::get_if<std::vector<NodeRow>>(&result.data);
+    ASSERT_NE(rows, nullptr);
+    ASSERT_EQ(rows->size(), 1u);
+    EXPECT_EQ((*rows)[0].node_id, 0u);
+}
+
+TEST_F(CQLExecutorTest, TextContainsNoProviderMatchesNothing) {
+    // Without a text callback every node is filtered out gracefully.
+    Executor exec(ctx);
+    auto result = exec.run("SELECT * FROM nodes WHERE text CONTAINS \"ice\"");
+    EXPECT_TRUE(result.success);
+    auto* rows = std::get_if<std::vector<NodeRow>>(&result.data);
+    ASSERT_NE(rows, nullptr);
+    EXPECT_TRUE(rows->empty());
+}
+
+TEST_F(CQLExecutorTest, EdgeTypeContains) {
+    Executor exec(ctx);
+    auto result = exec.run(
+        "SELECT * FROM edges WHERE type CONTAINS \"hallu\"");
+    EXPECT_TRUE(result.success);
+    auto* rows = std::get_if<std::vector<EdgeRow>>(&result.data);
+    ASSERT_NE(rows, nullptr);
+    ASSERT_EQ(rows->size(), 1u);
+    EXPECT_EQ((*rows)[0].source, 0u);
+    EXPECT_EQ((*rows)[0].target, 5u);
+}
+
+TEST_F(CQLExecutorTest, NumericFieldContains) {
+    // Degrees render as "2"/"3"; CONTAINS matches the formatted text.
+    Executor exec(ctx);
+    auto result = exec.run("SELECT * FROM nodes WHERE degree CONTAINS \"3\"");
+    EXPECT_TRUE(result.success);
+    auto* rows = std::get_if<std::vector<NodeRow>>(&result.data);
+    ASSERT_NE(rows, nullptr);
+    EXPECT_EQ(rows->size(), 4u);  // nodes 0, 2, 5, 7
+}
+
+// ---- Metadata predicates (T2-15) ----------------------------------------------
+
+TEST_F(CQLExecutorTest, MetadataPredicateNumeric) {
+    ctx.get_metadata = [](uint32_t id) -> std::string {
+        switch (id) {
+            case 0: return R"({"year":2021,"author":"Grace"})";
+            case 1: return R"({"year":2019})";
+            case 3: return R"({"year":2022.5,"tags":[1,2]})";
+            default: return "";
+        }
+    };
+    Executor exec(ctx);
+    auto result = exec.run("SELECT * FROM nodes WHERE metadata[\"year\"] > 2020");
+    EXPECT_TRUE(result.success);
+    auto* rows = std::get_if<std::vector<NodeRow>>(&result.data);
+    ASSERT_NE(rows, nullptr);
+    ASSERT_EQ(rows->size(), 2u);
+    EXPECT_EQ((*rows)[0].node_id, 0u);
+    EXPECT_EQ((*rows)[1].node_id, 3u);
+}
+
+TEST_F(CQLExecutorTest, MetadataPredicateString) {
+    ctx.get_metadata = [](uint32_t id) -> std::string {
+        return id == 0 ? R"({"author":"Grace"})" : "";
+    };
+    Executor exec(ctx);
+    auto result = exec.run(
+        "SELECT * FROM nodes WHERE metadata[\"author\"] = \"Grace\"");
+    EXPECT_TRUE(result.success);
+    auto* rows = std::get_if<std::vector<NodeRow>>(&result.data);
+    ASSERT_NE(rows, nullptr);
+    ASSERT_EQ(rows->size(), 1u);
+    EXPECT_EQ((*rows)[0].node_id, 0u);
+
+    // CONTAINS over metadata is case-insensitive.
+    auto ci = exec.run(
+        "SELECT * FROM nodes WHERE metadata[\"author\"] CONTAINS \"grace\"");
+    ASSERT_TRUE(ci.success);
+    EXPECT_EQ(std::get_if<std::vector<NodeRow>>(&ci.data)->size(), 1u);
+}
+
+TEST_F(CQLExecutorTest, MetadataDottedSynonym) {
+    ctx.get_metadata = [](uint32_t id) -> std::string {
+        return id == 1 ? R"({"year":2019})" : "";
+    };
+    Executor exec(ctx);
+    auto result = exec.run("SELECT * FROM nodes WHERE metadata.year = 2019");
+    EXPECT_TRUE(result.success);
+    auto* rows = std::get_if<std::vector<NodeRow>>(&result.data);
+    ASSERT_NE(rows, nullptr);
+    ASSERT_EQ(rows->size(), 1u);
+    EXPECT_EQ((*rows)[0].node_id, 1u);
+}
+
+TEST_F(CQLExecutorTest, MetadataMissingKeyFiltersRow) {
+    ctx.get_metadata = [](uint32_t id) -> std::string {
+        return id == 0 ? R"({"year":2021})" : R"({"author":"x"})";
+    };
+    Executor exec(ctx);
+    auto result = exec.run("SELECT * FROM nodes WHERE metadata[\"year\"] > 0");
+    EXPECT_TRUE(result.success);
+    auto* rows = std::get_if<std::vector<NodeRow>>(&result.data);
+    ASSERT_NE(rows, nullptr);
+    ASSERT_EQ(rows->size(), 1u);  // only node 0 carries "year"
+}
+
+TEST_F(CQLExecutorTest, MetadataNoProviderMatchesNothing) {
+    Executor exec(ctx);
+    auto result = exec.run("SELECT * FROM nodes WHERE metadata[\"year\"] > 0");
+    EXPECT_TRUE(result.success);
+    auto* rows = std::get_if<std::vector<NodeRow>>(&result.data);
+    ASSERT_NE(rows, nullptr);
+    EXPECT_TRUE(rows->empty());
+}
+
+TEST_F(CQLExecutorTest, MetadataCompositeValueRawJson) {
+    ctx.get_metadata = [](uint32_t id) -> std::string {
+        return id == 3 ? R"({"tags":[1,2]})" : "";
+    };
+    Executor exec(ctx);
+    auto result = exec.run(
+        "SELECT * FROM nodes WHERE metadata[\"tags\"] CONTAINS \"1\"");
+    EXPECT_TRUE(result.success);
+    auto* rows = std::get_if<std::vector<NodeRow>>(&result.data);
+    ASSERT_NE(rows, nullptr);
+    ASSERT_EQ(rows->size(), 1u);
+    EXPECT_EQ((*rows)[0].node_id, 3u);
+}
+
+TEST_F(CQLExecutorTest, MetadataNumberStringCoercion) {
+    ctx.get_metadata = [](uint32_t id) -> std::string {
+        return id == 0 ? R"({"year":2021})" : R"({"year":"2019"})";
+    };
+    Executor exec(ctx);
+    // JSON number vs quoted literal: the string side coerces.
+    auto result = exec.run("SELECT * FROM nodes WHERE metadata[\"year\"] = \"2021\"");
+    EXPECT_TRUE(result.success);
+    auto* rows = std::get_if<std::vector<NodeRow>>(&result.data);
+    ASSERT_NE(rows, nullptr);
+    ASSERT_EQ(rows->size(), 1u);
+    EXPECT_EQ((*rows)[0].node_id, 0u);
+}
+
+TEST_F(CQLExecutorTest, MetadataPredicateWithBooleanCombination) {
+    ctx.get_metadata = [](uint32_t id) -> std::string {
+        return id < 4 ? R"({"year":2021})" : "";
+    };
+    Executor exec(ctx);
+    auto result = exec.run(
+        "SELECT * FROM nodes WHERE metadata[\"year\"] > 2020 AND community = 1");
+    EXPECT_TRUE(result.success);
+    auto* rows = std::get_if<std::vector<NodeRow>>(&result.data);
+    ASSERT_NE(rows, nullptr);
+    EXPECT_TRUE(rows->empty());  // "year" nodes are all community 0
+}
+
+// ---- SEARCH FILTER IN community (T2-15) --------------------------------------
+
+/// Fixture extension: a small arena-backed HNSW index over 6 entities.
+class CQLSearchFilterTest : public CQLExecutorTest {
+protected:
+    static constexpr std::size_t kDim = 8;
+
+    void SetUp() override {
+        CQLExecutorTest::SetUp();
+        arena_opts.path = tmp.path();
+        arena_opts.size_mb = 16;
+        arena_opts.entity_capacity = 10'000;
+        arena_opts.create_if_missing = true;
+        arena = std::make_unique<HyperArena>(arena_opts);
+
+        // Deterministic vectors: entity i has (i+1) in slot 0, zeros after.
+        for (uint64_t i = 0; i < 6; ++i) {
+            std::vector<float> v(kDim, 0.0f);
+            v[0] = static_cast<float>(i) + 1.0f;
+            vectors[EntityId{i}] = std::move(v);
+        }
+        auto get_vec = [this](EntityId eid) -> const float* {
+            auto it = vectors.find(eid);
+            return it == vectors.end() ? nullptr : it->second.data();
+        };
+        HNSWConfig cfg{
+            .M = 8,
+            .ef_construction = 50,
+            .ef_search = 20,
+            .max_layers = 4,
+            .dim = static_cast<uint32_t>(kDim),
+            .metric = simd::Metric::L2,
+        };
+        index = std::make_unique<HNSWIndex>(*arena, cfg, get_vec);
+        index->seed(7);
+        for (uint64_t i = 0; i < 6; ++i) {
+            auto eid = arena->entities().allocate();
+            ASSERT_TRUE(eid.has_value());
+            auto r = index->insert(*eid);
+            ASSERT_TRUE(r.has_value());
+        }
+
+        ctx.hnsw_index = index.get();
+        ctx.embed_dim = static_cast<uint32_t>(kDim);
+        ctx.embed_text = [this](std::string_view, std::span<float> out) -> bool {
+            const auto& q = vectors[EntityId{0}];
+            std::copy(q.begin(), q.end(), out.begin());
+            return true;
+        };
+        // Entities 0..5 map straight onto graph nodes 0..5.
+        ctx.entity_to_node = [](EntityId eid) -> uint32_t {
+            return eid <= 5 ? static_cast<uint32_t>(eid) : kInvalidNode;
+        };
+    }
+
+    TempFile tmp;
+    ArenaOptions arena_opts{};
+    std::unique_ptr<HyperArena> arena;
+    std::map<EntityId, std::vector<float>> vectors;
+    std::unique_ptr<HNSWIndex> index;
+};
+
+TEST_F(CQLSearchFilterTest, SearchReturnsAllEntities) {
+    Executor exec(ctx);
+    auto result = exec.run("SEARCH \"anything\" k=10");
+    EXPECT_TRUE(result.success);
+    auto* rows = std::get_if<std::vector<NodeRow>>(&result.data);
+    ASSERT_NE(rows, nullptr);
+    EXPECT_EQ(rows->size(), 6u);
+}
+
+TEST_F(CQLSearchFilterTest, SearchFilterKeepsCommunityOnly) {
+    Executor exec(ctx);
+    // Fixture labels: nodes 0-3 → 0, nodes 4-6 → 1.
+    auto result = exec.run(
+        "SEARCH \"anything\" k=10 FILTER IN community[1]");
+    EXPECT_TRUE(result.success);
+    auto* rows = std::get_if<std::vector<NodeRow>>(&result.data);
+    ASSERT_NE(rows, nullptr);
+    EXPECT_EQ(rows->size(), 2u);  // nodes 4 and 5 only
+    for (auto& r : *rows) {
+        EXPECT_EQ(r.community, 1u);
+        EXPECT_GE(r.node_id, 4u);
+    }
+}
+
+TEST_F(CQLSearchFilterTest, SearchFilterMayReturnFewerThanK) {
+    Executor exec(ctx);
+    // Community 2 holds only nodes 7-9, which have no entities here:
+    // the post-filter drops every candidate.
+    auto result = exec.run(
+        "SEARCH \"anything\" k=10 FILTER IN community[2]");
+    EXPECT_TRUE(result.success);
+    auto* rows = std::get_if<std::vector<NodeRow>>(&result.data);
+    ASSERT_NE(rows, nullptr);
+    EXPECT_TRUE(rows->empty());
+}
+
+TEST_F(CQLSearchFilterTest, SearchFilterWithoutCommunitiesFails) {
+    ctx.communities = nullptr;
+    Executor exec(ctx);
+    auto result = exec.run(
+        "SEARCH \"anything\" k=10 FILTER IN community[0]");
+    EXPECT_FALSE(result.success);
+    EXPECT_NE(result.message.find("Run COMMUNITY first"), std::string::npos);
+}
+
+TEST_F(CQLExecutorTest, SearchWithoutHnswFails) {
+    Executor exec(ctx);
+    auto result = exec.run("SEARCH \"anything\" k=5");
+    EXPECT_FALSE(result.success);
+    EXPECT_NE(result.message.find("HNSW"), std::string::npos);
+}
+
+// ---- DESCRIBE (T2-15) --------------------------------------------------------
+
+TEST_F(CQLExecutorTest, DescribeGraphOnly) {
+    Executor exec(ctx);
+    auto result = exec.run("DESCRIBE");
+    EXPECT_TRUE(result.success);
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(result.data));
+    EXPECT_NE(result.message.find("Schema:"), std::string::npos);
+    EXPECT_NE(result.message.find("Graph: 10 nodes, 12 edges (undirected)"),
+              std::string::npos);
+    EXPECT_NE(result.message.find("Original"), std::string::npos);
+    EXPECT_NE(result.message.find("Hallucinated"), std::string::npos);
+    EXPECT_NE(result.message.find("Physarum"), std::string::npos);
+    EXPECT_NE(result.message.find("Communities: 3 distinct labels"),
+              std::string::npos);
+    // No registry wired: the components section is omitted gracefully.
+    EXPECT_EQ(result.message.find("Components:"), std::string::npos);
+}
+
+TEST_F(CQLExecutorTest, DescribeEmptyContextFails) {
+    ExecutorContext empty_ctx;
+    Executor exec(empty_ctx);
+    auto result = exec.run("DESCRIBE");
+    EXPECT_FALSE(result.success);
+    EXPECT_NE(result.message.find("Nothing to describe"), std::string::npos);
+}
+
+TEST_F(CQLExecutorTest, DescribeWithArenaSchema) {
+    TempFile tmp;
+    ArenaOptions opts{};
+    opts.path = tmp.path();
+    opts.size_mb = 16;
+    opts.entity_capacity = 10'000;
+    opts.create_if_missing = true;
+    HyperArena arena(opts);
+    ASSERT_TRUE(systems::ensure_topology_component(arena).has_value());
+    ASSERT_TRUE(systems::ensure_metadata_component(arena).has_value());
+    for (int i = 0; i < 3; ++i)
+        ASSERT_TRUE(arena.entities().allocate().has_value());
+
+    auto* arena_raw = &arena;
+    ctx.registry = &arena.components();
+    ctx.entity_census = [arena_raw]() {
+        return std::make_pair(arena_raw->entities().count(),
+                              arena_raw->entities().capacity());
+    };
+
+    Executor exec(ctx);
+    auto result = exec.run("DESCRIBE");
+    EXPECT_TRUE(result.success);
+    EXPECT_NE(result.message.find("Entities: 3 live / 10000 capacity"),
+              std::string::npos);
+    EXPECT_NE(result.message.find("Components:"), std::string::npos);
+    EXPECT_NE(result.message.find("TopologyComponent"), std::string::npos);
+    EXPECT_NE(result.message.find("MetadataRef"), std::string::npos);
+    EXPECT_NE(result.message.find("3/10000 slots"), std::string::npos);
 }

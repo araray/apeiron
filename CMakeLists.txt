@@ -184,6 +184,8 @@ add_library(apeiron_core_obj OBJECT
     src/systems/Ingest.cpp
     # T2-06: schema discovery
     src/systems/SchemaDiscoverer.cpp
+    # T2-11: curation commands
+    src/systems/Curation.cpp
 
     # Phase 6: Cross-Language Bindings (C API)
     src/bindings/apeiron_c.cpp
@@ -192,6 +194,8 @@ add_library(apeiron_core_obj OBJECT
     src/ui/BrailleCanvas.cpp
     src/ui/ForceLayout.cpp
     src/ui/TuiApp.cpp
+    # T2-09: shell REPL core (routing/history/NL hook; terminal in main.cpp)
+    src/ui/Shell.cpp
 
     # Phase 4: Interface (CQL Query Language)
     src/query/Lexer.cpp
@@ -337,6 +341,12 @@ if(BUILD_TESTING)
         tests/test_durability.cpp
         # T2-07/T2-08: structured-field ingestion + ingest ergonomics tests
         tests/test_structured_ingest.cpp
+        # T2-11: curation commands (link/unlink/delete/tag/note/edit-meta)
+        tests/test_curation.cpp
+        # T2-09: shell REPL (escape routing, history, NL hook, completion)
+        tests/test_shell.cpp
+        # T2-12: JSON output / export / info introspection tests
+        tests/test_json_output.cpp
     )
 
     target_link_libraries(apeiron_tests PRIVATE

@@ -35,10 +35,23 @@ std::string_view token_type_name(TokenType type) noexcept {
         case TokenType::Search:     return "SEARCH";
         case TokenType::Homology:   return "HOMOLOGY";
         case TokenType::Consistency: return "CONSISTENCY";
+        case TokenType::Describe:   return "DESCRIBE";
         case TokenType::Nodes:      return "NODES";
         case TokenType::Edges:      return "EDGES";
         case TokenType::Clusters:   return "CLUSTERS";
         case TokenType::Graph:      return "GRAPH";
+        case TokenType::Count:      return "COUNT";
+        case TokenType::Avg:        return "AVG";
+        case TokenType::Sum:        return "SUM";
+        case TokenType::Min:        return "MIN";
+        case TokenType::Max:        return "MAX";
+        case TokenType::Group:      return "GROUP";
+        case TokenType::By:         return "BY";
+        case TokenType::Limit:       return "LIMIT";
+        case TokenType::Offset:      return "OFFSET";
+        case TokenType::Contains:   return "CONTAINS";
+        case TokenType::Filter:      return "FILTER";
+        case TokenType::In:          return "IN";
         case TokenType::Star:       return "STAR";
         case TokenType::Comma:      return "COMMA";
         case TokenType::Lparen:     return "LPAREN";
@@ -49,8 +62,10 @@ std::string_view token_type_name(TokenType type) noexcept {
         case TokenType::Gt:         return "GT";
         case TokenType::Lte:        return "LTE";
         case TokenType::Gte:        return "GTE";
-        case TokenType::Dot:        return "DOT";
-        case TokenType::End:        return "END";
+        case TokenType::Dot:         return "DOT";
+        case TokenType::Lbracket:   return "LBRACKET";
+        case TokenType::Rbracket:   return "RBRACKET";
+        case TokenType::End:         return "END";
         case TokenType::Error:      return "ERROR";
     }
     return "UNKNOWN";
@@ -97,10 +112,23 @@ TokenType Lexer::classify_keyword(std::string_view word) {
         {"SEARCH",   TokenType::Search},
         {"HOMOLOGY", TokenType::Homology},
         {"CONSISTENCY", TokenType::Consistency},
+        {"DESCRIBE", TokenType::Describe},
         {"NODES",    TokenType::Nodes},
         {"EDGES",    TokenType::Edges},
         {"CLUSTERS", TokenType::Clusters},
         {"GRAPH",    TokenType::Graph},
+        {"COUNT",    TokenType::Count},
+        {"AVG",      TokenType::Avg},
+        {"SUM",       TokenType::Sum},
+        {"MIN",       TokenType::Min},
+        {"MAX",       TokenType::Max},
+        {"GROUP",    TokenType::Group},
+        {"BY",        TokenType::By},
+        {"LIMIT",     TokenType::Limit},
+        {"OFFSET",    TokenType::Offset},
+        {"CONTAINS",  TokenType::Contains},
+        {"FILTER",    TokenType::Filter},
+        {"IN",        TokenType::In},
     };
 
     std::string upper(word);
@@ -234,6 +262,8 @@ Token Lexer::next_token() {
         case '(': return Token{.type = TokenType::Lparen, .lexeme = "(", .offset = start};
         case ')': return Token{.type = TokenType::Rparen, .lexeme = ")", .offset = start};
         case '.': return Token{.type = TokenType::Dot,    .lexeme = ".", .offset = start};
+        case '[': return Token{.type = TokenType::Lbracket, .lexeme = "[", .offset = start};
+        case ']': return Token{.type = TokenType::Rbracket, .lexeme = "]", .offset = start};
 
         case '=':
             return Token{.type = TokenType::Eq, .lexeme = "=", .offset = start};

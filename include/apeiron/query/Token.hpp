@@ -51,12 +51,27 @@ enum class TokenType : uint8_t {
     Search,         ///< SEARCH   (vector search by text query)
     Homology,       ///< HOMOLOGY (compute persistent homology barcodes)
     Consistency,    ///< CONSISTENCY (sheaf consistency check)
+    Describe,       ///< DESCRIBE (schema introspection)
 
     // --- Source/target keywords ---
     Nodes,          ///< NODES    (select target / from source)
     Edges,          ///< EDGES    (select target)
     Clusters,       ///< CLUSTERS (select target / from source)
     Graph,          ///< GRAPH    (from source)
+
+    // --- Aggregation / paging keywords ---
+    Count,          ///< COUNT    (aggregate function)
+    Avg,            ///< AVG      (aggregate function)
+    Sum,            ///< SUM      (aggregate function)
+    Min,            ///< MIN      (aggregate function)
+    Max,            ///< MAX      (aggregate function)
+    Group,          ///< GROUP    (GROUP BY clause)
+    By,             ///< BY       (GROUP BY clause)
+    Limit,          ///< LIMIT    (row paging)
+    Offset,         ///< OFFSET   (row paging)
+    Contains,       ///< CONTAINS (substring operator)
+    Filter,         ///< FILTER   (SEARCH post-filter clause)
+    In,             ///< IN       (SEARCH FILTER IN community[M])
 
     // --- Operators ---
     Star,           ///< *
@@ -70,6 +85,8 @@ enum class TokenType : uint8_t {
     Lte,            ///< <=
     Gte,            ///< >=
     Dot,            ///< .
+    Lbracket,       ///< [
+    Rbracket,       ///< ]
 
     // --- Special ---
     End,            ///< End of input
@@ -89,7 +106,7 @@ struct Token {
 
     /// Check if this is a keyword token.
     [[nodiscard]] bool is_keyword() const noexcept {
-        return type >= TokenType::Select && type <= TokenType::Graph;
+        return type >= TokenType::Select && type <= TokenType::In;
     }
 
     /// Check if this is a comparison operator.

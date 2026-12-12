@@ -1,0 +1,189 @@
+// include/apeiron/systems/Curation.hpp
+// ============================================================================
+// Apeiron — Curation System (T2-11)
+// ============================================================================
+//
+// Human curation operations over a populated, WRITABLE ArenaSession:
+//
+//   link / unlink   manual edges (EdgeType::Manual) between two entities
+//   delete_entity   destroy an entity, sever its edges, rewrite the store
+//   set_tags        replace an entity's tag list        (TagRef column)
+//   add_note        append a note to an entity's log   (AnnotationRef column)
+//   edit_meta       replace an entity's metadata JSON (MetadataRef column)
+//
+// Store-consistency design (unlink/delete): REWRITE-IN-PLACE, not tombstones.
+// The persisted edge store is a bounded scratch region whose canonical
+// contents are always "the current heap graph"; EdgeStore::save_graph
+// already rewrites the whole region on every save. Each curation op
+// mutates the heap graph (or the entity set) and then rewrites the store
+// through ArenaSession::persist_edges(), so store == graph exactly at
+// every flush and reopen-after-curation round-trips byte-exactly. Removals
+// leave no tombstones to decode; the human-readable record of what was
+// removed is the provenance log beside the arena (below), not the store.
+//
+// Node-index shift on delete: edge records carry graph-node ids — positions
+// in the ascending live-entity list — so destroying an entity shifts
+// every higher node id down by one. ArenaSession::forget_entity()
+// re-expresses the session graph, the entity index and the text-entry
+// map in the new indexing BEFORE the store rewrite, so the persisted
+// records stay aligned with the entities they were created for.
+//
+// Provenance log: every successful mutating op appends ONE hand-rolled
+// JSON line to `<arena-path>.log` (created on first use):
+//
+//   {"op":"link","entity":3,"args":{"a":3,"b":7,"weight":1},"timestamp":"2026-12-12T10:00:00Z"}
+//
+// Fields: "op" (link|unlink|delete|tag|note|edit-meta), "entity" (the
+// primary entity id), "args" (op-specific object) and an ISO-8601 UTC
+// "timestamp". Key order is fixed by construction (hand-rolled, not a
+// library dump, which would sort keys alphabetically).
+//
+// HNSW staleness after delete (known limitation, by design): HNSWIndex
+// exposes no removal API, so a destroyed entity's index slot and blob
+// vector remain. Raw HNSW search (`aprn query`) can therefore still
+// return the dead id until the arena is re-indexed; session-level queries
+// (NEAREST/SEARCH through the executor) drop it because the entity→node
+// translation only holds live entities. Fixing this needs index surgery
+// (slot patching + neighbour rewiring) and is left as a limitation.
+//
+// Thread safety: NOT thread-safe (writes into the shared mmap + heap graph).
+//
+// ============================================================================
+
+#pragma once
+
+#include "apeiron/ArenaSession.hpp"
+#include "apeiron/components/Components.hpp"
+#include "apeiron/core/Graph.hpp"
+#include "apeiron/core/HyperArena.hpp"
+#include "apeiron/core/Types.hpp"
+
+#include <cstdint>
+#include <expected>
+#include <filesystem>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <vector>
+
+namespace apeiron::systems {
+
+// ---- Result type -----------------------------------------------------------
+
+/// Outcome of a curation operation: a human-readable summary on
+/// success, or an error message. Errors leave the arena untouched.
+using CurationResult = std::expected<std::string, std::string>;
+
+// ---- Curation component columns --------------------------------------------
+
+/// Registered name of the persisted tag-list column.
+inline constexpr std::string_view kTagsComponentName = "TagRef";
+
+/// Registered name of the persisted note-log column.
+inline constexpr std::string_view kNotesComponentName = "AnnotationRef";
+
+/// Reference to a compact-JSON string array in the blob heap (tags,
+/// notes). Same layout family as MetadataRef: offset + length pair.
+struct ListRef {
+    uint64_t offset = 0;   ///< Blob-heap byte offset of the JSON array
+    uint32_t length = 0;    ///< Byte length of the JSON array
+    uint32_t _pad   = 0;    ///< Reserved — must be zero
+};
+
+static_assert(sizeof(ListRef) == 16, "ListRef must be 16 bytes");
+static_assert(std::is_trivially_copyable_v<ListRef>,
+              "ListRef must be trivially copyable (mapped component)");
+
+// ---- Edge curation ---------------------------------------------------------
+
+/// Add an undirected Manual edge between entities `a` and `b` (both
+/// half-edges), persist it, and log the op.
+///
+/// The stored weight is `weight` (default 1); length follows the graph
+/// convention length = 1/(1+weight); conductivity starts at 1. An exact
+/// (target, Manual) duplicate on both directions is reported as success
+/// with "nothing changed" — the Graph guard rejects it and the store is
+/// rewritten unchanged.
+[[nodiscard]] CurationResult
+link(ArenaSession& session, EntityId a, EntityId b, float weight = 1.0f);
+
+/// Sever every half-edge between entities `a` and `b` (ALL types, both
+/// directions — the inverse of link), persist, and log the op. A missing
+/// edge is reported as success with "nothing changed".
+[[nodiscard]] CurationResult
+unlink(ArenaSession& session, EntityId a, EntityId b);
+
+// ---- Entity deletion --------------------------------------------------------
+
+/// Destroy entity `id`: sever every half-edge that touches it, clear its
+/// curation component references (so a recycled id inherits nothing),
+/// destroy it, re-express the session in the new node indexing
+/// (ArenaSession::forget_entity), rewrite the edge store, flush, and
+/// log the op.
+///
+/// The heap graph, entity index and text map are rebuilt in the new
+/// indexing, so the SAME session may take further curation ops safely.
+/// The dead entity's HNSW slot stays (see the file header for the
+/// staleness caveat).
+[[nodiscard]] CurationResult
+delete_entity(ArenaSession& session, EntityId id);
+
+// ---- Tags ------------------------------------------------------------------
+
+/// Replace entity `id`'s tag list with `tags` (stored as one compact
+/// JSON array blob), persist, and log the op.
+[[nodiscard]] CurationResult
+set_tags(ArenaSession& session, EntityId id,
+        std::span<const std::string> tags);
+
+/// Entity `id`'s current tags, in stored order (empty when none).
+/// Read-only helper: works on read-only sessions too.
+[[nodiscard]] std::vector<std::string>
+get_tags(const ArenaSession& session, EntityId id);
+
+// ---- Notes -----------------------------------------------------------------
+
+/// Append `text` to entity `id`'s note log (a compact JSON array blob,
+/// re-serialized on every append — the blob heap is append-only, so
+/// superseded note blobs remain unreachable garbage, exactly like replaced
+/// metadata), persist, and log the op.
+[[nodiscard]] CurationResult
+add_note(ArenaSession& session, EntityId id, const std::string& text);
+
+/// Entity `id`'s notes, in append order (empty when none).
+/// Read-only helper: works on read-only sessions too.
+[[nodiscard]] std::vector<std::string>
+get_notes(const ArenaSession& session, EntityId id);
+
+// ---- Metadata ---------------------------------------------------------------
+
+/// Replace entity `id`'s metadata blob with `json` (must parse as a
+/// JSON object; it is re-serialized compact), persist, and log the op.
+/// Reuses the ingestion MetadataRef column (ensure_metadata_component).
+[[nodiscard]] CurationResult
+edit_meta(ArenaSession& session, EntityId id, const std::string& json);
+
+/// Entity `id`'s current metadata JSON (compact), or std::nullopt when
+/// the entity has no MetadataRef or the column is absent. Read-only
+/// helper: works on read-only sessions too.
+[[nodiscard]] std::optional<std::string>
+read_meta(const ArenaSession& session, EntityId id);
+
+// ---- Provenance log ---------------------------------------------------------
+
+/// Path of the provenance log beside an arena: `<arena-path>.log`.
+[[nodiscard]] std::filesystem::path
+provenance_log_path(const std::filesystem::path& arena_path);
+
+/// Append one hand-rolled JSONL line to the provenance log of the arena
+/// at `arena_path` (creating the file when absent). `args_json` must
+/// already be a JSON object body (`{"a":1}`); empty means `{}`.
+/// Returns false when the file cannot be opened for appending.
+[[nodiscard]] bool
+append_provenance_line(const std::filesystem::path& arena_path,
+                       std::string_view op, EntityId entity,
+                       std::string_view args_json);
+
+} // namespace apeiron::systems

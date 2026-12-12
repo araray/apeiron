@@ -68,6 +68,12 @@ using CommandHandler = std::function<std::string(const std::string& command)>;
 /// Callback to resolve node info for the Inspector pane.
 using NodeInfoResolver = std::function<NodeInfo(uint32_t node_id)>;
 
+/// Callback that completes the command input when TAB is pressed. Receives
+/// the current input line and returns the completed line (the CLI wires
+/// this to complete_input() from Shell.hpp). When unset, TAB keeps its
+/// default focus-cycling behaviour.
+using CompletionProvider =
+    std::function<std::string(const std::string& line)>;
 // ---- Inspector content ------------------------------------------------------
 
 /// Styling hint for one line of Inspector pane content.
@@ -135,6 +141,9 @@ public:
 
     /// Set the node info resolver for the Inspector pane.
     void set_node_info_resolver(NodeInfoResolver resolver);
+
+    /// Set the TAB-completion provider for the command input.
+    void set_completion_provider(CompletionProvider provider);
 
     // -- Layout control -------------------------------------------------------
 

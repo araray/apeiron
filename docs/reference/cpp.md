@@ -41,6 +41,8 @@ Look for `persisted to TopologyComponent` on the first run. The second reads the
 | `get_text(node)` | Copied string, empty if unavailable |
 | `vec_bytes()`, `vector_base_offset()` | Row width in bytes and blob-relative base |
 | `executor_context()` | Graph and callback bundle. Create `query::Executor` while its session is alive. |
+| `persist_edges()` | Writes the heap graph to the persisted edge store |
+| `forget_entity(eid)` | Re-indexes the session after a destroyed entity; false when alive or no node |
 
 Set `graph_k`, `embed_cmd`, `snippet_max_len`, `homology_sample_cap`, `graph_rerank_weight`, `physarum` and `community` on the options before opening. The C++ API does not automatically read the CLI's TOML file.
 
@@ -174,5 +176,18 @@ arena.resize(512 * 1024 * 1024);   // blob heap only; throws on a clipping shrin
 ```
 
 `HyperArena::resize(bytes)` grows or shrinks only the blob heap and relocates the backup superblock page to the new file tail. It requires a nonzero multiple of 4096 bytes and throws `std::invalid_argument` for a shrink that would clip used blob data, the backup page or any fixed region. A resize can move the mapping base: the arena re-wires its own sub-systems, but objects holding raw pointers into the arena, such as `HNSWIndex`, must be re-created afterward. Every flush writes the data pages, then a checksummed backup superblock with a bumped epoch, and only then flips the primary in place, so a crash leaves at least one valid copy; on open the valid copy with the higher epoch wins.
+
+## Curation
+
+The free functions in [systems/Curation.hpp](../../include/apeiron/systems/Curation.hpp) curate an open, writable session. Each mutator returns `CurationResult`, a `std::expected<std::string, std::string>` holding a human-readable summary or an error; the read helpers return the same shape. A read-only session refuses every mutation with an error.
+
+```cpp
+if (auto r = apeiron::systems::link(session, 3, 7, 0.75f))
+    std::cout << *r << '\n';      // "linked 3 <-> 7 (Manual, weight 0.75)"
+else
+    std::cout << r.error() << '\n';
+```
+
+`link` adds a persisted `EdgeType::Manual` pair and overrides a derived edge of the same nodes in place; `unlink` severs every edge between two entities; `delete_entity` removes an entity, severs its half-edges, clears its tags, notes and metadata, then calls `forget_entity` to re-index the session. `set_tags` replaces the whole tag list, `add_note` appends, `edit_meta` takes a JSON object and stores it compact; `get_tags`, `get_notes` and `read_meta` read them back. Every successful mutation re-persists the edge store and appends one JSON line to the arena's provenance log, `PATH.log`. See the [operations guide](../guides/operations.md#curation-and-the-provenance-log).
 
 See the [algorithm guide](../design/algorithms.md) for score interpretation and the [test sources](../../tests/) for smaller API examples.

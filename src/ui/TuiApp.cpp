@@ -87,6 +87,8 @@ void draw_map(BrailleCanvas &canvas, const core::Graph &graph,
         edge_color = Color{100, 100, 180}; // Dim blue for hallucinated
       } else if (e.type == core::EdgeType::Physarum) {
         edge_color = Color{180, 140, 60}; // Warm amber for Physarum paths
+      } else if (e.type == core::EdgeType::Manual) {
+        edge_color = Color{60, 170, 90}; // Green for manual curation links
       }
 
       canvas.draw_line(static_cast<int32_t>(pixels[u].first),
@@ -252,6 +254,7 @@ struct TuiApp::Impl {
   float sheaf_threshold = 1.0f;
   CommandHandler command_handler;
   NodeInfoResolver node_info_resolver;
+  CompletionProvider completion_provider;
 
   // --- Layout ---
   ForceLayout layout;
@@ -381,6 +384,10 @@ void TuiApp::set_command_history_lines(size_t lines) {
 
 void TuiApp::set_node_info_resolver(NodeInfoResolver resolver) {
   impl_->node_info_resolver = std::move(resolver);
+}
+
+void TuiApp::set_completion_provider(CompletionProvider provider) {
+  impl_->completion_provider = std::move(provider);
 }
 
 // ---- Layout ----------------------------------------------------------------
@@ -545,6 +552,15 @@ void TuiApp::run() {
       if (is_quit_response(response)) {
         screen.Exit();
       }
+      return true;
+    }
+
+    // TAB completion in the command input (T2-09): the provider receives
+    // the whole line and returns the completed one. Consumed here so the
+    // Input component and the focus cycler never see the key.
+    if (event == Event::Tab && cmd_component->Focused() &&
+        impl_->completion_provider) {
+      cmd_input = impl_->completion_provider(cmd_input);
       return true;
     }
 

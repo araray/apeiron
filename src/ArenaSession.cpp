@@ -10,11 +10,14 @@
 
 #include "apeiron/ArenaSession.hpp"
 #include "apeiron/core/EdgeStore.hpp"
+#include "apeiron/util/Json.hpp"
 
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
+#include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <utility>
 
 namespace apeiron {
@@ -377,6 +380,33 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
             };
     }
 
+    // DESCRIBE support: schema introspection over the arena's registry and
+    // entity manager (graph-only contexts leave these unset gracefully).
+    session.exec_ctx_.registry = &session.arena_->components();
+    session.exec_ctx_.entity_census = [arena_raw]() {
+        return std::make_pair(arena_raw->entities().count(),
+                              arena_raw->entities().capacity());
+    };
+
+    // Metadata accessor (graph node → entity → MetadataRef → blob), for
+    // WHERE metadata["key"] predicates. Same ensure_* pattern as topology:
+    // read-only unregistered arenas leave the callback unset gracefully.
+    if (auto meta_comp = systems::ensure_metadata_component(*session.arena_)) {
+        const auto meta_comp_id = *meta_comp;
+        auto* reg_ptr = &session.arena_->components();
+        session.exec_ctx_.get_metadata =
+            [arena_raw, reg_ptr, meta_comp_id, ix_ptr](
+                uint32_t node_id) -> std::string {
+                if (!ix_ptr || node_id >= ix_ptr->live.size()) return {};
+                EntityId eid = ix_ptr->live[node_id];
+                const auto* ref = reg_ptr->get<components::MetadataRef>(
+                    meta_comp_id, eid);
+                if (!ref || ref->length == 0) return {};
+                auto sv = arena_raw->blob_read_string(ref->offset, ref->length);
+                return std::string(sv);
+            };
+    }
+
     return session;
 }
 
@@ -437,6 +467,259 @@ bool ArenaSession::persist_edges() {
         return false;
     }
     return true;
+}
+
+bool ArenaSession::forget_entity(EntityId eid) {
+    if (!entity_index_ || !graph_ || !communities_) return false;
+    if (!arena_ || arena_->entities().is_alive(eid)) return false;
+    auto it = entity_index_->to_node.find(eid);
+    if (it == entity_index_->to_node.end()) return false;
+    const uint32_t old_node = it->second;
+    auto& live = entity_index_->live;
+    if (old_node >= live.size()) return false;
+
+    // 1. Snapshot the surviving half-edges as ENTITY pairs, translating
+    //    through the old indexing before the shift. Any half-edge that
+    //    touches the dead entity is dropped — curation severs those
+    //    first, but this stays correct when called standalone too.
+    struct PairEdge {
+        EntityId src;
+        EntityId dst;
+        float    weight;
+        float    length;
+        core::EdgeType type;
+        float    conductivity;
+    };
+    std::vector<PairEdge> keep;
+    graph_->for_each_edge([&](uint32_t src, const core::HalfEdge& e) {
+        const EntityId s = live[src];
+        const EntityId d = live[e.target];
+        if (s == eid || d == eid) return;
+        keep.push_back(
+            PairEdge{s, d, e.weight, e.length, e.type, e.conductivity});
+    });
+
+    // 2. Shift the live list and rebuild the id → node map.
+    live.erase(live.begin() + static_cast<std::ptrdiff_t>(old_node));
+    entity_index_->to_node.clear();
+    entity_index_->to_node.reserve(live.size() * 2);
+    for (uint32_t p = 0; p < live.size(); ++p) {
+        entity_index_->to_node.emplace(live[p], p);
+    }
+
+    // 3. Re-express the graph in the new indexing (the Graph object itself
+    //    is never replaced, so executor-context pointers stay valid).
+    const uint32_t n = static_cast<uint32_t>(live.size());
+    graph_->clear();
+    graph_->ensure_nodes(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        graph_->set_entity_map(i, live[i]);
+    }
+    for (const auto& pe : keep) {
+        graph_->add_directed_edge(
+            entity_index_->to_node.at(pe.src),
+            entity_index_->to_node.at(pe.dst),
+            pe.weight, pe.length, pe.type, pe.conductivity);
+    }
+
+    // 4. Community labels: drop the dead slot (shrink only, no realloc).
+    communities_->erase(communities_->begin() +
+                        static_cast<std::ptrdiff_t>(old_node));
+
+    node_count_ = n;
+
+    // 5. Rebuild the node → text-entry map in the new indexing, mirroring
+    //    open(). Filled in place (no growth), so the pointer captured in
+    //    executor_context().get_text stays valid.
+    if (!text_offsets_.empty()) {
+        if (text_entry_for_node_.size() > n) {
+            text_entry_for_node_.resize(n);
+        }
+        std::fill(text_entry_for_node_.begin(), text_entry_for_node_.end(),
+                  core::kInvalidNode);
+        const uint32_t limit = std::min(
+            hnsw_->node_count(),
+            static_cast<uint32_t>(text_offsets_.size()));
+        for (uint32_t i = 0; i < limit; ++i) {
+            auto node = node_of(hnsw_->node_entity(i));
+            if (node && *node < n) {
+                text_entry_for_node_[*node] = i;
+            }
+        }
+    }
+
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// T2-12: machine-readable output helpers (`aprn export` / `aprn info`)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// First `max_len` bytes of `text`, cut back to a UTF-8 character boundary
+/// so the snippet never splits a multi-byte sequence.
+std::string clip_snippet(const std::string& text, std::size_t max_len) {
+    if (text.size() <= max_len) return text;
+    std::size_t cut = max_len;
+    while (cut > 0 &&
+           (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) {
+        --cut;
+    }
+    return text.substr(0, cut);
+}
+
+/// Labels exist when any label is non-zero: open() seeds all-zero labels when
+/// no TopologyComponent community was ever persisted.
+bool communities_present(const std::vector<uint32_t>& labels) {
+    return std::any_of(labels.begin(), labels.end(),
+                        [](uint32_t v) { return v != 0; });
+}
+
+/// One CSV field, RFC 4180: quoted only when it contains a comma, quote, CR or
+/// LF; embedded quotes are doubled.
+std::string csv_field(std::string_view field) {
+    if (field.find_first_of(",\"\r\n") == std::string_view::npos) {
+        return std::string(field);
+    }
+    std::string out;
+    out.reserve(field.size() + 2);
+    out += '"';
+    for (char c : field) {
+        if (c == '"') out += "\"\"";
+        else out += c;
+    }
+    out += '"';
+    return out;
+}
+
+} // anonymous namespace
+
+std::string session_graph_export(const ArenaSession& session,
+                                ExportFormat format,
+                                std::size_t snippet_max_len) {
+    const core::Graph& g = session.graph();
+    const auto& labels = session.communities();
+    const bool with_communities = communities_present(labels);
+
+    if (format == ExportFormat::CSV) {
+        std::string out;
+        out += "node_id,entity,degree";
+        if (with_communities) out += ",community";
+        out += ",text\n";
+        for (uint32_t i = 0; i < g.num_nodes(); ++i) {
+            out += std::to_string(i) + ',' +
+                   std::to_string(session.entity_of(i)) + ',' +
+                   std::to_string(g.degree(i));
+            if (with_communities) {
+                out += ',' + std::to_string(
+                            i < labels.size() ? labels[i] : 0u);
+            }
+            out += ',' + csv_field(clip_snippet(session.get_text(i),
+                                          snippet_max_len));
+            out += '\n';
+        }
+        out += '\n';  // separator between the node and edge blocks
+        out += "source,target,weight,conductivity,length,type\n";
+        g.for_each_edge([&out](uint32_t src, const core::HalfEdge& e) {
+            out += std::to_string(src) + ',' + std::to_string(e.target) +
+                   ',' + util::json_number(e.weight) + ',' +
+                   util::json_number(e.conductivity) + ',' +
+                   util::json_number(e.length) + ',' +
+                   util::edge_type_name(static_cast<uint8_t>(e.type)) +
+                   '\n';
+        });
+        return out;
+    }
+
+    util::JsonWriter w;
+    w.begin_object();
+
+    w.key("nodes");
+    w.begin_object();
+    w.key("columns");
+    w.begin_array();
+    w.value("node_id");
+    w.value("entity");
+    w.value("degree");
+    if (with_communities) w.value("community");
+    w.value("text");
+    w.end_array();
+    w.key("rows");
+    w.begin_array();
+    for (uint32_t i = 0; i < g.num_nodes(); ++i) {
+        util::JsonWriter row;
+        row.begin_array();
+        row.value(i);
+        row.value(session.entity_of(i));
+        row.value(g.degree(i));
+        if (with_communities) {
+            row.value(i < labels.size() ? labels[i] : 0u);
+        }
+        row.value(clip_snippet(session.get_text(i), snippet_max_len));
+        row.end_array();
+        w.raw(row.take());
+    }
+    w.end_array();
+    w.end_object();
+
+    w.key("edges");
+    w.begin_object();
+    w.key("columns");
+    w.begin_array();
+    w.value("source");
+    w.value("target");
+    w.value("weight");
+    w.value("conductivity");
+    w.value("length");
+    w.value("type");
+    w.end_array();
+    w.key("rows");
+    w.begin_array();
+    g.for_each_edge([&w](uint32_t src, const core::HalfEdge& e) {
+        util::JsonWriter row;
+        row.begin_array();
+        row.value(src);
+        row.value(e.target);
+        row.value(e.weight);
+        row.value(e.conductivity);
+        row.value(e.length);
+        row.value(util::edge_type_name(static_cast<uint8_t>(e.type)));
+        row.end_array();
+        w.raw(row.take());
+    });
+    w.end_array();
+    w.end_object();
+
+    w.end_object();
+    return w.take();
+}
+
+std::string arena_component_listing(const core::HyperArena& arena) {
+    std::ostringstream oss;
+    const auto& reg = arena.components();
+    const auto& sb = arena.superblock();
+
+    uint32_t registered = 0;
+    for (uint32_t id = 0; id < kMaxComponentTypes; ++id) {
+        const auto* m = reg.meta(id);
+        if (!m) continue;
+        if (registered == 0) oss << "  Component registry:\n";
+        ++registered;
+        oss << "    " << std::left << std::setw(24) << m->name
+            << std::right << std::setw(6) << m->element_size << " bytes  "
+            << (m->array_size / m->element_size) << " elements\n";
+    }
+    if (registered == 0) oss << "  Component registry: empty\n";
+
+    if (core::EdgeStore::present(sb)) {
+        oss << "  Edge store:      " << sb.edge_count << " records, "
+            << sb.edge_store_used << " / " << sb.edge_store_capacity
+            << " bytes\n";
+    } else {
+        oss << "  Edge store:      none\n";
+    }
+    return oss.str();
 }
 
 }  // namespace apeiron

@@ -11,11 +11,19 @@ Use `./build/bin/aprn` from the project root or put `build/bin` on `PATH`. Run `
 | `index PATH MATRIX` | Write | Allocated entities and an index over binary rows |
 | `info PATH` | Read | Header, capacities and persisted index statistics |
 | `resize PATH SIZE_MIB` | Write | Grown, or safely refused, blob heap in place |
-| `query PATH MATRIX` | Read | IDs and distances for each binary query row |
-| `cql -f PATH STATEMENT` | Read | One formatted result |
+| `query PATH MATRIX` | Read | IDs and distances per query row; `--json` for NDJSON |
+| `cql -f PATH STATEMENT` | Read | One formatted result; `--json` for machine output |
+| `shell [-f PATH]` | Read | A persistent CQL loop; `:tui`, `:render`, `:stats`, `:history` escapes |
 | `tui -f PATH` | Read | A long-lived interactive graph |
+| `export PATH` | Read | The session graph as CSV or JSON, stdout by default |
 | `render PATH` | Read | Braille graph on standard output |
 | `analyze FILE` | Data file only | Schema summary and a mapping TOML for structured ingestion |
+| `link PATH A B` | Write | A persisted manual edge between two entities |
+| `unlink PATH A B` | Write | Every edge between two entities severed |
+| `delete PATH ID` | Write | An entity removed and the store rewritten |
+| `tag PATH ID [TAG...]` | Write (set) / Read (list) | The entity's whole tag list replaced, or listed |
+| `note PATH ID [TEXT...]` | Write (append) / Read (list) | A note appended, or all notes listed |
+| `edit-meta PATH ID JSON` | Write | The entity's metadata JSON replaced |
 
 Use a fresh path for a new build. Writers can open existing files. Re-ingestion or indexing an occupied arena can change the vector base and break earlier row associations. Read [rebuild and recovery](../guides/operations.md#rebuild-and-recovery) first.
 
@@ -80,28 +88,84 @@ aprn info PATH
 
 Check the file version, entity and component counts, allocated region sizes, blob usage, vector base and dimension. For an index, inspect node occupancy, highest layer, `M`, `M0`, search widths and metric. `HNSW index: none` is normal immediately after `init`. The file version is distinct from the executable version.
 
+Two further sections summarize the persisted layout. `Component registry` lists every registered component column by name, element size and element count (`empty` when nothing is registered). `Edge store` reports the persisted [edge store](../design/storage.md#edge-store) record count and its byte usage, or `none` for arenas written before the store existed.
+
 ## index and query
 
 ```text
 aprn index PATH MATRIX [--config FILE]
-aprn query PATH MATRIX [-k N | --k N] [--config FILE]
+aprn query PATH MATRIX [-k N | --k N] [--json] [--config FILE]
 ```
 
 Both expect an existing arena and the [binary matrix format](../guides/ingestion.md#binary-matrices). `index` allocates one entity per row, appends contiguous vector bytes and publishes a new canonical base and dimension. It creates no text. Compare the reported inserted count with the input row count. Allocation and capacity warnings can accompany partial success.
 
 `query` accepts multiple rows. Each list contains up to `k` results (default 10) in ascending distance order, with **entity IDs**. The CLI uses the matrix width to address vector bytes. Verify it matches `info` before querying. `hnsw.ef_search` overrides the beam for this invocation. No session graph is constructed.
 
+With `--json`, the index preamble is suppressed and each query row prints one compact JSON object on standard output (NDJSON when the matrix holds several rows), using the same `columns`/`rows`/`message` schema as [`cql --json`](#cql). Rows carry **entity IDs** and distances.
+
 ## cql
 
 ```text
-aprn cql [-f PATH | --file PATH] [--embed-cmd COMMAND] [--config FILE] STATEMENT
+aprn cql [-f PATH | --file PATH] [--embed-cmd COMMAND] [--json] [--config FILE] STATEMENT
 ```
 
-Quote the whole [statement](../CQL_USAGE.md) so the shell passes `*`, comparison signs and string literals intact. One process runs one statement. When provided, `--embed-cmd` supplies the query encoder for `SEARCH`. Always repeat your ingestion encoder for text retrieval.
+Quote the whole [statement](../CQL_USAGE.md) so the shell passes `*`, comparison signs and string literals intact. One process runs one statement. When provided, `--embed-cmd` supplies the query encoder for `SEARCH`. Always repeat your ingestion encoder for text retrieval. Besides row queries, statements cover aggregates with `GROUP BY` and `LIMIT`, `CONTAINS` and metadata predicates, `SEARCH … FILTER IN community[M]` and `DESCRIBE` for schema introspection.
 
 ```sh
 ./build/bin/aprn cql 'SELECT * FROM nodes WHERE degree > 3'
 ```
+
+With `--json`, the result is one compact machine-readable object instead of the text table: `{"success":bool,"columns":[...],"rows":[[...]],"message":"..."}`. Each entry of `rows` is one result row (numbers unquoted, strings escaped, floats in shortest round-trip form); list-shaped fields — cluster members, PATHFIND hops, PREDICT proposals — nest as arrays. Unlike the text table, which caps node and edge listings at 50 rows and the proposal list at 20, the JSON form emits every row without truncation. A failed statement still produces a valid object with `"success": false` and the error text in `message` (the exit status stays 1), so pipes like `python3 -m json.tool` never choke on errors.
+
+## export
+
+```text
+aprn export PATH [-o OUT | --output OUT] [--format csv|json] [--config FILE]
+```
+
+Opens the arena read-only through a session and dumps the loaded graph. Without `-o` (or with `-o -`) the dump goes to standard output for piping; with a file target the command prints a one-line confirmation instead. A conventional target is `PATH.export.csv` or `PATH.export.json`.
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `-o`, `--output` | `-` (stdout) | Destination file, or `-` for standard output |
+| `--format` | `csv` | `csv` or `json`, case-insensitive |
+
+CSV output is two blocks: a nodes block, a blank line, then an edges block, each with its own header. JSON output is one object, `{"nodes":{"columns":[...],"rows":[...]},"edges":{"columns":[...],"rows":[...]}}`, with the same columns as the CSV headers.
+
+Node rows carry `node_id`, `entity`, `degree`, the optional `community`, and `text`; edge rows carry `source`, `target`, `weight`, `conductivity`, `length`, `type`. Details:
+
+- `entity` is the arena entity id, which diverges from the node index once entity ids have been recycled.
+- The `community` column appears only when any persisted label is non-zero; otherwise it is omitted entirely.
+- `text` is the node's stored chunk clipped to `query.snippet_max_len` characters on a UTF-8 boundary; empty when the node has no text.
+- Every undirected link appears as two symmetric edge rows, mirroring the graph's half-edge storage, so the edge count equals the directed count reported by `STATS`.
+- `type` is the edge-class name — `Original`, `HNSW`, `Hallucinated`, `Physarum`, `Manual`; any other value prints `Unknown`.
+- CSV text fields follow RFC 4180: fields containing commas, quotes or line breaks are quoted with doubled inner quotes.
+
+## shell
+
+```text
+aprn shell [-f PATH | --file PATH] [--embed-cmd COMMAND] [--config FILE]
+```
+
+An interactive [CQL](../CQL_USAGE.md) loop over one `ArenaSession` and one executor for the whole process, so in-session state persists across statements: a `COMMUNITY seed=7` statement re-labels communities in memory and a following `SELECT * FROM nodes WHERE community = 0` sees the labels. One-shot [`cql`](#cql) cannot — it rebuilds its executor per invocation. Input lines are read with `std::getline`, so piping a script works:
+
+```sh
+printf 'STATS\nCOMMUNITY seed=7\nSELECT * FROM nodes WHERE community = 0\n:quit\n' |
+  ./build/bin/aprn shell -f notes.aprn --config docs/examples/fieldnotes.toml
+```
+
+The prompt is `aprn> `. Exit with `quit`, `:q`, `:quit` or the end of input; the exit status is 0 either way. Blank lines do nothing. Lines starting with `:` are shell escapes:
+
+| Escape | Effect |
+| --- | --- |
+| `:tui` | Run the [`tui`](#tui) dashboard in-process over the same session; the shell resumes when it exits |
+| `:render [-w N] [-h N]` | Braille render of the session graph on standard output, the [`render`](#render) engine; dot sizes default to 160 × 80 |
+| `:stats` | `STATS` output plus this session's statement and history counters |
+| `:history [N]` | List dispatched statements, oldest first; `:history N` re-runs entry `N` |
+| `:help` | The escape summary |
+| `:quit`, `:q` | Exit |
+
+Every dispatched statement — successful, failed, or natural language — is appended to `<arena>.history` beside the arena file, one line each; escapes and exits are not recorded, and demo sessions keep history in memory only. Statements that fail CQL parsing print the parse error plus the natural-language hook's reply, which states that natural-language queries arrive with the NL agent (T2-10). TAB completion is available in the TUI command pane reached through `:tui` (CQL keywords and escape names); the plain shell prompt reads cooked lines and cannot intercept TAB there.
 
 ## tui
 
@@ -135,14 +199,62 @@ aprn analyze FILE [-o MAPPING.toml]
 
 Reads a data file, not an arena. It samples the first 1,000 rows, widens each column's type Int → Double → String as values demand, classifies every column, and prints a summary. With `-o` it also writes the mapping TOML that [`ingest --mapping`](#structured-fields) consumes; without it, the TOML follows the summary on stdout. Inputs use the same extension-based readers as ingestion. JSON arrays of numbers are embedding candidates; the first 100%-unique Int/String column becomes the primary key; the longest-average String column becomes the text column; String columns strictly below 5% distinct values are categorical; the rest are metadata. Only per-column aggregates are kept in memory.
 
+## link
+
+```text
+aprn link PATH A B [--weight W]
+```
+
+Adds an undirected `Manual` edge between entities A and B, both directions, one row each in the persisted edge store. `--weight` (default 1) must be positive and finite; the stored length is `1/(1+weight)`. An exact duplicate reports nothing changed. A manual link overrides a derived edge of the same pair in place. Every successful operation appends one line to the [provenance log](../guides/operations.md#curation-and-the-provenance-log).
+
+## unlink
+
+```text
+aprn unlink PATH A B
+```
+
+Severs every edge between A and B — both directions and every type, manual and derived — and rewrites the store. With no shared edge it reports nothing changed. Logged with the number of half-edges severed. See the [provenance log](../guides/operations.md#curation-and-the-provenance-log).
+
+## delete
+
+```text
+aprn delete PATH ID
+```
+
+Deletes an entity: severs every half-edge touching it, clears its tags, notes and metadata references, removes it from the session index and rewrites the store in place. Surviving entities keep their entity IDs; node IDs shift down by one. The same session accepts further operations afterwards. Deleting the last entity of an arena is refused. Logged with the severed count in the [provenance log](../guides/operations.md#curation-and-the-provenance-log).
+
+## tag
+
+```text
+aprn tag PATH ID [TAG...]
+```
+
+With tags, replaces the entity's whole tag list. Without tags, prints one tag per line, or `(no tags)`. See the [provenance log](../guides/operations.md#curation-and-the-provenance-log).
+
+## note
+
+```text
+aprn note PATH ID [TEXT...]
+```
+
+With text, appends one note to the entity's notes. Without text, prints them numbered, or `(no notes)`. Each append is logged in the [provenance log](../guides/operations.md#curation-and-the-provenance-log).
+
+## edit-meta
+
+```text
+aprn edit-meta PATH ID JSON
+```
+
+Replaces the entity's metadata with the JSON object given (must parse and be an object). Stored compact; read it back with `cql`. Logged with the compact dump in the [provenance log](../guides/operations.md#curation-and-the-provenance-log).
+
 ## Exit status and demo fallback
 
 The normal success status is 0. Missing arguments, many I/O failures and failed CQL results return 1. Some options are silently ignored. Check the printed provider, dimensions and counts.
 
-| Input | `cql` | `tui` | `render` |
-| --- | --- | --- | --- |
-| No arena argument | Demo | Demo | Demo |
-| Explicit path missing | Error | Demo | Error |
-| Existing file but session creation returns empty | Can use demo | Can use demo | Warning and demo |
+| Input | `cql` | `tui` | `render` | `shell` |
+| --- | --- | --- | --- | --- |
+| No arena argument | Demo | Demo | Demo | Demo |
+| Explicit path missing | Error | Demo | Error | Error |
+| Existing file but session creation returns empty | Can use demo | Can use demo | Warning and demo | Can use demo |
 
 The demo graph has 30 nodes and no vector provider. For scripted use, run `info` first, confirm a populated index, capture stderr and compare `STATS` with the expected count. A successful exit alone cannot distinguish demo output. The option parsers live in [main.cpp](../../src/main.cpp).

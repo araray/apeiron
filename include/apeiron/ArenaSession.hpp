@@ -189,6 +189,24 @@ public:
     /// @returns true when the edges were persisted.
     bool persist_edges();
 
+    /// Remove a DESTROYED entity from the session's live bookkeeping and
+    /// re-express the graph, node index, community labels and text-entry
+    /// map in the resulting node indexing (curation deletes, T2-11).
+    ///
+    /// Every node id above the entity's old position shifts down by one:
+    /// the surviving half-edges are snapshotted as entity pairs and
+    /// re-added after the shift, so the heap graph stays an exact image
+    /// of the arena minus the dead entity and the SAME session accepts
+    /// further operations. Vectors only shrink or are rewritten in place
+    /// (no reallocation), so raw pointers captured in the executor
+    /// context stay valid. The HNSW index keeps its dead slot (no removal
+    /// API) — raw HNSW search can still return the dead id until the
+    /// arena is re-indexed.
+    ///
+    /// @pre `eid` has already been destroyed in the EntityManager.
+    /// @returns false when the entity is still alive or has no node.
+    bool forget_entity(EntityId eid);
+
 private:
     ArenaSession() = default;
 
@@ -227,5 +245,44 @@ private:
 
     query::ExecutorContext exec_ctx_;
 };
+
+// ---------------------------------------------------------------------------
+// T2-12: machine-readable output helpers (`aprn export` / `aprn info`)
+// ---------------------------------------------------------------------------
+
+/// Output format for session_graph_export().
+enum class ExportFormat {
+    CSV,  ///< Two blocks: nodes (header + rows), blank line, edges (header + rows).
+    JSON,  ///< {"nodes":{"columns":[..],"rows":[..]},"edges":{...}}
+};
+
+/// Serialize a session's graph as a machine-readable dump (T2-12:
+/// `aprn export`).
+///
+/// Node rows: one per graph node — `node_id`, `entity` (arena id, not the node
+/// index), `degree`, `community` (only when labels exist, i.e. any label is
+/// non-zero), `text` (the first `snippet_max_len` characters of the node's
+/// text, UTF-8-boundary safe, empty when none).
+///
+/// Edge rows: one per directed half-edge — `source`, `target`, `weight`,
+/// `conductivity`, `length`, `type` (name; undirected links appear as two
+/// symmetric rows, mirroring the graph's storage).
+///
+/// CSV: a nodes block, a blank line, then an edges block; each block starts
+/// with its own header line. JSON: one object with a per-table
+/// {"columns","rows"} pair, matching QueryResult::format_json()'s schema.
+/// Floats use shortest round-trip form; nothing is truncated silently.
+[[nodiscard]] std::string session_graph_export(
+    const ArenaSession& session, ExportFormat format,
+    std::size_t snippet_max_len = kDefaultSnippetMaxLen);
+
+/// The introspection block appended by `aprn info` (T2-12): one line per
+/// registered component column (name, element size, element count from the
+/// registry metadata) plus the persisted edge-store usage line
+/// (`edge_count` records, used/capacity bytes; "none" when the arena
+/// predates the store). The caller keeps printing the pre-existing info
+/// lines; this returns only the new block.
+[[nodiscard]] std::string arena_component_listing(
+    const core::HyperArena& arena);
 
 }  // namespace apeiron

@@ -37,11 +37,13 @@
 #include "apeiron/systems/TopologyPersistence.hpp"
 #include "apeiron/systems/SheafConsistency.hpp"
 #include "apeiron/systems/Ingest.hpp"
+#include "apeiron/systems/Curation.hpp"
 
 // UI (Phase 3: Experience)
 #include "apeiron/ui/BrailleCanvas.hpp"
 #include "apeiron/ui/ForceLayout.hpp"
 #include "apeiron/ui/TuiApp.hpp"
+#include "apeiron/ui/Shell.hpp"
 
 // Query Language (Phase 4: Interface)
 #include "apeiron/query/Token.hpp"
@@ -49,6 +51,9 @@
 #include "apeiron/query/AST.hpp"
 #include "apeiron/query/Parser.hpp"
 #include "apeiron/query/Executor.hpp"
+
+// Util (T2-12: machine-readable output)
+#include "apeiron/util/Json.hpp"
 
 // Session (v0.9.0) — depends on the core, systems and query headers above
 #include "apeiron/ArenaSession.hpp"

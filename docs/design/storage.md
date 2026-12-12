@@ -70,6 +70,8 @@ A nonzero `edge_store_offset` marks an active store, carved at the tail of the g
 
 On open, a populated store is loaded directly into the heap `Graph`, so weights, conductivities, lengths and type tags round-trip exactly instead of being rebuilt from HNSW neighbors. Legacy arenas with a zeroed extension keep working: the first writable open that builds a graph carves the store at the tail and writes the current edges once. When the graph region has no room below the HNSW data, the arena stays legacy and keeps the rebuild path.
 
+Curation commands also mutate this store: `EdgeType::Manual` (value 4) records manual links, and every curation mutation ends with `persist_edges()`, rewriting the store in place so it mirrors the heap graph exactly at each flush — deletions leave no tombstone rows behind, they are only recorded in the [provenance log](../guides/operations.md#curation-and-the-provenance-log).
+
 ## Vector and text addresses
 
 A normal fresh ingestion appends three contiguous blocks. Let `B = blob_heap_offset`, `D = embedding_dim` and `V = vector_base_offset`.

@@ -6,6 +6,7 @@
 #include "apeiron/query/Parser.hpp"
 #include "apeiron/query/Lexer.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <sstream>
 
@@ -15,12 +16,13 @@ namespace apeiron::query {
 
 const char* comp_op_str(CompOp op) noexcept {
     switch (op) {
-        case CompOp::Eq:  return "=";
-        case CompOp::Neq: return "!=";
-        case CompOp::Lt:  return "<";
-        case CompOp::Gt:  return ">";
-        case CompOp::Lte: return "<=";
-        case CompOp::Gte: return ">=";
+        case CompOp::Eq:       return "=";
+        case CompOp::Neq:      return "!=";
+        case CompOp::Lt:        return "<";
+        case CompOp::Gt:        return ">";
+        case CompOp::Lte:       return "<=";
+        case CompOp::Gte:       return ">=";
+        case CompOp::Contains:  return "CONTAINS";
     }
     return "?";
 }
@@ -63,11 +65,18 @@ std::string dump_value(const Value& v) {
     }, v);
 }
 
+std::string dump_field(const Comparison& cmp) {
+    if (!cmp.metadata_key.empty()) {
+        return "metadata[\"" + cmp.metadata_key + "\"]";
+    }
+    return cmp.field;
+}
+
 std::string dump_condition(const Condition& cond) {
     return std::visit([](auto& n) -> std::string {
         using T = std::decay_t<decltype(n)>;
         if constexpr (std::is_same_v<T, Comparison>) {
-            return n.field + " " + comp_op_str(n.op) + " " + dump_value(n.value);
+            return dump_field(n) + " " + comp_op_str(n.op) + " " + dump_value(n.value);
         } else if constexpr (std::is_same_v<T, FunctionPred>) {
             std::string s = n.name + "(";
             for (std::size_t i = 0; i < n.args.size(); ++i) {
@@ -84,12 +93,15 @@ std::string dump_condition(const Condition& cond) {
     }, cond.node);
 }
 
-std::string target_str(SelectTarget t) {
-    switch (t) {
-        case SelectTarget::All:      return "*";
-        case SelectTarget::Nodes:    return "NODES";
-        case SelectTarget::Edges:    return "EDGES";
-        case SelectTarget::Clusters: return "CLUSTERS";
+std::string item_str(const SelectItem& it) {
+    switch (it.kind) {
+        case SelectItem::Kind::Star:  return "*";
+        case SelectItem::Kind::Field: return it.field;
+        case SelectItem::Kind::Count: return "COUNT(" + (it.field.empty() ? "*" : it.field) + ")";
+        case SelectItem::Kind::Avg:   return "AVG(" + it.field + ")";
+        case SelectItem::Kind::Sum:   return "SUM(" + it.field + ")";
+        case SelectItem::Kind::Min:   return "MIN(" + it.field + ")";
+        case SelectItem::Kind::Max:   return "MAX(" + it.field + ")";
     }
     return "?";
 }
@@ -127,8 +139,18 @@ std::string dump_ast(const Statement& stmt) {
     return std::visit([](auto& s) -> std::string {
         using T = std::decay_t<decltype(s)>;
         if constexpr (std::is_same_v<T, SelectStmt>) {
-            std::string r = "SELECT " + target_str(s.target) + " FROM " + source_str(s.source);
+            std::string r = "SELECT ";
+            for (std::size_t i = 0; i < s.items.size(); ++i) {
+                if (i > 0) r += ", ";
+                r += item_str(s.items[i]);
+            }
+            r += " FROM " + source_str(s.source);
             if (s.where) r += " WHERE " + dump_condition(*s.where);
+            if (!s.group_by.empty()) r += " GROUP BY " + s.group_by;
+            if (s.limit > 0) {
+                r += " LIMIT " + std::to_string(s.limit);
+                if (s.offset > 0) r += " OFFSET " + std::to_string(s.offset);
+            }
             return r;
         } else if constexpr (std::is_same_v<T, PredictStmt>) {
             std::string r = "PREDICT";
@@ -145,7 +167,10 @@ std::string dump_ast(const Statement& stmt) {
             for (auto& a : s.params) r += " " + a.name + "=" + dump_value(a.value);
             return r;
         } else if constexpr (std::is_same_v<T, SearchStmt>) {
-            return "SEARCH \"" + s.query_text + "\" k=" + std::to_string(s.k);
+            std::string r = "SEARCH \"" + s.query_text + "\" k=" + std::to_string(s.k);
+            if (s.has_community_filter)
+                r += " FILTER IN community[" + std::to_string(s.community_label) + "]";
+            return r;
         } else if constexpr (std::is_same_v<T, HomologyStmt>) {
             std::string r = "HOMOLOGY";
             for (auto& a : s.params) r += " " + a.name + "=" + dump_value(a.value);
@@ -162,6 +187,8 @@ std::string dump_ast(const Statement& stmt) {
             return "STATS";
         } else if constexpr (std::is_same_v<T, HelpStmt>) {
             return "HELP";
+        } else if constexpr (std::is_same_v<T, DescribeStmt>) {
+            return "DESCRIBE";
         }
     }, stmt);
 }
@@ -249,6 +276,7 @@ ParseResult Parser::parse_statement() {
         case TokenType::Consistency: return parse_consistency();
         case TokenType::Stats:    advance(); return Statement{StatsStmt{}};
         case TokenType::Help:     advance(); return Statement{HelpStmt{}};
+        case TokenType::Describe:  advance(); return Statement{DescribeStmt{}};
         default:
             // "community" has no dedicated keyword token (it is also a WHERE
             // field name), so the command is recognized case-insensitively
@@ -259,7 +287,7 @@ ParseResult Parser::parse_statement() {
             }
             return std::unexpected(error(
                 "unexpected token '" + current().lexeme +
-                "'; expected SELECT, PREDICT, PATHFIND, NEAREST, MAPPER, SEARCH, HOMOLOGY, CONSISTENCY, COMMUNITY, STATS, or HELP"));
+                "'; expected SELECT, PREDICT, PATHFIND, NEAREST, MAPPER, SEARCH, HOMOLOGY, CONSISTENCY, COMMUNITY, STATS, DESCRIBE, or HELP"));
     }
 }
 
@@ -268,25 +296,152 @@ ParseResult Parser::parse_select() {
 
     SelectStmt stmt;
 
-    // Parse target
-    auto target = parse_target();
-    if (!target) return std::unexpected(target.error());
-    stmt.target = *target;
+    // --- Select list -------------------------------------------------------
+    // Legacy form: a lone "*" / NODES / EDGES / CLUSTERS target word.
+    // List form: comma-separated items — aggregates and/or plain fields.
+    if (check(TokenType::Star)) {
+        advance();
+        stmt.items.push_back(SelectItem{.kind = SelectItem::Kind::Star, .field = {}});
+        stmt.target = SelectTarget::All;
+        if (check(TokenType::Comma)) {
+            return std::unexpected(error(
+                "'*' cannot be combined with other select items"));
+        }
+    } else if (check(TokenType::Nodes) || check(TokenType::Edges) ||
+               check(TokenType::Clusters)) {
+        switch (current().type) {
+            case TokenType::Nodes:    stmt.target = SelectTarget::Nodes;    break;
+            case TokenType::Edges:    stmt.target = SelectTarget::Edges;    break;
+            case TokenType::Clusters: stmt.target = SelectTarget::Clusters; break;
+            default: break;
+        }
+        advance();
+        stmt.items.push_back(SelectItem{.kind = SelectItem::Kind::Star, .field = {}});
+        if (check(TokenType::Comma)) {
+            return std::unexpected(error(
+                "a SELECT target word cannot be combined with other select items"));
+        }
+    } else {
+        while (true) {
+            SelectItem item;
+            switch (current().type) {
+                case TokenType::Count: item.kind = SelectItem::Kind::Count; break;
+                case TokenType::Avg:   item.kind = SelectItem::Kind::Avg;   break;
+                case TokenType::Sum:   item.kind = SelectItem::Kind::Sum;   break;
+                case TokenType::Min:   item.kind = SelectItem::Kind::Min;   break;
+                case TokenType::Max:   item.kind = SelectItem::Kind::Max;   break;
+                case TokenType::Identifier:
+                    item.kind = SelectItem::Kind::Field;
+                    item.field = current().lexeme;
+                    break;
+                default:
+                    return std::unexpected(error(
+                        "expected '*', a target word, an aggregate, or a field "
+                        "name in the select list, got '" + current().lexeme + "'"));
+            }
+            advance();
 
-    // Parse FROM
+            if (item.is_aggregate()) {
+                auto lp = expect(TokenType::Lparen);
+                if (!lp) return std::unexpected(lp.error());
+                if (match(TokenType::Star)) {
+                    if (item.kind != SelectItem::Kind::Count) {
+                        return std::unexpected(error(
+                            "'*' is only a valid argument to COUNT"));
+                    }
+                } else {
+                    auto f = expect(TokenType::Identifier);
+                    if (!f) return std::unexpected(f.error());
+                    item.field = f->lexeme;
+                }
+                auto rp = expect(TokenType::Rparen);
+                if (!rp) return std::unexpected(rp.error());
+            }
+            stmt.items.push_back(std::move(item));
+            if (!match(TokenType::Comma)) break;
+        }
+    }
+
+    // --- FROM ---------------------------------------------------------------
     auto from = expect(TokenType::From);
     if (!from) return std::unexpected(from.error());
 
-    // Parse source
     auto source = parse_source();
     if (!source) return std::unexpected(source.error());
     stmt.source = *source;
 
-    // Optional WHERE clause
+    // --- WHERE -------------------------------------------------------------
     if (match(TokenType::Where)) {
         auto cond = parse_condition();
         if (!cond) return std::unexpected(cond.error());
         stmt.where = std::move(*cond);
+    }
+
+    // --- GROUP BY -----------------------------------------------------------
+    if (match(TokenType::Group)) {
+        auto by = expect(TokenType::By);
+        if (!by) return std::unexpected(by.error());
+        auto f = expect(TokenType::Identifier);
+        if (!f) return std::unexpected(f.error());
+        if (stmt.items.size() == 1 &&
+            stmt.items[0].kind == SelectItem::Kind::Star) {
+            return std::unexpected(error(
+                "GROUP BY requires an explicit select list "
+                "('*' is not combinable)"));
+        }
+        stmt.group_by = f->lexeme;
+    }
+
+    // --- LIMIT / OFFSET ------------------------------------------------------
+    if (match(TokenType::Limit)) {
+        auto n = expect(TokenType::Integer);
+        if (!n) return std::unexpected(n.error());
+        int64_t limit = std::stoll(n->lexeme);
+        if (limit < 0) {
+            return std::unexpected(ParseError{
+                .message = "LIMIT must be non-negative",
+                .offset = n->offset});
+        }
+        stmt.limit = static_cast<uint32_t>(limit);
+        if (match(TokenType::Offset)) {
+            auto m = expect(TokenType::Integer);
+            if (!m) return std::unexpected(m.error());
+            int64_t off = std::stoll(m->lexeme);
+            if (off < 0) {
+                return std::unexpected(ParseError{
+                    .message = "OFFSET must be non-negative",
+                    .offset = m->offset});
+            }
+            stmt.offset = static_cast<uint32_t>(off);
+        }
+    } else if (check(TokenType::Offset)) {
+        return std::unexpected(error("OFFSET requires a LIMIT clause"));
+    }
+
+    // --- Aggregate-mode validation ------------------------------------------
+    const bool has_plain_field = std::any_of(
+        stmt.items.begin(), stmt.items.end(), [](const SelectItem& it) {
+            return it.kind == SelectItem::Kind::Field;
+        });
+    if (stmt.has_aggregates() || !stmt.group_by.empty() || has_plain_field) {
+        for (const auto& it : stmt.items) {
+            if (it.kind == SelectItem::Kind::Star) {
+                return std::unexpected(error(
+                    "'*' cannot be combined with aggregates or GROUP BY"));
+            }
+            if (it.kind == SelectItem::Kind::Field) {
+                if (stmt.group_by.empty()) {
+                    return std::unexpected(error(
+                        "field '" + it.field +
+                        "' in the select list requires a GROUP BY clause"));
+                }
+                if (it.field != stmt.group_by) {
+                    return std::unexpected(error(
+                        "field '" + it.field +
+                        "' must match the GROUP BY key '" + stmt.group_by + "'"));
+                }
+            }
+        }
     }
 
     return Statement{std::move(stmt)};
@@ -376,19 +531,51 @@ ParseResult Parser::parse_search() {
 
     SearchStmt stmt;
 
-    // Query text (required string literal)
+    // Query text (required string literal) — a quoted string.
     auto text = expect(TokenType::String);
     if (!text) return std::unexpected(text.error());
     stmt.query_text = std::move(text->lexeme);
 
-    // Optional k= parameter
-    auto args = parse_named_args();
-    if (!args) return std::unexpected(args.error());
-    for (auto& arg : *args) {
-        if (arg.name == "k") {
-            if (auto* v = std::get_if<int64_t>(&arg.value)) {
-                stmt.k = static_cast<uint32_t>(*v);
+    // Optional arguments: k=N named args, plus FILTER IN community[M].
+    // "FILTER" and "IN" are keyword tokens, so parse_named_args naturally
+    // stops before the filter clause.
+    while (!at_end()) {
+        if ((check(TokenType::Identifier) || current().is_keyword()) &&
+            peek(1).type == TokenType::Eq) {
+            auto args = parse_named_args();
+            if (!args) return std::unexpected(args.error());
+            for (auto& arg : *args) {
+                if (arg.name == "k") {
+                    if (auto* v = std::get_if<int64_t>(&arg.value)) {
+                        if (*v < 0) {
+                            return std::unexpected(error("k must be non-negative"));
+                        }
+                        stmt.k = static_cast<uint32_t>(*v);
+                    }
+                }
             }
+        } else if (match(TokenType::Filter)) {
+            auto in = expect(TokenType::In);
+            if (!in) return std::unexpected(in.error());
+            // "community" has no dedicated keyword token (it is also a WHERE
+            // field name), so it arrives as an identifier here.
+            auto comm = expect(TokenType::Identifier);
+            if (!comm) return std::unexpected(comm.error());
+            if (!ascii_iequals(comm->lexeme, "community")) {
+                return std::unexpected(error(
+                    "expected 'community' after FILTER IN, got '" +
+                    comm->lexeme + "'"));
+            }
+            auto lb = expect(TokenType::Lbracket);
+            if (!lb) return std::unexpected(lb.error());
+            auto label = expect(TokenType::Integer);
+            if (!label) return std::unexpected(label.error());
+            auto rb = expect(TokenType::Rbracket);
+            if (!rb) return std::unexpected(rb.error());
+            stmt.has_community_filter = true;
+            stmt.community_label = static_cast<uint32_t>(std::stoll(label->lexeme));
+        } else {
+            break;
         }
     }
 
@@ -434,17 +621,7 @@ ParseResult Parser::parse_community() {
     return Statement{std::move(stmt)};
 }
 
-// ---- Target and source parsers ----------------------------------------------
-
-std::expected<SelectTarget, ParseError> Parser::parse_target() {
-    if (match(TokenType::Star))     return SelectTarget::All;
-    if (match(TokenType::Nodes))    return SelectTarget::Nodes;
-    if (match(TokenType::Edges))    return SelectTarget::Edges;
-    if (match(TokenType::Clusters)) return SelectTarget::Clusters;
-
-    return std::unexpected(error(
-        "expected *, NODES, EDGES, or CLUSTERS for SELECT target"));
-}
+// ---- Source parser -----------------------------------------------------------
 
 std::expected<SelectSource, ParseError> Parser::parse_source() {
     if (match(TokenType::Graph))    return SelectSource::Graph;
@@ -529,6 +706,53 @@ std::expected<ConditionPtr, ParseError> Parser::parse_primary_cond() {
     uint32_t name_offset = current().offset;
     advance();
 
+    // Metadata predicate: metadata["key"] (bracket form) or metadata.key.
+    if (ascii_iequals(name, "metadata")) {
+        std::string meta_key;
+        if (match(TokenType::Lbracket)) {
+            auto key = expect(TokenType::String);
+            if (!key) return std::unexpected(key.error());
+            auto rb = expect(TokenType::Rbracket);
+            if (!rb) return std::unexpected(rb.error());
+            meta_key = key->lexeme;
+        } else if (match(TokenType::Dot)) {
+            auto sub = expect(TokenType::Identifier);
+            if (!sub) return std::unexpected(sub.error());
+            meta_key = sub->lexeme;
+        }
+        if (!meta_key.empty()) {
+            if (!current().is_comparison() && !check(TokenType::Contains)) {
+                return std::unexpected(ParseError{
+                    .message = "expected comparison operator after 'metadata[\"" +
+                                 meta_key + "\"]'",
+                    .offset = name_offset
+                });
+            }
+            CompOp mop;
+            switch (current().type) {
+                case TokenType::Eq:       mop = CompOp::Eq;       break;
+                case TokenType::Neq:      mop = CompOp::Neq;      break;
+                case TokenType::Lt:        mop = CompOp::Lt;        break;
+                case TokenType::Gt:        mop = CompOp::Gt;        break;
+                case TokenType::Lte:       mop = CompOp::Lte;       break;
+                case TokenType::Gte:       mop = CompOp::Gte;       break;
+                case TokenType::Contains:  mop = CompOp::Contains;  break;
+                default:
+                    return std::unexpected(error("internal: unexpected comparison token"));
+            }
+            advance();
+            auto mval = parse_value();
+            if (!mval) return std::unexpected(mval.error());
+            return make_condition(Comparison{
+                .field = "",
+                .metadata_key = std::move(meta_key),
+                .op = mop,
+                .value = std::move(*mval)
+            });
+        }
+        // Bare "metadata" without a key: fall through to the plain-field path.
+    }
+
     // Check for dotted field: field.subfield
     while (match(TokenType::Dot)) {
         auto sub = expect(TokenType::Identifier);
@@ -561,7 +785,7 @@ std::expected<ConditionPtr, ParseError> Parser::parse_primary_cond() {
     }
 
     // Comparison: name op value
-    if (!current().is_comparison()) {
+    if (!current().is_comparison() && !check(TokenType::Contains)) {
         return std::unexpected(ParseError{
             .message = "expected comparison operator after '" + name + "'",
             .offset = name_offset
@@ -570,12 +794,13 @@ std::expected<ConditionPtr, ParseError> Parser::parse_primary_cond() {
 
     CompOp op;
     switch (current().type) {
-        case TokenType::Eq:  op = CompOp::Eq;  break;
-        case TokenType::Neq: op = CompOp::Neq; break;
-        case TokenType::Lt:  op = CompOp::Lt;  break;
-        case TokenType::Gt:  op = CompOp::Gt;  break;
-        case TokenType::Lte: op = CompOp::Lte; break;
-        case TokenType::Gte: op = CompOp::Gte; break;
+        case TokenType::Eq:       op = CompOp::Eq;       break;
+        case TokenType::Neq:      op = CompOp::Neq;      break;
+        case TokenType::Lt:        op = CompOp::Lt;        break;
+        case TokenType::Gt:        op = CompOp::Gt;        break;
+        case TokenType::Lte:       op = CompOp::Lte;       break;
+        case TokenType::Gte:       op = CompOp::Gte;       break;
+        case TokenType::Contains:  op = CompOp::Contains;  break;
         default:
             return std::unexpected(error("internal: unexpected comparison token"));
     }
@@ -586,6 +811,7 @@ std::expected<ConditionPtr, ParseError> Parser::parse_primary_cond() {
 
     return make_condition(Comparison{
         .field = std::move(name),
+        .metadata_key = "",
         .op = op,
         .value = std::move(*val)
     });
@@ -631,8 +857,10 @@ std::expected<std::vector<NamedArg>, ParseError> Parser::parse_named_args() {
     std::vector<NamedArg> args;
 
     // Named args look like: name=value name=value ...
-    // We require the identifier followed by '='
-    while (check(TokenType::Identifier) &&
+    // We require the identifier followed by '='. Keyword tokens count as
+    // names too (e.g. PREDICT max=100): at baseline every word was an
+    // identifier, so reserving new keywords must not narrow argument names.
+    while ((check(TokenType::Identifier) || current().is_keyword()) &&
            peek(1).type == TokenType::Eq) {
         std::string name = current().lexeme;
         advance();  // consume identifier

@@ -22,6 +22,7 @@
 #pragma once
 
 #include "apeiron/query/AST.hpp"
+#include "apeiron/core/ComponentRegistry.hpp"
 #include "apeiron/core/Graph.hpp"
 #include "apeiron/core/GraphReranker.hpp"
 #include "apeiron/core/HNSWIndex.hpp"
@@ -136,6 +137,17 @@ struct QueryResult {
 
     /// Format the result as a human-readable string for the TUI.
     [[nodiscard]] std::string format() const;
+
+    /// Format the result as one compact, machine-parseable JSON object
+    /// (T2-12: `aprn cql --json`):
+    ///   {"success":bool,"columns":[...],"rows":[[...]],"message":"..."}
+    /// `rows` carries one array per result row (numbers unquoted, strings
+    /// escaped; list-shaped fields — cluster members, paths, proposals —
+    /// nest as arrays). Unlike format(), which caps node/edge tables at
+    /// 50 rows and the PREDICT proposal list at 20, the JSON path emits
+    /// every row without truncation. Failures still produce a valid
+    /// object with "success":false and the error in "message".
+    [[nodiscard]] std::string format_json() const;
 };
 
 // ---- Executor context (binds subsystems) -----------------------------------
@@ -194,6 +206,22 @@ struct ExecutorContext {
     /// (node_id) → text string, or empty if not available.
     using TextCallback = std::function<std::string(uint32_t node_id)>;
     TextCallback get_text;
+
+    /// Optional: callback to read a node's metadata JSON blob (the entity's
+    /// MetadataRef target, or empty when the node carries no metadata).
+    /// Powers WHERE metadata["key"] predicates and CONTAINS on metadata.
+    using MetadataCallback = std::function<std::string(uint32_t node_id)>;
+    MetadataCallback get_metadata;
+
+    /// Optional: component registry for DESCRIBE schema introspection.
+    /// Arena-backed sessions populate it from the HyperArena; graph-only
+    /// contexts leave it null and DESCRIBE reports graph statistics only.
+    const core::ComponentRegistry* registry = nullptr;
+
+    /// Optional: entity census for DESCRIBE — returns {live, capacity}.
+    using CensusCallback =
+        std::function<std::pair<uint64_t, uint64_t>()>;
+    CensusCallback entity_census;
 
     /// Optional: callback to read a node's raw vector (for homology).
     /// (node_id) → pointer to dim floats, or nullptr.
@@ -290,6 +318,7 @@ private:
     [[nodiscard]] QueryResult exec_community(const CommunityStmt& stmt);
     [[nodiscard]] QueryResult exec_stats(const StatsStmt& stmt);
     [[nodiscard]] QueryResult exec_help(const HelpStmt& stmt);
+    [[nodiscard]] QueryResult exec_describe(const DescribeStmt& stmt);
 
     // -- Condition evaluation ------------------------------------------------
 

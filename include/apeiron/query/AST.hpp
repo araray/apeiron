@@ -8,21 +8,23 @@
 // with std::visit.
 //
 // Statement types:
-//   - SelectStmt:   SELECT target FROM source [WHERE condition]
+//   - SelectStmt:   SELECT items FROM source [WHERE condition]
+//                     [GROUP BY field] [LIMIT n [OFFSET m]]
 //   - PredictStmt:  PREDICT [threshold=X] [max=N]
 //   - PathfindStmt: PATHFIND src TO dst [iterations=N] [decay=F]
 //   - NearestStmt:  NEAREST node_id [k=N]
 //   - MapperStmt:   MAPPER [intervals=N] [overlap=F] [eps=F] [min_pts=N]
 //                     [lens=degree|eccentricity|density|component]
-//   - SearchStmt:   SEARCH "text" [k=N]
+//   - SearchStmt:   SEARCH "text" [k=N] [FILTER IN community[M]]
 //   - HomologyStmt: HOMOLOGY [max_dim=N] [threshold=F] [sample=N]
 //   - ConsistencyStmt: CONSISTENCY [threshold=F] [sample=N] [scope=global|local]
 //   - CommunityStmt: COMMUNITY [iterations=N] [seed=N]
 //   - StatsStmt:    STATS
 //   - HelpStmt:     HELP
+//   - DescribeStmt: DESCRIBE
 //
 // Condition types (for WHERE clauses):
-//   - Comparison:   field op value
+//   - Comparison:   field op value | metadata["key"] op value
 //   - FunctionPred: function_name(args...)
 //   - BoolOp:       condition AND/OR condition
 //   - NotOp:        NOT condition
@@ -64,6 +66,7 @@ enum class CompOp : uint8_t {
     Gt,     ///< >
     Lte,    ///< <=
     Gte,    ///< >=
+    Contains, ///< CONTAINS (case-insensitive substring)
 };
 
 /// Human-readable name for a comparison operator.
@@ -72,8 +75,11 @@ enum class CompOp : uint8_t {
 // ---- Condition nodes (WHERE clause) ----------------------------------------
 
 /// Field comparison: field_name op literal_value.
+/// A metadata predicate (`metadata["key"] op value`) carries the JSON key
+/// in `metadata_key` and leaves `field` empty.
 struct Comparison {
-    std::string field;   ///< e.g., "degree", "cluster_id", "weight"
+    std::string field;         ///< e.g., "degree", "cluster_id", "weight"
+    std::string metadata_key;   ///< JSON key when this is metadata["key"] ("" otherwise)
     CompOp      op;
     Value       value;
 };
@@ -131,13 +137,48 @@ enum class SelectSource : uint8_t {
     Clusters,   ///< FROM CLUSTERS (iterate over Mapper clusters)
 };
 
+// ---- SELECT items ------------------------------------------------------------
+
+/// One item in a SELECT list.
+struct SelectItem {
+    enum class Kind : uint8_t {
+        Star,    ///< * (all fields; also the plain-row mode marker)
+        Field,   ///< plain field name (must appear in GROUP BY)
+        Count,   ///< COUNT(* | field)
+        Avg,     ///< AVG(field)
+        Sum,     ///< SUM(field)
+        Min,     ///< MIN(field)
+        Max,     ///< MAX(field)
+    };
+
+    Kind        kind = Kind::Star;
+    std::string field;  ///< Aggregate argument / GROUP BY key ("" for COUNT(*))
+
+    /// Is this item an aggregate function?
+    [[nodiscard]] bool is_aggregate() const noexcept {
+        return kind >= Kind::Count && kind <= Kind::Max;
+    }
+};
+
 // ---- Statement AST nodes ---------------------------------------------------
 
-/// SELECT target FROM source [WHERE condition]
+/// SELECT items FROM source [WHERE condition] [GROUP BY field]
+/// [LIMIT n [OFFSET m]]
 struct SelectStmt {
-    SelectTarget target   = SelectTarget::All;
-    SelectSource source   = SelectSource::Nodes;
+    std::vector<SelectItem> items;  ///< Parsed select list (never empty)
+    SelectTarget target = SelectTarget::All;   ///< Derived from a lone legacy target item
+    SelectSource source = SelectSource::Nodes;
     ConditionPtr where;   ///< nullptr if no WHERE clause
+    std::string group_by; ///< GROUP BY key ("" = single group)
+    uint32_t    limit  = 0;   ///< Max rows/groups to return (0 = unlimited)
+    uint32_t    offset = 0;   ///< Rows/groups to skip first
+
+    /// Does the select list contain any aggregate function?
+    [[nodiscard]] bool has_aggregates() const {
+        for (const auto& it : items)
+            if (it.is_aggregate()) return true;
+        return false;
+    }
 };
 
 /// PREDICT [threshold=X] [max=N]
@@ -164,10 +205,12 @@ struct MapperStmt {
     std::vector<NamedArg> params;
 };
 
-/// SEARCH "query text" [k=N]
+/// SEARCH "query text" [k=N] [FILTER IN community[M]]
 struct SearchStmt {
     std::string query_text;           ///< The text to embed and search for
     uint32_t    k = 10;               ///< Number of results to return
+    bool        has_community_filter = false;  ///< FILTER IN community[M] present
+    uint32_t    community_label = 0;          ///< M from FILTER IN community[M]
 };
 
 /// HOMOLOGY [max_dim=N] [threshold=F] [sample=N]
@@ -191,6 +234,9 @@ struct StatsStmt {};
 /// HELP — display command help
 struct HelpStmt {};
 
+/// DESCRIBE — schema introspection (components, entities, edges, communities)
+struct DescribeStmt {};
+
 /// A parsed CQL statement (variant of all statement types).
 using Statement = std::variant<
     SelectStmt,
@@ -203,7 +249,8 @@ using Statement = std::variant<
     ConsistencyStmt,
     CommunityStmt,
     StatsStmt,
-    HelpStmt
+    HelpStmt,
+    DescribeStmt
 >;
 
 /// Human-readable dump of an AST statement (for debugging/testing).

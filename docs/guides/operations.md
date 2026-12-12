@@ -57,6 +57,20 @@ cmp "$arena" "$backup/notes.aprn"
 "$aprn" info "$backup/notes.aprn"
 ```
 
+## Curation and the provenance log
+
+The curation commands — `link`, `unlink`, `delete`, `tag`, `note` and `edit-meta` — mutate an arena in place. Every successful operation appends exactly one JSON line to `PATH.log`, a sibling of the arena:
+
+```json
+{"op":"link","entity":3,"args":{"a":3,"b":7,"weight":1},"timestamp":"2026-12-12T10:00:00Z"}
+```
+
+The `op` field names the command, `entity` is the target entity ID, `args` carries the operation's arguments, and `timestamp` is UTC. The log is append-only and never rewritten; removals and deletions are recorded there, so the arena plus its log together tell the whole story. Ingestion is not a curation operation and is not logged.
+
+Mutations rewrite the persisted edge store in place, so at every flush the store mirrors the session graph exactly — no tombstones, no stale rows — and reopening the arena round-trips the curated state byte-exactly. Entity IDs of survivors never change; deleting an entity severs its edges, drops its tags, notes and metadata, and shifts HNSW node IDs down by one.
+
+Keep the `.log` file with the arena when copying or backing up a curated dataset; the arena itself does not record provenance.
+
 ## Tune retrieval
 
 Measure answers and latency together. For a held-out set, compare HNSW's top k with exact neighbors under the same metric. Recall at k is the fraction of exact top-k items recovered, averaged over queries. Decide how to handle ties and self-matches before measuring.

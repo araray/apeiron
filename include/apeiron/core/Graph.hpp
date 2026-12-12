@@ -44,11 +44,15 @@ namespace apeiron::core {
 // ---- Edge type tags ---------------------------------------------------------
 
 /// Classification of how an edge was created.
+///
+/// Numeric values are persisted in edge records and the executor's STATS
+/// output; append new types only — never renumber the existing ones.
 enum class EdgeType : uint8_t {
     Original     = 0,  ///< From the input data (e.g., citation, co-occurrence)
     HNSW         = 1,  ///< From the HNSW nearest-neighbor graph
     Hallucinated = 2,  ///< Proposed by Cannistraci-Hebb automata
     Physarum     = 3,  ///< Emerged as high-conductivity path from Physarum solver
+    Manual       = 4,  ///< Human curation link (`aprn link`, T2-11)
 };
 
 // ---- Edge and neighbor entries ---------------------------------------------

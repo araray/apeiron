@@ -10,21 +10,29 @@
 //   statement     → select_stmt | predict_stmt | pathfind_stmt
 //                 | nearest_stmt | mapper_stmt | search_stmt
 //                 | homology_stmt | consistency_stmt
-//                 | stats_stmt | help_stmt
+//                 | community_stmt | stats_stmt | help_stmt
+//                 | describe_stmt
 //
-//   select_stmt   → SELECT target FROM source [WHERE condition]
+//   select_stmt   → SELECT select_list FROM source
+//                   [WHERE condition] [GROUP BY field]
+//                   [LIMIT integer [OFFSET integer]]
+//   select_list   → "*" | target_word | item ("," item)*
+//   item          → aggregate | field
+//   aggregate     → ("COUNT"|"AVG"|"SUM"|"MIN"|"MAX")
+//                   "(" ("*" | field) ")"
+//   target_word    → "nodes" | "edges" | "clusters"
 //   predict_stmt  → PREDICT [named_args...]
 //   pathfind_stmt → PATHFIND INTEGER TO INTEGER [named_args...]
 //   nearest_stmt  → NEAREST INTEGER [named_args...]
 //   mapper_stmt   → MAPPER [named_args...]
-//   search_stmt   → SEARCH STRING [named_args...]
+//   search_stmt   → SEARCH STRING [named_args...] [FILTER IN community "[" INTEGER "]"]
 //   homology_stmt → HOMOLOGY [named_args...]
 //   consistency_stmt → CONSISTENCY [named_args...]
 //   community_stmt → COMMUNITY [named_args...]
 //   stats_stmt    → STATS
 //   help_stmt     → HELP
+//   describe_stmt → DESCRIBE
 //
-//   target        → STAR | NODES | EDGES | CLUSTERS
 //   source        → GRAPH | NODES | EDGES | CLUSTERS
 //
 //   condition     → or_expr
@@ -33,12 +41,14 @@
 //   unary_cond    → NOT? primary_cond
 //   primary_cond  → comparison | func_pred | LPAREN condition RPAREN
 //   comparison    → field comp_op value
-//   func_pred     → IDENTIFIER LPAREN [value (COMMA value)*] RPAREN
-//   comp_op       → EQ | NEQ | LT | GT | LTE | GTE
 //   field         → IDENTIFIER (DOT IDENTIFIER)*
+//                 | "metadata" LBRACKET STRING RBRACKET
+//                 | "metadata" DOT IDENTIFIER
+//   func_pred     → IDENTIFIER LPAREN [value (COMMA value)*] RPAREN
+//   comp_op       → EQ | NEQ | LT | GT | LTE | GTE | CONTAINS
 //   value         → INTEGER | FLOAT | STRING | IDENTIFIER
 //
-//   named_args    → (IDENTIFIER EQ value)*
+//   named_args    → ((IDENTIFIER | keyword) EQ value)*
 //
 // Error handling:
 //   Returns a ParseResult variant: either a Statement or an error string.
@@ -146,9 +156,8 @@ private:
     [[nodiscard]] ParseResult parse_consistency();
     [[nodiscard]] ParseResult parse_community();
 
-    // -- Target and source ---------------------------------------------------
+    // -- Source --------------------------------------------------------------
 
-    [[nodiscard]] std::expected<SelectTarget, ParseError> parse_target();
     [[nodiscard]] std::expected<SelectSource, ParseError> parse_source();
 
     // -- Condition (WHERE clause) parsers ------------------------------------
