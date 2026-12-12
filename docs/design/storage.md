@@ -42,7 +42,7 @@ The superblock is published copy-on-write. Each flush writes the data pages firs
 
 ## Region allocation
 
-`init_superblock` starts after the superblock and aligns region starts to 64 bytes. The bitmask uses `ceil(capacity / 8)` bytes rounded up to a cache line. The registry uses 256 × 64 bytes. The remaining space is split into dense arrays (50%), HNSW (20%) and blobs (remainder), with rounding. Read actual offsets from the header.
+`init_superblock` starts after the superblock and aligns region starts to 64 bytes. The bitmask uses `ceil(capacity / 8)` bytes rounded up to a 64-byte cache line (`kCacheLineSize`); the on-disk `bitmask_size` field carries this rounded value, so readers must use the field rather than recomputing `ceil(capacity/8)` alone. The registry uses 256 × 64 bytes. The remaining space is split into dense arrays (50%), HNSW (20%) and blobs (remainder), with rounding. Read actual offsets from the header.
 
 An alive bit for entity `e` is at byte `bitmask_offset + floor(e / 8)` with mask `1 << (e % 8)`. [EntityManager](../../src/core/EntityManager.cpp) uses a recycling stack and scans for unset bits. Reopening reconstructs available slots from the bitmask. A live count is not a maximum entity ID.
 

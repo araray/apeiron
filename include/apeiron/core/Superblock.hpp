@@ -44,7 +44,11 @@ struct alignas(64) Superblock {
 
     // ---- Region offsets (96 bytes) ----------------------------------------
     uint64_t bitmask_offset;       ///< Byte offset of the entity alive-bitmask
-    uint64_t bitmask_size;         ///< Size of the bitmask region in bytes
+    uint64_t bitmask_size;         ///< Size of the bitmask region in bytes.
+                                   ///  Computed as ceil(entity_capacity/8)
+                                   ///  rounded up to a 64-byte cache line
+                                   ///  (see init_superblock); readers must
+                                   ///  use this field, not recompute it.
 
     uint64_t registry_offset;      ///< Byte offset of the component registry
     uint64_t registry_size;        ///< Size of the registry region
