@@ -12,6 +12,7 @@
 #include "apeiron/core/EventLog.hpp"
 
 #include <cstring>
+#include <mutex>
 
 namespace apeiron::core {
 
@@ -54,7 +55,9 @@ uint64_t EventLog::timestamp_us() const {
 // ---- Recording ---------------------------------------------------------------
 
 void EventLog::record(const GraphEvent& event) {
+    std::lock_guard<std::mutex> lock(mutex_);
     events_.push_back(event);
+    if (hook_) hook_(event);
 }
 
 void EventLog::record(EventType type, uint32_t source, uint32_t target,
@@ -66,14 +69,18 @@ void EventLog::record(EventType type, uint32_t source, uint32_t target,
     event.target = target;
     event.value = value;
     event.edge_type = edge_type;
-    events_.push_back(event);
+    record(event);
 }
 
 std::span<const GraphEvent> EventLog::events() const noexcept {
+    // Same-thread view (see the header's concurrency note): the span
+    // walks events_ unlocked; the locked cross-thread readers use
+    // events_since()/write_to().
     return events_;
 }
 
 std::vector<GraphEvent> EventLog::events_since(uint64_t timestamp) const {
+    std::lock_guard<std::mutex> lock(mutex_);
     std::vector<GraphEvent> out;
     for (const auto& e : events_) {
         if (e.timestamp >= timestamp) out.push_back(e);
@@ -84,12 +91,25 @@ std::vector<GraphEvent> EventLog::events_since(uint64_t timestamp) const {
 void EventLog::clear() {
     // Events are dropped; the timeline origin is retained so timestamps
     // stay comparable across a clear/record cycle.
+    std::lock_guard<std::mutex> lock(mutex_);
     events_.clear();
+}
+
+// ---- Live observer ------------------------------------------------------------
+
+void EventLog::set_event_hook(EventHook hook) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    hook_ = std::move(hook);
+}
+
+const EventHook& EventLog::event_hook() const noexcept {
+    return hook_;
 }
 
 // ---- Byte serialization --------------------------------------------------------
 
 void EventLog::write_to(std::vector<std::byte>& buffer) const {
+    std::lock_guard<std::mutex> lock(mutex_);
     append_field(buffer, static_cast<uint64_t>(events_.size()));
     for (const auto& e : events_) {
         append_field(buffer, static_cast<uint8_t>(e.type));
@@ -128,6 +148,7 @@ void EventLog::read_from(std::span<const std::byte> buffer) {
         e.edge_type = read_field<uint8_t>(cursor);
         parsed.push_back(e);
     }
+    std::lock_guard<std::mutex> lock(mutex_);
     events_ = std::move(parsed);
 }
 

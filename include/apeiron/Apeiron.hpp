@@ -58,6 +58,13 @@
 // toolchain and are included directly by that layer's sources.
 #include "apeiron/viz/Camera2D.hpp"
 
+// IPC (Tier-3, viz spec §6) — the engine<->viz wire layer: transport
+// interface, message codecs, framing and the [ipc] config block. GUI-free
+// and msgpack-free at the header level, safe in every build.
+#include "apeiron/ipc/Connection.hpp"
+#include "apeiron/ipc/Protocol.hpp"
+#include "apeiron/ipc/IpcConfig.hpp"
+
 // Query Language (Phase 4: Interface)
 #include "apeiron/query/Token.hpp"
 #include "apeiron/query/Lexer.hpp"

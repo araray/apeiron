@@ -20,9 +20,11 @@
 // ============================================================================
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -51,6 +53,14 @@ struct GraphSnapshot {
         uint32_t    degree;               ///< Degree in the graph
         std::string label;                ///< Human-readable label
         std::string snippet;              ///< Content preview (truncated)
+        // Phase 9c (§4.2 embedding heatmap): the node's embedding
+        // vector, embed_dim floats. EMPTY = absent (old files, sessions
+        // and IPC snapshots without vectors); the inspector renders a
+        // heatmap strip only when non-empty. Serialized as the optional
+        // "embedding" float array in BOTH formats (the file formats share
+        // key names) — readers skip unknown keys, so the field rides the
+        // existing version 1.
+        std::vector<float> embedding;
     };
     std::vector<Node> nodes;
 
@@ -112,6 +122,17 @@ struct GraphSnapshot {
     void write_json(const std::filesystem::path& path) const;
     [[nodiscard]] static std::expected<GraphSnapshot, std::string>
         read_json(const std::filesystem::path& path);
+
+    // --- In-memory MessagePack (phase 9c: IPC FullSnapshot payload) ---
+    //
+    // The wire form of the file format: write_msgpack_bytes appends the
+    // same map image the file writer produces to a byte buffer (an IPC
+    // frame payload), and from_msgpack_bytes parses one complete image
+    // from the front of a buffer — trailing bytes beyond the image are
+    // rejected, mirroring the file reader's trailing-bytes rule.
+    void write_msgpack_bytes(std::vector<std::byte>& out) const;
+    [[nodiscard]] static std::expected<GraphSnapshot, std::string>
+        from_msgpack_bytes(std::span<const std::byte> buffer);
 
     // --- Construction from live state ---
     // Spec names this from_context(const DataContext&); the engine's live

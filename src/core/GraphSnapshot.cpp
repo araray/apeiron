@@ -641,6 +641,28 @@ public:
         return true;
     }
 
+    bool float_array_field(const Value& obj, std::string_view key,
+                          std::vector<float>& dst) {
+        const Value* field = find_member(obj, key);
+        if (field == nullptr) return true;  // optional: stays empty
+        if (!is_array(*field)) {
+            fail(key, "expected an array, got " + type_name(*field));
+            return false;
+        }
+        std::vector<float> values;
+        values.reserve(array_size(*field));
+        for (std::size_t i = 0; i < array_size(*field); ++i) {
+            auto v = as_float(array_at(*field, i));
+            if (!v) {
+                fail(key, "[" + std::to_string(i) + "]: " + v.error());
+                return false;
+            }
+            values.push_back(*v);
+        }
+        dst = std::move(values);
+        return true;
+    }
+
     [[nodiscard]] const std::string& error() const noexcept { return error_; }
 
 private:
@@ -673,7 +695,8 @@ template <typename Value>
         !f.float_field(o, "pos_y", node.pos_y) ||
         !f.uint_field(o, "degree", node.degree) ||
         !f.string_field(o, "label", node.label) ||
-        !f.string_field(o, "snippet", node.snippet)) {
+        !f.string_field(o, "snippet", node.snippet) ||
+        !f.float_array_field(o, "embedding", node.embedding)) {
         return std::unexpected(f.error());
     }
     return node;
@@ -905,6 +928,10 @@ GraphSnapshot GraphSnapshot::from_session(
         node.degree = graph.degree(i);
         node.label = clip_snippet(first_line(text), kDefaultSnippetMaxLen);
         node.snippet = clip_snippet(text, kDefaultSnippetMaxLen);
+        const float* vec = session.get_node_vector(i);
+        if (vec != nullptr && snap.embed_dim > 0) {
+            node.embedding.assign(vec, vec + snap.embed_dim);
+        }
         if (i < pixels.size()) {
             node.pos_x = static_cast<float>(pixels[i].first);
             node.pos_y = static_cast<float>(pixels[i].second);
@@ -933,7 +960,7 @@ GraphSnapshot GraphSnapshot::from_session(
 // MessagePack (primary format, .aprn-snap)
 // ===========================================================================
 
-void GraphSnapshot::write_msgpack(const std::filesystem::path& path) const {
+void GraphSnapshot::write_msgpack_bytes(std::vector<std::byte>& out) const {
     msgpack::sbuffer buf;
     msgpack::packer<msgpack::sbuffer> pk(buf);
 
@@ -950,7 +977,7 @@ void GraphSnapshot::write_msgpack(const std::filesystem::path& path) const {
     pk.pack("nodes");
     pk.pack_array(static_cast<uint32_t>(nodes.size()));
     for (const Node& node : nodes) {
-        pk.pack_map(8);
+        pk.pack_map(9);
         pk.pack("id");
         pk.pack(node.id);
         pk.pack("community");
@@ -967,6 +994,11 @@ void GraphSnapshot::write_msgpack(const std::filesystem::path& path) const {
         pk.pack(node.label);
         pk.pack("snippet");
         pk.pack(node.snippet);
+        pk.pack("embedding");
+        pk.pack_array(static_cast<uint32_t>(node.embedding.size()));
+        for (const float v : node.embedding) {
+            pk.pack(v);
+        }
     }
 
     pk.pack("edges");
@@ -1046,15 +1078,51 @@ void GraphSnapshot::write_msgpack(const std::filesystem::path& path) const {
         pk.pack(edge.type);
     }
 
+    const auto* raw = reinterpret_cast<const std::byte*>(buf.data());
+    out.insert(out.end(), raw, raw + buf.size());
+}
+
+void GraphSnapshot::write_msgpack(const std::filesystem::path& path) const {
+    // The file image is the wire image (phase 9c): buffer first, then bytes.
+    std::vector<std::byte> image;
+    write_msgpack_bytes(image);
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     if (!out) {
         throw std::runtime_error("GraphSnapshot::write_msgpack: cannot open '" +
                                 path.string() + "' for writing");
     }
-    out.write(buf.data(), static_cast<std::streamsize>(buf.size()));
+    out.write(reinterpret_cast<const char*>(image.data()),
+            static_cast<std::streamsize>(image.size()));
     if (!out) {
         throw std::runtime_error("GraphSnapshot::write_msgpack: failed to "
                                 "write '" + path.string() + "'");
+    }
+}
+
+std::expected<GraphSnapshot, std::string>
+GraphSnapshot::from_msgpack_bytes(std::span<const std::byte> buffer) {
+    const std::string prefix = "GraphSnapshot::from_msgpack_bytes(): ";
+    if (buffer.empty()) return std::unexpected(prefix + "buffer is empty");
+    try {
+        std::size_t consumed = 0;
+        msgpack::object_handle handle = msgpack::unpack(
+            reinterpret_cast<const char*>(buffer.data()), buffer.size(),
+            consumed);
+        if (consumed != buffer.size()) {
+            return std::unexpected(prefix +
+                                    "trailing bytes after the " +
+                                    "MessagePack value");
+        }
+        auto decoded = decode_snapshot(handle.get());
+        if (!decoded) return std::unexpected(decoded.error());
+        return decoded;
+    } catch (const std::exception& e) {
+        return std::unexpected(prefix +
+                                std::string("not valid MessagePack: ") +
+                                e.what());
+    } catch (...) {
+        return std::unexpected(prefix +
+                                "not valid MessagePack: unknown error");
     }
 }
 
@@ -1065,27 +1133,11 @@ std::expected<GraphSnapshot, std::string> GraphSnapshot::read_msgpack(
     auto data = read_whole_file(path);
     if (!data) return std::unexpected(prefix + "cannot open file for reading");
     if (data->empty()) return std::unexpected(prefix + "file is empty");
-
-    try {
-        std::size_t consumed = 0;
-        msgpack::object_handle handle =
-            msgpack::unpack(data->data(), data->size(), consumed);
-        if (consumed != data->size()) {
-            return std::unexpected(prefix +
-                                    "trailing bytes after the " +
-                                    "MessagePack value");
-        }
-        auto decoded = decode_snapshot(handle.get());
-        if (!decoded) return std::unexpected(prefix + decoded.error());
-        return decoded;
-    } catch (const std::exception& e) {
-        return std::unexpected(prefix +
-                                std::string("not valid MessagePack: ") +
-                                e.what());
-    } catch (...) {
-        return std::unexpected(prefix +
-                                "not valid MessagePack: unknown error");
-    }
+    const auto* raw = reinterpret_cast<const std::byte*>(data->data());
+    auto decoded = from_msgpack_bytes(
+        std::span<const std::byte>(raw, data->size()));
+    if (!decoded) return std::unexpected(prefix + decoded.error());
+    return decoded;
 }
 
 // ===========================================================================
@@ -1125,6 +1177,12 @@ void GraphSnapshot::write_json(const std::filesystem::path& path) const {
         row.value(node.label);
         row.key("snippet");
         row.value(node.snippet);
+        row.key("embedding");
+        row.begin_array();
+        for (const float v : node.embedding) {
+            row.value(v);
+        }
+        row.end_array();
         row.end_object();
         w.raw(row.take());
     }

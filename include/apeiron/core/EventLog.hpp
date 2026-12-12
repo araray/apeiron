@@ -24,6 +24,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <mutex>
 #include <span>
 #include <vector>
 
@@ -37,6 +39,17 @@ enum class EventType : uint8_t {
     PhysarumSolveCompleted,
     ConsistencyComputed,
 };
+
+/// A live event observer (viz spec §6, phase 9c): set on an EventLog, it
+/// fires once for every recorded event, on the recording thread, under the
+/// log's own lock — the engine-side IPC server uses it as its single
+/// event source (REPL executor activity and AutomataRunner background
+/// scans both reach it, because every recorder funnels through
+/// EventLog::record). Hook contract: cheap, non-blocking, and never
+/// recording back into the same log (that would self-deadlock).
+struct GraphEvent;
+
+using EventHook = std::function<void(const GraphEvent&)>;
 
 struct GraphEvent {
     EventType type;
@@ -72,6 +85,15 @@ public:
     /// Microseconds elapsed since this log's origin (its construction).
     [[nodiscard]] uint64_t timestamp_us() const;
 
+    // -- live observer (viz spec §6, phase 9c) ----------------------------
+    //
+    // The hook fires for every record() on the recording thread, under
+    // the log's lock. Setting a hook (or clearing it with an empty
+    // function) is itself guarded, so the engine can rewire the IPC
+    // fan-out while background threads are recording.
+    void set_event_hook(EventHook hook);
+    [[nodiscard]] const EventHook& event_hook() const noexcept;
+
     // Serialization (part of GraphSnapshot extended data).
     //
     // Fixed-layout binary image, host-endian (the log is local-file /
@@ -98,8 +120,16 @@ public:
     void read_from(std::span<const std::byte> buffer);
 
 private:
+    // Concurrency (phase 9c): the session log is now written from the
+    // REPL thread and the AutomataRunner background thread at once, and
+    // read cross-thread by the IPC server — every mutator and every
+    // by-value reader (events_since/write_to) locks. events() returns a
+    // live span and cannot lock: it stays for same-thread consumers
+    // (the test suite); cross-thread readers use the locked APIs.
+    mutable std::mutex mutex_;
     std::vector<GraphEvent> events_;
     std::chrono::steady_clock::time_point origin_;
+    EventHook hook_;
 };
 
 } // namespace apeiron::core

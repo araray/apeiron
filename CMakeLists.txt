@@ -409,6 +409,18 @@ endif()
 add_library(apeiron_viz_core STATIC src/viz/Camera2D.cpp)
 target_link_libraries(apeiron_viz_core PUBLIC apeiron_core)
 
+# Tier-3 (viz spec §6): the engine<->viz wire layer — shared contracts
+# (transport interface, message codecs, framing, [ipc] config) for the
+# engine-side server and the viz-side client. GUI-free and POSIX-only,
+# so it builds and tests in every tree.
+add_library(apeiron_ipc STATIC
+    src/ipc/FrameCodec.cpp
+    src/ipc/UnixConnection.cpp
+    src/ipc/Protocol.cpp
+    src/ipc/IpcConfig.cpp
+)
+target_link_libraries(apeiron_ipc PUBLIC apeiron_core)
+
 if(APEIRON_BUILD_VIZ)
     add_library(apeiron_viz STATIC
         src/viz/GraphRenderer.cpp
@@ -420,7 +432,8 @@ if(APEIRON_BUILD_VIZ)
         src/viz/Theme.cpp
         src/viz/CommandBar.cpp
     )
-    target_link_libraries(apeiron_viz PUBLIC apeiron_viz_core imgui implot)
+    target_link_libraries(apeiron_viz PUBLIC apeiron_viz_core apeiron_ipc
+                         imgui implot)
     target_compile_definitions(apeiron_viz PUBLIC APEIRON_HAS_VIZ=1)
 
     add_executable(aprn-viz src/viz/main_viz.cpp)
@@ -454,7 +467,7 @@ endif()
 # ============================================================================
 
 add_executable(aprn src/main.cpp)
-target_link_libraries(aprn PRIVATE apeiron_core)
+target_link_libraries(aprn PRIVATE apeiron_core apeiron_ipc)
 if(APEIRON_BUILD_TUI)
     target_link_libraries(aprn PRIVATE apeiron_tui)
 endif()
@@ -528,6 +541,8 @@ if(BUILD_TESTING)
         tests/test_graph_snapshot.cpp
         # Tier-3: EventLog for evolution replay (viz spec §5.5)
         tests/test_event_log.cpp
+        # Tier-3: IPC framing + codecs loopback (viz spec §6.2/§6.3)
+        tests/test_ipc_framing.cpp
         # T2-02/T2-03: durability (CoW superblock + resize)
         tests/test_durability.cpp
         # T2-07/T2-08: structured-field ingestion + ingest ergonomics tests
@@ -555,6 +570,7 @@ if(BUILD_TESTING)
 
     target_link_libraries(apeiron_tests PRIVATE
         apeiron_core
+        apeiron_ipc
         GTest::gtest_main
         # T2-16: raw dlopen/dlsym probes in test_plugins.cpp
         ${CMAKE_DL_LIBS}

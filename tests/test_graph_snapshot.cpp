@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <set>
 #include <sstream>
 #include <string>
@@ -181,6 +182,7 @@ void expect_identical(const Snapshot& want, const Snapshot& got) {
         EXPECT_EQ(want.nodes[i].pos_y, got.nodes[i].pos_y);
         EXPECT_EQ(want.nodes[i].label, got.nodes[i].label);
         EXPECT_EQ(want.nodes[i].snippet, got.nodes[i].snippet);
+        EXPECT_EQ(want.nodes[i].embedding, got.nodes[i].embedding);
     }
 
     ASSERT_EQ(want.edges.size(), got.edges.size());
@@ -889,4 +891,139 @@ TEST_F(GraphSnapshotFromSessionTest, SessionSnapshotRoundTripsJson) {
     const auto back = Snapshot::read_json(file.path());
     ASSERT_TRUE(back.has_value()) << back.error();
     expect_identical(snap, *back);
+}
+
+// ---------------------------------------------------------------------------
+// Embedding vectors (phase 9c, viz spec §4.2 item 4) + the wire byte image
+// ---------------------------------------------------------------------------
+
+namespace {
+
+[[nodiscard]] Snapshot embedded_snapshot() {
+    Snapshot snap;
+    snap.version = 1;
+    snap.arena_path = "embedded.aprn";
+    snap.embed_dim = 4;
+    snap.timestamp = 1734000099;
+    // One node with a full vector, one with an empty one (absent semantics).
+    Snapshot::Node with_vec{};
+    with_vec.id = 0;
+    with_vec.community = 1;
+    with_vec.degree = 2;
+    with_vec.label = "vec";
+    with_vec.snippet = "has an embedding";
+    with_vec.embedding = {0.5f, -0.25f, 0.125f, -0.0625f};
+    Snapshot::Node without_vec{};
+    without_vec.id = 1;
+    without_vec.community = 2;
+    without_vec.degree = 1;
+    without_vec.label = "novec";
+    without_vec.snippet = "no embedding";
+    snap.nodes = {with_vec, without_vec};
+    snap.edges = {Snapshot::Edge{0, 1, 0.5f, 0.0f, 0.0f, 0}};
+    return snap;
+}
+
+} // namespace
+
+TEST(GraphSnapshot, EmbeddingRoundTripsMsgpackFileAndBytes) {
+    const Snapshot snap = embedded_snapshot();
+
+    TempFile file(".aprn-snap");
+    snap.write_msgpack(file.path());
+    const auto back = Snapshot::read_msgpack(file.path());
+    ASSERT_TRUE(back.has_value()) << back.error();
+    expect_identical(snap, *back);
+    ASSERT_EQ(back->nodes.size(), 2u);
+    EXPECT_EQ(back->nodes[0].embedding,
+              (std::vector<float>{0.5f, -0.25f, 0.125f, -0.0625f}));
+    EXPECT_TRUE(back->nodes[1].embedding.empty());
+
+    // The wire byte image is the file image (phase 9c): same bytes, same
+    // decode, straight from memory.
+    std::vector<std::byte> wire;
+    snap.write_msgpack_bytes(wire);
+    std::ifstream in(file.path(), std::ios::binary);
+    std::string file_bytes((std::istreambuf_iterator<char>(in)),
+                          std::istreambuf_iterator<char>());
+    ASSERT_EQ(wire.size(), file_bytes.size());
+    EXPECT_EQ(0, std::memcmp(wire.data(), file_bytes.data(), wire.size()));
+
+    const auto from_wire = Snapshot::from_msgpack_bytes(wire);
+    ASSERT_TRUE(from_wire.has_value()) << from_wire.error();
+    expect_identical(snap, *from_wire);
+}
+
+TEST(GraphSnapshot, EmbeddingRoundTripsJson) {
+    const Snapshot snap = embedded_snapshot();
+    TempFile file(".aprn-snap.json");
+    snap.write_json(file.path());
+    const auto back = Snapshot::read_json(file.path());
+    ASSERT_TRUE(back.has_value()) << back.error();
+    expect_identical(snap, *back);
+    ASSERT_EQ(back->nodes.size(), 2u);
+    EXPECT_EQ(back->nodes[0].embedding,
+              (std::vector<float>{0.5f, -0.25f, 0.125f, -0.0625f}));
+    EXPECT_TRUE(back->nodes[1].embedding.empty());
+}
+
+TEST(GraphSnapshot, OldMsgpackWithoutEmbeddingStillReads) {
+    // A pre-9c file: node maps carry the original 8 keys, no
+    // "embedding". Schema evolution says such files keep reading, with the
+    // vectors staying empty (the field is optional in both formats).
+    msgpack::sbuffer buf;
+    msgpack::packer<msgpack::sbuffer> pk(buf);
+    pk.pack_map(10);
+    pk.pack("version");   pk.pack(static_cast<uint32_t>(1));
+    pk.pack("arena_path"); pk.pack("old.aprn");
+    pk.pack("embed_dim");  pk.pack(static_cast<uint32_t>(4));
+    pk.pack("timestamp");  pk.pack(static_cast<uint64_t>(1734000001));
+    pk.pack("nodes");
+    pk.pack_array(1);
+    {
+        pk.pack_map(8);
+        pk.pack("id");          pk.pack(static_cast<uint32_t>(5));
+        pk.pack("community");   pk.pack(static_cast<uint32_t>(0));
+        pk.pack("sheaf_score"); pk.pack(0.0f);
+        pk.pack("pos_x");       pk.pack(1.0f);
+        pk.pack("pos_y");       pk.pack(2.0f);
+        pk.pack("degree");      pk.pack(static_cast<uint32_t>(0));
+        pk.pack("label");      pk.pack("legacy");
+        pk.pack("snippet");    pk.pack("written before phase 9c");
+    }
+    pk.pack("edges");             pk.pack_array(0);
+    pk.pack("persistence_bars");  pk.pack_array(0);
+    pk.pack("worst_sheaf_edges"); pk.pack_array(0);
+    pk.pack("mapper_nodes");      pk.pack_array(0);
+    pk.pack("mapper_edges");      pk.pack_array(0);
+
+    TempFile file(".aprn-snap");
+    {
+        std::ofstream out(file.path(), std::ios::binary);
+        out.write(buf.data(), static_cast<std::streamsize>(buf.size()));
+    }
+    const auto back = Snapshot::read_msgpack(file.path());
+    ASSERT_TRUE(back.has_value()) << back.error();
+    ASSERT_EQ(back->nodes.size(), 1u);
+    EXPECT_EQ(back->nodes[0].id, 5u);
+    EXPECT_EQ(back->nodes[0].label, "legacy");
+    EXPECT_TRUE(back->nodes[0].embedding.empty());
+}
+
+TEST(GraphSnapshot, FromBytesRejectsGarbage) {
+    const std::byte garbage[] = {std::byte{0xC1}, std::byte{0xFF}};
+    const auto result = Snapshot::from_msgpack_bytes(garbage);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_NE(result.error(), std::string(""));
+
+    const auto empty = Snapshot::from_msgpack_bytes({});
+    ASSERT_FALSE(empty.has_value());
+
+    // Trailing bytes after a complete image are refused on the wire
+    // (the file reader shares this path now).
+    std::vector<std::byte> wire;
+    embedded_snapshot().write_msgpack_bytes(wire);
+    wire.push_back(std::byte{0x00});
+    const auto trailing = Snapshot::from_msgpack_bytes(wire);
+    ASSERT_FALSE(trailing.has_value());
 }

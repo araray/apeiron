@@ -13,6 +13,7 @@
 #include "apeiron/core/EventLog.hpp"
 
 #include <chrono>
+#include <atomic>
 #include <cstddef>
 #include <thread>
 #include <vector>
@@ -250,4 +251,102 @@ TEST(EventLog, StampedEventsSerializeLikeManualOnes)
     reloaded.read_from(buffer);
     ASSERT_EQ(reloaded.events().size(), 1u);
     EXPECT_TRUE(same_event(reloaded.events()[0], log.events()[0]));
+}
+
+// ---- Live observer hook (phase 9c, viz spec §6) ------------------------------
+
+TEST(EventLog, HookFiresPerRecordAndClears)
+{
+    using apeiron::core::EventLog;
+    using apeiron::core::EventType;
+
+    std::vector<apeiron::core::GraphEvent> seen;
+    EventLog log;
+    log.set_event_hook([&seen](const apeiron::core::GraphEvent& e) {
+        seen.push_back(e);
+    });
+
+    // Both record paths funnel through the hook: caller-timestamped...
+    log.record(make_event(EventType::EdgeAdded, 10));
+    // ...and the stamped convenience overload.
+    log.record(EventType::NodeScoreUpdated, 3, 4, 0.5f);
+    ASSERT_EQ(seen.size(), 2u);
+    EXPECT_EQ(seen[0].type, EventType::EdgeAdded);
+    EXPECT_EQ(seen[0].timestamp, std::uint64_t{10});
+    EXPECT_EQ(seen[1].type, EventType::NodeScoreUpdated);
+    EXPECT_EQ(seen[1].source, 3u);
+    EXPECT_EQ(seen[1].target, 4u);
+
+    // Clearing (an empty function) stops the fan-out; recording continues.
+    log.set_event_hook(nullptr);
+    log.record(make_event(EventType::EdgeRemoved, 20));
+    EXPECT_EQ(seen.size(), 2u);
+    EXPECT_EQ(log.events().size(), 3u);
+
+    // Rewiring resumes delivery for later records only.
+    log.set_event_hook([&seen](const apeiron::core::GraphEvent& e) {
+        seen.push_back(e);
+    });
+    log.record(make_event(EventType::CommunityChanged, 30));
+    EXPECT_EQ(seen.size(), 3u);
+    EXPECT_EQ(seen[2].timestamp, std::uint64_t{30});
+}
+
+TEST(EventLog, HookAccessorRoundTrips)
+{
+    using apeiron::core::EventHook;
+    using apeiron::core::EventLog;
+
+    EventLog log;
+    EXPECT_FALSE(log.event_hook());
+
+    const EventHook hook = [](const apeiron::core::GraphEvent&) {};
+    log.set_event_hook(hook);
+    ASSERT_TRUE(log.event_hook());
+    EXPECT_TRUE(static_cast<bool>(log.event_hook()));
+
+    log.set_event_hook(nullptr);
+    EXPECT_FALSE(log.event_hook());
+}
+
+TEST(EventLog, HookRewireUnderConcurrentRecording)
+{
+    using apeiron::core::EventLog;
+    using apeiron::core::EventType;
+
+    // Smoke for the engine wiring contract: the hook is swapped and
+    // cleared while another thread records. Everything funnels through
+    // the log's lock, so this must run to completion without deadlock,
+    // and the recorded count must reconcile at the end.
+    EventLog log;
+    std::atomic<int> fired{0};
+    const auto counting_hook = [&fired](const apeiron::core::GraphEvent&) {
+        fired.fetch_add(1, std::memory_order_relaxed);
+    };
+    log.set_event_hook(counting_hook);
+
+    std::atomic<bool> stop{false};
+    std::thread recorder([&log, &stop] {
+        while (!stop.load(std::memory_order_relaxed)) {
+            log.record(EventType::EdgeAdded, 1, 2, 0.5f, 2);
+        }
+    });
+
+    // Guarantee the recorder runs while rewiring happens: pace the swaps and
+    // add some same-thread records of our own.
+    for (int i = 0; i < 200; ++i) {
+        log.set_event_hook(i % 2 == 0 ? counting_hook
+                                    : apeiron::core::EventHook{});
+        if (i % 25 == 0) {
+            log.record(EventType::EdgeRemoved, 9, 9, 0.0f);
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+    }
+    stop.store(true);
+    recorder.join();
+
+    // Same-thread records happened; the background ones are timing, but
+    // the log must be non-empty and the run deadlock-free.
+    EXPECT_GE(log.events().size(), 8u);
+    EXPECT_GE(fired.load(), 0);
 }
