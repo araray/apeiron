@@ -12,6 +12,10 @@
 //   - §4.1.1 sheaf border ramp (green → yellow → red, saturating at the
 //     threshold, channel monotonicity)
 //   - §4.1.4 blend easing (lands exactly after the configured frames)
+//   - §5.4/§4.1.4 9a highlight gates: node halos in every
+//     node-bearing band, edge segments only where the base render draws
+//     edges (spec thresholds, configurability, mirror-of-ladder
+//     agreement)
 //
 // ============================================================================
 
@@ -347,4 +351,110 @@ TEST(GraphRendererMath, EdgeWeightCutoffIsKthLargestWeight) {
     EXPECT_GE(passing, std::size_t{4});
     // cap 1 gates everything below the single largest weight.
     EXPECT_FLOAT_EQ(GraphRenderer::edge_weight_cutoff(edges, 1), 0.9f);
+}
+
+// ---- §5.4/§4.1.4: 9a highlight gates ----------------------------------------
+
+TEST(GraphRendererMath, NodeHighlightVisibleFollowsSpecLadder) {
+    const Options options;
+    struct Case {
+        float zoom;
+        bool visible;
+    };
+    // The exact §4.1.4 threshold zooms: only the community-blob
+    // extreme overview hides the halo — no individual node exists
+    // there to carry one.
+    const Case cases[] = {
+        {0.02f, false},    {0.0999f, false},  {0.1f, true},
+        {0.25f, true},      {0.4999f, true},   {0.5f, true},
+        {1.0f, true},       {1.9999f, true},    {2.0f, true},
+        {5.0f, true},       {10.0f, true},      {10.0001f, true},
+        {50.0f, true},
+    };
+    for (const auto& c : cases) {
+        EXPECT_EQ(GraphRenderer::node_highlight_visible(c.zoom, options),
+                  c.visible)
+            << "zoom " << c.zoom;
+    }
+}
+
+TEST(GraphRendererMath, NodeHighlightVisibleWithCustomThresholds) {
+    // §4.1.4: the thresholds are configurable — the gate follows
+    // wherever the blobs threshold lands.
+    Options options;
+    options.lod_blobs_below = 0.05f;
+    options.lod_dots_below = 0.2f;
+    options.lod_labels_above = 4.0f;
+    options.lod_rich_above = 40.0f;
+    EXPECT_FALSE(GraphRenderer::node_highlight_visible(0.0499f, options));
+    EXPECT_TRUE(GraphRenderer::node_highlight_visible(0.05f, options));
+    EXPECT_TRUE(GraphRenderer::node_highlight_visible(0.2f, options));
+    EXPECT_TRUE(GraphRenderer::node_highlight_visible(4.0f, options));
+    EXPECT_TRUE(GraphRenderer::node_highlight_visible(40.0001f, options));
+
+    // A degenerate 0 threshold keeps every zoom node-bearing (the
+    // spec's strict "< blobs_below" can never fire).
+    const Options no_blobs{.lod_blobs_below = 0.0f};
+    EXPECT_TRUE(GraphRenderer::node_highlight_visible(0.001f, no_blobs));
+}
+
+TEST(GraphRendererMath, EdgeHighlightVisibleOnlyWhereBaseEdgesDraw) {
+    const Options options;
+    struct Case {
+        float zoom;
+        bool visible;
+    };
+    // The dot plot draws nodes but no edges (§4.1.4), so a highlighted
+    // pair waits for the full-graph band — exactly where render()'s edge
+    // pass runs.
+    const Case cases[] = {
+        {0.02f, false},    {0.0999f, false},  {0.1f, false},
+        {0.25f, false},     {0.4999f, false},  {0.5f, true},
+        {1.0f, true},       {1.9999f, true},    {2.0f, true},
+        {5.0f, true},       {10.0f, true},      {10.0001f, true},
+        {50.0f, true},
+    };
+    for (const auto& c : cases) {
+        EXPECT_EQ(GraphRenderer::edge_highlight_visible(c.zoom, options),
+                  c.visible)
+            << "zoom " << c.zoom;
+    }
+}
+
+TEST(GraphRendererMath, EdgeHighlightVisibleWithCustomThresholds) {
+    Options options;
+    options.lod_blobs_below = 0.05f;
+    options.lod_dots_below = 0.2f;
+    options.lod_labels_above = 4.0f;
+    options.lod_rich_above = 40.0f;
+    // Edges appear with the full-graph band, wherever that was
+    // configured to start.
+    EXPECT_FALSE(GraphRenderer::edge_highlight_visible(0.0499f, options));
+    EXPECT_FALSE(GraphRenderer::edge_highlight_visible(0.1f, options));
+    EXPECT_TRUE(GraphRenderer::edge_highlight_visible(0.2f, options));
+    EXPECT_TRUE(GraphRenderer::edge_highlight_visible(4.0f, options));
+    EXPECT_TRUE(GraphRenderer::edge_highlight_visible(40.0001f, options));
+}
+
+TEST(GraphRendererMath, HighlightGatesMirrorTheBaseLadder) {
+    // The overlay contract: a node halo exactly where lod_band reports
+    // a node-bearing band, an edge segment exactly where the ladder
+    // reaches the full graph — the gates can never disagree with what
+    // the base render draws.
+    const Options options;
+    for (const float zoom : {0.02f, 0.1f, 0.25f, 0.5f, 1.5f, 2.0f, 7.5f,
+                             10.0f, 12.0f, 100.0f}) {
+        const LodBand band = GraphRenderer::lod_band(zoom, options);
+        EXPECT_EQ(GraphRenderer::node_highlight_visible(zoom, options),
+                  band != LodBand::CommunityBlobs)
+            << "zoom " << zoom;
+        EXPECT_EQ(GraphRenderer::edge_highlight_visible(zoom, options),
+                  band >= LodBand::FullGraph)
+            << "zoom " << zoom;
+        // Every edge band also bears nodes, so an edge highlight never
+        // floats endpoints that carry no halos.
+        EXPECT_FALSE(GraphRenderer::edge_highlight_visible(zoom, options) &&
+                     !GraphRenderer::node_highlight_visible(zoom, options))
+            << "zoom " << zoom;
+    }
 }
