@@ -260,6 +260,26 @@ if(APEIRON_BUILD_VIZ)
     if(GLDISPATCH_LIBRARY)
         target_link_libraries(imgui PUBLIC ${GLDISPATCH_LIBRARY})
     endif()
+
+    # ImPlot v0.16 for the 9a persistence diagram/barcode panel. Pinned to
+    # v0.16 (not v0.17+): later releases moved to ImGui 1.92-only APIs
+    # (ImTextureRef) while our imgui is v1.91.5. Like imgui, implot ships
+    # no CMake project, so its sources compile into a plain static library.
+    FetchContent_Declare(
+        implot
+        GIT_REPOSITORY https://github.com/epezent/implot.git
+        GIT_TAG        v0.16
+        GIT_SHALLOW    TRUE
+    )
+    FetchContent_MakeAvailable(implot)
+
+    add_library(implot STATIC
+        ${implot_SOURCE_DIR}/implot.cpp
+        ${implot_SOURCE_DIR}/implot_items.cpp
+        ${implot_SOURCE_DIR}/implot_demo.cpp
+    )
+    target_include_directories(implot PUBLIC ${implot_SOURCE_DIR})
+    target_link_libraries(implot PUBLIC imgui)
 endif()
 
 # ============================================================================
@@ -398,7 +418,7 @@ if(APEIRON_BUILD_VIZ)
         src/viz/Theme.cpp
         src/viz/CommandBar.cpp
     )
-    target_link_libraries(apeiron_viz PUBLIC apeiron_viz_core imgui)
+    target_link_libraries(apeiron_viz PUBLIC apeiron_viz_core imgui implot)
     target_compile_definitions(apeiron_viz PUBLIC APEIRON_HAS_VIZ=1)
 
     add_executable(aprn-viz src/viz/main_viz.cpp)

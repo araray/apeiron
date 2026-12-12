@@ -26,6 +26,7 @@
 #include <imgui.h>
 #include <imgui_impl_sdl3.h>
 #include <imgui_impl_opengl3.h>
+#include <implot.h>
 #if defined(__GNUC__)
 #pragma GCC diagnostic pop
 #endif
@@ -118,6 +119,7 @@ bool VizEngine::init(const Options& options) {
         return false;
     }
     imgui_up_ = true;
+    ImPlot::CreateContext();
 
     // §4.7 theme: palette into the ImGui style, canvas background into the
     // GL clear color (unknown theme names fall back to dark).
@@ -196,6 +198,7 @@ void VizEngine::shutdown() {
         ImGui_ImplSDL3_Shutdown();
         imgui_up_ = false;
     }
+    if (ImPlot::GetCurrentContext()) ImPlot::DestroyContext();
     if (ImGui::GetCurrentContext()) ImGui::DestroyContext();
     if (gl_context_) {
         SDL_GL_DestroyContext(static_cast<SDL_GLContext>(gl_context_));

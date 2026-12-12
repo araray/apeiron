@@ -1,7 +1,7 @@
 // include/apeiron/viz/panels.hpp
 // ============================================================================
-// Apeiron — 8d panel contract (viz spec §4.2 Inspector, §4.6 Command Bar,
-// phase-8d Lens Controls)
+// Apeiron — panel contracts (viz spec §4.2 Inspector, §4.6 Command Bar,
+// phase-8d Lens Controls, phase-9a FeatureHighlight)
 // ============================================================================
 //
 // The 8d panels live in their own TUs (InspectorPanel, CommandBar,
@@ -23,6 +23,8 @@
 #include <cstdint>
 #include <functional>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace apeiron::viz {
 
@@ -39,5 +41,19 @@ using CqlSink = std::function<void(std::string_view cql)>;
 /// neighbors-table row in the inspector, or a Mapper member all route
 /// through this.
 using SelectionSink = std::function<void(uint32_t node_id)>;
+
+/// A canvas feature highlight (9a: persistence diagram ↔ graph linking):
+/// node ids + edge pairs the canvas renders in the highlight style.
+/// Populated by the persistence panel from the birth/death simplices of
+/// the picked interval (PersistentHomology's PersistenceInterval tracks
+/// representative simplices per §5.4) and consumed by GraphRenderer as
+/// an overlay distinct from selection/hover.
+struct FeatureHighlight {
+    std::vector<uint32_t> nodes;
+    std::vector<std::pair<uint32_t, uint32_t>> edges;
+    [[nodiscard]] bool empty() const noexcept {
+        return nodes.empty() && edges.empty();
+    }
+};
 
 } // namespace apeiron::viz
