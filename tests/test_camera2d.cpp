@@ -14,18 +14,32 @@
 //     the zoom target, the frames=0 one-step contract, symmetric
 //     smoothstep easing, cancel-by-input (pan and zoom_at), and the
 //     idle no-op contract (the app steps once per frame unconditionally)
+//   - fit_nodes (§4.1.5 subset framing): anchors the subset centroid,
+//     shares the fit_to_bounds core (proved by the zero-padding
+//     equivalence), respects the padding and zoom clamps, and no-ops
+//     on empty or all-corrupt id lists
+//   - neighborhood_2hop (§4.1.5 double-click fit, LensControls.hpp):
+//     seed + both rings on a hand-built snapshot, undirected with
+//     dedup, corrupt edges and corrupt seeds skipped
 //
 // ============================================================================
 
 #include "apeiron/Apeiron.hpp"
+// The umbrella pulls Camera2D but not the lens header; include it
+// directly (header-only here: the inline neighborhood_2hop, no
+// apeiron_viz symbols, so this links in GUI-less trees).
+#include "apeiron/viz/LensControls.hpp"
 
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <vector>
 
 using namespace apeiron;
+using apeiron::core::GraphSnapshot;
 using apeiron::viz::Camera2D;
 using apeiron::viz::Vec2;
+using apeiron::viz::neighborhood_2hop;
 
 namespace {
 
@@ -34,6 +48,22 @@ constexpr Vec2 kViewport{800.0f, 600.0f};
 void expect_vec2_eq(const Vec2& a, const Vec2& b) {
     EXPECT_FLOAT_EQ(a.x, b.x);
     EXPECT_FLOAT_EQ(a.y, b.y);
+}
+
+GraphSnapshot::Node snap_node(uint32_t id, float x, float y) {
+    GraphSnapshot::Node node{};
+    node.id = id;
+    node.community = 0;
+    node.sheaf_score = 0.0f;
+    node.pos_x = x;
+    node.pos_y = y;
+    node.degree = 0;
+    return node;
+}
+
+GraphSnapshot::Edge snap_edge(uint32_t source, uint32_t target) {
+    return GraphSnapshot::Edge{source, target, 1.0f, 0.0f, 0.0f,
+                              static_cast<uint8_t>(core::EdgeType::Original)};
 }
 
 } // namespace
@@ -358,4 +388,219 @@ TEST(Camera2D, ZoomAtCancelsAnimation) {
     cam.step_animation();
     EXPECT_FLOAT_EQ(cam.zoom, 2.0f);
     EXPECT_FLOAT_EQ(cam.center_x, 0.0f);
+}
+
+// ---- fit_nodes: §4.1.5 subset framing ---------------------------------------
+
+// The subset fit centers on the subset's own bounding box — not the
+// whole-graph center — and leaves *this untouched: the caller either
+// assigns the result or flies to its center/zoom.
+TEST(Camera2D, FitNodesAnchorsSubsetCentroid) {
+    // A tight trio plus two far-flung outliers.
+    GraphSnapshot snap;
+    snap.nodes = {
+        snap_node(0, 100.0f, 100.0f),
+        snap_node(1, 120.0f, 140.0f),
+        snap_node(2, 140.0f, 100.0f),
+        snap_node(3, -8000.0f, 9000.0f),
+        snap_node(4, 7000.0f, -6000.0f),
+    };
+
+    Camera2D cam;
+    cam.center_x = -100.0f;  // nowhere near either center
+    cam.center_y = 200.0f;
+    cam.zoom = 0.5f;
+
+    const Camera2D fitted =
+        cam.fit_nodes(snap, {0u, 1u, 2u}, 800.0f, 600.0f);
+    // *this is untouched — the fit lands on the returned copy only.
+    EXPECT_FLOAT_EQ(cam.center_x, -100.0f);
+    EXPECT_FLOAT_EQ(cam.center_y, 200.0f);
+    EXPECT_FLOAT_EQ(cam.zoom, 0.5f);
+
+    // The subset bbox midpoint (120, 120) is the new center and maps to
+    // the viewport center; all three subset corners stay on screen.
+    EXPECT_FLOAT_EQ(fitted.center_x, 120.0f);
+    EXPECT_FLOAT_EQ(fitted.center_y, 120.0f);
+    const Vec2 mid = fitted.world_to_screen(120.0f, 120.0f, kViewport);
+    EXPECT_FLOAT_EQ(mid.x, kViewport.x * 0.5f);
+    EXPECT_FLOAT_EQ(mid.y, kViewport.y * 0.5f);
+    const Vec2 tl = fitted.world_to_screen(100.0f, 100.0f, kViewport);
+    const Vec2 br = fitted.world_to_screen(140.0f, 140.0f, kViewport);
+    EXPECT_GT(tl.x, 0.0f);
+    EXPECT_GT(tl.y, 0.0f);
+    EXPECT_LT(br.x, kViewport.x);
+    EXPECT_LT(br.y, kViewport.y);
+
+    // The whole-graph center (-500, 1500) lands far off screen: the fit
+    // framed the subset, not the snapshot.
+    const Vec2 whole =
+        fitted.world_to_screen(-500.0f, 1500.0f, kViewport);
+    EXPECT_LT(whole.x, 0.0f);
+    EXPECT_GT(whole.y, kViewport.y);
+}
+
+// Pixel padding shrinks the usable viewport (more padding, less zoom),
+// clamps at 45% per axis into the 10% usable floor, clamps to zero,
+// and the resulting zoom always respects the camera's own limits.
+TEST(Camera2D, FitNodesRespectsPaddingClampAndZoomLimits) {
+    GraphSnapshot snap;
+    snap.nodes = {
+        snap_node(0, 100.0f, 100.0f),
+        snap_node(1, 500.0f, 400.0f),  // bbox 400 x 300 → halves 200 x 150
+    };
+    const std::vector<uint32_t> ids = {0u, 1u};
+
+    Camera2D cam;
+    // padding 20 px → usable 760 x 560 → zoom = min(1.9, 280/150).
+    const Camera2D p20 = cam.fit_nodes(snap, ids, 800.0f, 600.0f, 20.0f);
+    EXPECT_FLOAT_EQ(p20.zoom, 280.0f / 150.0f);
+    // More padding always means less zoom.
+    const Camera2D p100 = cam.fit_nodes(snap, ids, 800.0f, 600.0f, 100.0f);
+    EXPECT_LT(p100.zoom, p20.zoom);
+    // Absurd padding clamps at 45% per axis → the 10% usable floor:
+    // usable 80 x 60 → zoom = min(40/200, 30/150) = 0.2 exactly.
+    const Camera2D absurd =
+        cam.fit_nodes(snap, ids, 800.0f, 600.0f, 10000.0f);
+    EXPECT_FLOAT_EQ(absurd.zoom, 0.2f);
+    EXPECT_GE(absurd.zoom, cam.min_zoom);
+    // Negative padding clamps to 0 → the tightest fit fills both axes
+    // exactly on the wider one.
+    const Camera2D tight =
+        cam.fit_nodes(snap, ids, 800.0f, 600.0f, -50.0f);
+    EXPECT_FLOAT_EQ(tight.zoom, 2.0f);
+    EXPECT_LE(tight.zoom, cam.max_zoom);
+}
+
+// A single-node subset is the degenerate case: the center lands on the
+// node, the zoom decision falls to the clamp, and nothing is NaN.
+TEST(Camera2D, FitNodesDegenerateSubsetIsSafe) {
+    GraphSnapshot snap;
+    snap.nodes = {
+        snap_node(0, 10.0f, -20.0f),
+        snap_node(1, 500.0f, 400.0f),
+    };
+
+    Camera2D cam;
+    const Camera2D fitted = cam.fit_nodes(snap, {1u}, 800.0f, 600.0f);
+    EXPECT_FALSE(std::isnan(fitted.zoom));
+    EXPECT_FALSE(std::isnan(fitted.center_x));
+    EXPECT_FALSE(std::isnan(fitted.center_y));
+    EXPECT_FLOAT_EQ(fitted.zoom, cam.max_zoom);
+    EXPECT_FLOAT_EQ(fitted.center_x, 500.0f);
+    EXPECT_FLOAT_EQ(fitted.center_y, 400.0f);
+}
+
+// Empty — or entirely corrupt — id lists change nothing: the result is
+// *this verbatim, in-flight animation included (only a real fit
+// cancels a flight, so assigning a no-op never interrupts one).
+TEST(Camera2D, FitNodesEmptySubsetIsNoOp) {
+    GraphSnapshot snap;
+    snap.nodes = {snap_node(0, 10.0f, 20.0f)};
+
+    Camera2D cam;
+    cam.center_x = 42.0f;
+    cam.center_y = -7.5f;
+    cam.zoom = 3.5f;
+    cam.animate_to(1000.0f, -2000.0f, 9.0f, 30);
+    ASSERT_TRUE(cam.animating());
+
+    const Camera2D empty = cam.fit_nodes(snap, {}, 800.0f, 600.0f);
+    EXPECT_FLOAT_EQ(empty.center_x, 42.0f);
+    EXPECT_FLOAT_EQ(empty.center_y, -7.5f);
+    EXPECT_FLOAT_EQ(empty.zoom, 3.5f);
+    EXPECT_TRUE(empty.animating());
+
+    // All-invalid ids are the same no-op: 9 is beyond the one node,
+    // kInvalidNode is corrupt by definition.
+    const Camera2D invalid = cam.fit_nodes(
+        snap, {9u, core::kInvalidNode}, 800.0f, 600.0f);
+    EXPECT_FLOAT_EQ(invalid.center_x, 42.0f);
+    EXPECT_FLOAT_EQ(invalid.zoom, 3.5f);
+    EXPECT_TRUE(invalid.animating());
+}
+
+// fit_nodes reuses the fit_to_bounds core rather than forking it:
+// fitting every node with zero padding must agree with a whole-bounds
+// fit at zero fractional padding, bit for bit.
+TEST(Camera2D, FitNodesMatchesFitToBoundsAtZeroPadding) {
+    GraphSnapshot snap;
+    snap.nodes = {
+        snap_node(0, -100.0f, -50.0f),
+        snap_node(1, 300.0f, 150.0f),
+        snap_node(2, 0.0f, 0.0f),
+    };
+    const std::vector<uint32_t> all = {0u, 1u, 2u};
+
+    Camera2D whole;
+    whole.fit_to_bounds(-100.0f, -50.0f, 300.0f, 150.0f, kViewport, 0.0f);
+    const Camera2D subset =
+        Camera2D{}.fit_nodes(snap, all, 800.0f, 600.0f, 0.0f);
+    EXPECT_FLOAT_EQ(subset.center_x, whole.center_x);
+    EXPECT_FLOAT_EQ(subset.center_y, whole.center_y);
+    EXPECT_FLOAT_EQ(subset.zoom, whole.zoom);
+}
+
+// ---- neighborhood_2hop: §4.1.5 double-click fit set --------------------------
+
+// Seed plus both rings, undirected (an edge entered backwards still
+// walks), deduplicated (a repeated edge adds nothing), depth-3 nodes
+// excluded, and an isolated self-loop unreached.
+TEST(LensControls, Neighborhood2HopReturnsSeedAndBothRings) {
+    GraphSnapshot snap;
+    snap.nodes = {
+        snap_node(0, 0.0f, 0.0f),
+        snap_node(1, 1.0f, 0.0f),
+        snap_node(2, 2.0f, 0.0f),
+        snap_node(3, 3.0f, 0.0f),
+        snap_node(4, 4.0f, 0.0f),
+        snap_node(5, 5.0f, 0.0f),
+        snap_node(6, 6.0f, 0.0f),
+        snap_node(7, 7.0f, 0.0f),
+    };
+    snap.edges = {
+        snap_edge(0, 1),  // ring 1
+        snap_edge(0, 2),  // ring 1
+        snap_edge(1, 3),  // ring 2
+        snap_edge(4, 1),  // ring 2 — entered backwards
+        snap_edge(2, 5),  // ring 2
+        snap_edge(3, 6),  // depth 3 — excluded
+        snap_edge(7, 7),  // isolated self-loop — unreached
+        snap_edge(0, 1),  // duplicate — dedup no-op
+    };
+
+    const std::vector<uint32_t> ring = neighborhood_2hop(snap, 0);
+    const std::vector<uint32_t> want = {0u, 1u, 2u, 3u, 4u, 5u};
+    EXPECT_EQ(ring, want);
+}
+
+// Corrupt edges (an endpoint beyond the node count) are skipped whole —
+// the walk crosses only honest edges — and corrupt seeds yield an
+// empty set; an isolated seed is just itself.
+TEST(LensControls, Neighborhood2HopSkipsCorruptEdgesAndSeed) {
+    GraphSnapshot snap;
+    snap.nodes = {
+        snap_node(0, 0.0f, 0.0f),
+        snap_node(1, 1.0f, 0.0f),
+        snap_node(2, 2.0f, 0.0f),
+        snap_node(3, 3.0f, 0.0f),
+    };
+    snap.edges = {
+        snap_edge(0, 1),
+        snap_edge(0, 99),  // corrupt target — skipped
+        snap_edge(99, 2),  // corrupt source — skipped
+        snap_edge(1, 2),   // the honest depth-2 hop
+    };
+
+    // Node 2 is reached at depth 2 through the valid edge, never via 99.
+    const std::vector<uint32_t> from0 = neighborhood_2hop(snap, 0);
+    EXPECT_EQ(from0, (std::vector<uint32_t>{0u, 1u, 2u}));
+
+    // Corrupt seeds have nothing to frame.
+    EXPECT_TRUE(neighborhood_2hop(snap, 99).empty());
+    EXPECT_TRUE(neighborhood_2hop(snap, core::kInvalidNode).empty());
+
+    // An isolated seed is exactly itself.
+    const std::vector<uint32_t> solo = neighborhood_2hop(snap, 3);
+    EXPECT_EQ(solo, (std::vector<uint32_t>{3u}));
 }

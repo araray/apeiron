@@ -18,6 +18,11 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
+
+namespace apeiron::core {
+struct GraphSnapshot;
+}
 
 namespace apeiron::viz {
 
@@ -86,6 +91,25 @@ public:
     // bounds (a single point) fall back to the zoom clamp, never NaN.
     void fit_to_bounds(float min_x, float min_y, float max_x, float max_y,
                        Vec2 viewport_size, float padding = 0.1f) noexcept;
+
+    // -- Subset fit (§4.1.5 double-click fit) ---------------------------------
+    //
+    // A camera framed on exactly the given node subset: the bounding box
+    // of those nodes' snapshot positions, centered and zoomed by the
+    // same math and clamps as fit_to_bounds, with `padding` in screen
+    // pixels this time. Returns a fitted COPY — *this is untouched — so
+    // the app can either assign the result (snap onto the subset) or
+    // animate_to() its center/zoom (fly there). The fitted copy has any
+    // in-flight animation cancelled, so assigning it sticks; the no-op
+    // paths below return *this verbatim, animation state included.
+    //
+    // node_ids index snap.nodes (the snapshot id convention); ids beyond
+    // the node count are corrupt and skipped. An empty list — or one
+    // with no valid ids — changes nothing.
+    [[nodiscard]] Camera2D fit_nodes(const core::GraphSnapshot& snap,
+                                    const std::vector<uint32_t>& node_ids,
+                                    float viewport_w, float viewport_h,
+                                    float padding = 20.0f) const noexcept;
 
 private:
     // In-flight animation: lerp from the recorded start to the target.

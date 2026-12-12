@@ -393,6 +393,7 @@ if(APEIRON_BUILD_VIZ)
     add_library(apeiron_viz STATIC
         src/viz/GraphRenderer.cpp
         src/viz/VizEngine.cpp
+        src/viz/LensControls.cpp
         src/viz/Theme.cpp
     )
     target_link_libraries(apeiron_viz PUBLIC apeiron_viz_core imgui)
