@@ -29,11 +29,20 @@ TEST(Superblock, CacheLineAligned) {
 }
 
 TEST(Superblock, VectorBaseOffsetLayout) {
-    // The field takes the first 8 bytes of the former reserved region;
-    // every preceding field keeps its original offset.
+    // Pinned ABI layout: legacy fields keep their offsets; the vNext
+    // contract fields occupy 160..224 of the former reserved region.
     EXPECT_EQ(offsetof(Superblock, text_offset_table), 144u);
     EXPECT_EQ(offsetof(Superblock, vector_base_offset), 152u);
-    EXPECT_EQ(offsetof(Superblock, reserved), 160u);
+    EXPECT_EQ(offsetof(Superblock, edge_store_offset), 160u);
+    EXPECT_EQ(offsetof(Superblock, edge_store_capacity), 168u);
+    EXPECT_EQ(offsetof(Superblock, edge_store_used), 176u);
+    EXPECT_EQ(offsetof(Superblock, edge_count), 184u);
+    EXPECT_EQ(offsetof(Superblock, sb_epoch), 192u);
+    EXPECT_EQ(offsetof(Superblock, sb_checksum), 200u);
+    EXPECT_EQ(offsetof(Superblock, backup_sb_offset), 208u);
+    EXPECT_EQ(offsetof(Superblock, edge_record_size), 216u);
+    EXPECT_EQ(offsetof(Superblock, sb_flags), 220u);
+    EXPECT_EQ(offsetof(Superblock, reserved), 224u);
     EXPECT_EQ(sizeof(Superblock), 4096u);
 }
 
