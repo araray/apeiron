@@ -16,6 +16,10 @@
 //   - §4.1.4: the semantic-zoom ladder — community hulls, dot plot,
 //     full graph, labeled graph, rich detail — with band transitions
 //     alpha-blended over options().blend_frames frames.
+//   - §5.4 (9a): the picked persistence feature painted on top of
+//     the scene — a translucent kYellow halo + crisp ring per node,
+//     a 3 px kYellow segment per edge pair — node ids resolved per
+//     call and gated by the same §4.1.4 ladder as the base scene.
 //
 // The pure band/ramp/radius decisions live inline in the header (shared
 // with the GUI-less test suite); this TU owns everything that touches
@@ -64,6 +68,64 @@ constexpr ImU32 kEdgeManual      = IM_COL32(0xA0, 0xA0, 0xB0, 0xFF);
 // snapshot factory already clips its own snippets — this guards loaded
 // files).
 constexpr std::size_t kRichSnippetMax = 96;
+
+// §5.4 9a highlight color: the terminal palette's kYellow anchor (the
+// same {255,220,80} the §4.1.1 sheaf ramp passes through at its
+// midpoint), at full alpha — with_alpha() scales it per element below.
+// Yellow plus the geometry below keeps the overlay distinct from the
+// 2/4 px sheaf borders, the white hovered halo and every §4.1.2 edge
+// color, so the highlight reads as a third state beside
+// selection/hover.
+constexpr ImU32 kHighlightYellow =
+    IM_COL32(apeiron::ui::colors::kYellow.r,
+             apeiron::ui::colors::kYellow.g,
+             apeiron::ui::colors::kYellow.b, 0xFF);
+
+// §5.4 highlight geometry: halo/ring scales off the drawn radius, the
+// per-element alphas, and the edge-segment width. The ring (1.3×)
+// clears the node body and the halo (1.6×) clears the ring — both well
+// outside the hovered halo (radius + 3 px) — so spacing alone already
+// separates the highlight from the 4 px selection border drawn tight
+// on the node.
+constexpr float kHighlightHaloScale = 1.6f;
+constexpr float kHighlightRingScale  = 1.3f;
+constexpr float kHighlightHaloAlpha = 0.35f;
+constexpr float kHighlightRingAlpha = 0.90f;
+constexpr float kHighlightEdgeWidth = 3.0f;
+
+/// 9a highlight id→index resolution — the InspectorPanel::node_index_of
+/// rule, batched for a whole overlay: snapshot writers keep id ==
+/// index, so the direct probe answers the common case with no scan;
+/// the first miss (a hand-loaded file need not keep the identity)
+/// lazily builds the full id→index map once per call. Unknown ids —
+/// kInvalidNode included — resolve to the node count, the same
+/// "not found" sentinel the inspector uses.
+class NodeIdLookup {
+public:
+    explicit NodeIdLookup(const core::GraphSnapshot& snap) : snap_{snap} {}
+
+    [[nodiscard]] std::size_t index_of(uint32_t node_id) {
+        const std::size_t direct = static_cast<std::size_t>(node_id);
+        if (direct < snap_.nodes.size() &&
+            snap_.nodes[direct].id == node_id) {
+            return direct;
+        }
+        if (!built_) {
+            by_id_.reserve(snap_.nodes.size());
+            for (std::size_t i = 0; i < snap_.nodes.size(); ++i) {
+                by_id_[snap_.nodes[i].id] = i;
+            }
+            built_ = true;
+        }
+        const auto it = by_id_.find(node_id);
+        return it == by_id_.end() ? snap_.nodes.size() : it->second;
+    }
+
+private:
+    const core::GraphSnapshot& snap_;
+    std::unordered_map<uint32_t, std::size_t> by_id_;
+    bool built_ = false;
+};
 
 ImU32 edge_color(uint8_t type) {
     switch (static_cast<apeiron::core::EdgeType>(type)) {
@@ -494,6 +556,91 @@ void GraphRenderer::render(ImDrawList* dl, const core::GraphSnapshot& snap,
                 snippet.c_str());
         }
         ++node_index;
+    }
+}
+
+void GraphRenderer::render(ImDrawList* dl, const core::GraphSnapshot& snap,
+                           const Camera2D& camera, float origin_x,
+                           float origin_y, float viewport_w, float viewport_h,
+                           uint32_t selected, uint32_t hovered,
+                           const FeatureHighlight* highlight) const {
+    // Base scene first — the overlay must sit on top of the edges and
+    // nodes — and the delegated call owns this frame's single LOD blend
+    // step; the overlay below only reads state, it never steps again.
+    render(dl, snap, camera, origin_x, origin_y, viewport_w, viewport_h,
+           selected, hovered);
+    if (highlight == nullptr || highlight->empty()) return;
+
+    // §4.1.4 hard-band gates, folded with the per-list emptiness so a
+    // gated or contentless overlay costs nothing at all.
+    const bool draw_nodes =
+        node_highlight_visible(camera.zoom, options_) &&
+        !highlight->nodes.empty();
+    const bool draw_edges =
+        edge_highlight_visible(camera.zoom, options_) &&
+        !highlight->edges.empty();
+    if (!draw_nodes && !draw_edges) return;
+
+    const Vec2 viewport{viewport_w, viewport_h};
+
+    // §7.1: the base render culled low-degree nodes past the node cap
+    // this frame; the overlay recomputes the same deterministic marks
+    // per call (the pick_node precedent — base-render behavior is
+    // untouched) so a halo or segment never floats where the base
+    // scene drew nothing.
+    std::vector<uint8_t> node_visible;
+    mark_visible_nodes(snap.nodes, options_.max_visible_nodes, node_visible);
+    NodeIdLookup lookup{snap};
+
+    // -- §5.4 node highlight: translucent halo + crisp ring ----------
+    // drawn_radius() picks the representation the current band draws
+    // (clamped dot vs degree-scaled circle), so the halo tracks the
+    // node the viewer actually sees.
+    if (draw_nodes) {
+        for (const uint32_t id : highlight->nodes) {
+            const std::size_t ni = lookup.index_of(id);
+            if (ni >= snap.nodes.size() || node_visible[ni] == 0) {
+                continue;  // unknown id, or culled by the §7.1 cap
+            }
+            const auto& node = snap.nodes[ni];
+            const Vec2 sp = camera.world_to_screen(node.pos_x, node.pos_y,
+                                                   viewport);
+            const ImVec2 center{origin_x + sp.x, origin_y + sp.y};
+            const float r = drawn_radius(node, camera.zoom, options_);
+            dl->AddCircleFilled(
+                center, r * kHighlightHaloScale,
+                with_alpha(kHighlightYellow, kHighlightHaloAlpha), 24);
+            dl->AddCircle(center, r * kHighlightRingScale,
+                         with_alpha(kHighlightYellow, kHighlightRingAlpha),
+                         24, 2.0f);
+        }
+    }
+
+    // -- §5.4 edge highlight: a straight 3 px kYellow segment on top of
+    //    everything --------------------------------------------------
+    // Pairs speak node ids resolved like the node list; §5.4 records
+    // simplex vertex pairs, which need not exist in snap.edges, so the
+    // segment is drawn pos-to-pos with the base edges' own
+    // world→screen transform and origin offset (the base edges'
+    // viewport clipping — ImGui's clip rect — applies here too).
+    if (draw_edges) {
+        for (const auto& pair : highlight->edges) {
+            const std::size_t ia = lookup.index_of(pair.first);
+            const std::size_t ib = lookup.index_of(pair.second);
+            if (ia >= snap.nodes.size() || ib >= snap.nodes.size() ||
+                node_visible[ia] == 0 || node_visible[ib] == 0) {
+                continue;  // unknown id, or culled by the §7.1 cap
+            }
+            const auto& na = snap.nodes[ia];
+            const auto& nb = snap.nodes[ib];
+            const Vec2 sa = camera.world_to_screen(na.pos_x, na.pos_y,
+                                                   viewport);
+            const Vec2 sb = camera.world_to_screen(nb.pos_x, nb.pos_y,
+                                                   viewport);
+            dl->AddLine(ImVec2{origin_x + sa.x, origin_y + sa.y},
+                        ImVec2{origin_x + sb.x, origin_y + sb.y},
+                        kHighlightYellow, kHighlightEdgeWidth);
+        }
     }
 }
 

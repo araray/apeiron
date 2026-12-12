@@ -374,11 +374,12 @@ The overlay in the corner shows the snapshot's source, the node and edge counts 
 
 ### Panels and fit shortcuts
 
-Three panels and a set of §4.1.5 fit shortcuts arrive with the 8d app wiring — the panel code and the fit helpers land first, the app-layer window follows:
+Three panels and a set of §4.1.5 fit shortcuts arrive with the 8d app wiring — the panel code and the fit helpers land first, the app-layer window follows. The 9a persistence panel joins the docks the same way:
 
 - **Inspector** docks the right side: the selected node's community, label, degree, sheaf score and snippet, its neighbors as a clickable table, and actions that run as CQL ("Run Physarum from here" runs `PATHFIND`, "Check consistency" runs `CONSISTENCY`).
 - **Command Bar** docks the bottom: one CQL statement at a time against the loaded snapshot, results in a shared output area, and node ids in results clickable (they select the node in the canvas).
 - **Lens Controls** gathers the layout knobs: `repulsion (0 = auto)`, `gravity`, `temperature (0 = auto)`, `min temperature` and `iterations` sliders bound directly to the layout parameters, plus the exact-Fruchterman-Reingold/Barnes-Hut radio and its θ slider (`0.0` = exact FR, disabled while FR runs). **Re-layout** reruns the progressive layout with the current settings; **Reset** restores the defaults without relayouting.
+- **Persistence** reads the loaded graph: **Compute from graph** runs persistent homology on demand, a minimum-persistence slider hides the short-lived intervals, and a diagram/barcode toggle switches between the persistence diagram and the barcode view. Clicking a point or a bar highlights that feature's nodes and edges on the canvas — a bright yellow halo ring around each node and a thick yellow edge overlay, visually distinct from the selection border and the hover halo; the highlight rides the canvas zoom ladder and clears in the far-overview band where no individual node is drawn.
 
 The fit shortcuts:
 

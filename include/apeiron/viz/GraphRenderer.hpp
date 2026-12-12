@@ -15,6 +15,12 @@
 //   - §4.1.4 semantic zoom: the LOD ladder (community hulls → dot plot
 //     → full graph → labeled graph → rich detail), with band transitions
 //     alpha-blended over a few frames.
+//   - §5.4 feature highlight (9a): the persistence panel's picked
+//     interval overlaid on top of the scene — a translucent yellow
+//     halo + crisp ring per node, a thick yellow segment per edge
+//     pair — visually distinct from selection/hover and gated by the
+//     same §4.1.4 ladder (node_highlight_visible /
+//     edge_highlight_visible below).
 //
 // The header stays ImGui-free (ImDrawList is only forward-declared; all
 // viewport/cursor values are plain floats) so the viz-core seams compile
@@ -32,6 +38,11 @@
 // so TUI and GUI agree. BrailleCanvas lives in apeiron_core (ImGui-free).
 #include "apeiron/ui/BrailleCanvas.hpp"
 #include "apeiron/viz/Camera2D.hpp"
+// The 9a highlight contract: FeatureHighlight carries the persistence
+// panel's picked feature as node ids + edge pairs (viz spec §5.4),
+// which render() draws as a canvas overlay. panels.hpp is ImGui-free
+// and self-contained, so this include adds no cycle.
+#include "apeiron/viz/panels.hpp"
 
 #include <algorithm>
 #include <array>
@@ -126,6 +137,28 @@ public:
                float viewport_w, float viewport_h,
                uint32_t selected = UINT32_MAX,
                uint32_t hovered = UINT32_MAX) const;
+
+    /// 9a feature-highlight overlay (§5.4): the base scene exactly as
+    /// render() above draws it (selected/hovered included — this call
+    /// owns the one-per-frame LOD blend step), then — when `highlight`
+    /// is non-null and non-empty — the picked persistence feature
+    /// painted on top into the same draw list: per listed node a
+    /// translucent yellow halo (1.6× the drawn radius) plus a crisp
+    /// 2 px ring (1.3×), per listed edge pair a straight 3 px yellow
+    /// segment. `nodes`/`edges` speak node IDS (the panel's currency,
+    /// not indices) and are resolved per call; unknown ids and
+    /// §7.1-culled nodes draw nothing, and an edge pair draws
+    /// pos-to-pos without needing to exist in the snapshot's edge
+    /// list. Both overlays follow the hard §4.1.4 band of the camera
+    /// zoom (node_highlight_visible / edge_highlight_visible below).
+    /// nullptr or an empty highlight is pure delegation — zero extra
+    /// draw calls. Fully explicit, no default arguments (the `= {}`
+    /// struct rule above does not reach a plain pointer, but the panel
+    /// wiring states its highlight plainly either way).
+    void render(ImDrawList* dl, const core::GraphSnapshot& snap,
+               const Camera2D& camera, float origin_x, float origin_y,
+               float viewport_w, float viewport_h, uint32_t selected,
+               uint32_t hovered, const FeatureHighlight* highlight) const;
 
     /// Topmost node whose screen-space distance from (sx, sy) is within
     /// its drawn radius (+pick_slop); UINT32_MAX when none. Follows the
@@ -274,6 +307,36 @@ public:
             weights.begin(), weights.begin() + static_cast<std::ptrdiff_t>(cap),
             weights.end(), [](float a, float b) { return a > b; });
         return weights[cap - 1];
+    }
+
+    // -- §5.4 9a highlight gates (inline: exercised with the ladder) ----
+
+    /// 9a node-highlight gate (§4.1.4 + §5.4): true in every band
+    /// where an individual node exists to carry a halo — false only in
+    /// the community-blob extreme overview, where nodes dissolve into
+    /// hulls. The halo itself scales off drawn_radius(), so in the
+    /// dot-plot band it hugs the 2-4 px dot and in the full-graph
+    /// bands the degree-scaled circle. Hard-band rule: the gate reads
+    /// the hard band of `zoom`, never the mid-blend weights, so
+    /// mid-transition frames still follow the band the zoom sits in —
+    /// a halo must never mark a node the band cannot show.
+    [[nodiscard]] static bool node_highlight_visible(
+        float zoom, const Options& options) noexcept {
+        return lod_band(zoom, options) != LodBand::CommunityBlobs;
+    }
+
+    /// 9a edge-highlight gate (§4.1.4 + §5.4): true only in the bands
+    /// where the base render() draws edges — the full-graph bands and
+    /// above, exactly the `band >= FullGraph` membership that drives
+    /// render()'s edge pass (the dot plot draws nodes but no edges, so
+    /// a highlighted pair would float over nothing there). Mid-blend
+    /// nuance: the base edges fade in/out over blend_frames through the
+    /// Graph feature's blend weight, while this gate follows the hard
+    /// band — the yellow segment appears and disappears crisply at
+    /// the band edge, never over a band that draws no edges.
+    [[nodiscard]] static bool edge_highlight_visible(
+        float zoom, const Options& options) noexcept {
+        return lod_band(zoom, options) >= LodBand::FullGraph;
     }
 
     [[nodiscard]] const Options& options() const noexcept { return options_; }
