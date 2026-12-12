@@ -1,62 +1,130 @@
-"""CQL execution through the C API executor."""
+"""CQL through the nanobind Executor: run() returns a QueryResult
+with structured Python rows (dicts per row kind), not formatted text."""
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 
 import apeiron_native as ap
 
-
-def test_help_without_graph():
-    out = ap.cql("HELP")
-    assert "Categorical Query Language" in out
-
-
-def test_stats_with_graph():
-    with ap.Graph(6) as graph:
-        graph.add_edge(0, 1, 0.9, 0.5)
-        graph.add_edge(1, 2, 0.8, 0.4)
-        assert graph.num_edges == 4  # add_edge stores both directions
-        out = ap.cql("STATS", graph=graph)
-        assert "Graph Statistics:" in out
-        assert "Nodes:" in out
-        # STATS reports the undirected edge count (num_edges / 2)
-        edges_line = next(l for l in out.splitlines() if "Edges:" in l)
-        assert "2" in edges_line
+EDGE_KEYS = {"source", "target", "weight", "conductivity", "type"}
+NODE_KEYS = {"node_id", "degree", "community", "ch_score",
+            "text_snippet"}
 
 
-def test_select_edges(ingested):
-    arena, chunks = ingested
-    with ap.Graph(arena.entity_count) as graph:
-        graph.add_edge(0, 1, 0.75, 0.25)
-        out = ap.cql("SELECT * FROM edges", graph=graph)
-        assert "1 edge(s) matched" in out
-        assert "original" in out.lower()
+def _embed(text):
+    """Deterministic byte-hash embedding: stable, dim 8, no network."""
+    b = np.frombuffer(text.encode("utf-8"), dtype=np.uint8)
+    v = np.zeros(8, dtype="<f4")
+    n = min(len(b), 8)
+    v[:n] = (b[:n] / 255.0) * 2 - 1
+    return v
 
 
-def test_nearest_with_hnsw(ingested):
-    """NEAREST resolves through the HNSW index when a handle is passed."""
-    arena, chunks = ingested
-    with ap.Graph(arena.entity_count) as graph, \
-         ap.Hnsw(arena, arena.embedding_dim) as idx:
-        out = ap.cql("NEAREST 0 k=2", graph=graph, hnsw=idx)
-        first = out.splitlines()[0]
-        assert "0" in first  # the queried node id echoes back
+def test_stats_reports_graph_statistics():
+    graph = ap.Graph()
+    graph.ensure_nodes(6)
+    graph.add_edge(0, 1, 0.9, 0.5)
+    graph.add_edge(1, 2, 0.8, 0.4)
+    ex = ap.Executor(graph)
+    r = ex.run("STATS")
+    assert r.success
+    assert r.rows is None  # STATS is a text report, no row payload
+    assert "Graph Statistics:" in r.message
+    assert "Nodes:" in r.message
+    # STATS reports the undirected edge count (num_edges / 2)
+    edges_line = next(l for l in r.message.splitlines() if "Edges:" in l)
+    assert "2" in edges_line
 
 
-def test_search_without_embedding_callback_is_graceful(ingested):
-    """SEARCH needs a text->vector callback the C ABI does not expose
-    yet; the executor reports it in the result text instead of crashing
-    (nanobind upgrade path — see package docstring)."""
-    arena, _ = ingested
-    with ap.Graph(arena.entity_count) as graph, \
-         ap.Hnsw(arena, arena.embedding_dim) as idx:
-        out = ap.cql("SEARCH 'fox'", graph=graph, hnsw=idx)
-        assert "No embedding provider" in out
+def test_select_edges_returns_row_dicts():
+    """add_edge stores two symmetric half-edges (num_edges counts both);
+    SELECT emits one row per undirected pair, as a dict per edge."""
+    graph = ap.Graph()
+    graph.ensure_nodes(3)
+    assert graph.add_edge(0, 1, 0.9, 0.5)
+    assert graph.add_edge(1, 2, 0.8, 0.4)
+    assert graph.num_edges == 4
+
+    r = ap.Executor(graph).run("SELECT * FROM edges")
+    assert r.success
+    assert "2 edge(s) matched" in r.message
+    assert isinstance(r.rows, list) and len(r.rows) == 2
+    pairs = {frozenset((e["source"], e["target"])) for e in r.rows}
+    assert pairs == {frozenset((0, 1)), frozenset((1, 2))}
+    for e in r.rows:
+        assert set(e) == EDGE_KEYS
+        assert e["type"].lower() == "original"
+    assert {round(e["weight"], 2) for e in r.rows} == {0.9, 0.8}
 
 
-def test_invalid_query_reports_parse_error():
-    """Parse errors come back as formatted result text ("Error: ..."),
-    not as NULL — the C API's error channel for CQL."""
-    out = ap.cql("THIS IS NOT CQL")
-    assert out.startswith("Error: parse error")
+def test_nearest_uses_hnsw_and_arena(ingested_path):
+    path, chunks = ingested_path
+    arena = ap.HyperArena(path)
+    idx = ap.HNSWIndex(arena)
+    graph = ap.Graph()
+    graph.ensure_nodes(chunks)
+    ex = ap.Executor(graph, hnsw=idx, arena=arena)
+    r = ex.run("NEAREST 0 k=2")
+    assert r.success
+    assert isinstance(r.rows, list) and len(r.rows) == 2
+    assert all(set(row) == NODE_KEYS for row in r.rows)
+    # the queried node id echoes in the formatted report
+    assert "0" in r.format()
+
+
+def test_search_without_embed_is_graceful(ingested_path):
+    """SEARCH needs a text->vector provider; without one the result is a
+    structured failure, not a crash (the nanobind upgrade path for the
+    CQL SEARCH statement)."""
+    path, chunks = ingested_path
+    arena = ap.HyperArena(path)
+    idx = ap.HNSWIndex(arena)
+    graph = ap.Graph()
+    graph.ensure_nodes(chunks)
+    r = ap.Executor(graph, hnsw=idx, arena=arena).run("SEARCH 'fox'")
+    assert r.success is False
+    assert "No embedding provider" in r.message
+    assert "No embedding provider" in r.format()
+
+
+def test_search_with_python_embed_callback(ingested_path):
+    """The Python embedding callback drives CQL SEARCH end to end."""
+    path, chunks = ingested_path
+    arena = ap.HyperArena(path)
+    idx = ap.HNSWIndex(arena)
+    graph = ap.Graph()
+    graph.ensure_nodes(chunks)
+    ex = ap.Executor(graph, hnsw=idx, arena=arena,
+                    embed=_embed, embed_dim=8)
+    r = ex.run("SEARCH 'fox'")
+    assert r.success
+    assert isinstance(r.rows, list) and len(r.rows) > 0
+    assert all(set(row) == NODE_KEYS for row in r.rows)
+    assert "SEARCH" in r.message and "fox" in r.message
+
+
+def test_search_with_bad_embed_callback_raises(ingested_path):
+    """A wrong-length callback value is a caller error: ValueError with
+    the callback contract in the message, raised out of run()."""
+    path, chunks = ingested_path
+    arena = ap.HyperArena(path)
+    idx = ap.HNSWIndex(arena)
+    graph = ap.Graph()
+    graph.ensure_nodes(chunks)
+    ex = ap.Executor(graph, hnsw=idx, arena=arena,
+                    embed=lambda text: [0.1, 0.2], embed_dim=8)
+    with pytest.raises(ValueError, match="embedding callback"):
+        ex.run("SEARCH 'fox'")
+
+
+def test_parse_error_is_a_failed_result():
+    r = ap.Executor(ap.Graph()).run("THIS IS NOT CQL")
+    assert r.success is False
+    assert "parse error" in r.message
+
+
+def test_format_json_is_nonempty_text():
+    r = ap.Executor(ap.Graph()).run("STATS")
+    assert isinstance(r.format_json(), str) and r.format_json()

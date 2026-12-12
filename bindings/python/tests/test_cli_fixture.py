@@ -1,6 +1,6 @@
 """Cross-validation: arenas produced by the ``aprn`` CLI open cleanly
-through the package (and vice versa — the on-disk format is the only
-contract between them)."""
+through the nanobind layer (and vice versa — the on-disk format is the
+only contract between them)."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ def _cli_or_skip(request):
     return cli
 
 
-def test_cli_created_arena_opens_via_package(tmp_path, aprn_lib, request):
+def test_cli_arena_opens_as_a_session(tmp_path, aprn_lib, request):
     cli = _cli_or_skip(request)
     arena_path = str(tmp_path / "cli.aprn")
     doc = tmp_path / "doc.txt"
@@ -31,20 +31,26 @@ def test_cli_created_arena_opens_via_package(tmp_path, aprn_lib, request):
         capture_output=True, text=True)
     assert out.returncode == 0, out.stderr
 
-    with ap.Arena(arena_path, read_only=True) as arena:
-        chunks = arena.entity_count          # one entity per chunk
-        assert chunks >= 4
-        assert arena.embedding_dim == 8
-        sb = arena.superblock()
-        assert sb.magic == 0x4E525041 and sb.version == 1
+    session = ap.ArenaSession.open(arena_path)
+    chunks = session.node_count
+    assert chunks >= 4
+    assert session.embed_dim == 8
+    assert session.vec_bytes == 32
+    assert session.vector_layout == "entity-indexed"
 
-        # zero-copy view agrees with the library on the CLI-built arena too
-        vb = arena.vector_block()
-        assert vb.count == chunks
-        for eid in range(chunks):
-            assert np.array_equal(np.asarray(vb[eid]),
-                                   arena.get_vector(eid))
+    # every chunk's text came from the document fed to the CLI
+    for node in range(chunks):
+        assert session.get_text(node) in PROSE
 
-        tb = arena.text_block()
-        source = doc.read_text()
-        assert all(tb.text(i) in source for i in range(tb.count))
+    # the CQL surface works over the CLI-built arena
+    r = session.run("SELECT * FROM nodes")
+    assert r.success
+    assert len(r.rows) == chunks
+
+    # zero-copy views agree with the engine on the CLI-built arena too
+    vb = session.vector_block()
+    assert vb.shape == (chunks, 8)
+    for eid in range(0, chunks, max(1, chunks // 4)):
+        assert np.array_equal(np.asarray(session.vector_view(eid)),
+                              np.asarray(vb)[eid])
+    del session

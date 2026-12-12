@@ -14,6 +14,7 @@ Use `./build/bin/aprn` from the project root or put `build/bin` on `PATH`. Run `
 | `query PATH MATRIX` | Read | IDs and distances per query row; `--json` for NDJSON |
 | `cql -f PATH STATEMENT` | Read | One formatted result; `--json` for machine output |
 | `shell [-f PATH]` | Read | A persistent CQL loop; `:tui`, `:render`, `:stats`, `:history` escapes |
+| `ask PATH QUESTION` | Read | One natural-language answer through the Python NL agent |
 | `tui -f PATH` | Read | A long-lived interactive graph |
 | `export PATH` | Read | The session graph as CSV or JSON, stdout by default |
 | `render PATH` | Read | Braille graph on standard output |
@@ -170,7 +171,21 @@ The prompt is `aprn> `. Exit with `quit`, `:q`, `:quit` or the end of input; the
 | `:help` | The escape summary |
 | `:quit`, `:q` | Exit |
 
-Every dispatched statement — successful, failed, or natural language — is appended to `<arena>.history` beside the arena file, one line each; escapes and exits are not recorded, and demo sessions keep history in memory only. Statements that fail CQL parsing print the parse error plus the natural-language hook's reply, which states that natural-language queries arrive with the NL agent (T2-10). TAB completion is available in the TUI command pane reached through `:tui` (CQL keywords and escape names); the plain shell prompt reads cooked lines and cannot intercept TAB there.
+Every dispatched statement — successful, failed, or natural language — is appended to `<arena>.history` beside the arena file, one line each; escapes and exits are not recorded, and demo sessions keep history in memory only. Statements that fail CQL parsing print the parse error plus the natural-language hook's reply: with an arena loaded, the line is routed to the same [`ask`](#ask) subprocess and the reply notes the outcome; demo sessions keep the built-in placeholder text. TAB completion is available in the TUI command pane reached through `:tui` (CQL keywords and escape names); the plain shell prompt reads cooked lines and cannot intercept TAB there.
+
+## ask
+
+```text
+aprn ask PATH QUESTION... [--show-cql] [--config FILE]
+```
+
+Spawns the Python NL agent — `python3 -m apeiron.agent ask --arena PATH "QUESTION"` — and mirrors it honestly: the child's standard output and error pass through, and its exit status becomes the command's. The agent builds a schema context from the arena, asks the model for one [CQL](../CQL_USAGE.md) statement, executes it, feeds executor errors back to the model for a fixed number of attempts, and answers in plain language from the result and the stored text of the listed nodes.
+
+Requirements: `python3` on `PATH` and the `apeiron.agent` package importable. A binary run from its build tree prepends the repository's `bindings/python` to the child's `PYTHONPATH` itself; `apeiron_native` locates `libapeiron.so` the usual way (`APRN_LIB` when several builds coexist). A real question needs an LLM provider through llmcore; setting `APRN_AGENT_CQL` to a statement bypasses the model with a canned statement for offline runs. See the [agent README](../../bindings/python/apeiron/README.md) for the full contract, the Python API and provider configuration.
+
+Exit status: 0 the question was answered; 1 no provider is configured, every translation attempt was rejected, or the arena path is missing. The direct module contract additionally uses 2 for its own usage errors. `--show-cql` prints the accepted CQL before the answer; other options print a warning and are ignored. The Python module offers two further switches when invoked directly — `--max-rounds N` (translation attempts, default 3) and `--llm-config FILE`.
+
+There is no demo fallback: without an arena path the command fails, unlike [`shell`](#shell).
 
 ## tui
 

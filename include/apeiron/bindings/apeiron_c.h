@@ -203,6 +203,18 @@ void aprn_graph_add_edge(aprn_graph_t* g,
                          float weight,
                          float length);
 
+/// Add an edge with explicit type and conductivity.
+///
+/// `type` uses the persisted EdgeType codes: 0 Original, 1 HNSW,
+/// 2 Hallucinated, 3 Physarum, 4 Manual. Values above 4 are ignored.
+void aprn_graph_add_edge_full(aprn_graph_t* g,
+                             uint32_t source,
+                             uint32_t target,
+                             float weight,
+                             float length,
+                             float conductivity,
+                             uint8_t type);
+
 /// Get the degree (number of edges) of a node.
 uint32_t aprn_graph_degree(const aprn_graph_t* g, uint32_t node);
 

@@ -28,7 +28,7 @@ Open `out/apeiron.html` in a browser. Use the chapter list or browser Find to se
 | Command options, parser or defaults | [CLI](../reference/cli.md), [configuration](../reference/configuration.md), [CQL](../CQL_USAGE.md), [cheat sheet](../cheat-sheet.md), [reference card](../assets/reference-card.svg) and `--help` |
 | Persistence or ID mapping | [Architecture](../design/architecture.md), [format](../design/storage.md), [operations](operations.md), [C++](../reference/cpp.md) and [binding views](../reference/bindings.md) |
 | Graph scoring or topology | [Algorithms](../design/algorithms.md), [exploration](exploration.md), [example graph](../assets/fieldnotes.svg) and [measurements](../../benchmarks/BENCHMARKS.md) |
-| ABI or callable surface | [C header](../../include/apeiron/bindings/apeiron_c.h), [C contracts](../reference/c.md), [Python declarations](../../bindings/python/apeiron_native/_ctypes.py) and [Rust mirror](../../bindings/rust/src/ffi.rs) |
+| ABI or callable surface | [C header](../../include/apeiron/bindings/apeiron_c.h), [C contracts](../reference/c.md), [Python declarations](../../bindings/python/apeiron_native/ctypes_api/_ctypes.py) and [Rust mirror](../../bindings/rust/src/ffi.rs) |
 
 Rebuild and rerun the walkthrough from an empty output directory. Compile the [C++](../examples/session.cpp) and [C](../examples/search.c) examples, run [Python](../examples/read_notes.py) and [Rust](../examples/read_notes.rs) against the same arena, then exercise the dashboard sequence in one session. Keep dated measurements tied to their build. A reserved field becomes a documented capability once a writer and reader actually use it.
 

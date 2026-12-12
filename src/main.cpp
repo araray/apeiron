@@ -29,7 +29,11 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
+
+#include <sys/wait.h>
+#include <unistd.h>
 
 namespace {
 
@@ -111,6 +115,11 @@ void print_usage() {
          "(one-shot)\n"
       << "  aprn shell  [-f arena.aprn] [flags]   Interactive CQL shell "
          "(persistent session)\n"
+      << "  aprn ask   <path> <question...>       Ask in natural language: "
+         "spawns the\n"
+      << "                                        Python agent (apeiron.agent; "
+         "needs llmcore\n"
+      << "                                        or APRN_AGENT_CQL)\n"
       << "  aprn export <path> [-o OUT] [--format F]  Dump session graph "
          "nodes/edges\n"
       << "                                        (F = csv|json; default "
@@ -1435,6 +1444,161 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
   return rc;
 }
 
+/// Repo `bindings/python` directory that owns this executable, found by
+/// walking up from /proc/self/exe. Empty when not running from a repo
+/// tree: the child then relies on the environment alone, and its own
+/// error surfaces honestly.
+std::string repo_bindings_python() {
+  std::error_code ec;
+  const auto exe = std::filesystem::canonical("/proc/self/exe", ec);
+  if (ec) return {};
+  std::filesystem::path dir = exe.parent_path();
+  while (true) {
+    const auto candidate = dir / "bindings" / "python";
+    if (std::filesystem::is_directory(candidate)) return candidate.string();
+    if (!dir.has_parent_path() || dir == dir.parent_path()) break;
+    dir = dir.parent_path();
+  }
+  return {};
+}
+
+/// Copy one pipe to one stream until EOF (used for the child's stdout and
+/// stderr separately).
+void pump_pipe(int from, int to) {
+  char buf[4096];
+  ssize_t n;
+  while ((n = read(from, buf, sizeof(buf))) > 0) {
+    std::size_t off = 0;
+    while (off < static_cast<std::size_t>(n)) {
+      const ssize_t w = write(to, buf + off, static_cast<std::size_t>(n) - off);
+      if (w <= 0) return;
+      off += static_cast<std::size_t>(w);
+    }
+  }
+}
+
+/// Spawn the Python NL agent exactly per its stable contract (T2-10):
+///
+///     python3 -m apeiron.agent ask --arena <path> "<question>"
+///
+/// and mirror it honestly: the child's stdout becomes our stdout, its
+/// stderr becomes our stderr (llmcore's import-time GIL warnings are
+/// not failures by themselves), and its exit code becomes ours. When
+/// this binary lives in a repo tree, <repo>/bindings/python is
+/// prepended to the child's PYTHONPATH so in-tree use needs no manual
+/// environment; apeiron_native finds libapeiron.so itself from there.
+int spawn_agent_ask(const std::string &arena_path,
+                   const std::string &question, bool show_cql) {
+  const std::string bindings_python = repo_bindings_python();
+
+  std::vector<std::string> arg_strings = {
+      "-m", "apeiron.agent", "ask", "--arena", arena_path};
+  if (show_cql) arg_strings.push_back("--show-cql");
+  arg_strings.push_back(question);
+
+  int out_pipe[2];
+  int err_pipe[2];
+  if (pipe(out_pipe) != 0) {
+    std::cerr << "Error: pipe: " << std::strerror(errno) << "\n";
+    return 1;
+  }
+  if (pipe(err_pipe) != 0) {
+    close(out_pipe[0]);
+    close(out_pipe[1]);
+    std::cerr << "Error: pipe: " << std::strerror(errno) << "\n";
+    return 1;
+  }
+
+  const pid_t pid = fork();
+  if (pid < 0) {
+    close(out_pipe[0]);
+    close(out_pipe[1]);
+    close(err_pipe[0]);
+    close(err_pipe[1]);
+    std::cerr << "Error: fork: " << std::strerror(errno) << "\n";
+    return 1;
+  }
+  if (pid == 0) {
+    // Child: wire the pipes, extend PYTHONPATH, exec.
+    dup2(out_pipe[1], STDOUT_FILENO);
+    dup2(err_pipe[1], STDERR_FILENO);
+    close(out_pipe[0]);
+    close(out_pipe[1]);
+    close(err_pipe[0]);
+    close(err_pipe[1]);
+    if (!bindings_python.empty()) {
+      std::string pythonpath = bindings_python;
+      if (const char *existing = std::getenv("PYTHONPATH");
+          existing != nullptr && *existing != '\0') {
+        pythonpath += ":";
+        pythonpath += existing;
+      }
+      setenv("PYTHONPATH", pythonpath.c_str(), 1);
+    }
+    std::vector<char *> child_argv;
+    child_argv.push_back(const_cast<char *>("python3"));
+    for (const auto &a : arg_strings) {
+      child_argv.push_back(const_cast<char *>(a.c_str()));
+    }
+    child_argv.push_back(nullptr);
+    execvp("python3", child_argv.data());
+    // exec never returns; a bare write keeps this async-signal-safe.
+    const char msg[] = "aprn ask: failed to execute python3\n";
+    const ssize_t w = write(STDERR_FILENO, msg, sizeof(msg) - 1);
+    (void)w;  // nothing sensible left to do in the failed-exec child
+    _exit(127);
+  }
+
+  // Parent: mirror both child streams until EOF, then reap.
+  close(out_pipe[1]);
+  close(err_pipe[1]);
+  std::thread err_pumper(pump_pipe, err_pipe[0], STDERR_FILENO);
+  pump_pipe(out_pipe[0], STDOUT_FILENO);
+  err_pumper.join();
+  close(out_pipe[0]);
+  close(err_pipe[0]);
+
+  int status = 0;
+  waitpid(pid, &status, 0);
+  if (WIFEXITED(status)) return WEXITSTATUS(status);
+  if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+  return 1;
+}
+
+/// `aprn ask <path> <question...> [--show-cql]` (T2-10): translate a
+/// natural-language question to CQL through the Python agent, run it
+/// against the arena and answer in plain language.
+int cmd_ask(int argc, char *argv[]) {
+  std::string arena_path;
+  std::string question;
+  bool show_cql = false;
+  for (int i = 2; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--show-cql") {
+      show_cql = true;
+    } else if (arg == "--config") {
+      ++i; // Handled globally in main()
+    } else if (!arg.empty() && arg[0] == '-') {
+      std::cerr << "Warning: ignoring unknown option: " << arg << "\n";
+    } else if (arena_path.empty()) {
+      arena_path = arg;
+    } else {
+      if (!question.empty()) question += " ";
+      question += arg;
+    }
+  }
+  if (arena_path.empty() || question.empty()) {
+    std::cerr << "Error: usage: aprn ask <path> <question...> "
+                 "[--show-cql]\n";
+    return 1;
+  }
+  if (!std::filesystem::exists(arena_path)) {
+    std::cerr << "Error: arena not found: " << arena_path << "\n";
+    return 1;
+  }
+  return spawn_agent_ask(arena_path, question, show_cql);
+}
+
 /// `aprn shell` (T2-09): persistent REPL over ONE ArenaSession + ONE
 /// executor, so in-session state (COMMUNITY labels, MAPPER clusters, ...)
 /// survives across statements — the contrast with one-shot `aprn cql`,
@@ -1522,6 +1686,20 @@ int cmd_shell(int argc, char *argv[], const std::string &config_path) {
                       history_lines);
     return "TUI closed — back to the shell.";
   });
+
+  // T2-10: natural-language lines that fail CQL parsing fall through
+  // to the NL hook. Route them to the same `aprn ask` subprocess the
+  // one-shot command uses — but only with a real arena loaded; the
+  // demo session has no file to hand the agent and keeps the built-in
+  // placeholder reply (unit-tested in tests/test_shell.cpp).
+  if (session_opt) {
+    shell.set_nl_dispatch([&arena_path](const std::string &line) -> std::string {
+      const int rc = spawn_agent_ask(arena_path, line, false);
+      return rc == 0 ? "(aprn ask: answered above)"
+                     : "(aprn ask failed with exit code " +
+                           std::to_string(rc) + ")";
+    });
+  }
 
   std::cout << "CQL statements run in-session; :help lists shell escapes, "
                "quit exits.\n";
@@ -2021,6 +2199,10 @@ int main(int argc, char *argv[]) {  if (argc < 2) {
   }
   if (cmd == "shell") {
     return cmd_shell(argc, argv, global_config_path);
+  }
+  // T2-10: natural-language ask through the Python agent
+  if (cmd == "ask") {
+    return cmd_ask(argc, argv);
   }
   if (cmd == "render") {
     return cmd_render(argc, argv);

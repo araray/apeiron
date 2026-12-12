@@ -98,3 +98,4 @@ CoverageReport/
 .python-version
 .ropeproject
 venv/
+.venv-nb/

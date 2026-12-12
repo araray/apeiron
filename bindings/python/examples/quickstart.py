@@ -70,8 +70,12 @@ def main() -> int:
             hits = index.search(vec, 3)
             print("search:", [(eid, round(dist, 3)) for eid, dist in hits])
 
-        # 5. CQL: statistics and a vector-aware NEAREST statement.
-        with ap.Graph(arena.entity_count) as graph:
+        # 5. CQL: statistics and a vector-aware NEAREST statement. The
+        #    top-level `ap.Graph` is the nanobind class (no context
+        #    manager); the historical ctypes Graph keeps its `with`
+        #    support under apeiron_native.ctypes_api.
+        from apeiron_native import ctypes_api
+        with ctypes_api.Graph(arena.entity_count) as graph:
             print(ap.cql("STATS", graph=graph).splitlines()[0])
             with ap.Hnsw(arena, arena.embedding_dim) as index:
                 print(ap.cql("NEAREST 0 k=2", graph=graph,
@@ -82,6 +86,20 @@ def main() -> int:
     from apeiron_native.embed_server import embed_cmd
     print("external embedder command example:")
     print(f"  {embed_cmd('mypkg.embedders:embed', dim=384)}")
+
+    # 7. The nanobind layer: one facade over the finished arena, with
+    #    writable zero-copy vector views and CQL run() returning
+    #    structured rows.
+    session = ap.ArenaSession.open(path)
+    view = session.vector_view(0)          # zero-copy, writable
+    view[0] = 1.0                          # the engine sees it live
+    hits = session.hnsw().search(np.asarray(view).tolist(), 2)
+    print("nanobind session search:",
+          [(eid, round(d, 3)) for eid, d in hits][:2])
+    result = session.run("SELECT * FROM nodes")
+    print(f"nanobind CQL: {result.success}, {len(result.rows)} node rows")
+    session.arena().flush()                  # persist the mutation
+    del session
 
     print(f"\narena kept at {path}")
     return 0

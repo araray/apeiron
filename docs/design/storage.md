@@ -103,4 +103,4 @@ The CLI's `init` attempts upfront registration. A writable session can register 
 
 ## Compatibility checks
 
-When changing the format, review [layout tests](../../tests/test_superblock.cpp), [session reopen tests](../../tests/test_arena_session.cpp), [topology tests](../../tests/test_topology_persistence.cpp) and the [Python offset reader](../../bindings/python/apeiron_native/_layout.py) together. Test fresh files and a preserved prior-version fixture. Verify read-only reopen, exact vector bytes, snippets and ID translation before changing the format version or offsets.
+When changing the format, review [layout tests](../../tests/test_superblock.cpp), [session reopen tests](../../tests/test_arena_session.cpp), [topology tests](../../tests/test_topology_persistence.cpp) and the [Python offset reader](../../bindings/python/apeiron_native/ctypes_api/_layout.py) together. Test fresh files and a preserved prior-version fixture. Verify read-only reopen, exact vector bytes, snippets and ID translation before changing the format version or offsets.

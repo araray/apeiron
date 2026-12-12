@@ -292,19 +292,27 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
     session.exec_ctx_.graph_rerank_weight = options.graph_rerank_weight;
     session.exec_ctx_.physarum = options.physarum;
 
-    // Embedder for query-time text → vector conversion.
-    if (!options.embed_cmd.empty()) {
+    // Embedder for query-time text → vector conversion. An in-process
+    // callback (Options::embed_fn) wins; otherwise shell out or stub.
+    if (options.embed_fn) {
+        session.exec_ctx_.embed_text = options.embed_fn;
+    } else if (!options.embed_cmd.empty()) {
         session.embedder_ = std::make_unique<systems::ExternalEmbeddingProvider>(
             options.embed_cmd, session.embed_dim_);
+        auto* emb_ptr = session.embedder_.get();
+        session.exec_ctx_.embed_text =
+            [emb_ptr](std::string_view text, std::span<float> out) -> bool {
+                return emb_ptr->embed(text, out);
+            };
     } else {
         session.embedder_ = std::make_unique<systems::StubEmbeddingProvider>(
             session.embed_dim_);
+        auto* emb_ptr = session.embedder_.get();
+        session.exec_ctx_.embed_text =
+            [emb_ptr](std::string_view text, std::span<float> out) -> bool {
+                return emb_ptr->embed(text, out);
+            };
     }
-    auto* emb_ptr = session.embedder_.get();
-    session.exec_ctx_.embed_text =
-        [emb_ptr](std::string_view text, std::span<float> out) -> bool {
-            return emb_ptr->embed(text, out);
-        };
 
     // Vector accessor (graph node → entity → blob).
     EntityIndex* ix_ptr = session.entity_index_.get();

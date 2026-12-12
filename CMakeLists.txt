@@ -429,6 +429,55 @@ endif()
 
 # ==== End Benchmarks (T1E-07) ==================================================
 
+# ==== Begin Python NL agent tests (T2-14/T2-10) =============================
+#
+# Optional ctest coverage for the apeiron.agent NL agent package
+# (bindings/python/apeiron/). The package is install-free — it runs
+# off PYTHONPATH — so this gate only wires a pytest entry point with the
+# environment the suite expects:
+#
+#   cmake -B build -DAPEIRON_BUILD_AGENT=ON
+#   ctest --test-dir build -R agent_python_tests
+#
+# The agent tests are offline-deterministic: a scripted translator
+# stands in for the LLM (no provider, no network).
+
+option(APEIRON_BUILD_AGENT "Run the apeiron.agent Python tests through ctest" OFF)
+
+if(BUILD_TESTING AND APEIRON_BUILD_AGENT)
+    find_program(PYTHON3_EXECUTABLE python3 REQUIRED)
+    add_test(
+        NAME agent_python_tests
+        COMMAND ${PYTHON3_EXECUTABLE} -m pytest
+                    bindings/python/tests/test_agent.py -q
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    )
+    set_tests_properties(agent_python_tests PROPERTIES
+        ENVIRONMENT
+            "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/bindings/python;APRN_LIB=${CMAKE_BINARY_DIR}/libapeiron.so"
+    )
+endif()
+
+# ==== End Python NL agent tests (T2-14/T2-10) ===============================
+
+
+# ============================================================================
+# Python bindings (T2-13)
+# ============================================================================
+
+option(APEIRON_BUILD_PYTHON
+    "Build the apeiron_native nanobind extension (needs Python + nanobind)" OFF)
+
+if(APEIRON_BUILD_PYTHON)
+    # Requires -DPython_EXECUTABLE=... pointing at an interpreter with
+    # nanobind installed (see bindings/python/README.md). The default OFF
+    # keeps configure/build entirely Python-free; the standalone path
+    # (cmake -S bindings/python, documented in bindings/python/README.md
+    # and driven by bindings/python/build_native.sh) does not use this
+    # option at all.
+    add_subdirectory(bindings/python)
+endif()
+
 
 # ============================================================================
 # Status Summary

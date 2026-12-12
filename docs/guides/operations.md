@@ -81,6 +81,10 @@ Measure answers and latency together. For a held-out set, compare HNSW's top k w
 
 Change one variable at a time. Start with `hnsw.ef_search` on `query`. Larger beams can improve recall at additional cost. Vary `M` or `ef_construction` by rebuilding. Measure `NEAREST` separately because its graph bonus changes ordering. `graph_k` changes session graph construction and opening cost. The [published runs](../../benchmarks/BENCHMARKS.md) use synthetic data. See [methodology](../../benchmarks/README.md) before comparing numbers.
 
+## Ask questions in natural language
+
+`aprn ask PATH "QUESTION"` hands the question to the Python NL agent, which builds the arena's schema context, translates the question to one CQL statement, executes it and answers in plain language. A rejected statement is retried with the executor's exact error text for up to three attempts before the agent reports failure honestly. The same path serves the shell: with an arena loaded, lines that fail CQL parsing are routed to `aprn ask`. Real questions need an llmcore provider; setting `APRN_AGENT_CQL` to a statement runs it canned, with no model, for offline checks. See [ask in the CLI reference](../reference/cli.md#ask) and the [agent README](../../bindings/python/apeiron/README.md).
+
 ## Troubleshooting
 
 | Symptom | Likely explanation | Next check |
@@ -97,3 +101,5 @@ Change one variable at a time. Start with `hnsw.ef_search` on `query`. Larger be
 | Layout appears as boxes | Font or terminal lacks Braille | Try a UTF-8 terminal with a Braille-capable font and `--no-color`. |
 | Wrong library or missing symbol | Multiple builds or stale bindings | Set `APRN_LIB` to an absolute path. Rebuild the library and consumer together. |
 | Different numbers in `STATS` and a binding | Different graphs or edge units | C-backed graph handles start empty. Raw graph counts use directed half-edges. |
+| `aprn ask` exits 1 with `no LLM provider is configured` | llmcore has no usable provider | Configure llmcore, or set `APRN_AGENT_CQL` to a canned statement for an offline check. |
+| `ModuleNotFoundError` from `aprn ask` | The `apeiron` package is not importable | Run the binary from its build tree (it prepends `bindings/python` itself) or set `PYTHONPATH` to the repository's `bindings/python`. |

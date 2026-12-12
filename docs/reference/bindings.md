@@ -53,7 +53,11 @@ with TemporaryDirectory() as tmp:
 PY
 ```
 
-For a Python callable that stays loaded across chunks, use `apeiron_native.embed_server.embed_cmd("package.module:function", dim=384)` as the command passed to `Pipeline.external`. Make the module importable in the subprocess. The callable receives raw bytes and returns exactly the specified number of floats. The [adapter](../../bindings/python/apeiron_native/embed_server.py) handles framing. Query-time CQL through the C API still lacks a Python callback.
+For a Python callable that stays loaded across chunks, use `apeiron_native.embed_server.embed_cmd("package.module:function", dim=384)` as the command passed to `Pipeline.external`. Make the module importable in the subprocess. The callable receives raw bytes and returns exactly the specified number of floats. The [adapter](../../bindings/python/apeiron_native/embed_server.py) handles framing.
+
+These examples use the pure-ctypes layer, where query-time CQL still lacks a Python callback. The nanobind extension (built with `bindings/python/build_native.sh`, documented in the [package README](../../bindings/python/README.md)) closes that gap in-process: `ArenaSession.open(path, embed=callable)` and `Executor(embed=callable)` re-enter Python for every CQL `SEARCH`, and its zero-copy vector views are writable on read-write arenas.
+
+For natural-language questions over an arena, the [apeiron.agent subpackage](../../bindings/python/apeiron/README.md) drives this same C ABI: it translates questions to CQL with an LLM, executes them and answers in plain language. The `aprn ask` CLI command shells out to it.
 
 ## Read the same file from Rust
 

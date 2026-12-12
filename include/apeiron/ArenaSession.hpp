@@ -35,9 +35,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -77,6 +80,13 @@ public:
         /// Shell command for ExternalEmbeddingProvider (text in on stdin,
         /// floats out on stdout). Empty → StubEmbeddingProvider.
         std::string embed_cmd;
+
+        /// In-process embedding callback — same signature as
+        /// query::ExecutorContext::EmbedCallback (text, output span) →
+        /// success. When set it takes precedence over embed_cmd/stub wiring,
+        /// so an embedding host (e.g. the Python binding) supplies vectors
+        /// without shelling out. Default (empty) keeps the old behaviour.
+        std::function<bool(std::string_view, std::span<float>)> embed_fn;
 
         /// ExecutorContext::snippet_max_len override (query.snippet_max_len).
         std::size_t snippet_max_len = kDefaultSnippetMaxLen;

@@ -71,7 +71,7 @@ Per-source aggregate fields: nodes — `degree`, `community`/`cluster_id`, `node
 | Edges | `source` or `src`, `target` or `dst`, `weight`, `length`, `conductivity`, `type` |
 | Clusters | The latest Mapper rows. This branch does not apply `WHERE`. |
 
-Node field `cluster_id` aliases the community label. To inspect Mapper clusters, use `FROM clusters`. Edge type strings are `Original`, `HNSW`, `Hallucinated` and `Physarum`. Match the spelling and case. The formatter can omit fields that are available to filters.
+Node field `cluster_id` aliases the community label. To inspect Mapper clusters, use `FROM clusters`. Edge type strings are `Original`, `HNSW`, `Hallucinated`, `Physarum` and `Manual`. Match the spelling and case. The formatter can omit fields that are available to filters.
 
 Use `=`, `!=`, `<>`, `<`, `>`, `<=`, `>=` or `CONTAINS`. `CONTAINS` is a case-insensitive substring test: `text CONTAINS "ICE"` matches “the ice ocean”. On nodes it reads the stored text through the session's text callback; on any other field it matches against the rendered field value, so numeric fields compare as formatted text. Edges accept `CONTAINS` too (there is no edge text). Precedence is `NOT`, then `AND`, then `OR`. Use parentheses to make grouping explicit. Missing fields and unknown predicates evaluate false. Check spelling before interpreting an empty result.
 
@@ -180,6 +180,10 @@ Reports the schema in text form. With an arena-backed session it lists the entit
 ### HELP
 
 `HELP` displays the built-in command summary. The CLI can override library defaults through [configuration](reference/configuration.md).
+
+## Natural-language questions
+
+`aprn ask PATH "QUESTION"` — and, in an arena-backed `aprn shell`, any line that fails CQL parsing — routes through the Python NL agent. It prompts a translation model with this grammar, the arena's schema context and worked examples, executes the returned statement through the C ABI, and feeds the executor's exact error text back to the model when a statement is rejected, for up to `--max-rounds` attempts (default 3) before failing honestly. The backend runs without text or metadata callbacks, so generated statements leaning on `SEARCH` or `metadata[...]` predicates are rejected in that path; the validator loop then steers the model back toward the working grammar. See [`ask` in the CLI reference](reference/cli.md#ask) and the [agent README](../bindings/python/apeiron/README.md).
 
 ## Grammar (EBNF)
 

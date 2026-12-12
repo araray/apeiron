@@ -1,77 +1,127 @@
-"""apeiron_native — pure-ctypes Python bindings for the Apeiron engine.
+"""apeiron_native — nanobind + ctypes Python bindings for the Apeiron engine.
 
-Wraps the stable C API (``include/apeiron/bindings/apeiron_c.h``,
-``libapeiron.so``) with no compilation and no compiled extension modules:
-plain ``ctypes`` plus ``numpy`` are the only requirements.  The C API
-already covers arena lifecycle, blob-heap and vector access, HNSW insert
-and search, graphs, the ingestion pipeline (stub/external/file embedding
-providers) and CQL execution, so the whole engine is reachable from
-here.
+Two layers share one ``libapeiron.so`` mapping:
 
-Install-free usage (nothing is pip-installed by this project)::
+  - the **nanobind extension** (``apeiron_native/_native.*.so``, built
+    from ``src/nanobind_module.cpp``): ``HyperArena``, ``HNSWIndex``,
+    ``Graph``, ``Executor``/``QueryResult``,
+    ``SchemaDiscoverer``/``SchemaMapping`` and the ``ArenaSession``
+    facade — typed classes, zero-copy ``numpy`` views of the vector
+    region, Python-callable embedding callbacks wired straight into the
+    engine.
+  - the **pure-ctypes layer** (``apeiron_native.ctypes_api``): the
+    historical binding surface (``Arena``, ``Hnsw``, ``Pipeline``,
+    ``cql``, …), importable and functional on its own, no compilation
+    required.
 
-    cd bindings/python
-    PYTHONPATH=. APRN_LIB=../..../build/libapeiron.so python3
-    # or simply rely on the automatic ``build*/libapeiron.so`` lookup:
-    PYTHONPATH=. python3 -c "import apeiron_native as ap; print(ap.version())"
+Import order matters and is fixed here: ``libapeiron.so`` is loaded
+with ``ctypes.CDLL(..., RTLD_GLOBAL)`` *before* ``_native`` is
+imported, so the extension's dependency on ``libapeiron.so`` resolves
+to the already-mapped library (matched by SONAME) instead of a second
+mapping of the same file.
+
+Build the extension with ``bindings/python/build_native.sh`` (see
+``bindings/python/README.md``).  When it is missing,
+``NANOBIND_AVAILABLE`` is ``False`` and touching a nanobind name
+raises ``ImportError`` with that hint — the ctypes layer keeps working.
 
 Public surface
 --------------
-=====================  ====================================================
-``ApeironError``      exception carrying ``aprn_last_error()`` text
-``load_library()``     load/point-at ``libapeiron.so`` (env ``APRN_LIB``)
-``version()``          engine version string
-``Arena``              open/flush/close, counts, ``get_vector``,
-                       ``blob_read``, zero-copy ``vector_block()`` /
-                       ``text_block()`` views
-``Hnsw``              ``insert``, ``search(k)``, ``node_count``
-``Graph``              ``add_edge``, ``degree``, ``num_nodes``,
-                       ``num_edges``
-``Pipeline``           ``stub`` / ``external`` / ``file`` providers +
-                       ``ingest_file``
-``cql()``              execute a CQL query, get formatted text back
-``embed_server``       serve a Python callable as the external
-                       embedding provider over the length-prefixed
-                       protocol
-=====================  ====================================================
-
-Upgrade path
------------
-These bindings are deliberately thin.  When an in-process embedding
-callback (CQL SEARCH), GIL-free concurrency or lower per-call overhead
-becomes necessary, the documented tier-2 upgrade is nanobind (or
-pybind11) over the same C API — the repo's spec calls this out for the
-Rust side too (``bindings/rust``).  Everything here is additive, so a
-nanobind package can land beside ``apeiron_native`` without churn.
+=========================  ==============================================
+``NANOBIND_AVAILABLE``    whether ``_native`` imported
+``ApeironError``           exception carrying ``aprn_last_error()`` text
+``HyperArena``             nanobind arena (open ro+rw, blobs, views)
+``HNSWIndex``              nanobind HNSW (insert/search, get_vector=)
+``Graph``                   nanobind graph (top-level name; the ctypes
+                           wrapper lives at ``ctypes_api.Graph``)
+``Executor``, ``QueryResult``  CQL run → structured Python rows
+``SchemaDiscoverer`` …      schema analysis + TOML emit
+``ArenaSession``            one-shot facade over an existing .aprn
+``Arena``, ``Hnsw``, ``Pipeline``, ``cql``  ctypes layer (re-exported)
+``Superblock``, views, ``load_library`` …  ctypes layer (re-exported)
+=========================  ==============================================
 """
 
-from ._errors import ApeironError
-from ._ctypes import (
+from .ctypes_api import (
+    ApeironError,
     Arena,
-    Graph,
     Hnsw,
     Pipeline,
-    cql,
-    last_error,
-    library_path,
-    load_library,
-    version,
-)
-from ._layout import (
     Superblock,
     TextBlockView,
     VectorBlockView,
+    cql,
+    ensure_loaded_globally,
+    last_error,
+    library_path,
+    load_library,
     read_hnsw_entity_ids,
     read_superblock,
+    version,
 )
 from . import embed_server
 
+# Pre-load libapeiron.so into the global symbol namespace BEFORE the
+# extension import (see ensure_loaded_globally's docstring).  A failure
+# here is recorded, not raised: the ctypes layer stays importable and
+# raises ApeironError on first use, exactly as before.
+_preload_error = None
+try:
+    ensure_loaded_globally()
+except ApeironError as exc:
+    _preload_error = exc
+
+NANOBIND_AVAILABLE = False
+_native_import_error = None
+if _preload_error is None:
+    # Importing the extension resolves its libapeiron.so dependency
+    # against the mapping preloaded above (SONAME match).  NB: no
+    # `_native = None` sentinel may precede this — setting that global
+    # would shadow the submodule attribute and make the from-import bind
+    # None instead of loading the extension.
+    try:
+        from . import _native
+    except ImportError as exc:
+        _native_import_error = exc
+    else:
+        NANOBIND_AVAILABLE = True
+
+_NANOBIND_NAMES = (
+    "HyperArena",
+    "HNSWIndex",
+    "Graph",
+    "EntityManager",
+    "ComponentRegistry",
+    "Executor",
+    "QueryResult",
+    "ColumnStats",
+    "SchemaMapping",
+    "SchemaDiscoverer",
+    "ArenaSession",
+)
+
+if NANOBIND_AVAILABLE:
+    globals().update(
+        {name: getattr(_native, name) for name in _NANOBIND_NAMES}
+    )
+
 __all__ = [
+    "NANOBIND_AVAILABLE",
     "ApeironError",
     "Arena",
     "Graph",
     "Hnsw",
+    "HyperArena",
+    "HNSWIndex",
+    "EntityManager",
+    "ComponentRegistry",
     "Pipeline",
+    "Executor",
+    "QueryResult",
+    "ColumnStats",
+    "SchemaDiscoverer",
+    "SchemaMapping",
+    "ArenaSession",
     "Superblock",
     "TextBlockView",
     "VectorBlockView",
@@ -87,7 +137,21 @@ __all__ = [
 
 
 def __getattr__(name):
-    # Lazy dunder so importing the package stays cheap and side-effect free.
     if name == "__version__":
         return version()
+    if name in _NANOBIND_NAMES:
+        if not NANOBIND_AVAILABLE:
+            cause = _native_import_error or _preload_error
+            hint = (
+                "build it with: bindings/python/build_native.sh "
+                "(see bindings/python/README.md)"
+                if _preload_error is None
+                else "libapeiron.so itself is missing — build the engine "
+                     "first (cmake -B build && cmake --build build -j)"
+            )
+            raise ImportError(
+                f"apeiron_native.{name} needs the nanobind extension — "
+                f"{hint}"
+            ) from cause
+        return getattr(_native, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -293,6 +293,20 @@ void aprn_graph_add_edge(aprn_graph_t* g,
     }
 }
 
+void aprn_graph_add_edge_full(aprn_graph_t* g,
+                             uint32_t source,
+                             uint32_t target,
+                             float weight,
+                             float length,
+                             float conductivity,
+                             uint8_t type) {
+    if (g && g->graph && type <= 4) {
+        g->graph->add_edge(source, target, weight, length,
+                           static_cast<apeiron::core::EdgeType>(type),
+                           conductivity);
+    }
+}
+
 uint32_t aprn_graph_degree(const aprn_graph_t* g, uint32_t node) {
     if (!g || !g->graph) return 0;
     return g->graph->degree(node);

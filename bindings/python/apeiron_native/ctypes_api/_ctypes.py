@@ -53,6 +53,7 @@ __all__ = [
     "Hnsw",
     "Pipeline",
     "cql",
+    "ensure_loaded_globally",
     "last_error",
     "library_path",
     "load_library",
@@ -62,6 +63,7 @@ __all__ = [
 _LIB_NAME = "libapeiron.so"
 _LIB: ctypes.CDLL | None = None
 _LIB_PATH: Path | None = None
+_LIB_GLOBAL = False
 
 
 # ============================================================================
@@ -199,7 +201,7 @@ def load_library(path=None) -> ctypes.CDLL:
     with ``path=None`` the previously loaded library is returned when there
     is one.
     """
-    global _LIB, _LIB_PATH
+    global _LIB, _LIB_PATH, _LIB_GLOBAL
     if path is None and _LIB is not None:
         env = os.environ.get("APRN_LIB")
         if not env or (_LIB_PATH is not None and str(_LIB_PATH) == env):
@@ -216,6 +218,40 @@ def load_library(path=None) -> ctypes.CDLL:
     _bind_prototypes(lib)
     _LIB = lib
     _LIB_PATH = Path(resolved)
+    _LIB_GLOBAL = False
+    return lib
+
+
+def ensure_loaded_globally(path=None) -> ctypes.CDLL:
+    """Load ``libapeiron.so`` with ``RTLD_GLOBAL`` (cached) and return it.
+
+    The package ``__init__`` calls this *before* importing the nanobind
+    extension ``_native``, which links ``libapeiron.so`` as a dependency.
+    Pre-loading the library into the process-wide global namespace makes
+    the dynamic loader reuse the already-mapped copy (matched by SONAME)
+    when ``_native`` is opened — without it, the loader could map a
+    *second* copy of the same file, and two mappings would mean two
+    superblock states and silent cross-mapping corruption.
+
+    Idempotent: a library already loaded globally (same resolved path) is
+    returned as-is.
+    """
+    global _LIB, _LIB_PATH, _LIB_GLOBAL
+    resolved = _resolve_library(path)
+    if (_LIB is not None and _LIB_GLOBAL
+            and _LIB_PATH is not None and str(_LIB_PATH) == resolved):
+        return _LIB
+    try:
+        lib = ctypes.CDLL(resolved, mode=ctypes.RTLD_GLOBAL)
+    except OSError as exc:
+        raise ApeironError(
+            f"cannot load {resolved!r} — build the project first "
+            "(cmake --build build) or point APRN_LIB at libapeiron.so"
+        ) from exc
+    _bind_prototypes(lib)
+    _LIB = lib
+    _LIB_PATH = Path(resolved)
+    _LIB_GLOBAL = True
     return lib
 
 

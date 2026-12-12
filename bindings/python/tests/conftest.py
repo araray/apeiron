@@ -3,11 +3,19 @@
 Run (install-free, nothing is pip-installed)::
 
     cd bindings/python
-    PYTHONPATH=. APRN_LIB=<snapshot>/build/libapeiron.so python3 -m pytest tests/ -q
+    PYTHONPATH=. .venv-nb/bin/python -m pytest tests/ -q
+
+The suite exercises both binding layers over one ``libapeiron.so``: the
+nanobind classes (HyperArena, HNSWIndex, Graph, Executor, ArenaSession,
+SchemaDiscoverer) and the pure-ctypes layer (apeiron_native.ctypes_api,
+re-exported at the top level).  Ingestion fixtures build arenas through the
+ctypes Pipeline and close the handle before the test body, so nanobind
+tests open the file on their own terms.
 """
 
 from __future__ import annotations
 
+import gc
 import os
 import subprocess
 import sys
@@ -77,6 +85,49 @@ def ingested(tmp_path, arena_factory, doc_file):
         arena.flush()
         yield arena, chunks
     # arena closed by the context manager on teardown
+
+
+@pytest.fixture()
+def ingested_path(tmp_path, arena_factory, doc_file):
+    """Path of a stub-ingested, flushed, *closed* arena + the chunk count.
+
+    The ctypes handle is closed before the test body runs, so nanobind
+    tests can open their own HyperArena / ArenaSession over the file
+    without two writers racing on one arena.
+    """
+    with arena_factory() as arena:
+        with ap.Pipeline.stub(arena, embed_dim=8, chunk_size=64) as pipe:
+            chunks, nodes = pipe.ingest_file(str(doc_file))
+        arena.flush()
+    yield arena.path, chunks
+
+
+@pytest.fixture()
+def slot_path(tmp_path, doc_file):
+    """Path of an entity-recycled (slot-indexed) arena + its chunk count.
+
+    Six entities are allocated and two destroyed through the nanobind
+    HyperArena; after reopen the EntityManager rebuilds its free stack
+    lowest-id-first, so the stub ingest reuses the holes 1 and 2 before
+    any fresh id — the ingested window is not ascending and the session
+    detects the slot-indexed layout.
+    """
+    path = str(tmp_path / "slots.aprn")
+    arena = ap.HyperArena(path, size_mb=8, entity_capacity=4096)
+    em = arena.entities()
+    for _ in range(6):
+        em.allocate()
+    em.destroy(1)
+    em.destroy(2)
+    arena.flush()
+    del arena
+    gc.collect()
+
+    with ap.Arena(path) as arena:  # ctypes reopen: holes 1, 2 pop first
+        with ap.Pipeline.stub(arena, embed_dim=8, chunk_size=64) as pipe:
+            chunks, nodes = pipe.ingest_file(str(doc_file))
+        arena.flush()
+    return path, chunks
 
 
 @pytest.fixture()

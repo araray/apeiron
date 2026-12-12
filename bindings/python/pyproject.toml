@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "apeiron-native"
 version = "0.1.0"
-description = "Pure-ctypes Python bindings for the Apeiron engine C API (libapeiron.so)"
+description = "Python bindings for the Apeiron engine: nanobind core (apeiron_native._native) plus a pure-ctypes layer (apeiron_native.ctypes_api)"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = ["numpy"]
@@ -14,7 +14,7 @@ dependencies = ["numpy"]
 test = ["pytest"]
 
 [tool.setuptools]
-packages = ["apeiron_native"]
+packages = ["apeiron_native", "apeiron_native.ctypes_api"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
