@@ -71,10 +71,11 @@ elseif(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
 endif()
 
 # ============================================================================
-# Architecture & SIMD Detection
+# Architecture & SIMD Detection (Function Multiversioning, spec v1r1 §Graph)
 # ============================================================================
 
 include(CheckCXXCompilerFlag)
+include(CheckCXXSourceCompiles)
 
 # Detect architecture
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
@@ -86,33 +87,63 @@ else()
     message(WARNING "Unknown architecture: ${CMAKE_SYSTEM_PROCESSOR} — SIMD disabled")
 endif()
 
-# SIMD compile flags (applied to hot-path sources only, not globally).
-# check_cxx_compiler_flag below only verifies that the *compiler* accepts
-# -mavx2 / -mfma — it is not a host CPU-capability probe. The resulting
-# APEIRON_HAS_AVX2 / APEIRON_HAS_NEON defines mean "compiler supports ..."
-# and are not consumed by any source yet.
-set(APEIRON_SIMD_FLAGS "")
+# SIMD strategy — runtime dispatch instead of compile-time-only tiers:
+#
+#   - The baseline kernels are plain scalar code, so a binary runs on any
+#     CPU of its architecture (no blanket -mavx2 anywhere).
+#   - On x86-64 with GCC/Clang, the probes below check whether the
+#     *compiler* can build target-attributed clones (AVX2+FMA,
+#     AVX-512F+DQ) WITHOUT global SIMD flags. Each passing probe becomes
+#     an APEIRON_FMV_AVX2 / APEIRON_FMV_AVX512 compile definition, meaning
+#     exactly "this clone is compiled into the runtime dispatch table".
+#     SimdVec.cpp picks between the clones at RUNTIME via
+#     __builtin_cpu_supports, resolved once per process.
+#   - The probes say nothing about the host CPU; the binary works on
+#     hosts with or without the feature.
+#   - ARM64: NEON is architecture baseline, so the NEON tier is
+#     compiled unconditionally (APEIRON_FMV_NEON, compile-time selection).
+#   - MSVC has no target-attribute multiversioning: such builds stay
+#     scalar unless /arch:AVX2 is passed globally, in which case
+#     SimdVec.cpp uses a compile-time AVX2 tier (and the binary then
+#     requires an AVX2 host).
+set(APEIRON_FMV_BACKENDS "scalar")
 if(APEIRON_ARCH STREQUAL "x86_64")
     if(NOT MSVC)
-        check_cxx_compiler_flag("-mavx2" HAVE_AVX2)
-        check_cxx_compiler_flag("-mfma" HAVE_FMA)
-        if(HAVE_AVX2)
-            list(APPEND APEIRON_SIMD_FLAGS "-mavx2")
+        check_cxx_source_compiles("
+            #include <immintrin.h>
+            __attribute__((target(\"avx2,fma\")))
+            float probe(const float* a, const float* b) {
+                __m256 v = _mm256_fmadd_ps(_mm256_loadu_ps(a),
+                                          _mm256_loadu_ps(b),
+                                          _mm256_setzero_ps());
+                return _mm256_cvtss_f32(v);
+            }
+            int main() { return __builtin_cpu_supports(\"avx2\") ? 0 : 1; }
+        " APEIRON_FMV_AVX2)
+        check_cxx_source_compiles("
+            #include <immintrin.h>
+            __attribute__((target(\"avx512f,avx512dq\")))
+            float probe(const float* a, const float* b) {
+                __m512 v = _mm512_fmadd_ps(_mm512_loadu_ps(a),
+                                          _mm512_loadu_ps(b),
+                                          _mm512_setzero_ps());
+                return _mm512_reduce_add_ps(v);
+            }
+            int main() { return __builtin_cpu_supports(\"avx512f\") ? 0 : 1; }
+        " APEIRON_FMV_AVX512)
+        if(APEIRON_FMV_AVX2)
+            list(APPEND APEIRON_FMV_BACKENDS "avx2")
         endif()
-        if(HAVE_FMA)
-            list(APPEND APEIRON_SIMD_FLAGS "-mfma")
-        endif()
-    else()
-        # MSVC: AVX2 via /arch:AVX2
-        check_cxx_compiler_flag("/arch:AVX2" HAVE_AVX2)
-        if(HAVE_AVX2)
-            list(APPEND APEIRON_SIMD_FLAGS "/arch:AVX2")
+        if(APEIRON_FMV_AVX512)
+            list(APPEND APEIRON_FMV_BACKENDS "avx512")
         endif()
     endif()
 elseif(APEIRON_ARCH STREQUAL "arm64")
     # NEON is baseline on ARM64 — no extra flags needed
-    set(HAVE_NEON TRUE)
+    set(APEIRON_FMV_NEON TRUE)
+    list(APPEND APEIRON_FMV_BACKENDS "neon")
 endif()
+list(JOIN APEIRON_FMV_BACKENDS ", " APEIRON_FMV_BACKENDS_STR)
 
 # ============================================================================
 # Build Options
@@ -210,16 +241,10 @@ add_library(apeiron_core_obj OBJECT
 # PIC so the same objects can back libapeiron.so (shared C API for FFI).
 set_target_properties(apeiron_core_obj PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-# Apply SIMD flags to hot-path sources (not globally, to avoid issues with
-# code that doesn't expect wider registers / alignment changes).
-if(APEIRON_SIMD_FLAGS)
-    set_source_files_properties(
-        src/core/SimdVec.cpp
-        src/core/HNSWIndex.cpp
-        PROPERTIES COMPILE_OPTIONS "${APEIRON_SIMD_FLAGS}"
-    )
-    message(STATUS "SIMD flags applied to SimdVec.cpp, HNSWIndex.cpp: ${APEIRON_SIMD_FLAGS}")
-endif()
+# No blanket SIMD flags: every source is compiled at the architecture
+# baseline and reaches SIMD only through the runtime-dispatched kernels
+# in src/core/SimdVec.cpp (Function Multiversioning — see the probes
+# above).
 
 target_include_directories(apeiron_core_obj PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -233,7 +258,9 @@ target_link_libraries(apeiron_core_obj PUBLIC
     ftxui::component
 )
 
-# Compile definitions for platform/arch and the embedding dimension
+# Compile definitions for platform/arch and the embedding dimension.
+# APEIRON_FMV_* mean "this SIMD backend is compiled into the runtime
+# dispatch table" (compiler capability only — never a host CPU claim).
 target_compile_definitions(apeiron_core_obj PUBLIC
     APEIRON_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
     APEIRON_VERSION_MINOR=${PROJECT_VERSION_MINOR}
@@ -241,8 +268,9 @@ target_compile_definitions(apeiron_core_obj PUBLIC
     APEIRON_EMBED_DIM=${APEIRON_EMBED_DIM}
     $<$<STREQUAL:${APEIRON_ARCH},x86_64>:APEIRON_ARCH_X86_64>
     $<$<STREQUAL:${APEIRON_ARCH},arm64>:APEIRON_ARCH_ARM64>
-    $<$<BOOL:${HAVE_AVX2}>:APEIRON_HAS_AVX2>
-    $<$<BOOL:${HAVE_NEON}>:APEIRON_HAS_NEON>
+    $<$<BOOL:${APEIRON_FMV_AVX2}>:APEIRON_FMV_AVX2=1>
+    $<$<BOOL:${APEIRON_FMV_AVX512}>:APEIRON_FMV_AVX512=1>
+    $<$<BOOL:${APEIRON_FMV_NEON}>:APEIRON_FMV_NEON=1>
 )
 
 # Static core — objects archived in; usage requirements forwarded from the
@@ -412,7 +440,7 @@ message(STATUS "Version:      ${PROJECT_VERSION}")
 message(STATUS "Build type:   ${CMAKE_BUILD_TYPE}")
 message(STATUS "C++ compiler: ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}")
 message(STATUS "Architecture: ${APEIRON_ARCH}")
-message(STATUS "SIMD flags:   ${APEIRON_SIMD_FLAGS}")
+message(STATUS "SIMD:         runtime dispatch; compiled backends: ${APEIRON_FMV_BACKENDS_STR}")
 message(STATUS "Platform:     ${CMAKE_SYSTEM_NAME}")
 message(STATUS "Testing:      ${BUILD_TESTING}")
 message(STATUS "")
@@ -423,7 +451,7 @@ message(STATUS "  - EntityManager (bitmask allocation)")
 message(STATUS "  - ComponentRegistry (dynamic SoA columns)")
 message(STATUS "")
 message(STATUS "Phase 1b: Vector Index ✓")
-message(STATUS "  - SIMD distance kernels (${APEIRON_SIMD_FLAGS})")
+message(STATUS "  - SIMD distance kernels (runtime dispatch: ${APEIRON_FMV_BACKENDS_STR})")
 message(STATUS "  - HNSW nearest-neighbor index")
 message(STATUS "  - Graph adjacency heap-side (arena region holds HNSW only)")
 message(STATUS "")

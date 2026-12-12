@@ -54,7 +54,8 @@ confy::Config load_config(const std::string& config_path = {}) {
   cfg_opts.defaults = {
       {"arena", {{"size_mb", 256}, {"entity_capacity", 1048576}}},
       {"embedding", {{"dimension", 128}}},
-      {"hnsw", {{"M", 16}, {"ef_construction", 200}, {"ef_search", 50}, {"max_layers", 6}}},
+      {"hnsw", {{"M", 16}, {"ef_construction", 200}, {"ef_search", 50}, {"max_layers", 6},
+               {"seed", 42}}},
       {"physarum", {{"iterations", 100}, {"decay_rate", 0.5}, {"adaptation_step", 0.1}}},
       {"automata", {{"ch_threshold", 0.3}, {"scan_interval_ms", 1000}, {"auto_insert", true}}},
       {"community", {{"algorithm", "louvain"}, {"max_iterations", 20}, {"convergence_theta", 1e-7}, {"seed", 0}}},
@@ -63,7 +64,7 @@ confy::Config load_config(const std::string& config_path = {}) {
       {"query", {{"snippet_max_len", 120}, {"homology_sample_cap", 500}, {"graph_rerank_weight", 0.15}}},
       {"ingest", {{"chunk_size", 512}, {"chunk_overlap", 64}, {"min_chunk_len", 32},
                   {"embedding_provider", "stub"}, {"embedding_file", ""},
-                  {"embedding_dim", 128}, {"graph_k", 10}}},
+                  {"embedding_dim", 128}, {"graph_k", 10}, {"threads", 1}}},
       {"dbscan", {{"auto_epsilon_k", 5}, {"auto_epsilon_percentile", 0.9}}},
   };
 
@@ -491,7 +492,7 @@ int cmd_index(int argc, char *argv[]) {
     apeiron::core::HNSWIndex idx(arena, config, get_vec);
 
     std::cout << "HNSW index capacity: " << idx.max_nodes() << " nodes\n"
-              << "SIMD backend: " << apeiron::core::simd::simd_backend()
+              << "SIMD backend: " << apeiron::core::simd::active_backend()
               << "\n";
 
     auto t0 = std::chrono::steady_clock::now();
@@ -586,7 +587,7 @@ int cmd_query(const std::string &arena_path, const std::string &query_path,
     if (!json_out) {
       std::cout << "Index has " << idx.node_count() << " nodes (dim="
                 << idx.dim() << ")\n"
-                << "SIMD backend: " << apeiron::core::simd::simd_backend()
+                << "SIMD backend: " << apeiron::core::simd::active_backend()
                 << "\n";
     }
 
@@ -761,7 +762,7 @@ int cmd_ingest(int argc, char *argv[]) {
     std::cerr << "Error: usage: aprn ingest <file|dir|-> [-o arena.aprn] "
                  "[--dim N] [--mapping map.toml] [--text-col NAME] "
                  "[--ext .json,.csv] [--dry-run] [--chunk-size N] "
-                 "[--config path]\n";
+                 "[--threads N] [--config path]\n";
     return 1;
   }
 
@@ -788,6 +789,7 @@ int cmd_ingest(int argc, char *argv[]) {
   uint32_t graph_k = static_cast<uint32_t>(cfg.get<int>("ingest.graph_k", 10));
   std::string embed_provider = cfg.get<std::string>("ingest.embedding_provider", "stub");
   std::string embed_file = cfg.get<std::string>("ingest.embedding_file", "");
+  uint32_t threads = static_cast<uint32_t>(cfg.get<int>("ingest.threads", 1));
   // Also load the embedding.dimension as the authoritative dimension
   uint32_t embed_dim_global = static_cast<uint32_t>(cfg.get<int>("embedding.dimension", 128));
   if (embed_dim == 128 && embed_dim_global != 128) {
@@ -815,6 +817,8 @@ int cmd_ingest(int argc, char *argv[]) {
       chunk_overlap = static_cast<uint32_t>(std::atoi(argv[++i]));
     } else if (arg == "--graph-k" && i + 1 < argc) {
       graph_k = static_cast<uint32_t>(std::atoi(argv[++i]));
+    } else if (arg == "--threads" && i + 1 < argc) {
+      threads = static_cast<uint32_t>(std::atoi(argv[++i]));
     } else if (arg == "--embeddings" && i + 1 < argc) {
       embed_provider = "file";
       embed_file = argv[++i];
@@ -1038,7 +1042,8 @@ int cmd_ingest(int argc, char *argv[]) {
               << "  Embedder:     " << embedder->name()
               << " (dim=" << embedder->dim() << ")\n"
               << "  Chunk size:   " << chunk_size << "\n"
-              << "  Graph k:      " << graph_k << "\n";
+              << "  Graph k:      " << graph_k << "\n"
+              << "  Threads:      " << threads << "\n";
 
     // Configure pipeline (propagate loaded config values)
     apeiron::systems::IngestConfig icfg;
@@ -1052,6 +1057,10 @@ int cmd_ingest(int argc, char *argv[]) {
     icfg.hnsw.ef_construction = static_cast<uint16_t>(cfg.get<int>("hnsw.ef_construction", 200));
     icfg.hnsw.ef_search = static_cast<uint16_t>(cfg.get<int>("hnsw.ef_search", 50));
     icfg.hnsw.max_layers = static_cast<uint8_t>(cfg.get<int>("hnsw.max_layers", 6));
+    // Reproducible HNSW graphs (T2-04): seed 0 = random each run, nonzero
+    // = deterministic layer assignment. Defaults to 42 in config.
+    icfg.hnsw.seed = static_cast<uint64_t>(cfg.get<int64_t>("hnsw.seed", 42));
+    icfg.threads = threads;
 
     apeiron::systems::IngestPipeline pipeline(arena, std::move(embedder), icfg);
     pipeline.set_progress_callback([](uint32_t current, uint32_t total) {

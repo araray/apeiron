@@ -9,10 +9,18 @@
 //   - Cosine distance (1 - cosine_similarity)
 //   - Inner product (dot product)
 //
-// Implementation tiers (compile-time selection):
-//   1. AVX2 + FMA (x86_64 with -mavx2 -mfma)
-//   2. NEON (ARM64)
-//   3. Scalar fallback (portable)
+// Backend selection — Function Multiversioning (spec v1r1 §Graph):
+//   - x86-64 (GCC/Clang): the kernels are compiled as a portable scalar
+//     baseline plus optional target-attributed clones (AVX2+FMA and
+//     AVX-512F+DQ). The best clone is chosen at RUNTIME from the host
+//     CPU's capabilities, so one binary runs on any x86-64 CPU and still
+//     uses the widest instruction set available. CMake's probes decide
+//     which clones the compiler can build and pass that as the
+//     APEIRON_FMV_AVX2 / APEIRON_FMV_AVX512 compile definitions.
+//   - ARM64: NEON is architecture baseline; the NEON tier is compiled
+//     unconditionally (APEIRON_FMV_NEON) and selected at compile time.
+//   - Everything else — including MSVC, which has no target-attribute
+//     multiversioning — uses the portable scalar tier.
 //
 // All functions operate on raw float arrays for zero-copy compatibility
 // with memory-mapped VectorComponent data.
@@ -24,17 +32,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cmath>
-
-// Detect SIMD capabilities at compile time
-#if defined(__AVX2__) && defined(__FMA__)
-    #define APEIRON_SIMD_AVX2 1
-    #include <immintrin.h>
-#elif defined(__ARM_NEON) || defined(__ARM_NEON__)
-    #define APEIRON_SIMD_NEON 1
-    #include <arm_neon.h>
-#else
-    #define APEIRON_SIMD_SCALAR 1
-#endif
+#include <string_view>
 
 namespace apeiron::core::simd {
 
@@ -93,10 +91,28 @@ float normalize(float* a, std::size_t dim) noexcept;
     return distance_l2_sq(a, b, dim); // unreachable
 }
 
-// ---- Compile-time SIMD info -----------------------------------------------
+// ---- Runtime backend observability ----------------------------------------
 
-/// Returns a string identifying the active SIMD backend.
-/// Defined in SimdVec.cpp so it reflects the SIMD flags applied to that TU.
-[[nodiscard]] const char* simd_backend() noexcept;
+/// Returns the name of the SIMD backend the kernels dispatch to, resolved
+/// once per process from the host CPU's capabilities:
+/// "scalar", "avx2", "avx512" (x86-64) or "neon" (ARM64).
+[[nodiscard]] const char* active_backend() noexcept;
+
+// ---- Testing hooks ---------------------------------------------------------
+
+namespace detail {
+
+/// Force the kernel dispatch table to a named backend for tests.
+/// @param backend One of "scalar", "avx2", "avx512", "neon" — or "auto"
+///                (or an empty view) to restore runtime detection.
+/// @returns false, changing nothing, when the named backend was not
+///          compiled into this build (see backend_compiled).
+bool force_backend_for_tests(std::string_view backend) noexcept;
+
+/// True when the named backend ("scalar", "avx2", "avx512", "neon")
+/// is compiled into this build and can be selected. "auto" is always true.
+[[nodiscard]] bool backend_compiled(std::string_view backend) noexcept;
+
+} // namespace detail
 
 } // namespace apeiron::core::simd

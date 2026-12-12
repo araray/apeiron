@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -19,10 +20,12 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 
 #include <fcntl.h>
 #include <poll.h>
@@ -1785,6 +1788,52 @@ ensure_metadata_component(core::HyperArena& arena)
         kMetadataComponentName);
 }
 
+namespace {
+
+// Thread cap for the pipeline's parallel stages, mirroring the
+// CannistraciHebb work-stealing convention.
+constexpr uint32_t kMaxIngestThreads = 16;
+
+/// Clamp a requested worker-thread count: 0/1 stay sequential, anything
+/// larger is capped by hardware concurrency (16 at most). Returns 1 when
+/// hardware_concurrency() is unknown.
+inline uint32_t effective_ingest_threads(uint32_t requested) {
+    if (requested <= 1) return 1;
+    const unsigned hw = std::thread::hardware_concurrency();
+    const uint32_t cap =
+        hw == 0 ? 1u
+                : std::min(kMaxIngestThreads, static_cast<uint32_t>(hw));
+    return std::min(requested, std::max(1u, cap));
+}
+
+/// Run `body(unit)` for every unit in [0, units) across `threads` workers
+/// using an atomic work-stealing counter; the calling thread participates.
+/// With threads <= 1 (or a single unit) this is a plain sequential loop.
+/// `body` must be safe to call concurrently; units run in unspecified
+/// order, so callers must not depend on execution order.
+template <typename Fn>
+void run_units(uint32_t threads, uint32_t units, Fn&& body) {
+    if (threads <= 1 || units < 2) {
+        for (uint32_t u = 0; u < units; ++u) body(u);
+        return;
+    }
+    std::atomic<uint32_t> next{0};
+    auto worker = [&]() {
+        for (;;) {
+            const uint32_t u = next.fetch_add(1, std::memory_order_relaxed);
+            if (u >= units) break;
+            body(u);
+        }
+    };
+    std::vector<std::thread> pool;
+    pool.reserve(threads - 1);
+    for (uint32_t t = 1; t < threads; ++t) pool.emplace_back(worker);
+    worker();
+    for (auto& t : pool) t.join();
+}
+
+}  // namespace
+
 // ============================================================================
 // IngestPipeline
 // ============================================================================
@@ -1869,12 +1918,24 @@ IngestPipeline::ingest_structured(
     IngestResult result;
     result.documents_read = static_cast<uint32_t>(documents.size());
     result.embedding_provider = std::string(embedder_->name());
+    const uint32_t threads = effective_ingest_threads(config_.threads);
 
-    // Step 1: Chunk all documents
+    // Step 1: Chunk all documents. Chunking is pure CPU work over
+    // independent documents, so with threads > 1 the documents are
+    // chunked in parallel and the per-document results are flattened
+    // in document order — the global chunk sequence is identical to a
+    // single-threaded run (T2-04).
     DocumentChunker chunker(config_.chunk);
+    std::vector<std::vector<TextChunk>> per_doc(documents.size());
+    run_units(threads, static_cast<uint32_t>(documents.size()),
+              [&](uint32_t d) {
+                  per_doc[d] = chunker.chunk(documents[d].text, d);
+              });
     std::vector<TextChunk> all_chunks;
-    for (uint32_t i = 0; i < documents.size(); ++i) {
-        auto chunks = chunker.chunk(documents[i].text, i);
+    std::size_t chunk_total = 0;
+    for (const auto& chunks : per_doc) chunk_total += chunks.size();
+    all_chunks.reserve(chunk_total);
+    for (auto& chunks : per_doc) {
         all_chunks.insert(all_chunks.end(),
                           std::make_move_iterator(chunks.begin()),
                           std::make_move_iterator(chunks.end()));
@@ -1885,34 +1946,99 @@ IngestPipeline::ingest_structured(
         return std::unexpected("No text chunks produced from input");
     }
 
-    std::vector<float> vec_buf(dim);
     const std::size_t vec_bytes =
         static_cast<std::size_t>(dim) * sizeof(float);
     auto total_chunks = static_cast<uint32_t>(all_chunks.size());
 
+    // Which chunks carry a document-level structured vector (T2-07).
+    std::vector<uint8_t> from_input(total_chunks);
+    uint32_t structured_chunks = 0;
+    for (uint32_t i = 0; i < total_chunks; ++i) {
+        if (!documents[all_chunks[i].source_index].embedding.empty()) {
+            from_input[i] = 1;
+            ++structured_chunks;
+        }
+    }
+
     // Step 2: Embed all chunks and store vectors CONTIGUOUSLY in the blob heap.
     // This ensures entity i's vector is at vec_blob_base_ + i * (dim * sizeof(float)).
-    vec_blob_base_ = arena_.superblock().blob_heap_used;
-
-    for (uint32_t i = 0; i < total_chunks; ++i) {
-        const StructuredDocument& doc = documents[all_chunks[i].source_index];
-        if (!doc.embedding.empty()) {
-            // Structured vector from the input (T2-07): all chunks of a
-            // document share the document-level vector.
-            std::memcpy(vec_buf.data(), doc.embedding.data(), vec_bytes);
-            ++result.structured_vectors;
-        } else if (!embedder_->embed(all_chunks[i].text, vec_buf)) {
+    //
+    // With threads > 1 and a concurrent-safe provider the embeddings are
+    // computed in parallel into per-chunk slots; the lowest failing chunk
+    // index is reported before any blob write, so a failed parallel run
+    // leaves the arena untouched. The blob appends then happen serialized
+    // in chunk order, so the arena is byte-identical to a sequential
+    // run. Providers that are not concurrent-safe (external processes,
+    // file-backed) take the sequential interleaved loop below unchanged.
+    if (threads > 1 && embedder_->concurrent_embed_safe()) {
+        std::vector<float> embeddings(
+            static_cast<std::size_t>(total_chunks) * dim, 0.0f);
+        std::atomic<uint32_t> failed_chunk{
+            std::numeric_limits<uint32_t>::max()};
+        run_units(threads, total_chunks, [&](uint32_t i) {
+            float* out =
+                embeddings.data() + static_cast<std::size_t>(i) * dim;
+            if (from_input[i]) {
+                const StructuredDocument& doc =
+                    documents[all_chunks[i].source_index];
+                std::memcpy(out, doc.embedding.data(), vec_bytes);
+            } else if (!embedder_->embed(
+                           all_chunks[i].text,
+                           std::span<float>{out, static_cast<std::size_t>(dim)})) {
+                uint32_t seen =
+                    failed_chunk.load(std::memory_order_relaxed);
+                while (i < seen &&
+                       !failed_chunk.compare_exchange_weak(
+                           seen, i, std::memory_order_relaxed)) {
+                }
+            }
+        });
+        const uint32_t failed =
+            failed_chunk.load(std::memory_order_relaxed);
+        if (failed != std::numeric_limits<uint32_t>::max()) {
             return std::unexpected("Embedding failed at chunk " +
-                                   std::to_string(i));
+                                   std::to_string(failed));
         }
+        result.structured_vectors = structured_chunks;
 
-        // Store the vector in the blob heap
-        auto vec_span = std::as_bytes(
-            std::span<const float>{vec_buf.data(), dim});
-        auto vec_off = arena_.blob_append(vec_span);
-        if (!vec_off) {
-            return std::unexpected("Blob heap full at chunk " +
-                                   std::to_string(i) + " (vector)");
+        vec_blob_base_ = arena_.superblock().blob_heap_used;
+        for (uint32_t i = 0; i < total_chunks; ++i) {
+            const float* vec =
+                embeddings.data() + static_cast<std::size_t>(i) * dim;
+            auto vec_span = std::as_bytes(
+                std::span<const float>{vec, static_cast<std::size_t>(dim)});
+            auto vec_off = arena_.blob_append(vec_span);
+            if (!vec_off) {
+                return std::unexpected("Blob heap full at chunk " +
+                                       std::to_string(i) + " (vector)");
+            }
+        }
+    } else {
+        // Sequential path (threads == 1 or a serialized-only provider):
+        // the historical interleaved embed-and-append loop.
+        std::vector<float> vec_buf(dim);
+        vec_blob_base_ = arena_.superblock().blob_heap_used;
+        for (uint32_t i = 0; i < total_chunks; ++i) {
+            const StructuredDocument& doc =
+                documents[all_chunks[i].source_index];
+            if (!doc.embedding.empty()) {
+                // Structured vector from the input (T2-07): all chunks of a
+                // document share the document-level vector.
+                std::memcpy(vec_buf.data(), doc.embedding.data(), vec_bytes);
+                ++result.structured_vectors;
+            } else if (!embedder_->embed(all_chunks[i].text, vec_buf)) {
+                return std::unexpected("Embedding failed at chunk " +
+                                       std::to_string(i));
+            }
+
+            // Store the vector in the blob heap
+            auto vec_span = std::as_bytes(
+                std::span<const float>{vec_buf.data(), dim});
+            auto vec_off = arena_.blob_append(vec_span);
+            if (!vec_off) {
+                return std::unexpected("Blob heap full at chunk " +
+                                       std::to_string(i) + " (vector)");
+            }
         }
     }
 
@@ -2109,29 +2235,49 @@ void IngestPipeline::build_graph_from_hnsw() {
         graph_.set_entity_map(i, hnsw_->node_entity(i));
     }
 
-    // For each node, query its k nearest neighbors and create edges
+    // For each node, query its k nearest neighbors and create edges.
+    // With threads > 1 the HNSW searches run in parallel (search() is
+    // const and uses thread_local scratch); workers only collect edge
+    // proposals, and the serialized merge replays them in node order,
+    // so the resulting Graph is identical to a sequential run (T2-04).
+    const uint32_t threads = effective_ingest_threads(config_.threads);
     uint32_t k = config_.graph_k;
     auto get_vec = vector_accessor();
+    const auto& slots = entity_slot_;
 
-    for (uint32_t i = 0; i < n; ++i) {
+    struct EdgeProposal {
+        uint32_t target;
+        float weight;
+        float length;
+    };
+    std::vector<std::vector<EdgeProposal>> proposals(n);
+
+    run_units(threads, n, [&](uint32_t i) {
         EntityId eid = hnsw_->node_entity(i);
         const float* vec = get_vec(eid);
-        if (!vec) continue;
+        if (!vec) return;
 
         auto results = hnsw_->search(vec, k);
         for (auto& r : results) {
             // Translate the result's entity id to a graph node index —
             // entity ids are not contiguous, so node i ≠ entity i in
             // general. Slots map back to the order entities were inserted.
-            auto it = entity_slot_.find(r.entity_id);
-            if (it == entity_slot_.end()) continue;
+            auto it = slots.find(r.entity_id);
+            if (it == slots.end()) continue;
             uint32_t target_node = it->second;
             if (target_node == i) continue;  // Skip self
             if (target_node >= n) continue;
 
-            float weight = 1.0f / (1.0f + r.distance);
-            float length = r.distance;
-            graph_.add_edge(i, target_node, weight, length,
+            proposals[i].push_back(
+                {target_node, 1.0f / (1.0f + r.distance), r.distance});
+        }
+    });
+
+    // Serialized merge: the add_edge call sequence is identical to the
+    // sequential build.
+    for (uint32_t i = 0; i < n; ++i) {
+        for (const EdgeProposal& p : proposals[i]) {
+            graph_.add_edge(i, p.target, p.weight, p.length,
                             core::EdgeType::HNSW);
         }
     }

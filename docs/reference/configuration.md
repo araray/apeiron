@@ -34,6 +34,7 @@ Look for `Iterations: 37`. Adding `iterations=12` to the statement should produc
 | `ingest.chunk_overlap` | 64 | Prefer a value smaller than the shortest typical chunk |
 | `ingest.min_chunk_len` | 32 | Minimum for intermediate chunks. A nonempty final piece is retained. |
 | `ingest.graph_k` | 10 | Number of index hits used to build the graph in `ingest`, `cql` and `tui` |
+| `ingest.threads` | 1 | Worker threads for the parallel ingest stages. Values above 1 keep the arena content identical to a sequential run; clamped to hardware concurrency (16 at most). |
 
 `--dim` applies after the runtime fallback. A file provider takes its dimension from the file header. `APEIRON_EMBED_DIM` is a separate CMake setting for the typed C++ `VectorComponent`. It does not choose an embedding model or resize the blob vectors.
 
@@ -45,6 +46,7 @@ Look for `Iterations: 37`. Adding `iterations=12` to the statement should produc
 | `hnsw.ef_construction` | 200 | Candidate beam during insertion |
 | `hnsw.ef_search` | 50 | Stored search beam on creation and call-time override in `aprn query` |
 | `hnsw.max_layers` | 6 | Maximum layer count at index creation |
+| `hnsw.seed` | 42 | Layer-assignment RNG seed. `0` picks a random seed each run; any nonzero value makes `ingest` graphs reproducible. |
 
 An attached HNSW index uses the persisted header. Rebuild into a fresh arena to change its geometry. CQL uses the attached search settings. Check `aprn info` to see what was saved.
 

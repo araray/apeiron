@@ -131,6 +131,18 @@ The [pipeline](../../include/apeiron/systems/Ingest.hpp) takes ownership of its 
 
 For manual indexing, construct [HNSWIndex](../../include/apeiron/core/HNSWIndex.hpp) with an arena, `HNSWConfig` and an `EntityId → const float*` accessor. Keep backing rows stable. Insert each eligible entity once. `insert` returns an optional internal slot. `search(query, k, ef)` returns entity and distance pairs. Use `node_entity` to translate a slot. A positive explicit beam affects that search only. `set_ef_search` writes header state and requires a writable arena.
 
+## Thread safety
+
+The concurrency contract covers the hot allocation and search paths; anything that writes shared arena state still needs a single writer.
+
+| Interface | Concurrent-call contract |
+| --- | --- |
+| [EntityManager](../../include/apeiron/core/EntityManager.hpp) | `allocate`, `destroy`, `is_alive`, `count` and `for_each_alive` are safe to call from any number of threads. Liveness bits are claimed and released with atomics on the bitmask words (`std::atomic_ref`), `entity_count` is an atomic counter, and the recycled-ID free stack is guarded by a small mutex covering only push/pop. An ID may be reused by another thread immediately after `destroy` returns. Construction, reopen and arena resize need external serialization, and component writes for one entity are not synchronized by the manager. |
+| [HNSWIndex](../../include/apeiron/core/HNSWIndex.hpp) | `search` is `const` and safe from many threads at once: it only reads the graph and draws its candidate heaps and visited marks from `thread_local` scratch, so results are identical to a sequential search of the same query. `insert` (and fresh-index construction) mutates the shared graph and stays single-writer; do not run it concurrently with `search`. The vector accessor callback runs on the calling thread and must be safe for parallel reads. |
+| [IngestPipeline](../../include/apeiron/systems/Ingest.hpp) | The pipeline runs from one calling thread. With `IngestConfig::threads` above 1 it parallelizes the pure CPU stages — chunking, embedding when `EmbeddingProvider::concurrent_embed_safe()` is true, and the HNSW searches that build the kNN graph — over worker threads with per-thread buffers, then merges on the calling thread. Every arena mutation happens in that serialized merge in chunk order, so a parallel run writes the same arena content as a sequential run. Providers that are not concurrent-safe keep every `embed` call serialized. |
+
+`EmbeddingProvider::concurrent_embed_safe()` defaults to `false`; override it only for genuinely reentrant implementations. The stub provider reports `true` because it is a pure seeded hash.
+
 ## Graph and systems API
 
 [Graph](../../include/apeiron/core/Graph.hpp) uses contiguous node IDs. `add_edge(u, v, weight, length, type, conductivity)` updates both half-edges and returns **bool**, rejecting an edge that already exists with the same target and type — check the result when several systems insert into one pair. Defaults are 1, 1, `Original` and 1 for the last four arguments. `add_directed_edge` updates one direction and returns bool with the same duplicate guard. `neighbors` borrows adjacency storage. Do not retain a span during graph mutations.
@@ -157,7 +169,7 @@ int main() {
 
 | Need | Entry points |
 | --- | --- |
-| Distance kernels | [SimdVec](../../include/apeiron/core/SimdVec.hpp) exposes `distance_l2`, `distance_l2_sq`, `distance_cosine`, `distance_ip`, `dot_product`, `norm_sq`, `normalize` and `simd_backend`. Pass matching float arrays and the element count. |
+| Distance kernels | [SimdVec](../../include/apeiron/core/SimdVec.hpp) exposes `distance_l2`, `distance_l2_sq`, `distance_cosine`, `distance_ip`, `dot_product`, `norm_sq`, `normalize` and `active_backend`. Pass matching float arrays and the element count. Kernels dispatch at runtime to the best SIMD tier the host CPU offers (scalar, AVX2, AVX-512 on x86-64; NEON on ARM64); `active_backend()` names the tier in use. |
 | Proposals and routes | [CannistraciHebbSystem](../../include/apeiron/systems/CannistraciHebb.hpp) separates `predict` and `predict_and_insert`. [PhysarumSolver](../../include/apeiron/systems/PhysarumSolver.hpp) mutates conductivity during `solve`. |
 | Background scans | [AutomataRunner](../../include/apeiron/systems/AutomataRunner.hpp) borrows the graph. Use `run_once` or `start`, `last_result`, `scan_count` and `stop`. Coordinate all other graph access. |
 | Communities | [louvain](../../include/apeiron/systems/Louvain.hpp) returns labels and modularity. Use [topology writers](../../include/apeiron/systems/TopologyPersistence.hpp) to save reductions with node-to-entity translation. |

@@ -19,8 +19,32 @@
 //     transient: it is rebuilt from the bitmask on open when the arena
 //     has live entities.
 //
-// Thread safety: NOT thread-safe. The HyperArena is expected to serialize
-// mutation operations externally (single-writer model).
+// Thread safety (within one process):
+//   Safe to call concurrently from any number of threads:
+//     - allocate() — the liveness bit is claimed with an atomic
+//       fetch_or on the 64-bit word holding it (std::atomic_ref), so a
+//       slot is never handed to two threads; a lost claim simply retries.
+//     - destroy() — the bit is released with an atomic fetch_and; only
+//       the thread that flips a set bit to clear pushes the ID onto the
+//       free stack, so a slot never enters the stack twice.
+//     - is_alive() / count() / for_each_alive() — lock-free reads
+//       (atomic loads of bitmask words and the entity_count counter).
+//   Synchronization notes:
+//     - The heap-side free stack is guarded by a small mutex covering
+//       only push/pop; the bit claim/release itself stays lock-free.
+//     - entity_count (superblock) is an atomic counter
+//       (fetch_add/fetch_sub via std::atomic_ref); it always equals
+//       the number of set liveness bits once in-flight calls settle.
+//     - After destroy(id) returns, the ID may be reused immediately by
+//       another thread's allocate().
+//   Still requires external serialization:
+//     - Construction / reopen (rebuild_free_stack) is single-threaded
+//       (the arena open path); the manager must not be used while the
+//       arena is being resized (a remap moves the mmap base, so the
+//       stored pointers would dangle).
+//     - Allocating/destroying an entity does not synchronize the
+//       component-array writes for that entity — writers to the same
+//       entity's components still need their own coordination.
 //
 // ============================================================================
 
@@ -28,8 +52,10 @@
 
 #include "apeiron/core/Types.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <vector>
@@ -78,13 +104,18 @@ public:
 
     /// Invoke `fn(EntityId)` for each alive entity.
     /// The callback must not allocate or destroy entities during iteration.
+    /// Lock-free (atomic word loads); may race with concurrent
+    /// allocation/destruction — a snapshot walk, not a point-in-time one.
     template <typename Fn>
     void for_each_alive(Fn&& fn) const {
         // Iterate over the bitmask 64 bits at a time using popcount tricks.
-        const auto* words = reinterpret_cast<const uint64_t*>(bitmask_);
+        // The pointee is non-const even through a const EntityManager
+        // (the member is `uint8_t*`), so an atomic_ref can bind to it.
+        auto* words = reinterpret_cast<uint64_t*>(bitmask_);
         uint64_t num_words = (capacity_ + 63) / 64;
         for (uint64_t w = 0; w < num_words; ++w) {
-            uint64_t bits = words[w];
+            std::atomic_ref<uint64_t> word(words[w]);
+            uint64_t bits = word.load();
             while (bits != 0) {
                 // Find lowest set bit
                 int bit_pos = __builtin_ctzll(bits);
@@ -104,19 +135,59 @@ private:
 
     /// Heap-side LIFO stack of recycled IDs (transient — not arena
     /// memory). Back is the top; superblock free_list_head mirrors it.
+    /// Pushes/pops are serialized by this mutex; the liveness-bit claim
+    /// itself is lock-free (atomic fetch_or), so the mutex is held only
+    /// for the O(1) vector operations.
     std::vector<EntityId> free_stack_;
+    std::mutex free_stack_mutex_;
 
     // ---- Bitmask helpers --------------------------------------------------
-    void set_bit(EntityId id) noexcept;
-    void clear_bit(EntityId id) noexcept;
+    //
+    // The bitmask is accessed as 64-bit words through std::atomic_ref.
+    // The region is 64-byte aligned (pinned by the superblock layout) and
+    // the arena format is little-endian, so bit N of the byte-packed
+    // mask is bit (N % 64) of word (N / 64). No on-disk change is
+    // involved — only the access width.
+
+    /// The 64-bit word holding entity `id`'s liveness bit. The pointee is
+    /// non-const even through a const EntityManager (the member is
+    /// `uint8_t*`), which is what lets an atomic_ref bind to it from
+    /// const readers.
+    [[nodiscard]] uint64_t* bitmask_word(EntityId id) const noexcept {
+        return reinterpret_cast<uint64_t*>(bitmask_) + static_cast<std::size_t>(id / 64);
+    }
+
+    /// The mask for entity `id`'s bit within its word.
+    [[nodiscard]] static uint64_t bit_mask(EntityId id) noexcept {
+        return uint64_t{1} << (id % 64);
+    }
+
+    /// Atomically claim the liveness bit (fetch_or). Returns false when the
+    /// bit was already set — the caller lost the race or popped a stale
+    /// stack entry.
+    [[nodiscard]] bool claim_bit(EntityId id) noexcept;
+
+    /// Atomically release the liveness bit (fetch_and). Returns false
+    /// when the bit was already clear (double destroy / never allocated).
+    [[nodiscard]] bool release_bit(EntityId id) noexcept;
+
+    /// Lock-free read of the liveness bit.
     [[nodiscard]] bool test_bit(EntityId id) const noexcept;
 
     /// Scan for the first zero bit starting from `hint`.
     /// Returns kInvalidEntity if none found.
     [[nodiscard]] EntityId find_first_free(EntityId hint = 0) const noexcept;
 
+    /// Publish the free-stack top to superblock free_list_head
+    /// (observability). Caller must hold free_stack_mutex_.
+    void publish_free_head_locked() noexcept;
+
     /// Rebuild the free stack from the bitmask (all zero bits / holes),
     /// lowest IDs first. Used on open when the arena has live entities.
+    /// Side-effect free with respect to arena memory: open may attach a
+    /// read-only (PROT_READ) mapping, so this fills only the heap-side
+    /// stack; free_list_head is refreshed by push/pop on writable
+    /// sessions, as it always was.
     void rebuild_free_stack();
 };
 

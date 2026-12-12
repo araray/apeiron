@@ -57,6 +57,7 @@ struct HNSWConfig {
     uint16_t    ef_search       = 50;    ///< Query-time beam width
     uint8_t     max_layers      = 6;     ///< Maximum number of layers
     uint32_t    dim             = 1536;  ///< Embedding dimension
+    uint64_t    seed            = 0;     ///< RNG seed (0 = nondeterministic)
     simd::Metric metric         = simd::Metric::Cosine; ///< Distance metric
 
     /// M0 = 2*M (connections at layer 0). Computed, not configurable directly.
@@ -136,9 +137,20 @@ struct SearchResult {
 /// The index is initialized from an existing graph region or set up fresh
 /// in a newly created arena.
 ///
-/// Thread safety: NOT thread-safe. External synchronization required for
-/// concurrent insert/query operations. Concurrent reads (queries) are safe
-/// if no writes are happening.
+/// Thread safety:
+///   - search() is const and safe to call from any number of threads
+///     concurrently: it only reads the shared graph, and each thread
+///     draws its search scratch (candidate/result heaps + visited marks)
+///     from a thread_local pool — no locking and no cross-thread
+///     sharing. Results are identical to a single-threaded search of the
+///     same query (the traversal order is data-determined, not
+///     schedule-determined).
+///   - insert() (and construction of a fresh index) MUTATES the shared
+///     graph and must be serialized externally — single-writer. It must
+///     not run concurrently with search() on the same index.
+///   - The get_vector callback supplied at construction runs on whichever
+///     thread calls search()/insert(); it must be safe for concurrent
+///     reads if searches are parallelized.
 class HNSWIndex {
 public:
     /// Attach to or initialize the HNSW index in the given arena.

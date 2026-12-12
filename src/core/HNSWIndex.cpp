@@ -14,6 +14,9 @@
 //     graph region.
 //   - Simple neighbor selection (truncated sorted list, not the heuristic
 //     variant). The heuristic variant can be added in Phase 2 if needed.
+//   - Search scratch (candidate heaps + visited stamps) is thread_local
+//     (T2-04), so search() is safe to call from many threads at once;
+//     insertion stays single-writer.
 //
 // ============================================================================
 
@@ -22,9 +25,7 @@
 
 #include <algorithm>
 #include <cstring>
-#include <queue>
 #include <stdexcept>
-#include <unordered_set>
 
 namespace apeiron::core {
 
@@ -34,7 +35,12 @@ namespace apeiron::core {
 
 HNSWIndex::HNSWIndex(HyperArena &arena, const HNSWConfig &config,
                      std::function<const float *(EntityId)> get_vector)
-    : get_vector_(std::move(get_vector)), rng_(std::random_device{}()) {
+    : get_vector_(std::move(get_vector)),
+      // T2-04: a nonzero config seed makes level assignment (and thus
+      // the built graph) reproducible run-to-run; seed 0 keeps the
+      // historical random_device seeding.
+      rng_(config.seed != 0 ? config.seed
+                             : static_cast<uint64_t>(std::random_device{}())) {
   arena_ = &arena;
   std::byte *base = arena.graph_base();
   // T2-01: the edge store is carved from the graph-region tail; HNSW must
@@ -317,41 +323,95 @@ std::vector<uint32_t> HNSWIndex::get_neighbors(uint32_t node_id,
 //
 // Performs a greedy beam search on a single layer.
 // Returns up to `ef` nearest candidates found.
+//
+// T2-04: the two heaps and the visited set live in a thread_local
+// scratch pool, so concurrent search() calls (one per thread) share no
+// mutable state — the graph itself is only read. The visited set is a
+// stamp array with a per-call generation counter: "reset" is one
+// increment instead of a fill, and wraparound of the 32-bit generation
+// performs the one full clear. Traversal order (and therefore results)
+// is exactly the historical fresh-container version's: the visited
+// structure is only ever probed for membership, never iterated, so the
+// container's internals cannot influence the outcome.
+
+namespace {
+
+/// Scratch candidate: node ID + distance (mirror of the private
+/// HNSWIndex::Candidate, local to this translation unit).
+struct SearchCandidate {
+    uint32_t node_id;
+    float    dist;
+};
+
+/// Min-heap ordering: front() is the closest candidate.
+constexpr auto kCloserFirst = [](const SearchCandidate &a,
+                                 const SearchCandidate &b) {
+    return a.dist > b.dist;
+};
+
+/// Max-heap ordering: front() is the farthest result (pruning pivot).
+constexpr auto kFartherFirst = [](const SearchCandidate &a,
+                                  const SearchCandidate &b) {
+    return a.dist < b.dist;
+};
+
+/// Per-thread search scratch (T2-04). Vectors keep their capacity across
+/// searches; only contents are logically reset per call. The stamp array
+/// is shared by every index this thread searches — it is sized to the
+/// largest max_nodes seen and the generation counter is global to the
+/// scratch, so stale stamps from another index always compare unequal.
+struct SearchScratch {
+    std::vector<SearchCandidate> candidates; ///< Open set (min-heap)
+    std::vector<SearchCandidate> result;      ///< Best-so-far (max-heap)
+    std::vector<uint32_t> stamps;             ///< Visited marks (per node)
+    uint32_t stamp_gen = 0;                   ///< Current generation
+};
+
+SearchScratch &search_scratch() {
+    thread_local SearchScratch scratch;
+    return scratch;
+}
+
+} // anonymous namespace
 
 std::vector<HNSWIndex::Candidate>
 HNSWIndex::search_layer(const float *query,
                         const std::vector<Candidate> &entry_points,
                         std::size_t ef, uint8_t layer) const {
-  // Min-heap for candidates to visit (closest first)
-  auto cmp_min = [](const Candidate &a, const Candidate &b) {
-    return a.dist > b.dist;
-  };
-  std::priority_queue<Candidate, std::vector<Candidate>, decltype(cmp_min)>
-      candidates(cmp_min);
+  SearchScratch &sc = search_scratch();
 
-  // Max-heap for the result set (farthest first, for easy pruning)
-  auto cmp_max = [](const Candidate &a, const Candidate &b) {
-    return a.dist < b.dist;
-  };
-  std::priority_queue<Candidate, std::vector<Candidate>, decltype(cmp_max)>
-      result(cmp_max);
+  // Visited reset: resize (with a fresh generation) when this index
+  // outgrows the pool; otherwise one generation bump. On 32-bit
+  // wraparound, clear fully and restart at 1.
+  if (sc.stamps.size() < header_->max_nodes) {
+    sc.stamps.assign(header_->max_nodes, 0);
+    sc.stamp_gen = 1;
+  } else if (++sc.stamp_gen == 0) {
+    std::fill(sc.stamps.begin(), sc.stamps.end(), 0);
+    sc.stamp_gen = 1;
+  }
 
-  // Visited set
-  std::unordered_set<uint32_t> visited;
+  auto &candidates = sc.candidates;
+  auto &result = sc.result;
+  candidates.clear();
+  result.clear();
 
   // Initialize with entry points
   for (const auto &ep : entry_points) {
-    candidates.push(ep);
-    result.push(ep);
-    visited.insert(ep.node_id);
+    candidates.push_back({ep.node_id, ep.dist});
+    std::push_heap(candidates.begin(), candidates.end(), kCloserFirst);
+    result.push_back({ep.node_id, ep.dist});
+    std::push_heap(result.begin(), result.end(), kFartherFirst);
+    sc.stamps[ep.node_id] = sc.stamp_gen;
   }
 
   while (!candidates.empty()) {
-    Candidate c = candidates.top();
-    candidates.pop();
+    std::pop_heap(candidates.begin(), candidates.end(), kCloserFirst);
+    SearchCandidate c = candidates.back();
+    candidates.pop_back();
 
     // If the closest candidate is farther than the farthest result, stop
-    float farthest = result.top().dist;
+    float farthest = result.front().dist;
     if (c.dist > farthest) {
       break;
     }
@@ -361,18 +421,21 @@ HNSWIndex::search_layer(const float *query,
     for (uint32_t nbr_id : nbrs) {
       if (nbr_id == kInvalidNode)
         continue;
-      if (visited.count(nbr_id))
+      if (sc.stamps[nbr_id] == sc.stamp_gen)
         continue;
-      visited.insert(nbr_id);
+      sc.stamps[nbr_id] = sc.stamp_gen;
 
       float d = compute_distance(query, nbr_id);
 
-      if (d < result.top().dist || result.size() < ef) {
-        candidates.push({nbr_id, d});
-        result.push({nbr_id, d});
+      if (d < result.front().dist || result.size() < ef) {
+        candidates.push_back({nbr_id, d});
+        std::push_heap(candidates.begin(), candidates.end(), kCloserFirst);
+        result.push_back({nbr_id, d});
+        std::push_heap(result.begin(), result.end(), kFartherFirst);
 
         if (result.size() > ef) {
-          result.pop(); // Remove the farthest
+          std::pop_heap(result.begin(), result.end(), kFartherFirst);
+          result.pop_back(); // Remove the farthest
         }
       }
     }
@@ -382,8 +445,9 @@ HNSWIndex::search_layer(const float *query,
   std::vector<Candidate> out;
   out.reserve(result.size());
   while (!result.empty()) {
-    out.push_back(result.top());
-    result.pop();
+    std::pop_heap(result.begin(), result.end(), kFartherFirst);
+    out.push_back({result.back().node_id, result.back().dist});
+    result.pop_back();
   }
   // Sort by ascending distance
   std::sort(out.begin(), out.end(), [](const Candidate &a, const Candidate &b) {

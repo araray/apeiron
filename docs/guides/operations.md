@@ -39,6 +39,10 @@ graph_k = 10
 4. Reopen in a separate process with `aprn cql -f FILE --config CONFIG STATS`. Confirm the node count. Inspect stderr for demo fallback.
 5. Query a known passage with the same encoder. Check returned **text** and spot-check a raw vector before trusting rankings.
 
+## Parallel ingestion
+
+`aprn ingest --threads N` (or `ingest.threads` in TOML) splits the CPU-heavy stages — chunking, embedding and the HNSW searches that build the kNN graph — across N worker threads, while every arena write stays on one serialized merge thread. The written arena content is identical to a sequential run of the same input, which makes `--threads` safe to add to a recorded build recipe. Between any two separately created arenas only the superblock creation timestamp and its checksum differ, so zero those bytes before comparing arena files byte-for-byte. Providers that spawn external processes (`--embed-cmd`) or read a matrix file (`--embeddings`) are not parallelized and keep every call serialized. N is clamped to hardware concurrency, 16 at most, and `--threads 1` runs the historical sequential path.
+
 ## Rebuild and recovery
 
 A writable mapping can change the arena before a command finishes. `flush` requests synchronization of mapped bytes. This revision has no transactional rollback or CLI repair command. The superblock itself is copy-on-write: each flush writes the data, then a checksummed backup superblock with a bumped epoch, then flips the primary, so an interrupted flush leaves at least one valid copy and the next open selects it.

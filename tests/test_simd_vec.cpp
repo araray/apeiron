@@ -66,13 +66,14 @@ static float naive_cosine(const float* a, const float* b, std::size_t dim) {
 // ============================================================================
 
 TEST(SimdVec, BackendIdentification) {
-    const char* backend = simd_backend();
-    EXPECT_NE(backend, nullptr);
+    const char* backend = active_backend();
+    ASSERT_NE(backend, nullptr);
     // Must be one of the known backends
     EXPECT_TRUE(
-        std::string(backend) == "AVX2+FMA" ||
-        std::string(backend) == "NEON" ||
-        std::string(backend) == "Scalar"
+        std::string(backend) == "scalar" ||
+        std::string(backend) == "avx2" ||
+        std::string(backend) == "avx512" ||
+        std::string(backend) == "neon"
     ) << "Unknown backend: " << backend;
 }
 
@@ -329,4 +330,115 @@ TEST(SimdVec, DistanceDispatcher_IP) {
     EXPECT_FLOAT_EQ(
         distance(a.data(), b.data(), 64, Metric::IP),
         distance_ip(a.data(), b.data(), 64));
+}
+
+// ============================================================================
+// Function multiversioning: dispatch table, forcing hook, cross-backend
+// equivalence (spec v1r1 §Graph)
+// ============================================================================
+
+/// Restores automatic runtime backend detection when the test scope ends,
+/// whatever the assertions inside did.
+struct BackendGuard {
+    ~BackendGuard() { detail::force_backend_for_tests("auto"); }
+};
+
+TEST(SimdVec, ForceBackend_RejectsUnknownName) {
+    BackendGuard guard;
+    const std::string before = active_backend();
+    EXPECT_FALSE(detail::force_backend_for_tests("sse2"));
+    EXPECT_EQ(std::string(active_backend()), before);
+}
+
+TEST(SimdVec, ForcedScalar_MatchesNaive) {
+    // The scalar tier is the default only on hosts without AVX2, so pin its
+    // correctness explicitly by forcing it against the double-precision
+    // reference. Dims include non-multiples of 4 (scalar tail path).
+    BackendGuard guard;
+    ASSERT_TRUE(detail::force_backend_for_tests("scalar"));
+    EXPECT_STREQ(active_backend(), "scalar");
+
+    for (std::size_t dim : {1, 2, 3, 5, 7, 8, 9, 15, 16, 17, 31, 33, 63, 65,
+                            127, 128, 129, 1536}) {
+        auto a = random_vec(dim, 900 + dim);
+        auto b = random_vec(dim, 910 + dim);
+
+        float expected_dot = naive_dot(a.data(), b.data(), dim);
+        float expected_l2 = naive_l2_sq(a.data(), b.data(), dim);
+        float expected_norm = naive_dot(a.data(), a.data(), dim);
+
+        EXPECT_NEAR(dot_product(a.data(), b.data(), dim),
+                    expected_dot, std::abs(expected_dot) * 1e-4f + 1e-5f)
+            << "dim=" << dim;
+        EXPECT_NEAR(distance_l2_sq(a.data(), b.data(), dim),
+                    expected_l2, std::abs(expected_l2) * 1e-4f + 1e-5f)
+            << "dim=" << dim;
+        EXPECT_NEAR(norm_sq(a.data(), dim),
+                    expected_norm, std::abs(expected_norm) * 1e-4f + 1e-5f)
+            << "dim=" << dim;
+    }
+}
+
+TEST(SimdVec, ForcedBackend_ScalarVsAvx2_Equivalence) {
+    // Executing the forced avx2 clone is only safe when the host CPU really
+    // has AVX2 — which is exactly when the auto resolver selected it.
+    if (!detail::backend_compiled("avx2")) {
+        GTEST_SKIP() << "avx2 clone not compiled by this toolchain";
+    }
+    if (std::string(active_backend()) != "avx2") {
+        GTEST_SKIP() << "host CPU cannot execute the avx2 clone";
+    }
+
+    BackendGuard guard;
+
+    // Dims include non-multiples of 8/16 to exercise every tail shape.
+    for (std::size_t dim : {1, 2, 3, 5, 7, 8, 9, 15, 16, 17, 31, 33, 63,
+                            64, 65, 127, 128, 129, 1536}) {
+        auto a = random_vec(dim, 950 + dim);
+        auto b = random_vec(dim, 960 + dim);
+
+        ASSERT_TRUE(detail::force_backend_for_tests("scalar"));
+        float s_dot = dot_product(a.data(), b.data(), dim);
+        float s_l2 = distance_l2_sq(a.data(), b.data(), dim);
+        float s_norm = norm_sq(a.data(), dim);
+        float s_cos = distance_cosine(a.data(), b.data(), dim);
+
+        ASSERT_TRUE(detail::force_backend_for_tests("avx2"));
+        EXPECT_STREQ(active_backend(), "avx2");
+        float v_dot = dot_product(a.data(), b.data(), dim);
+        float v_l2 = distance_l2_sq(a.data(), b.data(), dim);
+        float v_norm = norm_sq(a.data(), dim);
+        float v_cos = distance_cosine(a.data(), b.data(), dim);
+
+        // Same inputs, different summation shapes: measured agreement on
+        // this toolchain stays within a few ULP (rel < 5e-7); the bounds
+        // below leave an order of magnitude of headroom while still
+        // failing any real tail/lane bug.
+        EXPECT_NEAR(s_dot, v_dot, std::abs(s_dot) * 1e-5f + 1e-6f)
+            << "dot dim=" << dim;
+        EXPECT_NEAR(s_l2, v_l2, std::abs(s_l2) * 1e-5f + 1e-6f)
+            << "l2 dim=" << dim;
+        EXPECT_NEAR(s_norm, v_norm, std::abs(s_norm) * 1e-5f + 1e-6f)
+            << "norm dim=" << dim;
+        EXPECT_NEAR(s_cos, v_cos, 1e-5f) << "cosine dim=" << dim;
+    }
+}
+
+TEST(SimdVec, Avx512Clone_PresentInDispatchTable_CompileOnly) {
+    // Verifies the AVX-512 clone exists and is selectable in the dispatch
+    // table WITHOUT executing it: the development host has no AVX-512, and
+    // calling the clone there would fault. Only the table lookup runs.
+    if (!detail::backend_compiled("avx512")) {
+        GTEST_SKIP() << "avx512 clone not compiled by this toolchain";
+    }
+
+    const std::string auto_name = active_backend();
+    BackendGuard guard;
+
+    ASSERT_TRUE(detail::force_backend_for_tests("avx512"));
+    EXPECT_STREQ(active_backend(), "avx512");
+
+    // Restoring auto re-detects from CPU capabilities.
+    ASSERT_TRUE(detail::force_backend_for_tests("auto"));
+    EXPECT_EQ(std::string(active_backend()), auto_name);
 }

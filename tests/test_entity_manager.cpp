@@ -9,7 +9,10 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <atomic>
 #include <set>
+#include <thread>
 #include <vector>
 
 using namespace apeiron;
@@ -283,5 +286,106 @@ TEST_F(EntityManagerTest, BulkAllocateDestroy) {
     // All should be dead
     for (auto id : ids) {
         EXPECT_FALSE(em.is_alive(id));
+    }
+}
+
+// ---- Concurrency (T2-04) --------------------------------------------------
+//
+// allocate()/destroy() are safe to call from many threads at once: the
+// liveness bit is claimed/released atomically and the free stack is
+// mutex-guarded, so an ID is never handed to two threads.
+
+TEST_F(EntityManagerTest, ConcurrentAllocateYieldsUniqueIds) {
+    auto& em = arena_->entities();
+    constexpr std::size_t kThreads = 8;
+    constexpr std::size_t kPerThread = 100;  // 800 total < capacity 1024
+
+    std::vector<std::vector<EntityId>> ids(kThreads);
+    std::vector<std::thread> pool;
+    for (std::size_t t = 0; t < kThreads; ++t) {
+        pool.emplace_back([&, t] {
+            ids[t].reserve(kPerThread);
+            for (std::size_t i = 0; i < kPerThread; ++i) {
+                auto eid = em.allocate();
+                ASSERT_TRUE(eid.has_value());
+                ids[t].push_back(*eid);
+            }
+        });
+    }
+    for (auto& th : pool) th.join();
+
+    std::vector<EntityId> all;
+    for (const auto& v : ids) all.insert(all.end(), v.begin(), v.end());
+    ASSERT_EQ(all.size(), kThreads * kPerThread);
+    std::sort(all.begin(), all.end());
+    for (std::size_t i = 1; i < all.size(); ++i) {
+        EXPECT_NE(all[i - 1], all[i]) << "Entity id handed out twice";
+    }
+    for (EntityId id : all) {
+        EXPECT_LT(id, em.capacity());
+        EXPECT_TRUE(em.is_alive(id));
+    }
+    EXPECT_EQ(em.count(), kThreads * kPerThread);
+}
+
+TEST_F(EntityManagerTest, ConcurrentAllocDestroyChurn) {
+    auto& em = arena_->entities();
+    constexpr int kThreads = 8;
+    constexpr int kIters = 200;
+
+    // owner[id] == 0 while free, == t+1 while thread t holds it. A
+    // successful compare_exchange proves no two threads ever held the
+    // same ID simultaneously.
+    std::vector<std::atomic<uint32_t>> owner(em.capacity());
+    for (auto& o : owner) o.store(0);
+
+    std::vector<std::thread> pool;
+    for (int t = 0; t < kThreads; ++t) {
+        pool.emplace_back([&, t] {
+            const uint32_t mine = static_cast<uint32_t>(t) + 1;
+            for (int i = 0; i < kIters; ++i) {
+                auto eid = em.allocate();
+                ASSERT_TRUE(eid.has_value());
+                const auto slot = static_cast<std::size_t>(*eid);
+                uint32_t expected = 0;
+                ASSERT_TRUE(owner[slot].compare_exchange_strong(expected, mine))
+                    << "Entity " << *eid << " handed to two threads";
+                // Release the bookkeeping slot before destroy(): once
+                // destroy() returns, another thread's allocate() may
+                // hand this ID out and claim it immediately. Storing
+                // after destroy would clobber that claim and break the
+                // uniqueness proof above.
+                owner[slot].store(0);
+                ASSERT_TRUE(em.destroy(*eid));
+            }
+        });
+    }
+    for (auto& th : pool) th.join();
+
+    EXPECT_EQ(em.count(), 0u);
+}
+
+TEST_F(EntityManagerTest, ConcurrentAllocateFillsCapacityExactly) {
+    auto& em = arena_->entities();
+    constexpr int kThreads = 8;
+    const uint64_t capacity = em.capacity();  // 1024 from the fixture
+
+    std::atomic<uint64_t> successes{0};
+    std::vector<std::thread> pool;
+    for (int t = 0; t < kThreads; ++t) {
+        pool.emplace_back([&] {
+            for (;;) {
+                auto eid = em.allocate();
+                if (!eid.has_value()) break;
+                successes.fetch_add(1);
+            }
+        });
+    }
+    for (auto& th : pool) th.join();
+
+    EXPECT_EQ(successes.load(), capacity);
+    EXPECT_EQ(em.count(), capacity);
+    for (uint64_t id = 0; id < capacity; ++id) {
+        EXPECT_TRUE(em.is_alive(id));
     }
 }

@@ -42,7 +42,7 @@ aprn ingest FILE|DIR|- [-o PATH] [--dim N] [--mapping FILE] [--text-col NAME]
                        [--ext LIST] [--dry-run] [--chunk-size N]
                        [--chunk-overlap N] [--graph-k N]
                        [--embeddings MATRIX | --embed-cmd COMMAND]
-                       [--config FILE]
+                       [--threads N] [--config FILE]
 ```
 
 | Option | Default | Effect |
@@ -58,12 +58,17 @@ aprn ingest FILE|DIR|- [-o PATH] [--dim N] [--mapping FILE] [--text-col NAME]
 | `--graph-k` | 10 | HNSW hits requested per node when constructing the ingestion graph |
 | `--embeddings` | unset | Consume one float32 matrix row per chunk, using the file's width |
 | `--embed-cmd` | unset | Run a shell command to embed each chunk, optionally in server mode |
+| `--threads` | 1 | Worker threads for the parallel ingest stages (see below) |
 
 The input is a file, a directory, or `-` for standard input. A file is read by its extension through the [readers](../guides/ingestion.md#choose-an-input-reader). A directory is walked recursively, skipping hidden entries; every file with a known ingest extension is taken, or only those matching `--ext`. Standard input is read as JSONL records when the first non-blank line starts with `{`, otherwise as one plain-text document.
 
 `ingest.min_chunk_len` is a TOML setting. This version has no working `--min-chunk-len` switch. Choose one provider. The last provider flag wins. See [readers and protocols](../guides/ingestion.md) for formats, ordering and model selection.
 
 A successful run writes the built graph's edges to the persisted [edge store](../design/storage.md#edge-store) and reports the record count under `Edges persisted`. Reopening such an arena loads the edges directly instead of rebuilding the graph from HNSW.
+
+### Parallel ingestion
+
+`--threads N` (or `ingest.threads` in TOML) parallelizes the CPU-heavy ingestion stages — chunking, embedding and the HNSW searches that build the kNN graph — across N worker threads with per-thread buffers, while every arena write (blob appends, entity allocation, HNSW insertion, graph edges) stays on one serialized merge thread. A parallel run therefore writes the same arena content as a `--threads 1` run of the same input; between any two separately created arenas only the superblock creation timestamp and its checksum differ. Providers that spawn external processes (`--embed-cmd`) or read a matrix file (`--embeddings`) are not parallelized and keep every embed call serialized. N is clamped to hardware concurrency, 16 at most.
 
 ### Structured fields
 

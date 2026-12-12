@@ -32,6 +32,8 @@
 
 #include "benchmarks/bench_scenarios.hpp"
 
+#include "apeiron/core/SimdVec.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -307,7 +309,8 @@ int main(int argc, char* argv[]) {
 
     std::cout << "aprn_bench — " << (quick ? "quick" : "full")
               << " pass, " << std::to_string(threads_note)
-              << " CH workers\n\n";
+              << " CH workers, SIMD backend: "
+              << apeiron::core::simd::active_backend() << "\n\n";
     std::cout << "  SCENARIO    CONFIGURATION                            TIME       "
                  "METRICS\n";
     std::cout << "  -------------------------------------------------------"

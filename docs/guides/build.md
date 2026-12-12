@@ -34,7 +34,7 @@ The [build definition](../../CMakeLists.txt) uses a position-independent object 
 | `APEIRON_BUILD_BENCH` | `OFF` | Build the benchmark executable |
 | `APEIRON_EMBED_DIM` | `128` | Width of typed C++ vector components. Keep consumers compiled consistently. |
 
-On x86-64, CMake checks whether the compiler accepts AVX2 and FMA flags for the hot translation units. It does not test the deployment CPU. ARM64 uses baseline NEON. Check the target machine before moving binaries across hosts.
+On x86-64 the distance kernels use function multiversioning: CMake probes which SIMD clones the compiler can build (AVX2+FMA, AVX-512F+DQ) and compiles them beside a portable scalar baseline. At runtime the process resolves its CPU's capabilities once and dispatches to the widest available tier, so one binary serves mixed fleets — the probes say nothing about any particular host. ARM64 compiles its baseline NEON tier at compile time. MSVC cannot build runtime-dispatched clones and stays scalar unless `/arch:AVX2` is passed globally (the binary then needs an AVX2 host). The `aprn_bench` header and the index/query commands print the backend chosen at runtime.
 
 The first configure fetches pinned confy-cpp, FTXUI 5.0.0 and transitive dependencies. CMake first looks for installed GoogleTest, then fetches 1.14.0 when tests are enabled. The [build script](../../scripts/build.sh) is an optional wrapper.
 

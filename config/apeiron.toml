@@ -14,6 +14,8 @@ M = 16                       # Max connections per layer
 ef_construction = 200        # Build-time beam width
 ef_search = 50               # Query-time beam width
 max_layers = 6
+seed = 42                     # RNG seed for layer assignment; 0 = random each
+                             # run, nonzero = reproducible HNSW graphs
 
 [physarum]
 iterations = 100
@@ -52,6 +54,9 @@ embedding_provider = "stub"   # "stub" (random vectors) or "file" (pre-computed)
 embedding_file = ""           # Path to binary embedding file (for "file" provider)
 embedding_dim = 128           # Embedding dimension (for "stub" provider)
 graph_k = 10                  # k-NN for building graph from HNSW edges
+threads = 1                   # Worker threads for parallel ingest stages;
+                             # N > 1 = parallel chunking/embedding/graph
+                             # build, byte-identical arena result
 
 [dbscan]
 # Reserved: MAPPER uses graph-mode DBSCAN with explicit eps=/min_pts= named

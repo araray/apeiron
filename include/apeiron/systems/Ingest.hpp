@@ -18,7 +18,19 @@
 //   - DocumentChunker splits text into overlapping chunks.
 //   - IngestPipeline orchestrates the full ingestion flow.
 //
-// Thread safety: NOT thread-safe. Single-threaded ingestion.
+// Thread safety (T2-04):
+//   IngestPipeline::ingest_* may be called from one thread at a time.
+//   With IngestConfig::threads > 1 the pipeline parallelizes the pure
+//   CPU stages internally — chunking, embedding (only for providers
+//   whose concurrent_embed_safe() is true) and the HNSW searches that
+//   build the kNN graph — using per-thread buffers and a work-stealing
+//   counter, then merges on the calling thread. Every arena mutation
+//   (blob appends, entity allocation, component registration, HNSW
+//   insertion, graph edge insertion) happens in that single serialized
+//   merge, in chunk order, so a parallel run writes the same arena
+//   content as a sequential run of the same input. Providers that are
+//   not concurrent-embed-safe (file/external) keep every embed() call
+//   on the merge thread in chunk order.
 //
 // ============================================================================
 
@@ -69,6 +81,16 @@ public:
 
     /// Human-readable name of this provider.
     [[nodiscard]] virtual std::string_view name() const noexcept = 0;
+
+    /// True when embed() may be called from several threads at once
+    /// (stateless, deterministic implementations). When false — the
+    /// default — the ingestion pipeline keeps every embed() call on its
+    /// single merge thread, in chunk order (T2-04). Callers must not
+    /// rely on the default being safe: override this only when the
+    /// implementation is genuinely reentrant.
+    [[nodiscard]] virtual bool concurrent_embed_safe() const noexcept {
+        return false;
+    }
 };
 
 // ---- Stub Embedding Provider ------------------------------------------------
@@ -89,6 +111,11 @@ public:
     [[nodiscard]] uint32_t dim() const noexcept override { return dim_; }
     [[nodiscard]] std::string_view name() const noexcept override {
         return "StubEmbeddingProvider";
+    }
+    /// Pure function of the text (seeded hash) — safe to call from
+    /// several threads at once.
+    [[nodiscard]] bool concurrent_embed_safe() const noexcept override {
+        return true;
     }
 
 private:
@@ -453,9 +480,16 @@ ensure_metadata_component(core::HyperArena& arena);
 /// Configuration for the ingestion pipeline.
 struct IngestConfig {
     ChunkConfig chunk = {};                     ///< Chunking parameters
-    core::HNSWConfig hnsw = {};                 ///< HNSW index parameters
-    bool build_graph = true;                    ///< Build Graph from HNSW edges
-    uint32_t graph_k = 10;                      ///< k for building kNN graph
+    core::HNSWConfig hnsw = {};                ///< HNSW index parameters
+    bool build_graph = true;                     ///< Build Graph from HNSW edges
+    uint32_t graph_k = 10;                       ///< k for building kNN graph
+    /// Worker threads for the internal parallel stages (T2-04). 1 (the
+    /// default) runs the historical all-sequential path; N > 1 parallelizes
+    /// chunking, embedding and graph-building searches over N threads with
+    /// per-thread buffers and one serialized merge — a parallel run
+    /// writes a byte-identical arena to a sequential run of the same
+    /// input.
+    uint32_t threads = 1;
 };
 
 /// Result of an ingestion run.

@@ -1268,3 +1268,138 @@ TEST_F(ExternalServerTest, RestartsOnceThenSurfacesErrorWithStderr) {
     EXPECT_EQ(count_lines(marker_.path()), 2)
         << "exactly one automatic restart";
 }
+
+// ============================================================================
+// Parallel-ingest determinism (T2-04)
+// ============================================================================
+//
+// threads > 1 parallelizes chunking, embedding and the graph-building
+// searches with per-thread buffers and one serialized merge, so the arena
+// bytes and the IngestResult must match a sequential run exactly.
+
+namespace {
+
+/// Zero the run-varying superblock bytes — creation_timestamp (offset 8)
+/// and sb_checksum (offset 200) — in the primary page and in the backup
+/// page, so two separately created arenas of identical content compare
+/// equal. The backup page offset is the uint64 little-endian value at
+/// offset 208.
+void normalize_superblock_variability(const std::filesystem::path& p) {
+    std::fstream f(p, std::ios::in | std::ios::out | std::ios::binary);
+    ASSERT_TRUE(f.is_open());
+    constexpr std::size_t kZeroed = 8;
+    static constexpr char zeros[kZeroed] = {};
+
+    auto zero_at = [&](std::size_t off) {
+        f.seekp(static_cast<std::streamoff>(off));
+        f.write(zeros, kZeroed);
+    };
+
+    zero_at(8);    // creation_timestamp (wall clock at creation)
+    zero_at(200);  // sb_checksum (covers the timestamp)
+
+    unsigned char raw[8];
+    f.seekg(208);
+    f.read(reinterpret_cast<char*>(raw), sizeof(raw));
+    ASSERT_EQ(f.gcount(), static_cast<std::streamsize>(sizeof(raw)));
+    uint64_t backup_off = 0;
+    for (unsigned i = 0; i < sizeof(raw); ++i) {
+        backup_off |= static_cast<uint64_t>(raw[i]) << (8 * i);
+    }
+    ASSERT_GT(backup_off, 0u);
+    zero_at(static_cast<std::size_t>(backup_off) + 8);
+    zero_at(static_cast<std::size_t>(backup_off) + 200);
+}
+
+}  // namespace
+
+TEST_F(IngestTest, ParallelThreadsProduceByteIdenticalArena) {
+    // A corpus with several chunks per document.
+    std::vector<std::string> docs;
+    for (int d = 0; d < 12; ++d) {
+        std::string text;
+        for (int i = 0; i < 20; ++i) {
+            text += "Document " + std::to_string(d) + " sentence " +
+                    std::to_string(i) + " with measured content. ";
+        }
+        docs.push_back(text);
+    }
+
+    IngestConfig base_cfg;
+    base_cfg.chunk.chunk_size = 128;
+    base_cfg.chunk.chunk_overlap = 16;
+    base_cfg.chunk.min_chunk_len = 16;
+    base_cfg.graph_k = 5;
+    base_cfg.hnsw.seed = 42;  // Reproducible HNSW layer assignment
+
+    TempFile seq_file(".aprn");
+    TempFile par_file(".aprn");
+
+    IngestResult seq_result;
+    IngestResult par_result;
+    {
+        ArenaOptions opts;
+        opts.path = seq_file.path();
+        opts.size_mb = 8;
+        opts.entity_capacity = 1024;
+        HyperArena arena(opts);
+        IngestConfig cfg = base_cfg;
+        cfg.threads = 1;
+        IngestPipeline pipeline(
+            arena, std::make_unique<StubEmbeddingProvider>(kDim, kSeed), cfg);
+        auto r = pipeline.ingest_documents(docs);
+        ASSERT_TRUE(r.has_value()) << r.error();
+        seq_result = *r;
+        arena.flush(false);
+    }
+    {
+        ArenaOptions opts;
+        opts.path = par_file.path();
+        opts.size_mb = 8;
+        opts.entity_capacity = 1024;
+        HyperArena arena(opts);
+        IngestConfig cfg = base_cfg;
+        cfg.threads = 4;
+        IngestPipeline pipeline(
+            arena, std::make_unique<StubEmbeddingProvider>(kDim, kSeed), cfg);
+        auto r = pipeline.ingest_documents(docs);
+        ASSERT_TRUE(r.has_value()) << r.error();
+        par_result = *r;
+        arena.flush(false);
+    }
+
+    // IngestResult: every field except wall-clock elapsed must match.
+    EXPECT_EQ(par_result.documents_read, seq_result.documents_read);
+    EXPECT_EQ(par_result.chunks_created, seq_result.chunks_created);
+    EXPECT_EQ(par_result.entities_stored, seq_result.entities_stored);
+    EXPECT_EQ(par_result.hnsw_nodes, seq_result.hnsw_nodes);
+    EXPECT_EQ(par_result.graph_nodes, seq_result.graph_nodes);
+    EXPECT_EQ(par_result.graph_edges, seq_result.graph_edges);
+    EXPECT_EQ(par_result.structured_vectors, seq_result.structured_vectors);
+    EXPECT_EQ(par_result.metadata_refs, seq_result.metadata_refs);
+    EXPECT_EQ(par_result.embedding_provider, seq_result.embedding_provider);
+
+    // Arena bytes: identical after normalizing the run-varying
+    // superblock fields (creation timestamp + its checksum).
+    normalize_superblock_variability(seq_file.path());
+    normalize_superblock_variability(par_file.path());
+    ASSERT_EQ(std::filesystem::file_size(seq_file.path()),
+              std::filesystem::file_size(par_file.path()));
+    {
+        std::ifstream a(seq_file.path(), std::ios::binary);
+        std::ifstream b(par_file.path(), std::ios::binary);
+        ASSERT_TRUE(a.good());
+        ASSERT_TRUE(b.good());
+        std::vector<char> buf_a(4096), buf_b(4096);
+        for (;;) {
+            a.read(buf_a.data(), static_cast<std::streamsize>(buf_a.size()));
+            b.read(buf_b.data(), static_cast<std::streamsize>(buf_b.size()));
+            const std::streamsize na = a.gcount();
+            ASSERT_EQ(na, b.gcount());
+            if (na == 0) break;
+            EXPECT_EQ(0, std::memcmp(buf_a.data(), buf_b.data(),
+                                    static_cast<std::size_t>(na)))
+                << "arena files diverge";
+        }
+    }
+}

@@ -28,6 +28,7 @@
 #include <unistd.h>
 
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -181,6 +182,38 @@ CliResult run_cli(const std::string& args) {
     const int status = pclose(pipe);
     res.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     return res;
+}
+
+/// Zero the run-varying superblock bytes — creation_timestamp (offset 8)
+/// and sb_checksum (offset 200) — in the primary page and in the backup
+/// page, so two separately created arenas of identical content compare
+/// equal (T2-04). The backup page offset is the uint64 little-endian
+/// value at offset 208.
+void normalize_superblock_variability(const std::filesystem::path& p) {
+    std::fstream f(p, std::ios::in | std::ios::out | std::ios::binary);
+    ASSERT_TRUE(f.is_open());
+    constexpr std::size_t kZeroed = 8;
+    static constexpr char zeros[kZeroed] = {};
+
+    auto zero_at = [&](std::size_t off) {
+        f.seekp(static_cast<std::streamoff>(off));
+        f.write(zeros, kZeroed);
+    };
+
+    zero_at(8);    // creation_timestamp (wall clock at creation)
+    zero_at(200);  // sb_checksum (covers the timestamp)
+
+    unsigned char raw[8];
+    f.seekg(208);
+    f.read(reinterpret_cast<char*>(raw), sizeof(raw));
+    ASSERT_EQ(f.gcount(), static_cast<std::streamsize>(sizeof(raw)));
+    uint64_t backup_off = 0;
+    for (unsigned i = 0; i < sizeof(raw); ++i) {
+        backup_off |= static_cast<uint64_t>(raw[i]) << (8 * i);
+    }
+    ASSERT_GT(backup_off, 0u);
+    zero_at(static_cast<std::size_t>(backup_off) + 8);
+    zero_at(static_cast<std::size_t>(backup_off) + 200);
 }
 
 } // namespace
@@ -779,4 +812,77 @@ TEST(CliIngest, DryRunWritesNothing) {
                         missing.string() + "\" --dry-run");
     ASSERT_EQ(probe.exit_code, 0) << probe.output;
     EXPECT_FALSE(std::filesystem::exists(missing.path()));
+}
+
+// ============================================================================
+// Parallel-ingest determinism through the CLI (T2-04)
+// ============================================================================
+//
+// `aprn ingest --threads 4` must write a byte-identical arena to the
+// default (sequential) run of the same input, and both arenas must answer
+// CQL queries identically.
+
+TEST(CliIngest, ParallelThreadsByteIdenticalAndSameCql) {
+    if (aprn_binary().empty()) {
+        GTEST_SKIP() << "aprn binary not found next to the test binary";
+    }
+    TempDir dir;
+    const auto input = dir.path() / "notes.jsonl";
+    std::string jsonl;
+    for (int d = 0; d < 10; ++d) {
+        std::string text =
+            "Parallel determinism record " + std::to_string(d) +
+            " carrying enough sentences to force several chunks.";
+        for (int i = 0; i < 8; ++i) {
+            text += " Sentence " + std::to_string(i) +
+                    " adds measured content to the record.";
+        }
+        jsonl += "{\"text\": \"" + text + "\"}\n";
+    }
+    write_file(input, jsonl);
+
+    TempFile seq_arena(".aprn");
+    TempFile par_arena(".aprn");
+
+    auto seq = run_cli("ingest \"" + input.string() + "\" -o \"" +
+                      seq_arena.string() + "\"");
+    ASSERT_EQ(seq.exit_code, 0) << seq.output;
+    auto par = run_cli("ingest \"" + input.string() + "\" -o \"" +
+                      par_arena.string() + "\" --threads 4");
+    ASSERT_EQ(par.exit_code, 0) << par.output;
+    EXPECT_NE(par.output.find("Threads:"), std::string::npos);
+
+    // Same CQL answers from both arenas, checked on the fresh files:
+    // the superblock normalization below invalidates both checksummed
+    // copies on purpose, and a clean open must refuse such an arena.
+    auto cql_a = run_cli("cql -f \"" + seq_arena.string() +
+                         "\" \"SELECT * FROM edges\"");
+    ASSERT_EQ(cql_a.exit_code, 0) << cql_a.output;
+    auto cql_b = run_cli("cql -f \"" + par_arena.string() +
+                        "\" \"SELECT * FROM edges\"");
+    ASSERT_EQ(cql_b.exit_code, 0) << cql_b.output;
+    EXPECT_EQ(cql_a.output, cql_b.output);
+
+    // Byte identity after normalizing creation timestamp + its checksum.
+    normalize_superblock_variability(seq_arena.path());
+    normalize_superblock_variability(par_arena.path());
+    ASSERT_EQ(std::filesystem::file_size(seq_arena.path()),
+              std::filesystem::file_size(par_arena.path()));
+    {
+        std::ifstream a(seq_arena.path(), std::ios::binary);
+        std::ifstream b(par_arena.path(), std::ios::binary);
+        ASSERT_TRUE(a.good());
+        ASSERT_TRUE(b.good());
+        std::vector<char> buf_a(4096), buf_b(4096);
+        for (;;) {
+            a.read(buf_a.data(), static_cast<std::streamsize>(buf_a.size()));
+            b.read(buf_b.data(), static_cast<std::streamsize>(buf_b.size()));
+            const std::streamsize na = a.gcount();
+            ASSERT_EQ(na, b.gcount());
+            if (na == 0) break;
+            EXPECT_EQ(0, std::memcmp(buf_a.data(), buf_b.data(),
+                                    static_cast<std::size_t>(na)))
+                << "arena files diverge";
+        }
+    }
 }

@@ -12,11 +12,13 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <map>
 #include <numeric>
 #include <random>
+#include <thread>
 #include <vector>
 
 using namespace apeiron;
@@ -699,4 +701,115 @@ TEST_F(HNSWTest, DimPersistence) {
     config.dim = 64;
     HNSWIndex idx(*arena_, config, get_vector_fn());
     EXPECT_EQ(idx.dim(), 64u);
+}
+
+// ============================================================================
+// Parallel search (T2-04)
+// ============================================================================
+//
+// search() draws its scratch from a thread_local pool, so concurrent
+// searches share no mutable state and each thread's results are identical
+// to a sequential search of the same query.
+
+TEST_F(HNSWTest, ParallelSearchMatchesSequential) {
+    constexpr std::size_t N = 300;
+    constexpr std::size_t Q = 40;
+    constexpr std::size_t K = 10;
+    auto idx = build_index(N, 8, simd::Metric::L2, 42);
+
+    // Reference results, computed sequentially on the main thread.
+    std::vector<std::vector<SearchResult>> reference(Q);
+    for (std::size_t q = 0; q < Q; ++q) {
+        auto query = rand_vec(kTestDim, 70000 + q);
+        reference[q] = idx->search(query.data(), K);
+        ASSERT_FALSE(reference[q].empty());
+    }
+
+    // Same queries across four threads (work-stealing): every result must
+    // equal the sequential reference — entity ids and distances.
+    std::atomic<std::size_t> next{0};
+    auto worker = [&] {
+        for (;;) {
+            const std::size_t q = next.fetch_add(1);
+            if (q >= Q) break;
+            auto query = rand_vec(kTestDim, 70000 + q);
+            auto results = idx->search(query.data(), K);
+            ASSERT_EQ(results.size(), reference[q].size());
+            for (std::size_t i = 0; i < results.size(); ++i) {
+                EXPECT_EQ(results[i].entity_id, reference[q][i].entity_id)
+                    << "Query " << q << " result " << i;
+                EXPECT_FLOAT_EQ(results[i].distance, reference[q][i].distance)
+                    << "Query " << q << " result " << i;
+            }
+        }
+    };
+    std::vector<std::thread> pool;
+    for (int t = 1; t < 4; ++t) pool.emplace_back(worker);
+    worker();
+    for (auto& t : pool) t.join();
+}
+
+TEST_F(HNSWTest, ScratchReuseAcrossQueriesAndIndexes) {
+    auto idx_a = build_index(200, 8, simd::Metric::L2, 11);
+
+    std::vector<std::vector<float>> queries(8);
+    for (std::size_t q = 0; q < 8; ++q) {
+        queries[q] = rand_vec(kTestDim, 80000 + q);
+    }
+    std::vector<std::vector<SearchResult>> first(8);
+    for (std::size_t q = 0; q < 8; ++q) {
+        first[q] = idx_a->search(queries[q].data(), 7);
+    }
+
+    // A second arena (bigger → a larger max_nodes) with its own index.
+    // Alternating searches between the two indexes on the SAME thread
+    // exercise both scratch-refresh paths: resize-with-reset when the
+    // pool outgrows, generation bump when it does not.
+    TempFile tmp_b;
+    ArenaOptions opts_b{};
+    opts_b.path = tmp_b.path();
+    opts_b.size_mb = 32;
+    opts_b.entity_capacity = 10'000;
+    opts_b.create_if_missing = true;
+    auto arena_b = std::make_unique<HyperArena>(opts_b);
+    std::map<EntityId, std::vector<float>> vecs_b;
+    auto get_vec_b = [&vecs_b](EntityId eid) -> const float* {
+        auto it = vecs_b.find(eid);
+        return it != vecs_b.end() ? it->second.data() : nullptr;
+    };
+    auto config_b = test_config();
+    HNSWIndex idx_b(*arena_b, config_b, get_vec_b);
+    idx_b.seed(64);
+    for (std::size_t i = 0; i < 100; ++i) {
+        auto eid_opt = arena_b->entities().allocate();
+        ASSERT_TRUE(eid_opt.has_value());
+        const EntityId eid = *eid_opt;
+        vecs_b[eid] = rand_vec(kTestDim, 90000 + i);
+        ASSERT_TRUE(idx_b.insert(eid).has_value());
+    }
+    std::vector<std::vector<float>> queries_b(8);
+    std::vector<std::vector<SearchResult>> first_b(8);
+    for (std::size_t q = 0; q < 8; ++q) {
+        queries_b[q] = rand_vec(kTestDim, 85000 + q);
+        first_b[q] = idx_b.search(queries_b[q].data(), 7);
+    }
+
+    // Re-run everything interleaved on this thread: reused scratch must
+    // not change any result.
+    for (std::size_t round = 0; round < 3; ++round) {
+        for (std::size_t q = 0; q < 8; ++q) {
+            auto ra = idx_a->search(queries[q].data(), 7);
+            ASSERT_EQ(ra.size(), first[q].size());
+            for (std::size_t i = 0; i < ra.size(); ++i) {
+                EXPECT_EQ(ra[i].entity_id, first[q][i].entity_id);
+                EXPECT_FLOAT_EQ(ra[i].distance, first[q][i].distance);
+            }
+            auto rb = idx_b.search(queries_b[q].data(), 7);
+            ASSERT_EQ(rb.size(), first_b[q].size());
+            for (std::size_t i = 0; i < rb.size(); ++i) {
+                EXPECT_EQ(rb[i].entity_id, first_b[q][i].entity_id);
+                EXPECT_FLOAT_EQ(rb[i].distance, first_b[q][i].distance);
+            }
+        }
+    }
 }
