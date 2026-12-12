@@ -792,6 +792,7 @@ ArenaSession::load_file(const std::string& path,
 
     systems::IngestConfig icfg{};
     icfg.build_graph = false;  // the session graph is rebuilt below
+    icfg.merge_populated = false;  // adopt_ingest merges after the run
     icfg.hnsw.dim = provider_dim;
     icfg.hnsw.seed = 42;  // deterministic layer assignment (CLI default)
     systems::IngestPipeline pipeline(
@@ -882,6 +883,7 @@ ArenaSession::insert_node(const std::string& text,
     // full-length chunk once at overlap 0 / min length 0).
     systems::IngestConfig icfg{};
     icfg.build_graph = false;
+    icfg.merge_populated = false;  // adopt_ingest merges after the run
     icfg.chunk.chunk_size = static_cast<uint32_t>(
         std::min<std::uint64_t>(std::numeric_limits<uint32_t>::max(),
                                   text.size()));
@@ -911,6 +913,59 @@ ArenaSession::insert_node(const std::string& text,
                                " entities, expected exactly 1");
     }
     return adopted->front();
+}
+
+std::expected<systems::IngestResult, std::string>
+ArenaSession::ingest_documents(
+    const std::vector<systems::StructuredDocument>& documents,
+    std::unique_ptr<systems::EmbeddingProvider> embedder,
+    const systems::IngestConfig& config, std::string_view provenance_op,
+    std::string_view provenance_args,
+    systems::IngestPipeline::ProgressCallback progress) {
+    if (!arena_) {
+        return std::unexpected(std::string{"session is not initialized"});
+    }
+    if (arena_->read_only()) {
+        return std::unexpected(std::string{"arena is open read-only"});
+    }
+    if (!embedder) {
+        return std::unexpected(
+            std::string{"no embedding provider given"});
+    }
+    if (embed_dim_ == 0) {
+        return std::unexpected(
+            "arena has no embedding dimension; cannot ingest");
+    }
+    if (embedder->dim() != embed_dim_) {
+        return std::unexpected(
+            "embedding dimension " +
+            std::to_string(embedder->dim()) +
+            " does not match arena embedding dimension " +
+            std::to_string(embed_dim_));
+    }
+
+    const IngestSnapshot snap = take_ingest_snapshot();
+
+    systems::IngestConfig icfg = config;
+    icfg.build_graph = false;      // the session graph is rebuilt below
+    icfg.merge_populated = false;  // adopt_ingest merges after the run
+    icfg.hnsw.dim = embed_dim_;
+    systems::IngestPipeline pipeline(*arena_, std::move(embedder),
+                                     icfg);
+    if (progress) {
+        pipeline.set_progress_callback(std::move(progress));
+    }
+    auto result = pipeline.ingest_structured(documents);
+    if (!result) {
+        return std::unexpected("ingest failed: " + result.error());
+    }
+
+    auto adopted = adopt_ingest(pipeline, snap, provenance_op,
+                              provenance_args);
+    if (!adopted) {
+        return std::unexpected(adopted.error());
+    }
+    return result;
 }
 
 std::expected<std::vector<EntityId>, std::string>
@@ -1182,18 +1237,41 @@ std::string session_graph_export(const ArenaSession& session,
     const auto& labels = session.communities();
     const bool with_communities = communities_present(labels);
 
+    // Stored Embed2D points, per node — the presence rule mirrors the
+    // Python layer's export: the x/y columns exist when ANY live entity
+    // carries a point (a registered column reads (0,0) for
+    // never-written entities; a live entity outside the column's range
+    // exports empty CSV cells / JSON nulls so the row arity stays
+    // pinned to the columns).
+    const uint32_t n_nodes = g.num_nodes();
+    std::vector<std::optional<std::pair<float, float>>> coords(n_nodes);
+    bool with_coords = false;
+    for (uint32_t i = 0; i < n_nodes; ++i) {
+        coords[i] = session.get_embed2d(session.entity_of(i));
+        with_coords = with_coords || coords[i].has_value();
+    }
+
     if (format == ExportFormat::CSV) {
         std::string out;
         out += "node_id,entity,degree";
         if (with_communities) out += ",community";
+        if (with_coords) out += ",x,y";
         out += ",text\n";
-        for (uint32_t i = 0; i < g.num_nodes(); ++i) {
+        for (uint32_t i = 0; i < n_nodes; ++i) {
             out += std::to_string(i) + ',' +
                    std::to_string(session.entity_of(i)) + ',' +
                    std::to_string(g.degree(i));
             if (with_communities) {
                 out += ',' + std::to_string(
                             i < labels.size() ? labels[i] : 0u);
+            }
+            if (with_coords) {
+                if (coords[i]) {
+                    out += ',' + util::json_number(coords[i]->first) +
+                           ',' + util::json_number(coords[i]->second);
+                } else {
+                    out += ",,";
+                }
             }
             out += ',' + util::csv_field(clip_snippet(session.get_text(i),
                                                 snippet_max_len));
@@ -1223,11 +1301,15 @@ std::string session_graph_export(const ArenaSession& session,
     w.value("entity");
     w.value("degree");
     if (with_communities) w.value("community");
+    if (with_coords) {
+        w.value("x");
+        w.value("y");
+    }
     w.value("text");
     w.end_array();
     w.key("rows");
     w.begin_array();
-    for (uint32_t i = 0; i < g.num_nodes(); ++i) {
+    for (uint32_t i = 0; i < n_nodes; ++i) {
         util::JsonWriter row;
         row.begin_array();
         row.value(i);
@@ -1235,6 +1317,15 @@ std::string session_graph_export(const ArenaSession& session,
         row.value(g.degree(i));
         if (with_communities) {
             row.value(i < labels.size() ? labels[i] : 0u);
+        }
+        if (with_coords) {
+            if (coords[i]) {
+                row.value(coords[i]->first);
+                row.value(coords[i]->second);
+            } else {
+                row.null_value();
+                row.null_value();
+            }
         }
         row.value(clip_snippet(session.get_text(i), snippet_max_len));
         row.end_array();

@@ -121,8 +121,6 @@ void print_usage() {
       << "  aprn tui    [-f arena.aprn] [flags]   Launch interactive TUI "
          "dashboard\n"
 #endif
-      << "  aprn cql    [-f arena.aprn] <query>   Run a CQL query "
-         "(one-shot)\n"
       << "  aprn shell  [-f arena.aprn] [flags]   Interactive CQL shell "
          "(persistent session)\n"
       << "  aprn ask   <path> <question...>       Ask in natural language: "
@@ -792,6 +790,110 @@ apeiron::core::Graph build_demo_graph(uint32_t n = 30) {
   return g;
 }
 
+/// Forward declaration — defined below next to the cql/shell commands that
+/// own it (cmd_ingest routes populated targets through a writable session).
+apeiron::ArenaSession::Options session_options_from(
+    const confy::Config &cfg, const std::string &embed_cmd, bool writable);
+
+/// Read-only inspection of the ingest target (mirrors cmd_ingest's
+/// existing-arena dimension check). Returns:
+///   nullopt           — the arena does not exist yet (create applies)
+///   populated_hnsw    — the arena already holds indexed entities, so the
+///                        ingest routes through the session merge path
+///   non-empty refusal   — refuse: dimension mismatch, or live entity ids
+///                        that are not a contiguous 0..N-1 range (the
+///                        merge's post-run repack needs a hole-free range)
+/// An unreadable arena yields a clean target — the writable open below
+/// surfaces the real error there.
+struct IngestTarget {
+  bool populated_hnsw = false;
+  std::string refusal;
+};
+
+std::optional<IngestTarget> inspect_ingest_target(
+    const std::string &arena_path, uint32_t embed_dim) {
+  if (!std::filesystem::exists(arena_path)) {
+    return std::nullopt;
+  }
+  IngestTarget target;
+  try {
+    auto file_size = std::filesystem::file_size(arena_path);
+    apeiron::core::ArenaOptions ro_opts{
+        .path = arena_path,
+        .size_mb = static_cast<std::size_t>(
+            (file_size + 1024 * 1024 - 1) / (1024 * 1024)),
+        .entity_capacity = 0,
+        .create_if_missing = false,
+        .read_only = true,
+    };
+    apeiron::core::HyperArena existing(ro_opts);
+    const uint32_t arena_dim = existing.superblock().embedding_dim;
+    if (arena_dim != 0 && embed_dim != arena_dim) {
+      target.refusal = "embedding dimension " + std::to_string(embed_dim) +
+                       " does not match arena embedding dimension " +
+                       std::to_string(arena_dim) + " (" + arena_path + ")";
+      return target;
+    }
+    if (existing.graph_capacity() >= sizeof(apeiron::core::HNSWHeader)) {
+      const auto *hdr =
+          reinterpret_cast<const apeiron::core::HNSWHeader *>(
+              existing.graph_base());
+      if (hdr->magic == apeiron::core::kHNSWMagic && hdr->node_count > 0) {
+        target.populated_hnsw = true;
+      }
+    }
+    if (target.populated_hnsw) {
+      // Contiguity gate: the merge repacks the canonical vector block so
+      // that live id i reads at base + i * vec_bytes; that formula only
+      // holds when the old live ids are exactly 0..N-1.
+      std::vector<apeiron::EntityId> live;
+      existing.entities().for_each_alive(
+          [&live](apeiron::EntityId eid) { live.push_back(eid); });
+      for (std::size_t i = 0; i < live.size(); ++i) {
+        if (live[i] != static_cast<apeiron::EntityId>(i)) {
+          target.refusal =
+              "re-ingest into " + arena_path +
+              " refused: live entity ids are not a contiguous 0..N-1 "
+              "range, so the merge that makes re-ingest safe cannot repack "
+              "the canonical vector block";
+          break;
+        }
+      }
+    }
+  } catch (const std::exception &) {
+    // Unreadable/corrupt target: the writable open below reports the
+    // real error; treat as a fresh target.
+    return IngestTarget{};
+  }
+  return target;
+}
+
+/// Minimal JSON string escaping for provenance args (quote, backslash and
+/// control characters; other bytes pass through untouched).
+std::string json_escape(const std::string &s) {
+  static const char *hex = "0123456789abcdef";
+  std::string out;
+  out.reserve(s.size() + 2);
+  for (char c : s) {
+    switch (c) {
+      case '"':  out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\n': out += "\\n";  break;
+      case '\r': out += "\\r";  break;
+      case '\t': out += "\\t";  break;
+      default:
+        if (static_cast<unsigned char>(c) < 0x20) {
+          out += "\\u00";
+          out += hex[static_cast<unsigned char>(c) >> 4];
+          out += hex[static_cast<unsigned char>(c) & 0xF];
+        } else {
+          out += c;
+        }
+    }
+  }
+  return out;
+}
+
 int cmd_ingest(int argc, char *argv[]) {
   if (argc < 3) {
     std::cerr << "Error: usage: aprn ingest <file|dir|-> [-o arena.aprn] "
@@ -1073,6 +1175,20 @@ int cmd_ingest(int argc, char *argv[]) {
     }
   }
 
+  // Populated-target probe (§18 re-ingest): when the arena already holds
+  // indexed entities, the run below routes through a writable session so
+  // the engine merge (vector repack + text/graph rebuild) keeps the
+  // earlier runs readable instead of clobbering the canonical bases.
+  bool populated_target = false;
+  {
+    auto inspect = inspect_ingest_target(output_path, embed_dim);
+    if (inspect && !inspect->refusal.empty()) {
+      std::cerr << "Error: " << inspect->refusal << "\n";
+      return 1;
+    }
+    populated_target = inspect && inspect->populated_hnsw;
+  }
+
   // Dry run (T2-08): summarize what would be ingested, write nothing.
   if (dry_run) {
     apeiron::systems::DocumentChunker chunker(
@@ -1115,17 +1231,8 @@ int cmd_ingest(int argc, char *argv[]) {
   }
 
   try {
-    // Create arena (use config for arena sizing)
-    auto arena_size = static_cast<std::size_t>(cfg.get<int>("arena.size_mb", 256));
-    auto arena_cap = static_cast<uint64_t>(cfg.get<int>("arena.entity_capacity", 1048576));
-    apeiron::core::ArenaOptions arena_opts{
-        .path = output_path,
-        .size_mb = arena_size,
-        .entity_capacity = arena_cap,
-    };
-    apeiron::core::HyperArena arena(arena_opts);
-
-    // Create embedding provider (embed_dim was resolved against the input)
+    // Create embedding provider first (embed_dim was resolved against the
+    // input); both ingest routes below share it.
     std::unique_ptr<apeiron::systems::EmbeddingProvider> embedder;
     if (embed_provider == "file" && !embed_file.empty()) {
       embedder =
@@ -1197,46 +1304,119 @@ int cmd_ingest(int argc, char *argv[]) {
     }
     icfg.threads = threads;
 
-    apeiron::systems::IngestPipeline pipeline(arena, std::move(embedder), icfg);
-    pipeline.set_progress_callback([](uint32_t current, uint32_t total) {
-      std::cout << "\r  Progress: " << current << " / " << total
-                << " entities" << std::flush;
-    });
-
-    auto result = pipeline.ingest_structured(documents);
-    if (!result) {
-      std::cerr << "\nError: " << result.error() << "\n";
-      return 1;
-    }
-
-    std::cout << "\n\nIngestion complete:\n"
-              << "  Documents read:  " << result->documents_read << "\n"
-              << "  Chunks created:  " << result->chunks_created << "\n"
-              << "  Entities stored: " << result->entities_stored << "\n"
-              << "  HNSW nodes:      " << result->hnsw_nodes << "\n"
-              << "  Graph nodes:     " << result->graph_nodes << "\n"
-              << "  Graph edges:     " << result->graph_edges << "\n"
-              << "  Input vectors:   " << result->structured_vectors << "\n"
-              << "  Metadata refs:   " << result->metadata_refs << "\n"
-              << "  Elapsed:         " << result->elapsed_ms << " ms\n";
-
-    // T2-01: persist the built graph's edges into the arena's edge store
-    // before flushing. save_graph also performs the one-time legacy
-    // migration when the target arena predates the edge store.
-    {
-      auto saved = apeiron::core::EdgeStore::save_graph(arena,
-                                                         pipeline.graph());
-      if (!saved.ok) {
-        std::cerr << "Warning: graph edges not persisted: " << saved.error
-                  << "\n";
-      } else {
-        std::cout << "  Edges persisted: " << saved.stored << " records ("
-                  << saved.duplicates << " duplicates skipped)\n";
+    if (populated_target) {
+      // §18 re-ingest route: merge into the populated arena through a
+      // writable session — the adopt repacks the canonical vector block,
+      // re-derives the text region and rebuilds the graph around the
+      // earlier runs, so old and new entities stay searchable.
+      auto opts = session_options_from(cfg, "", true);
+      opts.graph_k = graph_k;
+      auto session = apeiron::ArenaSession::open(output_path, opts);
+      if (!session) {
+        std::cerr << "Error: cannot open a writable session for: "
+                  << output_path << "\n";
+        return 1;
       }
-    }
+      // Provenance args: the same chunker the pipeline uses pre-counts the
+      // chunks (each chunk becomes one entity).
+      apeiron::systems::DocumentChunker chunker(
+          apeiron::systems::ChunkConfig{chunk_size, chunk_overlap,
+                                        min_chunk_len});
+      uint32_t chunk_count = 0;
+      for (uint32_t i = 0; i < documents.size(); ++i) {
+        chunk_count += static_cast<uint32_t>(
+            chunker.chunk(documents[i].text, i).size());
+      }
+      std::string args = "{\"input\":\"" + json_escape(input_path) +
+                         "\",\"documents\":" +
+                         std::to_string(documents.size()) +
+                         ",\"chunks\":" + std::to_string(chunk_count) +
+                         ",\"entities\":" + std::to_string(chunk_count) +
+                         "}";
+      auto result = session->ingest_documents(
+          documents, std::move(embedder), icfg, "ingest", args,
+          [](uint32_t current, uint32_t total) {
+            std::cout << "\r  Progress: " << current << " / " << total
+                      << " entities" << std::flush;
+          });
+      if (!result) {
+        std::cerr << "\nError: " << result.error() << "\n";
+        return 1;
+      }
+      std::cout << "\n\nIngestion complete:\n"
+               << "  Documents read:  " << result->documents_read << "\n"
+               << "  Chunks created:  " << result->chunks_created << "\n"
+               << "  Entities stored: " << result->entities_stored << "\n"
+               << "  HNSW nodes:      " << result->hnsw_nodes << "\n"
+               << "  Input vectors:   " << result->structured_vectors << "\n"
+               << "  Metadata refs:   " << result->metadata_refs << "\n"
+               << "  Elapsed:         " << result->elapsed_ms << " ms\n"
+               << "\nArena totals after merge:\n"
+               << "  Entities total:  " << session->live_entities().size()
+               << "\n"
+               << "  HNSW nodes:      " << session->hnsw().node_count()
+               << "\n"
+               << "  Graph nodes:     " << session->graph().num_nodes()
+               << "\n"
+               << "  Graph edges:     " << session->graph().num_edges() / 2
+               << "\n"
+               << "Merged: vectors repacked, texts and graph rebuilt around "
+                  "the earlier runs\n";
+      session->arena().flush();
+      std::cout << "Arena saved to: " << output_path << "\n";
+    } else {
+      // Fresh target: the raw pipeline path.
+      auto arena_size = static_cast<std::size_t>(cfg.get<int>("arena.size_mb", 256));
+      auto arena_cap = static_cast<uint64_t>(cfg.get<int>("arena.entity_capacity", 1048576));
+      apeiron::core::ArenaOptions arena_opts{
+          .path = output_path,
+          .size_mb = arena_size,
+          .entity_capacity = arena_cap,
+      };
+      apeiron::core::HyperArena arena(arena_opts);
 
-    arena.flush();
-    std::cout << "Arena saved to: " << output_path << "\n";
+      apeiron::systems::IngestPipeline pipeline(arena, std::move(embedder),
+                                                 icfg);
+      pipeline.set_progress_callback([](uint32_t current, uint32_t total) {
+        std::cout << "\r  Progress: " << current << " / " << total
+                  << " entities" << std::flush;
+      });
+
+      auto result = pipeline.ingest_structured(documents);
+      if (!result) {
+        std::cerr << "\nError: " << result.error() << "\n";
+        return 1;
+      }
+
+      std::cout << "\n\nIngestion complete:\n"
+                << "  Documents read:  " << result->documents_read << "\n"
+                << "  Chunks created:  " << result->chunks_created << "\n"
+                << "  Entities stored: " << result->entities_stored << "\n"
+                << "  HNSW nodes:      " << result->hnsw_nodes << "\n"
+                << "  Graph nodes:     " << result->graph_nodes << "\n"
+                << "  Graph edges:     " << result->graph_edges << "\n"
+                << "  Input vectors:   " << result->structured_vectors << "\n"
+                << "  Metadata refs:   " << result->metadata_refs << "\n"
+                << "  Elapsed:         " << result->elapsed_ms << " ms\n";
+
+      // T2-01: persist the built graph's edges into the arena's edge store
+      // before flushing. save_graph also performs the one-time legacy
+      // migration when the target arena predates the edge store.
+      {
+        auto saved = apeiron::core::EdgeStore::save_graph(arena,
+                                                         pipeline.graph());
+        if (!saved.ok) {
+          std::cerr << "Warning: graph edges not persisted: " << saved.error
+                    << "\n";
+        } else {
+          std::cout << "  Edges persisted: " << saved.stored << " records ("
+                    << saved.duplicates << " duplicates skipped)\n";
+        }
+      }
+
+      arena.flush();
+      std::cout << "Arena saved to: " << output_path << "\n";
+    }
 
     // T2-18: --emodel records the model name in the arena's provenance
     // log (entity 0 marks the arena-level record; the line shape mirrors
@@ -1300,59 +1480,6 @@ std::optional<long long> step_int(const confy::Value &t,
     throw std::runtime_error("step key '" + key + "' must be an integer");
   }
   return it->get<long long>();
-}
-
-/// Read-only inspection of the ingest target (mirrors cmd_ingest's
-/// existing-arena check). Returns:
-///   nullopt          — the arena does not exist yet (create applies)
-///   ""                — it exists and is safe to ingest into
-///   non-empty message — refuse: dimension mismatch, or the re-ingest
-///                       guard (plain ingest would clobber the arena's
-///                       canonical vector base for entities from earlier
-///                       runs; the merge that restores it,
-///                       ArenaSession::adopt_ingest, is LOAD-only today)
-/// An unreadable arena yields "" — the writable open below surfaces the
-/// real error there.
-std::optional<std::string> inspect_ingest_target(
-    const std::string &arena_path, uint32_t embed_dim) {
-  if (!std::filesystem::exists(arena_path)) {
-    return std::nullopt;
-  }
-  try {
-    auto file_size = std::filesystem::file_size(arena_path);
-    apeiron::core::ArenaOptions ro_opts{
-        .path = arena_path,
-        .size_mb = static_cast<std::size_t>(
-            (file_size + 1024 * 1024 - 1) / (1024 * 1024)),
-        .entity_capacity = 0,
-        .create_if_missing = false,
-        .read_only = true,
-    };
-    apeiron::core::HyperArena existing(ro_opts);
-    const uint32_t arena_dim = existing.superblock().embedding_dim;
-    if (arena_dim != 0 && embed_dim != arena_dim) {
-      return "embedding dimension " + std::to_string(embed_dim) +
-             " does not match arena embedding dimension " +
-             std::to_string(arena_dim) + " (" + arena_path + ")";
-    }
-    if (existing.graph_capacity() >= sizeof(apeiron::core::HNSWHeader)) {
-      const auto *hdr =
-          reinterpret_cast<const apeiron::core::HNSWHeader *>(
-              existing.graph_base());
-      if (hdr->magic == apeiron::core::kHNSWMagic &&
-          hdr->node_count > 0) {
-        return "re-ingest into " + arena_path +
-               " refused: the arena's HNSW index is populated and a "
-               "second plain ingest would clobber the canonical vector "
-               "base for entities from earlier runs (the adopt_ingest "
-               "merge is LOAD-only today). Ingest into a fresh arena "
-               "or use CQL LOAD.";
-      }
-    }
-    return std::string{};
-  } catch (const std::exception &) {
-    return std::string{};
-  }
 }
 
 /// One `ingest` step: the legacy provider pipeline over the arena
@@ -1476,25 +1603,17 @@ void pipeline_step_ingest(const confy::Value &t,
     embed_dim = input_dim;
   }
 
-  // Existing-arena dimension check + re-ingest guard, then create/append.
+  // Existing-arena dimension check + populated-target probe, then
+  // create/append. A populated target routes through the session merge
+  // (§18 re-ingest); a refusal (dimension mismatch or non-contiguous
+  // live entity ids) fails the step.
   auto inspect = inspect_ingest_target(arena_path, embed_dim);
-  if (inspect && !inspect->empty()) {
-    throw std::runtime_error(*inspect);
+  if (inspect && !inspect->refusal.empty()) {
+    throw std::runtime_error(inspect->refusal);
   }
   if (!inspect && !create) {
     throw std::runtime_error("arena does not exist: " + arena_path);
   }
-
-  auto arena_size =
-      static_cast<std::size_t>(cfg.get<int>("arena.size_mb", 256));
-  auto arena_cap =
-      static_cast<uint64_t>(cfg.get<int>("arena.entity_capacity", 1048576));
-  apeiron::core::ArenaOptions arena_opts{
-      .path = arena_path,
-      .size_mb = arena_size,
-      .entity_capacity = arena_cap,
-  };
-  apeiron::core::HyperArena arena(arena_opts);
 
   std::unique_ptr<apeiron::systems::EmbeddingProvider> embedder;
   if (provider == "file") {
@@ -1566,41 +1685,107 @@ void pipeline_step_ingest(const confy::Value &t,
   }
   icfg.threads = threads;
 
-  apeiron::systems::IngestPipeline pipeline(arena, std::move(embedder),
-                                             icfg);
-  pipeline.set_progress_callback([](uint32_t current, uint32_t total) {
-    std::cout << "\r  Progress: " << current << " / " << total
-              << " entities" << std::flush;
-  });
-
-  auto result = pipeline.ingest_structured(documents);
-  if (!result) {
-    std::cout << "\n";
-    throw std::runtime_error(result.error());
-  }
-
-  std::cout << "\n\nIngestion complete:\n"
-            << "  Documents read:  " << result->documents_read << "\n"
-            << "  Chunks created:  " << result->chunks_created << "\n"
-            << "  Entities stored: " << result->entities_stored << "\n"
-            << "  HNSW nodes:      " << result->hnsw_nodes << "\n"
-            << "  Graph edges:     " << result->graph_edges << "\n"
-            << "  Elapsed:         " << result->elapsed_ms << " ms\n";
-
-  // T2-01: persist the built graph's edges before flushing.
-  {
-    auto saved =
-        apeiron::core::EdgeStore::save_graph(arena, pipeline.graph());
-    if (!saved.ok) {
-      std::cerr << "Warning: graph edges not persisted: " << saved.error
-                << "\n";
-    } else {
-      std::cout << "  Edges persisted: " << saved.stored << " records ("
-                << saved.duplicates << " duplicates skipped)\n";
+  if (inspect && inspect->populated_hnsw) {
+    // §18 re-ingest route: the same writable-session merge cmd_ingest
+    // uses for populated targets. adopt_ingest persists the merged
+    // graph's edges itself, so there is no separate save_graph here.
+    auto opts = session_options_from(cfg, "", true);
+    opts.graph_k = graph_k;
+    auto session = apeiron::ArenaSession::open(arena_path, opts);
+    if (!session) {
+      throw std::runtime_error("cannot open a writable session for: " +
+                              arena_path);
     }
-  }
+    apeiron::systems::DocumentChunker chunker(
+        apeiron::systems::ChunkConfig{chunk_size, chunk_overlap,
+                                      min_chunk_len});
+    uint32_t chunk_count = 0;
+    for (uint32_t i = 0; i < documents.size(); ++i) {
+      chunk_count += static_cast<uint32_t>(
+          chunker.chunk(documents[i].text, i).size());
+    }
+    std::string args = "{\"input\":\"" + json_escape(input_path) +
+                       "\",\"documents\":" +
+                       std::to_string(documents.size()) +
+                       ",\"chunks\":" + std::to_string(chunk_count) +
+                       ",\"entities\":" + std::to_string(chunk_count) +
+                       "}";
+    auto result = session->ingest_documents(
+        documents, std::move(embedder), icfg, "ingest", args,
+        [](uint32_t current, uint32_t total) {
+          std::cout << "\r  Progress: " << current << " / " << total
+                    << " entities" << std::flush;
+        });
+    if (!result) {
+      std::cout << "\n";
+      throw std::runtime_error(result.error());
+    }
+    std::cout << "\n\nIngestion complete:\n"
+             << "  Documents read:  " << result->documents_read << "\n"
+             << "  Chunks created:  " << result->chunks_created << "\n"
+             << "  Entities stored: " << result->entities_stored << "\n"
+             << "  HNSW nodes:      " << result->hnsw_nodes << "\n"
+             << "  Elapsed:         " << result->elapsed_ms << " ms\n"
+             << "\nArena totals after merge:\n"
+             << "  Entities total:  " << session->live_entities().size()
+             << "\n"
+             << "  HNSW nodes:      " << session->hnsw().node_count()
+             << "\n"
+             << "  Graph nodes:     " << session->graph().num_nodes() << "\n"
+             << "  Graph edges:     " << session->graph().num_edges() / 2
+             << "\n"
+             << "Merged: vectors repacked, texts and graph rebuilt around "
+                "the earlier runs\n";
+    session->arena().flush();
+  } else {
+    // Fresh target: the raw pipeline path.
+    auto arena_size =
+        static_cast<std::size_t>(cfg.get<int>("arena.size_mb", 256));
+    auto arena_cap =
+        static_cast<uint64_t>(cfg.get<int>("arena.entity_capacity", 1048576));
+    apeiron::core::ArenaOptions arena_opts{
+        .path = arena_path,
+        .size_mb = arena_size,
+        .entity_capacity = arena_cap,
+    };
+    apeiron::core::HyperArena arena(arena_opts);
 
-  arena.flush();
+    apeiron::systems::IngestPipeline pipeline(arena, std::move(embedder),
+                                               icfg);
+    pipeline.set_progress_callback([](uint32_t current, uint32_t total) {
+      std::cout << "\r  Progress: " << current << " / " << total
+                << " entities" << std::flush;
+    });
+
+    auto result = pipeline.ingest_structured(documents);
+    if (!result) {
+      std::cout << "\n";
+      throw std::runtime_error(result.error());
+    }
+
+    std::cout << "\n\nIngestion complete:\n"
+              << "  Documents read:  " << result->documents_read << "\n"
+              << "  Chunks created:  " << result->chunks_created << "\n"
+              << "  Entities stored: " << result->entities_stored << "\n"
+              << "  HNSW nodes:      " << result->hnsw_nodes << "\n"
+              << "  Graph edges:     " << result->graph_edges << "\n"
+              << "  Elapsed:         " << result->elapsed_ms << " ms\n";
+
+    // T2-01: persist the built graph's edges before flushing.
+    {
+      auto saved =
+          apeiron::core::EdgeStore::save_graph(arena, pipeline.graph());
+      if (!saved.ok) {
+        std::cerr << "Warning: graph edges not persisted: " << saved.error
+                  << "\n";
+      } else {
+        std::cout << "  Edges persisted: " << saved.stored << " records ("
+                  << saved.duplicates << " duplicates skipped)\n";
+      }
+    }
+
+    arena.flush();
+  }
 
   // emodel: the same provenance record shape as `aprn ingest --emodel`.
   if (!emodel.empty()) {
@@ -1743,8 +1928,8 @@ void pipeline_step_analyze(const confy::Value &t,
 }
 
 /// One `export` step: dump the session graph as JSON/CSV via
-/// session_graph_export as-is (no 2-D coordinate column — the Python
-/// layer's export adds the stored Embed2D coordinates on top).
+/// session_graph_export as-is (x/y columns for stored Embed2D points
+/// appear under the same presence rule as the Python layer's export).
 void pipeline_step_export(const confy::Value &t,
                           const std::string &arena_path,
                           const confy::Config &cfg) {

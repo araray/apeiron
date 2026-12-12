@@ -9,7 +9,8 @@
 //     truncation (vs format()'s 50/20-row text caps), failures still emit
 //     a valid {"success":false,...} object
 //   - session_graph_export(): CSV block shape + RFC 4180 field quoting,
-//     JSON round-trip against the live graph
+//     JSON round-trip against the live graph; x/y columns for stored
+//     Embed2D points under the Python layer's presence rule
 //   - arena_component_listing(): registry + edge-store introspection lines
 //
 // The production side is a *writer*, so the test side carries a strict
@@ -882,6 +883,100 @@ TEST_F(JsonExportTest, JsonRoundTrip) {
         EXPECT_LT(row.at(tgt_col).number, static_cast<double>(n));
         EXPECT_TRUE(is_edge_type_name(row.at(type_col).str));
     }
+}
+
+TEST_F(JsonExportTest, Embed2dCoordsColumnsWhenPresent) {
+    ingest_document(sample_document());
+
+    // Store 2-D points for two entities through a WRITABLE session
+    // (set_embed2d registers the Embed2D column on demand), flush,
+    // then reopen read-only: the export presence rule mirrors the Python
+    // layer's — with any point stored, every node row gains x,y before
+    // text; entities without a point export empty cells / nulls.
+    {
+        auto writable = ArenaSession::open(arena_file_.string());
+        ASSERT_TRUE(writable.has_value());
+        ASSERT_GE(writable->node_count(), 3u);
+        ASSERT_TRUE(writable->set_embed2d(0, -1.5f, 2.25f));
+        ASSERT_TRUE(writable->set_embed2d(writable->node_count() - 1,
+                                       3.0f, 0.125f));
+        writable->arena().flush();
+    }
+
+    ArenaSession::Options opts;
+    opts.read_only = true;
+    auto session = ArenaSession::open(arena_file_.string(), opts);
+    ASSERT_TRUE(session.has_value());
+    const uint32_t n = session->node_count();
+    ASSERT_GT(n, 1u);
+
+    // CSV: x,y sit after degree/community and before text, row arity
+    // pinned to the header for every node.
+    const std::string csv = session_graph_export(
+        *session, ExportFormat::CSV, opts.snippet_max_len);
+    const auto records = split_csv(csv);
+    ASSERT_GT(records.size(), static_cast<std::size_t>(n) + 1u);
+
+    const auto& node_header = records[0];
+    const auto col_of = [&node_header](const std::string& name) {
+        const auto it =
+            std::find(node_header.begin(), node_header.end(), name);
+        return it == node_header.end()
+                   ? std::string::npos
+                   : static_cast<std::size_t>(it - node_header.begin());
+    };
+    const std::size_t x_col = col_of("x");
+    const std::size_t y_col = col_of("y");
+    const std::size_t text_col = col_of("text");
+    ASSERT_NE(x_col, std::string::npos);
+    ASSERT_NE(y_col, std::string::npos);
+    ASSERT_NE(text_col, std::string::npos);
+    EXPECT_EQ(y_col, x_col + 1);
+    EXPECT_LT(col_of("degree"), x_col);
+    EXPECT_LT(y_col, text_col);
+
+    for (std::size_t i = 0; i < static_cast<std::size_t>(n); ++i) {
+        const auto& row = records[1u + i];
+        ASSERT_EQ(row.size(), node_header.size()) << "node " << i;
+    }
+    // Entity 0's point round-trips through the CSV cells.
+    const auto& row0 = records[1];
+    EXPECT_DOUBLE_EQ(std::strtod(row0[x_col].c_str(), nullptr), -1.5);
+    EXPECT_DOUBLE_EQ(std::strtod(row0[y_col].c_str(), nullptr), 2.25);
+    // A never-written entity reads back (0,0) through the zero-filled
+    // block — the same values the Python layer's export emits.
+    const auto& row_mid = records[1u + static_cast<std::size_t>(n) / 2];
+    EXPECT_DOUBLE_EQ(std::strtod(row_mid[x_col].c_str(), nullptr), 0.0);
+    EXPECT_DOUBLE_EQ(std::strtod(row_mid[y_col].c_str(), nullptr), 0.0);
+
+    // JSON: same presence rule, values and nulls at the same positions.
+    JsonValue root;
+    ASSERT_NO_THROW(root = json_parse(session_graph_export(
+                        *session, ExportFormat::JSON, opts.snippet_max_len)));
+    const JsonValue* nodes = root.find("nodes");
+    ASSERT_NE(nodes, nullptr);
+    const JsonValue* cols = nodes->find("columns");
+    const JsonValue* rows = nodes->find("rows");
+    ASSERT_NE(cols, nullptr);
+    ASSERT_NE(rows, nullptr);
+    ASSERT_EQ(rows->size(), static_cast<std::size_t>(n));
+    const std::size_t jx = col_index(*cols, "x");
+    const std::size_t jy = col_index(*cols, "y");
+    const std::size_t jtext = col_index(*cols, "text");
+    EXPECT_EQ(jy, jx + 1);
+    EXPECT_LT(jy, jtext);
+    for (uint32_t i = 0; i < n; ++i) {
+        const JsonValue& row = rows->at(static_cast<std::size_t>(i));
+        ASSERT_EQ(row.size(), cols->size()) << "node " << i;
+    }
+    const JsonValue& jrow0 = rows->at(0);
+    EXPECT_EQ(jrow0.at(jx).number, -1.5);
+    EXPECT_EQ(jrow0.at(jy).number, 2.25);
+    const JsonValue& jrow_mid = rows->at(static_cast<std::size_t>(n) / 2);
+    EXPECT_EQ(jrow_mid.at(jx).kind, JsonValue::Kind::Number);
+    EXPECT_EQ(jrow_mid.at(jx).number, 0.0);
+    EXPECT_EQ(jrow_mid.at(jy).kind, JsonValue::Kind::Number);
+    EXPECT_EQ(jrow_mid.at(jy).number, 0.0);
 }
 
 // ---------------------------------------------------------------------------
