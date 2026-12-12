@@ -372,7 +372,7 @@ The overlay in the corner shows the snapshot's source, the node and edge counts 
 
 ### Configuration
 
-The viewer reads the `[visualization]` section of `config/apeiron.toml`:
+The viewer reads the `[viz]` section of `config/apeiron.toml`:
 
 | Key | Default | Meaning |
 | --- | --- | --- |

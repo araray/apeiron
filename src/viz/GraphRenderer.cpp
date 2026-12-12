@@ -212,11 +212,15 @@ uint32_t GraphRenderer::pick_node(
     if (lod_band(camera.zoom, options) == LodBand::CommunityBlobs) {
         return UINT32_MAX;
     }
+    // §7.1: culled nodes are not drawn, so they are not pickable either.
+    std::vector<uint8_t> node_visible;
+    mark_visible_nodes(snap.nodes, options.max_visible_nodes, node_visible);
     // Topmost = highest node id wins ties, scanning downward. The pick
     // radius covers both adjacent LOD representations (the clamped dot
     // and the degree-scaled circle), so a node that is visible in a
     // blend frame is never missed.
     for (uint32_t i = static_cast<uint32_t>(snap.nodes.size()); i-- > 0;) {
+        if (i >= node_visible.size() || node_visible[i] == 0) continue;
         const auto& node = snap.nodes[i];
         const Vec2 sp = camera.world_to_screen(node.pos_x, node.pos_y,
                                              Vec2{viewport_w, viewport_h});
@@ -287,11 +291,23 @@ void GraphRenderer::render(ImDrawList* dl, const core::GraphSnapshot& snap,
     const float w_rich =
         lod_blend_[static_cast<std::size_t>(LodFeature::Rich)].value;
 
+    // §7.1 visibility caps: the node bitmap (highest degrees survive
+    // past the node cap) + the edge weight gate + the hard edge counter
+    // (pick_node rebuilds the same bitmap so picking agrees with what
+    // is on screen).
+    std::vector<uint8_t> node_visible;
+    mark_visible_nodes(snap.nodes, options_.max_visible_nodes, node_visible);
+    const float weight_cutoff =
+        edge_weight_cutoff(snap.edges, options_.max_visible_edges);
+    uint32_t edges_drawn = 0;
+
     // -- §4.1.4 extreme overview: communities as colored hulls -----------
     if (w_blobs > 0.0f && !snap.nodes.empty()) {
         std::unordered_map<uint32_t, std::vector<ImVec2>> by_community;
         by_community.reserve(snap.nodes.size());
-        for (const auto& node : snap.nodes) {
+        for (std::size_t i = 0; i < snap.nodes.size(); ++i) {
+            if (node_visible[i] == 0) continue;
+            const auto& node = snap.nodes[i];
             const Vec2 sp = camera.world_to_screen(node.pos_x, node.pos_y,
                                                    viewport);
             by_community[node.community].emplace_back(origin_x + sp.x,
@@ -327,7 +343,16 @@ void GraphRenderer::render(ImDrawList* dl, const core::GraphSnapshot& snap,
                     edge.target >= snap.nodes.size()) {
                     continue;  // corrupt snapshot: skip rather than crash
                 }
+                // §7.1 caps: heaviest edges first, endpoints must both be
+                // visible, hard stop once the edge budget is spent.
+                if (edge.weight < weight_cutoff) continue;
+                if (node_visible[edge.source] == 0 ||
+                    node_visible[edge.target] == 0) {
+                    continue;
+                }
+                if (edges_drawn >= options_.max_visible_edges) continue;
                 if (static_cast<uint32_t>(edge.type) != type_bucket) continue;
+                ++edges_drawn;
                 const auto& na = snap.nodes[edge.source];
                 const auto& nb = snap.nodes[edge.target];
                 const Vec2 sa = camera.world_to_screen(na.pos_x, na.pos_y,
@@ -346,7 +371,9 @@ void GraphRenderer::render(ImDrawList* dl, const core::GraphSnapshot& snap,
                            static_cast<uint8_t>(apeiron::core::EdgeType::
                                                     Physarum)) {
                     const float width =
-                        1.0f + std::log2(1.0f + edge.conductivity) * 2.0f;
+                        options_.edge_width_base +
+                        std::log2(1.0f + edge.conductivity) *
+                            options_.physarum_width_scale;
                     // §4.1.2 "Solid, glow": a translucent cyan underlay,
                     // then the conductivity-scaled river on top.
                     dl->AddLine(pa, pb,
@@ -354,7 +381,7 @@ void GraphRenderer::render(ImDrawList* dl, const core::GraphSnapshot& snap,
                                 width * 2.5f);
                     dl->AddLine(pa, pb, color, width);
                 } else {
-                    dl->AddLine(pa, pb, color, 1.0f);
+                    dl->AddLine(pa, pb, color, options_.edge_width_base);
                 }
                 // §4.1.4 rich detail: edge weight annotations.
                 if (w_rich > 0.0f) {
@@ -392,6 +419,11 @@ void GraphRenderer::render(ImDrawList* dl, const core::GraphSnapshot& snap,
     }
     uint32_t node_index = 0;
     for (const auto& node : snap.nodes) {
+        // §7.1 node cap: culled nodes draw nothing in any band.
+        if (node_visible[node_index] == 0) {
+            ++node_index;
+            continue;
+        }
         const Vec2 sp =
             camera.world_to_screen(node.pos_x, node.pos_y, viewport);
         const ImVec2 center{origin_x + sp.x, origin_y + sp.y};

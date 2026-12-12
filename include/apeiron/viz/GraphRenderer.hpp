@@ -38,6 +38,10 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
+#include <limits>
+#include <numeric>
+#include <vector>
 
 struct ImDrawList;
 
@@ -99,6 +103,16 @@ public:
         float dash_gap        = 2.0f;
         /// pick_node slop beyond the drawn radius (screen px).
         float pick_slop      = 2.0f;
+        // -- §4.1.2 widths + §7.1 visibility caps -------------------------
+        /// Base edge width (px); Physarum rivers grow on top of it by
+        /// log2(1 + conductivity) * physarum_width_scale (§4.1.2).
+        float edge_width_base = 1.0f;
+        float physarum_width_scale = 2.0f;
+        /// §7.1 caps for very large snapshots: past the node cap only the
+        /// highest-degree nodes stay visible; past the edge cap only the
+        /// heaviest edges draw. 0 = unlimited.
+        uint32_t max_visible_nodes = 50000;
+        uint32_t max_visible_edges = 100000;
     };
 
     /// Render the snapshot into `dl`. `origin_x/y` + `viewport_w/h` are
@@ -214,6 +228,52 @@ public:
             static_cast<float>(elapsed) / static_cast<float>(total);
         const float s = t * t * (3.0f - 2.0f * t);
         return start + (target - start) * s;
+    }
+
+    /// §7.1 node visibility under a cap: marks every node visible (the
+    /// vector is resized to the range) while the count fits; past the cap
+    /// exactly `cap` winners stay — highest degree first, index order
+    /// breaking ties, so the cull is deterministic across runs. cap 0 =
+    /// everyone visible.
+    template <typename NodeRange>
+    static void mark_visible_nodes(const NodeRange& nodes, uint32_t cap,
+                                  std::vector<uint8_t>& visible) {
+        visible.assign(std::size(nodes), uint8_t{1});
+        if (cap == 0 || nodes.size() <= cap) return;
+        std::vector<uint32_t> order(nodes.size());
+        std::iota(order.begin(), order.end(), 0u);
+        std::partial_sort(
+            order.begin(), order.begin() + static_cast<std::ptrdiff_t>(cap),
+            order.end(), [&nodes](uint32_t a, uint32_t b) {
+                const uint32_t da = nodes[a].degree;
+                const uint32_t db = nodes[b].degree;
+                return da > db || (da == db && a < b);
+            });
+        std::fill(visible.begin(), visible.end(), uint8_t{0});
+        for (uint32_t i = 0; i < cap; ++i) {
+            visible[order[i]] = 1;
+        }
+    }
+
+    /// §7.1 edge gate under a cap: the weight an edge must reach to draw
+    /// when more than `cap` edges exist — the cap'th largest weight
+    /// (edges at or above it pass, so ties can draw a few extra). A
+    /// fitting count or cap 0 = no gate (−∞).
+    template <typename EdgeRange>
+    [[nodiscard]] static float edge_weight_cutoff(const EdgeRange& edges,
+                                                 uint32_t cap) {
+        if (cap == 0 || edges.size() <= cap) {
+            return -std::numeric_limits<float>::infinity();
+        }
+        std::vector<float> weights;
+        weights.reserve(edges.size());
+        for (const auto& edge : edges) {
+            weights.push_back(edge.weight);
+        }
+        std::partial_sort(
+            weights.begin(), weights.begin() + static_cast<std::ptrdiff_t>(cap),
+            weights.end(), [](float a, float b) { return a > b; });
+        return weights[cap - 1];
     }
 
     [[nodiscard]] const Options& options() const noexcept { return options_; }

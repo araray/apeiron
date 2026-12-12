@@ -23,8 +23,12 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
+#include <vector>
 
 using namespace apeiron;
 using apeiron::viz::GraphRenderer;
@@ -43,6 +47,14 @@ GraphSnapshot::Node make_node(uint32_t degree, float sheaf_score = 0.0f) {
     node.sheaf_score = sheaf_score;
     node.degree = degree;
     return node;
+}
+
+GraphSnapshot::Edge make_edge(uint32_t source, uint32_t target,
+                             float weight, float conductivity = 0.0f,
+                             uint8_t type = static_cast<uint8_t>(
+                                 apeiron::core::EdgeType::Original)) {
+    return GraphSnapshot::Edge{source, target, weight, conductivity, 0.0f,
+                               type};
 }
 
 /// The §4.1.1 law with default options: r = 4 + log2(1+degree) * 1.6.
@@ -247,4 +259,92 @@ TEST(GraphRendererMath, BlendWeightIsMonotonicInSteps) {
         prev = w;
     }
     EXPECT_FLOAT_EQ(prev, 1.0f);
+}
+
+// ---- §7.1: visibility caps ----------------------------------------------------
+
+TEST(GraphRendererMath, MarkVisibleNodesAllVisibleWhileUnderCap) {
+    std::vector<GraphSnapshot::Node> nodes;
+    for (uint32_t i = 0; i < 10; ++i) {
+        nodes.push_back(make_node(i));
+    }
+    std::vector<uint8_t> visible;
+    GraphRenderer::mark_visible_nodes(nodes, 10, visible);
+    ASSERT_EQ(visible.size(), nodes.size());
+    EXPECT_EQ(std::count(visible.begin(), visible.end(), 1), 10);
+}
+
+TEST(GraphRendererMath, MarkVisibleNodesCapZeroIsUnlimited) {
+    std::vector<GraphSnapshot::Node> nodes;
+    for (uint32_t i = 0; i < 10; ++i) {
+        nodes.push_back(make_node(i));
+    }
+    std::vector<uint8_t> visible;
+    GraphRenderer::mark_visible_nodes(nodes, 0, visible);
+    ASSERT_EQ(visible.size(), nodes.size());
+    EXPECT_EQ(std::count(visible.begin(), visible.end(), 1), 10);
+}
+
+TEST(GraphRendererMath, MarkVisibleNodesKeepsHighestDegrees) {
+    // Degrees shuffled on purpose: the cap must select by degree, not
+    // by position. cap 4 → degrees 9, 8, 7, 6 stay visible.
+    const std::array<uint32_t, 10> degrees{3, 9, 1, 7, 0, 5, 2, 8, 4, 6};
+    std::vector<GraphSnapshot::Node> nodes;
+    for (const uint32_t d : degrees) {
+        nodes.push_back(make_node(d));
+    }
+    std::vector<uint8_t> visible;
+    GraphRenderer::mark_visible_nodes(nodes, 4, visible);
+    ASSERT_EQ(visible.size(), nodes.size());
+    EXPECT_EQ(std::count(visible.begin(), visible.end(), 1), 4);
+    for (std::size_t i = 0; i < degrees.size(); ++i) {
+        EXPECT_EQ(static_cast<int>(visible[i]),
+                  degrees[i] >= 6 ? 1 : 0)
+            << "index " << i;
+    }
+}
+
+TEST(GraphRendererMath, MarkVisibleNodesBreaksDegreeTiesByIndex) {
+    // Equal degrees: the earliest indices win the cap (deterministic
+    // across runs).
+    std::vector<GraphSnapshot::Node> nodes;
+    for (uint32_t i = 0; i < 6; ++i) {
+        nodes.push_back(make_node(5));
+    }
+    std::vector<uint8_t> visible;
+    GraphRenderer::mark_visible_nodes(nodes, 3, visible);
+    const std::vector<uint8_t> want{1, 1, 1, 0, 0, 0};
+    EXPECT_EQ(visible, want);
+}
+
+TEST(GraphRendererMath, EdgeWeightCutoffIsMinusInfinityWhenEdgesFit) {
+    std::vector<GraphSnapshot::Edge> edges;
+    for (uint32_t i = 0; i < 5; ++i) {
+        edges.push_back(make_edge(0, 1, static_cast<float>(i)));
+    }
+    const float no_gate = -std::numeric_limits<float>::infinity();
+    // Fitting count: no gate.
+    EXPECT_FLOAT_EQ(GraphRenderer::edge_weight_cutoff(edges, 5), no_gate);
+    // §7.1: cap 0 = unlimited.
+    EXPECT_FLOAT_EQ(GraphRenderer::edge_weight_cutoff(edges, 0), no_gate);
+}
+
+TEST(GraphRendererMath, EdgeWeightCutoffIsKthLargestWeight) {
+    const std::array<float, 7> weights{0.1f, 0.9f, 0.3f, 0.7f,
+                                      0.5f, 0.2f, 0.8f};
+    std::vector<GraphSnapshot::Edge> edges;
+    for (const float w : weights) {
+        edges.push_back(make_edge(0, 1, w));
+    }
+    // cap 4 → the 4th largest weight (0.5) is the gate; at least `cap`
+    // edges sit at/above it (exactly 4 here: 0.9, 0.8, 0.7, 0.5).
+    const float cutoff = GraphRenderer::edge_weight_cutoff(edges, 4);
+    EXPECT_FLOAT_EQ(cutoff, 0.5f);
+    std::size_t passing = 0;
+    for (const float w : weights) {
+        if (w >= cutoff) ++passing;
+    }
+    EXPECT_GE(passing, std::size_t{4});
+    // cap 1 gates everything below the single largest weight.
+    EXPECT_FLOAT_EQ(GraphRenderer::edge_weight_cutoff(edges, 1), 0.9f);
 }

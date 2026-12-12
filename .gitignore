@@ -101,3 +101,4 @@ venv/
 .venv-nb/
 __pycache__/
 wt/
+imgui.ini

@@ -415,46 +415,9 @@ void step_layout(GraphSnapshot& snap, LayoutRunner& lr,
 
 // ---- renderer options from config -------------------------------------------
 
-/// Requires-guarded wiring of the §4.1.4/§7.1 LOD-ladder keys.
-/// GraphRenderer is reworked in a parallel worktree; each assignment
-/// activates automatically when its field exists at merge time (the
-/// discarded branch is not instantiated when it doesn't).
-template <typename OptionsT>
-void apply_lod_options(OptionsT& opts, const VizConfig& cfg) {
-    if constexpr (requires { opts.zoom_threshold_overview; }) {
-        opts.zoom_threshold_overview =
-            static_cast<decltype(opts.zoom_threshold_overview)>(
-                cfg.zoom_threshold_overview);
-    }
-    if constexpr (requires { opts.zoom_threshold_detail; }) {
-        opts.zoom_threshold_detail =
-            static_cast<decltype(opts.zoom_threshold_detail)>(
-                cfg.zoom_threshold_detail);
-    }
-    if constexpr (requires { opts.max_visible_nodes; }) {
-        opts.max_visible_nodes =
-            static_cast<decltype(opts.max_visible_nodes)>(
-                cfg.max_visible_nodes);
-    }
-    if constexpr (requires { opts.max_visible_edges; }) {
-        opts.max_visible_edges =
-            static_cast<decltype(opts.max_visible_edges)>(
-                cfg.max_visible_edges);
-    }
-    if constexpr (requires { opts.edge_width_base; }) {
-        opts.edge_width_base =
-            static_cast<decltype(opts.edge_width_base)>(
-                cfg.edge_width_base);
-    }
-    if constexpr (requires { opts.edge_width_physarum_scale; }) {
-        opts.edge_width_physarum_scale =
-            static_cast<decltype(opts.edge_width_physarum_scale)>(
-                cfg.edge_width_physarum_scale);
-    }
-}
-
-/// GraphRenderer options from the [viz] keys: the fields the 8c renderer
-/// exposes are assigned directly; the LOD ladder rides the guarded path.
+/// GraphRenderer options from the [viz] keys (§7.1) — direct field
+/// assignments (the 8c renderer owns all the fields). Negative caps
+/// clamp to 0 = unlimited.
 apeiron::viz::GraphRenderer::Options build_renderer_options(
     const VizConfig& cfg) {
     apeiron::viz::GraphRenderer::Options opts;
@@ -463,11 +426,22 @@ apeiron::viz::GraphRenderer::Options build_renderer_options(
     opts.border_width = static_cast<float>(cfg.node_border_width);
     opts.selected_border =
         static_cast<float>(cfg.node_border_width_selected);
-    opts.label_zoom_threshold =
-        static_cast<float>(cfg.zoom_threshold_labels);
+    // §4.1.4 ladder edges: the three §7.1 zoom thresholds map onto
+    // blobs_below / labels_above / rich_above (the interior dot band
+    // stays at the spec's 0.5 default).
+    opts.lod_blobs_below = static_cast<float>(cfg.zoom_threshold_overview);
+    opts.lod_labels_above = static_cast<float>(cfg.zoom_threshold_labels);
+    opts.lod_rich_above = static_cast<float>(cfg.zoom_threshold_detail);
+    // §4.1.2 widths + §7.1 visibility caps.
+    opts.edge_width_base = static_cast<float>(cfg.edge_width_base);
+    opts.physarum_width_scale =
+        static_cast<float>(cfg.edge_width_physarum_scale);
+    opts.max_visible_nodes =
+        static_cast<uint32_t>(std::max(0, cfg.max_visible_nodes));
+    opts.max_visible_edges =
+        static_cast<uint32_t>(std::max(0, cfg.max_visible_edges));
     opts.dash_length = static_cast<float>(cfg.edge_dash_length);
     opts.dash_gap = static_cast<float>(cfg.edge_dash_gap);
-    apply_lod_options(opts, cfg);
     return opts;
 }
 
