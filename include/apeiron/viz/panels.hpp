@@ -1,0 +1,43 @@
+// include/apeiron/viz/panels.hpp
+// ============================================================================
+// Apeiron — 8d panel contract (viz spec §4.2 Inspector, §4.6 Command Bar,
+// phase-8d Lens Controls)
+// ============================================================================
+//
+// The 8d panels live in their own TUs (InspectorPanel, CommandBar,
+// LensControls) and never reach into the app's state directly. Every
+// cross-panel effect travels through the two sinks below; each panel's
+// draw entry point and its own state struct are declared in that
+// panel's own header, and main_viz.cpp — the app — owns the state
+// objects, wires the sinks, and calls the draw functions.
+//
+// This header is the single shared piece: it stays ImGui-free and
+// self-contained so every panel TU and the always-built test suite can
+// include it. Panels must not edit it; interface changes are
+// coordinator territory.
+//
+// ============================================================================
+
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <string_view>
+
+namespace apeiron::viz {
+
+/// Run one CQL statement against the loaded snapshot. The app wires
+/// this to the SnapshotQuery bridge (a core::Graph rebuilt from the
+/// snapshot + a query::Executor over it); results land in the
+/// command bar's shared output area. Inspector actions emit their CQL
+/// through the same sink (PATHFIND for "Run Physarum from here",
+/// CONSISTENCY for "Check consistency").
+using CqlSink = std::function<void(std::string_view cql)>;
+
+/// Select a graph node in the canvas (core::kInvalidNode clears the
+/// selection). Clicking a node id in command-bar results, a
+/// neighbors-table row in the inspector, or a Mapper member all route
+/// through this.
+using SelectionSink = std::function<void(uint32_t node_id)>;
+
+} // namespace apeiron::viz
