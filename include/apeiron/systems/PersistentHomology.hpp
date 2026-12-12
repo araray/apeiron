@@ -115,6 +115,37 @@ struct HomologyConfig {
     uint32_t dim,
     const HomologyConfig& config = {});
 
+/// Per-entity dimension-0 persistence (merge heights).
+///
+/// For each point, returns the filtration value at which the connected
+/// component containing that point merges with another component — the death
+/// of the point's dimension-0 bar (all dimension-0 bars are born at 0,
+/// so the merge height is also the bar's persistence). Points whose
+/// component never merges (they belong to a final connected component)
+/// receive `kInfiniteBar`.
+///
+/// This is the per-entity aggregation of the dimension-0 barcode used to
+/// populate `TopologyComponent::persistence`: each merge in the
+/// filtration is attributed to every member of the dying component.
+///
+/// @param distance_fn  Symmetric pairwise distance: (i, j) → float, i < j.
+/// @param n            Number of points.
+/// @param config       Computation parameters (filtration building matches
+///                     compute_persistence exactly).
+/// @returns            Merge height per point (size n).
+[[nodiscard]] std::vector<float> compute_dim0_merge_heights(
+    const std::function<float(uint32_t, uint32_t)>& distance_fn,
+    uint32_t n,
+    const HomologyConfig& config = {});
+
+/// Convenience: per-entity dimension-0 merge heights from raw vectors
+/// using L2 distance (same layout as compute_persistence_from_vectors).
+[[nodiscard]] std::vector<float> compute_dim0_merge_heights_from_vectors(
+    const float* vectors,
+    uint32_t n,
+    uint32_t dim,
+    const HomologyConfig& config = {});
+
 /// Compute summary statistics from persistence intervals.
 [[nodiscard]] PersistenceStats persistence_stats(
     const std::vector<PersistenceInterval>& intervals);

@@ -195,7 +195,7 @@ Executor::Executor(ExecutorContext ctx) : ctx_(std::move(ctx)) {}
 
 QueryResult Executor::run(std::string_view query) {
     auto result = parse(query);
-    if (!result) return QueryResult{.success = false, .message = result.error().format()};
+    if (!result) return QueryResult{.success = false, .message = result.error().format(), .data = {}};
     return execute(*result);
 }
 
@@ -210,13 +210,14 @@ QueryResult Executor::execute(const Statement& stmt) {
         if constexpr (std::is_same_v<T, SearchStmt>)   return exec_search(s);
         if constexpr (std::is_same_v<T, HomologyStmt>) return exec_homology(s);
         if constexpr (std::is_same_v<T, ConsistencyStmt>) return exec_consistency(s);
+        if constexpr (std::is_same_v<T, CommunityStmt>) return exec_community(s);
         if constexpr (std::is_same_v<T, StatsStmt>)    return exec_stats(s);
         if constexpr (std::is_same_v<T, HelpStmt>)     return exec_help(s);
     }, stmt);
 }
 
 QueryResult Executor::exec_select(const SelectStmt& stmt) {
-    if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded"};
+    if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded", .data = {}};
     auto& g = *ctx_.graph;
 
     if (stmt.source == SelectSource::Nodes || stmt.source == SelectSource::Graph) {
@@ -226,7 +227,7 @@ QueryResult Executor::exec_select(const SelectStmt& stmt) {
             rows.push_back(NodeRow{
                 .node_id = i, .degree = g.degree(i),
                 .community = (ctx_.communities && i < ctx_.communities->size())
-                             ? (*ctx_.communities)[i] : 0u});
+                             ? (*ctx_.communities)[i] : 0u, .text_snippet = {}});
         }
         return QueryResult{.success = true,
                            .message = std::to_string(rows.size()) + " node(s) matched",
@@ -254,7 +255,7 @@ QueryResult Executor::exec_select(const SelectStmt& stmt) {
         }
         if (!mr)
             return QueryResult{.success = false,
-                               .message = "No Mapper result. Run MAPPER first."};
+                               .message = "No Mapper result. Run MAPPER first.", .data = {}};
         std::vector<ClusterRow> rows;
         for (auto& rn : mr->nodes)
             rows.push_back(ClusterRow{.cluster_id = rn.id,
@@ -265,7 +266,7 @@ QueryResult Executor::exec_select(const SelectStmt& stmt) {
                            .message = std::to_string(rows.size()) + " cluster(s)",
                            .data = std::move(rows)};
     }
-    return QueryResult{.success = false, .message = "Unsupported source"};
+    return QueryResult{.success = false, .message = "Unsupported source", .data = {}};
 }
 
 // ---- get_arg template specializations ---------------------------------------
@@ -313,7 +314,7 @@ template<> std::string Executor::get_arg(
 // ---- Statement executors ----------------------------------------------------
 
 QueryResult Executor::exec_predict(const PredictStmt& stmt) {
-    if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded"};
+    if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded", .data = {}};
     systems::CannistraciHebbConfig cfg;
     cfg.threshold = get_arg(stmt.params, "threshold", 0.1f);  // spec §9.3
     cfg.max_proposals = static_cast<uint32_t>(
@@ -332,12 +333,12 @@ QueryResult Executor::exec_predict(const PredictStmt& stmt) {
 }
 
 QueryResult Executor::exec_pathfind(const PathfindStmt& stmt) {
-    if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded"};
+    if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded", .data = {}};
     auto& g = *ctx_.graph;
     if (stmt.source >= g.num_nodes() || stmt.target >= g.num_nodes())
         return QueryResult{.success = false,
                            .message = "Node out of range (graph has " +
-                                      std::to_string(g.num_nodes()) + " nodes)"};
+                                      std::to_string(g.num_nodes()) + " nodes)", .data = {}};
     // Context config is the base; CQL named args override when provided.
     systems::PhysarumConfig cfg = ctx_.physarum;
     cfg.iterations = static_cast<uint32_t>(
@@ -356,18 +357,54 @@ QueryResult Executor::exec_pathfind(const PathfindStmt& stmt) {
 }
 
 QueryResult Executor::exec_nearest(const NearestStmt& stmt) {
-    if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded"};
+    if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded", .data = {}};
     auto& g = *ctx_.graph;
     if (stmt.node_id >= g.num_nodes())
-        return QueryResult{.success = false, .message = "Node out of range"};
+        return QueryResult{.success = false, .message = "Node out of range", .data = {}};
 
     if (ctx_.nn_search) {
-        auto results = ctx_.nn_search(stmt.node_id, stmt.k);
-        std::vector<NodeRow> rows;
+        // T1B-11 CH→HNSW feedback loop: fetch a wider candidate set
+        // (max(k, ef_search)) so graph rerank has room to promote
+        // graph-linked candidates past pure-distance order, rerank, then
+        // keep the top-k. With rerank disabled the fetch is exactly k,
+        // so the pre-rerank behaviour is preserved bit for bit.
+        const float w = ctx_.graph_rerank_weight;
+        std::size_t fetch = static_cast<std::size_t>(stmt.k);
+        if (w > 0.0f) {
+            const std::size_t ef = ctx_.hnsw_index
+                ? static_cast<std::size_t>(ctx_.hnsw_index->ef_search())
+                : core::kRerankCandidateFloor;
+            fetch = std::max<std::size_t>(fetch, ef);
+        }
+        auto results = ctx_.nn_search(stmt.node_id, static_cast<uint32_t>(fetch));
+
+        // nn_search speaks graph node ids (executor boundary convention);
+        // stage the candidates as SearchResult rows for the reranker.
+        std::vector<core::SearchResult> cands;
+        cands.reserve(results.size());
         for (auto& [nid, dist] : results)
-            rows.push_back(NodeRow{.node_id = nid, .degree = g.degree(nid), .ch_score = dist});
+            cands.push_back(core::SearchResult{
+                .entity_id = static_cast<EntityId>(nid),
+                .distance = dist});
+
+        if (w > 0.0f) {
+            const core::GraphReranker reranker(
+                core::GraphRerankConfig{.weight = w});
+            cands = reranker.rerank(stmt.node_id, std::move(cands), &g);
+        }
+        if (cands.size() > static_cast<std::size_t>(stmt.k))
+            cands.resize(static_cast<std::size_t>(stmt.k));
+
+        std::vector<NodeRow> rows;
+        rows.reserve(cands.size());
+        for (auto& r : cands) {
+            const auto nid = static_cast<uint32_t>(r.entity_id);
+            rows.push_back(NodeRow{.node_id = nid, .degree = g.degree(nid),
+                                   .ch_score = r.distance, .text_snippet = {}});
+        }
         return QueryResult{.success = true,
-                           .message = std::to_string(rows.size()) + " nearest of " + std::to_string(stmt.node_id),
+                           .message = std::to_string(rows.size()) + " nearest of " +
+                                      std::to_string(stmt.node_id),
                            .data = std::move(rows)};
     }
     // Fallback: graph neighbors
@@ -378,7 +415,7 @@ QueryResult Executor::exec_nearest(const NearestStmt& stmt) {
         if (count >= stmt.k) break;
         rows.push_back(NodeRow{.node_id = e.target, .degree = g.degree(e.target),
                                .community = (ctx_.communities && e.target < ctx_.communities->size())
-                                            ? (*ctx_.communities)[e.target] : 0u});
+                                            ? (*ctx_.communities)[e.target] : 0u, .text_snippet = {}});
         ++count;
     }
     return QueryResult{.success = true,
@@ -388,7 +425,7 @@ QueryResult Executor::exec_nearest(const NearestStmt& stmt) {
 }
 
 QueryResult Executor::exec_mapper(const MapperStmt& stmt) {
-    if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded"};
+    if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded", .data = {}};
     systems::MapperConfig cfg;
     cfg.num_intervals = static_cast<uint32_t>(
         get_arg(stmt.params, "intervals", static_cast<int64_t>(cfg.num_intervals)));
@@ -408,12 +445,16 @@ QueryResult Executor::exec_mapper(const MapperStmt& stmt) {
     else
         return QueryResult{.success = false,
                            .message = "Unknown lens '" + stmt.lens +
-                                      "'. Valid lenses: degree, eccentricity, density, component"};
+                                      "'. Valid lenses: degree, eccentricity, density, component", .data = {}};
 
     systems::Mapper mapper(cfg);
     auto owned = std::make_shared<systems::MapperResult>(
         mapper.compute(g, lens));
     ctx_.mapper_result_owned = owned;  // publish for SELECT * FROM clusters
+
+    if (ctx_.arena && ctx_.node_entity) {
+        systems::persist_mapper_clusters(*ctx_.arena, *owned, ctx_.node_entity);
+    }
 
     std::vector<ClusterRow> rows;
     for (auto& rn : owned->nodes)
@@ -430,18 +471,18 @@ QueryResult Executor::exec_search(const SearchStmt& stmt) {
     // SEARCH requires: HNSW index + embedding callback
     if (!ctx_.hnsw_index) {
         return QueryResult{.success = false,
-                           .message = "No HNSW index available. Load data first."};
+                           .message = "No HNSW index available. Load data first.", .data = {}};
     }
     if (!ctx_.embed_text || ctx_.embed_dim == 0) {
         return QueryResult{.success = false,
-                           .message = "No embedding provider available."};
+                           .message = "No embedding provider available.", .data = {}};
     }
 
     // Embed the query text
     std::vector<float> query_vec(ctx_.embed_dim);
     if (!ctx_.embed_text(stmt.query_text, query_vec)) {
         return QueryResult{.success = false,
-                           .message = "Failed to embed query text."};
+                           .message = "Failed to embed query text.", .data = {}};
     }
 
     // Search the HNSW index
@@ -494,14 +535,14 @@ QueryResult Executor::exec_search(const SearchStmt& stmt) {
 
 QueryResult Executor::exec_homology(const HomologyStmt& stmt) {
     if (!ctx_.graph) {
-        return QueryResult{.success = false, .message = "No graph loaded"};
+        return QueryResult{.success = false, .message = "No graph loaded", .data = {}};
     }
 
     auto& g = *ctx_.graph;
     uint32_t n = g.num_nodes();
     if (n < 2) {
         return QueryResult{.success = false,
-                           .message = "Need at least 2 nodes for homology"};
+                           .message = "Need at least 2 nodes for homology", .data = {}};
     }
 
     // Parse parameters
@@ -535,6 +576,7 @@ QueryResult Executor::exec_homology(const HomologyStmt& stmt) {
     cfg.max_threshold = threshold;
 
     std::vector<systems::PersistenceInterval> intervals;
+    std::vector<float> merge_heights;
 
     if (ctx_.get_vector && ctx_.embed_dim > 0) {
         // Use raw vectors for distance computation (more accurate)
@@ -549,6 +591,10 @@ QueryResult Executor::exec_homology(const HomologyStmt& stmt) {
         }
         intervals = systems::compute_persistence_from_vectors(
             sample_vecs.data(), sample, ctx_.embed_dim, cfg);
+        if (ctx_.arena && ctx_.node_entity) {
+            merge_heights = systems::compute_dim0_merge_heights_from_vectors(
+                sample_vecs.data(), sample, ctx_.embed_dim, cfg);
+        }
     } else {
         // Fall back to graph-based shortest-path distance
         auto dist_fn = [&g](uint32_t i, uint32_t j) -> float {
@@ -560,6 +606,13 @@ QueryResult Executor::exec_homology(const HomologyStmt& stmt) {
             return 100.0f; // Large distance for disconnected pairs
         };
         intervals = systems::compute_persistence(dist_fn, sample, cfg);
+        if (ctx_.arena && ctx_.node_entity) {
+            merge_heights = systems::compute_dim0_merge_heights(dist_fn, sample, cfg);
+        }
+    }
+
+    if (!merge_heights.empty() && ctx_.arena && ctx_.node_entity) {
+        systems::persist_persistence(*ctx_.arena, merge_heights, ctx_.node_entity);
     }
 
     auto stats = systems::persistence_stats(intervals);
@@ -582,19 +635,19 @@ QueryResult Executor::exec_homology(const HomologyStmt& stmt) {
 
 QueryResult Executor::exec_consistency(const ConsistencyStmt& stmt) {
     if (!ctx_.graph) {
-        return QueryResult{.success = false, .message = "No graph loaded"};
+        return QueryResult{.success = false, .message = "No graph loaded", .data = {}};
     }
     if (!ctx_.get_vector || ctx_.embed_dim == 0) {
         return QueryResult{.success = false,
                            .message = "No embedding vectors available. "
-                                      "CONSISTENCY requires vectors (load data with embeddings first)."};
+                                      "CONSISTENCY requires vectors (load data with embeddings first).", .data = {}};
     }
 
     auto& g = *ctx_.graph;
     uint32_t n = g.num_nodes();
     if (n < 2) {
         return QueryResult{.success = false,
-                           .message = "Need at least 2 nodes for consistency check"};
+                           .message = "Need at least 2 nodes for consistency check", .data = {}};
     }
 
     // Parse parameters
@@ -650,8 +703,45 @@ QueryResult Executor::exec_consistency(const ConsistencyStmt& stmt) {
         .data = std::move(cqr)};
 }
 
+QueryResult Executor::exec_community(const CommunityStmt& stmt) {
+    if (!ctx_.graph) {
+        return QueryResult{.success = false, .message = "No graph loaded", .data = {}};
+    }
+    auto& g = *ctx_.graph;
+    if (g.num_nodes() == 0) {
+        return QueryResult{.success = false, .message = "Graph is empty", .data = {}};
+    }
+
+    // Context config is the base; CQL named args override when provided.
+    systems::LouvainConfig cfg = ctx_.community;
+    cfg.max_iterations = static_cast<uint32_t>(
+        get_arg(stmt.params, "iterations", static_cast<int64_t>(cfg.max_iterations)));
+    cfg.seed = static_cast<uint64_t>(
+        get_arg(stmt.params, "seed", static_cast<int64_t>(cfg.seed)));
+
+    auto result = systems::louvain(g, cfg);
+
+    // Refresh the in-memory labels so SELECT/WHERE see the new partition.
+    if (ctx_.communities) {
+        ctx_.communities->assign(result.community_ids.begin(),
+                                 result.community_ids.end());
+    }
+
+    const bool persisted = (ctx_.arena && ctx_.node_entity)
+        ? systems::persist_communities(
+              *ctx_.arena, result.community_ids, ctx_.node_entity)
+        : false;
+
+    std::ostringstream oss;
+    oss << "Louvain: " << result.num_communities << " communities, modularity "
+        << std::fixed << std::setprecision(4) << result.modularity
+        << (persisted ? " (persisted to TopologyComponent)"
+                      : " (arena not writable: labels in memory only)");
+    return QueryResult{.success = true, .message = oss.str(), .data = {}};
+}
+
 QueryResult Executor::exec_stats([[maybe_unused]] const StatsStmt& stmt) {
-    if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded"};
+    if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded", .data = {}};
     auto& g = *ctx_.graph;
     uint32_t n = g.num_nodes();
     auto m = g.num_edges() / 2;
@@ -685,7 +775,7 @@ QueryResult Executor::exec_stats([[maybe_unused]] const StatsStmt& stmt) {
         << "  HNSW:           " << hnsw_e << "\n"
         << "  Hallucinated:   " << hallucinated << "\n"
         << "  Physarum:       " << physarum_e;
-    return QueryResult{.success = true, .message = oss.str()};
+    return QueryResult{.success = true, .message = oss.str(), .data = {}};
 }
 
 QueryResult Executor::exec_help([[maybe_unused]] const HelpStmt& stmt) {
@@ -698,12 +788,13 @@ QueryResult Executor::exec_help([[maybe_unused]] const HelpStmt& stmt) {
         "  SELECT * FROM clusters                    Query Mapper clusters\n"
         "  PREDICT [threshold=F] [max=N]             CH link prediction (threshold=0.1, max=1000)\n"
         "  PATHFIND src TO dst [iterations=N] [decay=F]  Physarum pathfinding (defaults: physarum.* config)\n"
-        "  NEAREST node_id [k=N]                     Find nearest neighbors (k=5)\n"
+        "  NEAREST node_id [k=N]                     k-NN with graph-link rerank (k=5)\n"
         "  SEARCH \"text\" [k=N]                       Semantic search by text (k=10)\n"
         "  HOMOLOGY [max_dim=N] [threshold=F] [sample=N]  Persistence barcodes (sample=0 = auto)\n"
         "  CONSISTENCY [threshold=F] [sample=N] [scope=global|local]  Sheaf check (scope reserved)\n"
         "  MAPPER [intervals=N] [overlap=F] [eps=F] [min_pts=N] [lens=degree|eccentricity|density|component]\n"
         "                                            TDA Mapper (intervals=10, overlap=0.3, eps=0.5, min_pts=3)\n"
+        "  COMMUNITY [iterations=N] [seed=N]            Louvain communities (persisted when arena writable)\n"
         "  STATS                                     Show graph statistics\n"
         "  HELP                                      This help text\n\n"
         "WHERE conditions:\n"
@@ -720,7 +811,7 @@ QueryResult Executor::exec_help([[maybe_unused]] const HelpStmt& stmt) {
         "  cond AND cond      Boolean conjunction\n"
         "  cond OR cond       Boolean disjunction\n"
         "  NOT cond           Boolean negation\n"
-        "  (cond)             Grouping"};
+        "  (cond)             Grouping", .data = {}};
 }
 
 // ---- Condition evaluation ---------------------------------------------------

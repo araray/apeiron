@@ -17,6 +17,7 @@
 //   - SearchStmt:   SEARCH "text" [k=N]
 //   - HomologyStmt: HOMOLOGY [max_dim=N] [threshold=F] [sample=N]
 //   - ConsistencyStmt: CONSISTENCY [threshold=F] [sample=N] [scope=global|local]
+//   - CommunityStmt: COMMUNITY [iterations=N] [seed=N]
 //   - StatsStmt:    STATS
 //   - HelpStmt:     HELP
 //
@@ -179,6 +180,11 @@ struct ConsistencyStmt {
     std::vector<NamedArg> params;
 };
 
+/// COMMUNITY [iterations=N] [seed=N]
+struct CommunityStmt {
+    std::vector<NamedArg> params;
+};
+
 /// STATS — display graph statistics
 struct StatsStmt {};
 
@@ -195,6 +201,7 @@ using Statement = std::variant<
     SearchStmt,
     HomologyStmt,
     ConsistencyStmt,
+    CommunityStmt,
     StatsStmt,
     HelpStmt
 >;

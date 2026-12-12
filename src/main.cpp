@@ -53,9 +53,10 @@ confy::Config load_config(const std::string& config_path = {}) {
       {"hnsw", {{"M", 16}, {"ef_construction", 200}, {"ef_search", 50}, {"max_layers", 6}}},
       {"physarum", {{"iterations", 100}, {"decay_rate", 0.5}, {"adaptation_step", 0.1}}},
       {"automata", {{"ch_threshold", 0.3}, {"scan_interval_ms", 1000}, {"auto_insert", true}}},
+      {"community", {{"algorithm", "louvain"}, {"max_iterations", 20}, {"convergence_theta", 1e-7}, {"seed", 0}}},
       {"tui", {{"braille_enabled", true}, {"color_mode", "truecolor"}, {"refresh_rate_ms", 16},
                {"command_history_lines", 4}}},
-      {"query", {{"snippet_max_len", 120}, {"homology_sample_cap", 500}}},
+      {"query", {{"snippet_max_len", 120}, {"homology_sample_cap", 500}, {"graph_rerank_weight", 0.15}}},
       {"ingest", {{"chunk_size", 512}, {"chunk_overlap", 64}, {"min_chunk_len", 32},
                   {"embedding_provider", "stub"}, {"embedding_file", ""},
                   {"embedding_dim", 128}, {"graph_k", 10}}},
@@ -147,6 +148,10 @@ int cmd_init(const std::string &path_str, const std::string &config_path = {}) {
         .entity_capacity = static_cast<uint64_t>(capacity),
     };
     apeiron::core::HyperArena arena(arena_opts);
+    // Register the persisted TopologyComponent column up front so query
+    // sessions (opened read-only) can read cluster/community/persistence
+    // values without needing write access to self-register.
+    apeiron::systems::ensure_topology_component(arena);
     arena.flush();
 
     std::cout << "Arena created successfully.\n";
@@ -695,6 +700,20 @@ apeiron::systems::PhysarumConfig physarum_from_config(
   return p;
 }
 
+/// Build a LouvainConfig from the [community] config section. The toml key
+/// algorithm is reserved — louvain is the only implementation — and is
+/// parsed for forward compatibility, mirroring [dbscan]'s handling.
+apeiron::systems::LouvainConfig community_from_config(
+    const confy::Config &cfg) {
+  apeiron::systems::LouvainConfig c;
+  c.max_iterations = static_cast<uint32_t>(
+      cfg.get<int>("community.max_iterations", 20));
+  c.convergence_theta = static_cast<float>(
+      cfg.get<double>("community.convergence_theta", 1e-7));
+  c.seed = static_cast<uint64_t>(cfg.get<int64_t>("community.seed", 0));
+  return c;
+}
+
 /// Build ArenaSession::Options from the loaded config + CLI flags.
 apeiron::ArenaSession::Options session_options_from(
     const confy::Config &cfg, const std::string &embed_cmd) {
@@ -709,7 +728,10 @@ apeiron::ArenaSession::Options session_options_from(
       static_cast<std::size_t>(cfg.get<int>("query.snippet_max_len", 120));
   opts.homology_sample_cap = static_cast<std::size_t>(
       cfg.get<int>("query.homology_sample_cap", 500));
+  opts.graph_rerank_weight =
+      static_cast<float>(cfg.get<double>("query.graph_rerank_weight", 0.15));
   opts.physarum = physarum_from_config(cfg);
+  opts.community = community_from_config(cfg);
   return opts;
 }
 

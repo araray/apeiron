@@ -104,6 +104,23 @@ std::string source_str(SelectSource s) {
     return "?";
 }
 
+/// ASCII case-insensitive equality (manual, no locale dependency).
+bool ascii_iequals(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const char ca = a[i];
+        const char cb = b[i];
+        const char la = (ca >= 'A' && ca <= 'Z') ? static_cast<char>(ca + ('a' - 'A')) : ca;
+        const char lb = (cb >= 'A' && cb <= 'Z') ? static_cast<char>(cb + ('a' - 'A')) : cb;
+        if (la != lb) {
+            return false;
+        }
+    }
+    return true;
+}
+
 } // anon namespace
 
 std::string dump_ast(const Statement& stmt) {
@@ -135,6 +152,10 @@ std::string dump_ast(const Statement& stmt) {
             return r;
         } else if constexpr (std::is_same_v<T, ConsistencyStmt>) {
             std::string r = "CONSISTENCY";
+            for (auto& a : s.params) r += " " + a.name + "=" + dump_value(a.value);
+            return r;
+        } else if constexpr (std::is_same_v<T, CommunityStmt>) {
+            std::string r = "COMMUNITY";
             for (auto& a : s.params) r += " " + a.name + "=" + dump_value(a.value);
             return r;
         } else if constexpr (std::is_same_v<T, StatsStmt>) {
@@ -229,9 +250,16 @@ ParseResult Parser::parse_statement() {
         case TokenType::Stats:    advance(); return Statement{StatsStmt{}};
         case TokenType::Help:     advance(); return Statement{HelpStmt{}};
         default:
+            // "community" has no dedicated keyword token (it is also a WHERE
+            // field name), so the command is recognized case-insensitively
+            // here at statement position.
+            if (current().type == TokenType::Identifier &&
+                ascii_iequals(current().lexeme, "community")) {
+                return parse_community();
+            }
             return std::unexpected(error(
                 "unexpected token '" + current().lexeme +
-                "'; expected SELECT, PREDICT, PATHFIND, NEAREST, MAPPER, SEARCH, HOMOLOGY, CONSISTENCY, STATS, or HELP"));
+                "'; expected SELECT, PREDICT, PATHFIND, NEAREST, MAPPER, SEARCH, HOMOLOGY, CONSISTENCY, COMMUNITY, STATS, or HELP"));
     }
 }
 
@@ -386,6 +414,19 @@ ParseResult Parser::parse_consistency() {
     ConsistencyStmt stmt;
 
     // Optional named parameters: threshold=F, scope=global|local, sample=N
+    auto args = parse_named_args();
+    if (!args) return std::unexpected(args.error());
+    stmt.params = std::move(*args);
+
+    return Statement{std::move(stmt)};
+}
+
+ParseResult Parser::parse_community() {
+    advance();  // Consume COMMUNITY
+
+    CommunityStmt stmt;
+
+    // Optional named parameters: iterations=N, seed=N
     auto args = parse_named_args();
     if (!args) return std::unexpected(args.error());
     stmt.params = std::move(*args);

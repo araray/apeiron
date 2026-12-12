@@ -211,6 +211,12 @@ public:
     /// Set ef_search parameter for future queries.
     void set_ef_search(uint16_t ef) noexcept;
 
+    /// The configured query-time beam width.
+    /// (Read-only accessor; the index exposes no edge-modifying API.)
+    [[nodiscard]] uint16_t ef_search() const noexcept {
+        return header_->ef_search;
+    }
+
     /// Seed the random number generator (for reproducible testing).
     void seed(uint64_t s) { rng_.seed(s); }
 

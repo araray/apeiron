@@ -25,6 +25,14 @@ ch_threshold = 0.3           # Minimum CH-score to hallucinate a link
 scan_interval_ms = 1000      # Background scan interval
 auto_insert = true           # Whether to auto-insert predicted links
 
+[community]
+# Community detection (COMMUNITY). algorithm is reserved — louvain is the
+# only implementation; parsed for forward compatibility.
+algorithm = "louvain"
+max_iterations = 20         # Max local-moving passes/levels per run
+convergence_theta = 1e-7     # Min modularity gain per level to keep iterating
+seed = 0                      # RNG seed for the node visit order
+
 [tui]
 braille_enabled = true
 color_mode = "truecolor"     # "truecolor", "256", "basic"
@@ -34,6 +42,7 @@ command_history_lines = 4     # Lines of command history shown in bottom pane
 [query]
 snippet_max_len = 120         # Max character length for SEARCH result text snippets
 homology_sample_cap = 500     # Default max sample size for HOMOLOGY command
+graph_rerank_weight = 0.15    # NEAREST graph-rerank strength; 0 disables (T1B-11 CH→HNSW loop)
 
 [ingest]
 chunk_size = 512              # Target chunk size in characters

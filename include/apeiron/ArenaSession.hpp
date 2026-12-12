@@ -22,11 +22,13 @@
 #pragma once
 
 #include "apeiron/core/Graph.hpp"
+#include "apeiron/core/GraphReranker.hpp"
 #include "apeiron/core/HNSWIndex.hpp"
 #include "apeiron/core/HyperArena.hpp"
 #include "apeiron/core/Types.hpp"
 #include "apeiron/query/Executor.hpp"
 #include "apeiron/systems/Ingest.hpp"
+#include "apeiron/systems/Louvain.hpp"
 #include "apeiron/systems/PhysarumSolver.hpp"
 #include "apeiron/systems/SheafConsistency.hpp"
 
@@ -83,8 +85,15 @@ public:
         /// (query.homology_sample_cap).
         std::size_t homology_sample_cap = kDefaultHomologySampleCap;
 
+        /// ExecutorContext::graph_rerank_weight override
+        /// (query.graph_rerank_weight; 0 disables NEAREST rerank).
+        float graph_rerank_weight = core::kDefaultGraphRerankWeight;
+
         /// Base Physarum config for PATHFIND (physarum.* config keys).
         systems::PhysarumConfig physarum;
+
+        /// Base Louvain config for COMMUNITY (community.* config keys).
+        systems::LouvainConfig community;
     };
 
     /// Try to open an arena file at `path` and build the HNSW index,

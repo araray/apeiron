@@ -176,6 +176,22 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
     }
     session.communities_ = std::make_unique<std::vector<uint32_t>>(n, 0u);
 
+    // Seed community labels from the persisted TopologyComponent column
+    // (registered on demand: writable arenas self-register; read-only arenas
+    // that were never registered just keep the zero labels).
+    if (auto comp = systems::ensure_topology_component(*session.arena_)) {
+        auto& reg = session.arena_->components();
+        const auto cap = session.arena_->entities().capacity();
+        for (uint32_t i = 0; i < n; ++i) {
+            EntityId eid = ix->live[i];
+            if (eid >= cap) continue;
+            if (const auto* tc =
+                    reg.get<components::TopologyComponent>(*comp, eid)) {
+                (*session.communities_)[i] = tc->community_id;
+            }
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Text offset table
     //
@@ -239,6 +255,7 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
     session.exec_ctx_.embed_dim   = session.embed_dim_;
     session.exec_ctx_.snippet_max_len = options.snippet_max_len;
     session.exec_ctx_.homology_sample_cap = options.homology_sample_cap;
+    session.exec_ctx_.graph_rerank_weight = options.graph_rerank_weight;
     session.exec_ctx_.physarum = options.physarum;
 
     // Embedder for query-time text → vector conversion.
@@ -261,6 +278,16 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
         [ix_ptr, get_vec_fn](uint32_t node_id) -> const float* {
             if (!ix_ptr || node_id >= ix_ptr->live.size()) return nullptr;
             return get_vec_fn(ix_ptr->live[node_id]);
+        };
+
+    // COMMUNITY support: base config from options, persistence triggers via
+    // the arena, and graph node → entity translation for the writers.
+    session.exec_ctx_.community = options.community;
+    session.exec_ctx_.arena = session.arena_.get();
+    session.exec_ctx_.node_entity =
+        [ix_ptr](uint32_t node_id) -> EntityId {
+            if (!ix_ptr || node_id >= ix_ptr->live.size()) return kInvalidEntity;
+            return ix_ptr->live[node_id];
         };
 
     // NEAREST support: HNSW k-NN over the node's own vector, with result

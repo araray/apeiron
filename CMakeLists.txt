@@ -174,6 +174,8 @@ add_library(apeiron_core_obj OBJECT
     src/systems/DBSCAN.cpp
     src/systems/Mapper.cpp
     src/systems/PersistentHomology.cpp
+    src/systems/Louvain.cpp
+    src/systems/TopologyPersistence.cpp
     src/systems/SheafConsistency.cpp
 
     # Phase 5: Data Pipeline (Ingestion)
@@ -316,6 +318,13 @@ if(BUILD_TESTING)
         tests/test_automata_runner.cpp
         tests/test_auto_epsilon.cpp
         tests/test_arena_session.cpp
+        # T1B-09: community detection + topology persistence tests
+        tests/test_louvain.cpp
+        tests/test_topology_persistence.cpp
+        # T1B-11: CH→HNSW feedback loop (graph rerank)
+        tests/test_search_rerank.cpp
+        # T1E-07: benchmark harness smoke + parallel-CH determinism proof
+        tests/test_bench_harness.cpp
     )
 
     target_link_libraries(apeiron_tests PRIVATE
@@ -326,6 +335,50 @@ if(BUILD_TESTING)
     include(GoogleTest)
     gtest_discover_tests(apeiron_tests)
 endif()
+
+# ============================================================================
+# Benchmarks (T1E-07: scale benchmarks & parallel hot loops)
+# ============================================================================
+#
+# apeiron_bench — standalone measurement harness (HNSW scale, ingest
+# throughput, CH predict sequential-vs-threaded, Braille render). OFF by
+# default so plain builds gain nothing; enable with:
+#
+#   cmake -B build -DAPEIRON_BUILD_BENCH=ON
+#   ./build/bin/aprn_bench            (see benchmarks/README.md)
+#
+# The scenario implementations live in a small static library so the ctest
+# smoke coverage (tests/test_bench_harness.cpp) exercises the same code
+# without requiring the executable target.
+
+option(APEIRON_BUILD_BENCH "Build the aprn_bench benchmark executable" OFF)
+
+if(BUILD_TESTING OR APEIRON_BUILD_BENCH)
+    add_library(apeiron_bench STATIC benchmarks/bench_scenarios.cpp)
+    # Repo root on the public include path: bench sources include their own
+    # headers as "benchmarks/bench_scenarios.hpp", and consumers of the
+    # library (aprn_bench, apeiron_tests) must resolve that too.
+    target_include_directories(apeiron_bench PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    )
+    target_link_libraries(apeiron_bench PUBLIC apeiron_core)
+
+    if(BUILD_TESTING)
+        target_link_libraries(apeiron_tests PRIVATE apeiron_bench)
+    endif()
+endif()
+
+if(APEIRON_BUILD_BENCH)
+    add_executable(aprn_bench benchmarks/aprn_bench.cpp)
+    target_link_libraries(aprn_bench PRIVATE apeiron_bench)
+    set_target_properties(aprn_bench PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    )
+endif()
+
+# ==== End Benchmarks (T1E-07) ==================================================
+
 
 # ============================================================================
 # Status Summary

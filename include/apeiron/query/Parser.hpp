@@ -20,6 +20,7 @@
 //   search_stmt   → SEARCH STRING [named_args...]
 //   homology_stmt → HOMOLOGY [named_args...]
 //   consistency_stmt → CONSISTENCY [named_args...]
+//   community_stmt → COMMUNITY [named_args...]
 //   stats_stmt    → STATS
 //   help_stmt     → HELP
 //
@@ -143,6 +144,7 @@ private:
     [[nodiscard]] ParseResult parse_search();
     [[nodiscard]] ParseResult parse_homology();
     [[nodiscard]] ParseResult parse_consistency();
+    [[nodiscard]] ParseResult parse_community();
 
     // -- Target and source ---------------------------------------------------
 

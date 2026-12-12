@@ -274,7 +274,7 @@ MemoryMap::~MemoryMap() { close(); }
 MemoryMap::MemoryMap(MemoryMap &&other) noexcept
     : data_(std::exchange(other.data_, nullptr)),
       size_(std::exchange(other.size_, 0)), path_(std::move(other.path_)),
-      fd_(std::exchange(other.fd_, -1)), access_(other.access_) {}
+      access_(other.access_), fd_(std::exchange(other.fd_, -1)) {}
 
 MemoryMap &MemoryMap::operator=(MemoryMap &&other) noexcept {
   if (this != &other) {

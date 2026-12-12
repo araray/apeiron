@@ -1,9 +1,9 @@
 # CQL — Categorical Query Language
 
 Apeiron's built-in query language for exploring graph topology, running subsystem
-algorithms (link prediction, pathfinding, TDA Mapper, persistent homology, sheaf
-consistency), and filtering results. Keywords are case-insensitive; strings may
-use single or double quotes.
+algorithms (link prediction, pathfinding, TDA Mapper, persistent homology,
+community detection, sheaf consistency), and filtering results. Keywords are
+case-insensitive; strings may use single or double quotes.
 
 ## Quick Start
 
@@ -22,8 +22,8 @@ aprn tui
 
 ## Commands
 
-Ten statements are supported: `SELECT`, `PREDICT`, `PATHFIND`, `NEAREST`,
-`MAPPER`, `SEARCH`, `HOMOLOGY`, `CONSISTENCY`, `STATS`, `HELP`.
+Eleven statements are supported: `SELECT`, `PREDICT`, `PATHFIND`, `NEAREST`,
+`MAPPER`, `SEARCH`, `HOMOLOGY`, `CONSISTENCY`, `COMMUNITY`, `STATS`, `HELP`.
 
 ### SELECT
 Query nodes, edges, or Mapper clusters with optional filtering.
@@ -95,6 +95,21 @@ NEAREST 5 k=10
 
 Parameters: `k` (int, default **5**)
 
+When HNSW-backed, NEAREST closes the Cannistraci-Hebb → HNSW feedback
+loop by **rerank** (T1B-11): the executor fetches a wider candidate
+set — `max(k, ef_search)` — and re-scores every candidate as
+`distance − graph_rerank_weight × bonus` before returning the top-k.
+The bonus applies to candidates that are graph-neighbors of the query
+node: **1.0** for `Hallucinated` links (Cannistraci-Hebb proposals,
+the strongest evidence) and **0.5** for any other edge type (`Original`,
+`HNSW`, `Physarum`). HNSW itself is never modified — graph structure
+influences ranking only, never the index's edges; reported distances
+stay the true HNSW distances.
+
+The weight comes from the `[query]` `graph_rerank_weight` config key
+(float, default **0.15**); setting it to `0` disables rerank and
+restores pure distance order.
+
 ### MAPPER
 Run the TDA Mapper algorithm: cover a lens function's range with overlapping
 intervals, cluster each preimage with DBSCAN, and build a Reeb graph.
@@ -117,6 +132,29 @@ Each run publishes its result: a subsequent `SELECT * FROM clusters` in the
 same session returns the Reeb nodes of the latest `MAPPER` run. Running
 `SELECT * FROM clusters` without a prior `MAPPER` in that session reports
 "No Mapper result. Run MAPPER first."
+
+### COMMUNITY
+Louvain community detection: greedily optimizes Newman-Girvan modularity
+over alternating local-moving and aggregation phases, on the session graph.
+
+```sql
+COMMUNITY
+COMMUNITY iterations=10
+COMMUNITY seed=7 iterations=30
+```
+
+Parameters: `iterations` (int, default 20 — the `[community]` config
+section's `max_iterations`; bounds both local-moving passes and
+aggregation levels), `seed` (int, default 0 — the `[community]` config
+section; seeds the node visit order, so the same seed on the same graph
+always yields the same partition).
+
+On a writable arena the per-node community ids are persisted to the
+`TopologyComponent` column (and the session's in-memory labels are
+refreshed either way, so `WHERE community = N` works in the same
+session). Read-only sessions keep the labels in memory only; the command
+reports which mode applied. The command word is matched
+case-insensitively, so `community` also parses.
 
 ### SEARCH
 Semantic search: embeds the query text and searches the HNSW index. Requires a
@@ -224,7 +262,7 @@ TUI, run them as consecutive statements in the same REPL session).
 
 ```ebnf
 statement   = select | predict | pathfind | nearest | mapper | search
-            | homology | consistency | stats | help
+            | homology | consistency | community | stats | help
 
 select      = "SELECT" ("*" | "nodes" | "edges" | "clusters") "FROM" source
               ["WHERE" condition]
@@ -235,6 +273,7 @@ mapper      = "MAPPER" {named_arg}
 search      = "SEARCH" string {named_arg}
 homology    = "HOMOLOGY" {named_arg}
 consistency = "CONSISTENCY" {named_arg}
+community  = "COMMUNITY" {named_arg}
 stats       = "STATS"
 help        = "HELP"
 

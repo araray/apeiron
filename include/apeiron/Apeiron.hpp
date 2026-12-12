@@ -32,6 +32,8 @@
 #include "apeiron/systems/DBSCAN.hpp"
 #include "apeiron/systems/Mapper.hpp"
 #include "apeiron/systems/PersistentHomology.hpp"
+#include "apeiron/systems/Louvain.hpp"
+#include "apeiron/systems/TopologyPersistence.hpp"
 #include "apeiron/systems/SheafConsistency.hpp"
 #include "apeiron/systems/Ingest.hpp"
 

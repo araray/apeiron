@@ -167,18 +167,27 @@ aprn cql [-f arena.aprn] <query>
 
 Runs a one-shot CQL (Categorical Query Language) statement: `SELECT`,
 `PREDICT`, `PATHFIND`, `NEAREST`, `SEARCH`, `HOMOLOGY`, `CONSISTENCY`,
-`MAPPER`, `STATS`, `HELP` — see `docs/CQL_USAGE.md` for the full grammar.
-With `-f <arena>` the query runs against the arena's HNSW-backed graph;
-without an arena (or when it cannot be loaded) a demo graph is used.
+`MAPPER`, `COMMUNITY`, `STATS`, `HELP` — see `docs/CQL_USAGE.md` for the
+full grammar. With `-f <arena>` the query runs against the arena's
+HNSW-backed graph; without an arena (or when it cannot be loaded) a demo
+graph is used.
 
 `PATHFIND` defaults come from the `[physarum]` config section
 (`iterations`, `decay_rate`, `adaptation_step`); per-query `iterations=` /
 `decay=` named args override them.
 
+`COMMUNITY` defaults come from the `[community]` config section
+(`max_iterations`, `convergence_theta`, `seed`; `algorithm` is reserved —
+louvain is the only implementation); per-query `iterations=` / `seed=`
+named args override them. On a writable arena the community ids are persisted
+to the `TopologyComponent` column, otherwise they live in memory for the
+session.
+
 **Example:**
 ```bash
 $ aprn cql -f knowledge.aprn 'STATS'
 $ aprn cql -f knowledge.aprn 'NEAREST 0 k=3'
+$ aprn cql -f knowledge.aprn 'COMMUNITY'
 $ aprn cql -f knowledge.aprn --embed-cmd "python3 scripts/embed.py" 'SEARCH "quantum flux" k=5'
 ```
 
@@ -421,6 +430,20 @@ export APRN_ARENA_SIZE_MB=512
 export APRN_ARENA_ENTITY_CAPACITY=2000000
 ```
 
+The `[query]` section tunes CQL commands:
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `snippet_max_len` | 120 | Max characters of SEARCH result text snippets |
+| `homology_sample_cap` | 500 | Default max sample size for HOMOLOGY |
+| `graph_rerank_weight` | 0.15 | NEAREST graph-rerank strength; 0 disables |
+
+`graph_rerank_weight` closes the Cannistraci-Hebb → HNSW feedback loop:
+NEAREST candidates that are graph-neighbors of the query node get a score
+bonus (`Hallucinated` links strongest) and may be promoted past pure
+distance order. HNSW itself stays metric-pure — ranking only, never
+edge injection.
+
 ---
 
 ## Build Options
@@ -651,3 +674,44 @@ std::cout << frame;
 std::string output = render_graph(graph, 160, 100, communities, true);
 std::cout << output;
 ```
+
+<!-- BEGIN: Python bindings (T1E-02) -->
+
+## Python Bindings (apeiron_native)
+
+Pure-`ctypes` package in `bindings/python/` — no compilation, no pip
+install; `numpy` is the only dependency. It wraps the same stable C API
+(`apeiron_c.h` / `libapeiron.so`) that the CLI uses. Full API reference
+and design notes: `bindings/python/README.md`.
+
+```bash
+cd bindings/python
+PYTHONPATH=. python3 examples/quickstart.py        # libapeiron.so auto-discovered
+PYTHONPATH=. APRN_LIB=../../build/libapeiron.so python3 -m pytest tests/ -q
+```
+
+```python
+import apeiron_native as ap
+
+with ap.Arena("demo.aprn", size_mb=8, entity_capacity=4096) as arena:
+    with ap.Pipeline.stub(arena, embed_dim=16, chunk_size=96) as pipe:
+        chunks, nodes = pipe.ingest_file("doc.txt")      # or .external(cmd)/.file(...)
+    vec = arena.get_vector(0)                            # copying read
+    view = arena.vector_block()[0]                       # zero-copy memmap view
+    with ap.Hnsw(arena, arena.embedding_dim) as index:
+        hits = index.search(vec, k=3)                    # [(entity_id, distance)]
+    print(ap.cql("NEAREST 0 k=2", graph=ap.Graph(arena.entity_count),
+                 hnsw=index))
+```
+
+`Arena.vector_block()` / `text_block()` are true zero-copy views (one
+whole-file `np.memmap` plus strided `ndarray` windows; offsets are
+derived from the superblock, never guessed). Any Python callable can be
+served as the external embedding provider — same length-prefixed
+protocol as `scripts/embed.py --server` — via
+`apeiron_native.embed_server`. When an in-process embedding callback,
+GIL-free concurrency or lower per-call overhead becomes necessary, the
+documented tier-2 upgrade is nanobind (or pybind11) over the same C
+API.
+
+<!-- END: Python bindings (T1E-02) -->

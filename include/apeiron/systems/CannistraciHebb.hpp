@@ -50,6 +50,14 @@ struct CannistraciHebbConfig {
     float    initial_weight = 0.1f;   ///< Weight for newly hallucinated edges
     float    initial_conductivity = 0.5f; ///< Initial Physarum conductivity
     bool     symmetric      = true;   ///< Add links in both directions
+
+    /// Worker threads for predict() scans (T1E-07).
+    ///   0 = auto: min(hardware_concurrency, 16) workers, sequential if unknown
+    ///   1 = force the sequential scan
+    ///   N = use N workers (capped at 16)
+    /// The parallel scan is read-only over the graph and produces EXACTLY the
+    /// same proposals, order and candidate count as the sequential scan.
+    uint32_t threads = 0;
 };
 
 // ---- Proposed link ----------------------------------------------------------
@@ -78,6 +86,12 @@ struct CannistraciHebbResult {
 // ---- Cannistraci-Hebb System ------------------------------------------------
 
 /// The epitopological learning engine.
+///
+/// predict() is read-only over the graph and, since T1E-07, runs as a
+/// thread-parallel scan (see CannistraciHebbConfig::threads). The parallel
+/// result is identical to the sequential scan — same proposals, same order,
+/// same candidate count — and predict_and_insert() keeps its insert phase
+/// sequential (single-writer graph mutation).
 ///
 /// Usage:
 ///   CannistraciHebbSystem ch(config);
@@ -126,6 +140,18 @@ public:
 
 private:
     CannistraciHebbConfig config_;
+
+    /// The historical single-threaded scan. Reference implementation: the
+    /// parallel path must reproduce its output bit-for-bit.
+    [[nodiscard]] CannistraciHebbResult predict_sequential(
+        const core::Graph& graph) const;
+
+    /// Thread-parallel scan. Partitions source nodes into blocks, scans blocks
+    /// on a worker pool, then replays the per-node records in node order on
+    /// the calling thread (reproducing the sequential early-exit at
+    /// max_proposals) and applies the same final sort.
+    [[nodiscard]] CannistraciHebbResult predict_parallel(
+        const core::Graph& graph, uint32_t threads) const;
 };
 
 } // namespace apeiron::systems

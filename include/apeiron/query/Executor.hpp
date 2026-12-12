@@ -23,8 +23,11 @@
 
 #include "apeiron/query/AST.hpp"
 #include "apeiron/core/Graph.hpp"
+#include "apeiron/core/GraphReranker.hpp"
 #include "apeiron/core/HNSWIndex.hpp"
 #include "apeiron/systems/PhysarumSolver.hpp"
+#include "apeiron/systems/Louvain.hpp"
+#include "apeiron/systems/TopologyPersistence.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -154,8 +157,9 @@ struct QueryResult {
 struct ExecutorContext {
     core::Graph* graph = nullptr;  ///< The primary graph (required)
 
-    /// Optional: community labels per node (from Mapper or manual).
-    const std::vector<uint32_t>* communities = nullptr;
+    /// Optional: community labels per node. Read by SELECT/WHERE; refreshed
+    /// in memory by exec_community (Louvain) when set.
+    std::vector<uint32_t>* communities = nullptr;
 
     /// Optional: Mapper result (for cluster queries).
     /// Caller owns the MapperResult; executor only reads it.
@@ -210,6 +214,20 @@ struct ExecutorContext {
     /// fields per query; the remaining fields apply as-is.
     systems::PhysarumConfig physarum;
 
+    /// Optional: writable arena for TopologyComponent persistence triggers
+    /// (MAPPER clusters, HOMOLOGY merge heights, COMMUNITY labels).
+    /// When null, those commands run without persisting.
+    core::HyperArena* arena = nullptr;
+
+    /// Optional: graph node → arena entity translation, used with `arena`
+    /// by the persistence triggers. Return kInvalidEntity for unmapped nodes.
+    systems::NodeEntityFn node_entity;
+
+    /// Base Louvain config for COMMUNITY (wired from config/CLI by the
+    /// caller). CQL named args (iterations=, seed=) override the matching
+    /// fields per query; the remaining fields apply as-is.
+    systems::LouvainConfig community;
+
     /// Max text snippet length in SEARCH results (spec §13 default).
     /// A later CLI/config wave may override this.
     std::size_t snippet_max_len = 120;
@@ -217,6 +235,14 @@ struct ExecutorContext {
     /// Max nodes HOMOLOGY samples when sample=0 / auto (spec §13 default).
     /// A later CLI/config wave may override this.
     std::size_t homology_sample_cap = 500;
+
+    /// Graph-structure rerank weight for NEAREST (T1B-11 CH→HNSW feedback
+    /// loop): adjusted score = distance − weight·bonus(edge type from
+    /// the query node), Hallucinated links weighted highest. Wired from
+    /// the [query] graph_rerank_weight config key by the caller;
+    /// ≤ 0 disables rerank. HNSW itself is never modified — reranking
+    /// influences result order only, never the index's edges.
+    float graph_rerank_weight = core::kDefaultGraphRerankWeight;
 };
 
 // ---- Executor --------------------------------------------------------------
@@ -261,6 +287,7 @@ private:
     [[nodiscard]] QueryResult exec_search(const SearchStmt& stmt);
     [[nodiscard]] QueryResult exec_homology(const HomologyStmt& stmt);
     [[nodiscard]] QueryResult exec_consistency(const ConsistencyStmt& stmt);
+    [[nodiscard]] QueryResult exec_community(const CommunityStmt& stmt);
     [[nodiscard]] QueryResult exec_stats(const StatsStmt& stmt);
     [[nodiscard]] QueryResult exec_help(const HelpStmt& stmt);
 

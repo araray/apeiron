@@ -130,6 +130,100 @@ uint64_t edge_key(uint32_t i, uint32_t j) {
     return (static_cast<uint64_t>(i) << 32) | j;
 }
 
+/// Union-Find with member lists (small-to-large merging), used to
+/// attribute dimension-0 merge heights to every member of the dying
+/// component.
+class UnionFindMembers {
+public:
+    explicit UnionFindMembers(uint32_t n)
+        : parent_(n), members_(n) {
+        std::iota(parent_.begin(), parent_.end(), 0u);
+        for (uint32_t i = 0; i < n; ++i) members_[i].push_back(i);
+    }
+
+    /// Find the root of element x with path halving.
+    uint32_t find(uint32_t x) {
+        while (parent_[x] != x) {
+            parent_[x] = parent_[parent_[x]];
+            x = parent_[x];
+        }
+        return x;
+    }
+
+    /// Unite the sets containing x and y (small-to-large). Returns a pointer
+    /// to the absorbed root's member list, or nullptr when already united.
+    const std::vector<uint32_t>* unite(uint32_t x, uint32_t y) {
+        uint32_t rx = find(x), ry = find(y);
+        if (rx == ry) return nullptr;
+
+        if (members_[rx].size() < members_[ry].size()) std::swap(rx, ry);
+        parent_[ry] = rx;
+        members_[rx].insert(members_[rx].end(),
+                            members_[ry].begin(), members_[ry].end());
+        return &members_[ry];
+    }
+
+private:
+    std::vector<uint32_t> parent_;
+    std::vector<std::vector<uint32_t>> members_;
+};
+
+/// Filtration edge set with the effective threshold.
+struct Filtration {
+    std::vector<FiltEdge> edges;   ///< Sorted by (dist, i, j).
+    float threshold = 0.0f;         ///< Effective max filtration value.
+};
+
+/// Build and sort the edge filtration (shared by compute_persistence and
+/// compute_dim0_merge_heights). When the number of candidate pairs
+/// exceeds max_edges, retain the globally smallest max_edges distances
+/// via a bounded max-heap keyed by distance; lexicographic-first
+/// truncation would bias the filtration toward low-index vertices and can
+/// split tight clusters.
+///
+/// @pre n >= 2.
+[[nodiscard]] Filtration build_edge_filtration(
+    const std::function<float(uint32_t, uint32_t)>& distance_fn,
+    uint32_t n,
+    const HomologyConfig& config) {
+
+    uint64_t total_edges = static_cast<uint64_t>(n) * (n - 1) / 2;
+    auto safe_edge_count = std::min(
+        total_edges, static_cast<uint64_t>(config.max_edges));
+
+    std::priority_queue<FiltEdge> retained;
+
+    for (uint32_t i = 0; i < n; ++i) {
+        for (uint32_t j = i + 1; j < n; ++j) {
+            float d = distance_fn(i, j);
+            if (config.max_threshold > 0.0f && d > config.max_threshold) continue;
+            if (retained.size() < safe_edge_count) {
+                retained.push(FiltEdge{.dist = d, .i = i, .j = j});
+            } else if (d < retained.top().dist) {
+                retained.pop();
+                retained.push(FiltEdge{.dist = d, .i = i, .j = j});
+            }
+        }
+    }
+
+    Filtration filt;
+    filt.edges.reserve(retained.size());
+
+    float auto_threshold = 0.0f;
+    while (!retained.empty()) {
+        auto_threshold = std::max(auto_threshold, retained.top().dist);
+        filt.edges.push_back(retained.top());
+        retained.pop();
+    }
+
+    std::sort(filt.edges.begin(), filt.edges.end());
+
+    filt.threshold = (config.max_threshold > 0.0f)
+                         ? config.max_threshold
+                         : auto_threshold;
+    return filt;
+}
+
 } // anonymous namespace
 
 // ---- Dimension 0: Union-Find ------------------------------------------------
@@ -411,45 +505,11 @@ std::vector<PersistenceInterval> compute_persistence(
         return {};
     }
 
-    // Step 1: Build and sort the edge filtration. When the number of
-    // candidate pairs exceeds max_edges, retain the globally smallest
-    // max_edges distances via a bounded max-heap keyed by distance;
-    // lexicographic-first truncation would bias the filtration toward
-    // low-index vertices and can split tight clusters.
-    uint64_t total_edges = static_cast<uint64_t>(n) * (n - 1) / 2;
-    auto safe_edge_count = std::min(
-        total_edges, static_cast<uint64_t>(config.max_edges));
-
-    std::priority_queue<FiltEdge> retained;
-
-    for (uint32_t i = 0; i < n; ++i) {
-        for (uint32_t j = i + 1; j < n; ++j) {
-            float d = distance_fn(i, j);
-            if (config.max_threshold > 0.0f && d > config.max_threshold) continue;
-            if (retained.size() < safe_edge_count) {
-                retained.push(FiltEdge{.dist = d, .i = i, .j = j});
-            } else if (d < retained.top().dist) {
-                retained.pop();
-                retained.push(FiltEdge{.dist = d, .i = i, .j = j});
-            }
-        }
-    }
-
-    std::vector<FiltEdge> edges;
-    edges.reserve(retained.size());
-
-    float auto_threshold = 0.0f;
-    while (!retained.empty()) {
-        auto_threshold = std::max(auto_threshold, retained.top().dist);
-        edges.push_back(retained.top());
-        retained.pop();
-    }
-
-    std::sort(edges.begin(), edges.end());
-
-    float threshold = (config.max_threshold > 0.0f)
-                          ? config.max_threshold
-                          : auto_threshold;
+    // Step 1: Build and sort the edge filtration (bounded max-heap
+    // truncation + threshold; see build_edge_filtration).
+    Filtration filt = build_edge_filtration(distance_fn, n, config);
+    auto& edges = filt.edges;
+    const float threshold = filt.threshold;
 
     // Step 2: Compute dim 0 persistence
     auto dim0 = compute_dim0(edges, n, threshold);
@@ -503,6 +563,48 @@ std::vector<PersistenceInterval> compute_persistence_from_vectors(
             dim);
     };
     return compute_persistence(distance_fn, n, config);
+}
+
+// ---- Per-entity dimension-0 merge heights ------------------------------------
+
+std::vector<float> compute_dim0_merge_heights(
+    const std::function<float(uint32_t, uint32_t)>& distance_fn,
+    uint32_t n,
+    const HomologyConfig& config) {
+
+    // Points that never merge keep the infinite-bar sentinel.
+    std::vector<float> heights(n, kInfiniteBar);
+    if (n < 2) return heights;
+
+    // Same filtration as compute_persistence (bounded heap + threshold).
+    const Filtration filt = build_edge_filtration(distance_fn, n, config);
+
+    // Replay the merges in filtration order, attributing each merge height
+    // to every member of the dying component.
+    UnionFindMembers uf(n);
+    for (const auto& e : filt.edges) {
+        if (filt.threshold > 0.0f && e.dist > filt.threshold) break;
+        const auto* absorbed = uf.unite(e.i, e.j);
+        if (absorbed) {
+            for (uint32_t m : *absorbed) heights[m] = e.dist;
+        }
+    }
+    return heights;
+}
+
+std::vector<float> compute_dim0_merge_heights_from_vectors(
+    const float* vectors,
+    uint32_t n,
+    uint32_t dim,
+    const HomologyConfig& config) {
+
+    auto distance_fn = [vectors, dim](uint32_t i, uint32_t j) -> float {
+        return core::simd::distance_l2(
+            vectors + static_cast<std::size_t>(i) * dim,
+            vectors + static_cast<std::size_t>(j) * dim,
+            dim);
+    };
+    return compute_dim0_merge_heights(distance_fn, n, config);
 }
 
 // ---- Statistics & formatting ------------------------------------------------

@@ -1,0 +1,221 @@
+# Apeiron Rust bindings
+
+Safe, zero-dependency Rust bindings for the Apeiron engine's C API
+(`libapeiron.so`). Each opaque C handle (`aprn_arena_t`, `aprn_hnsw_t`,
+`aprn_graph_t`, `aprn_pipeline_t`) is wrapped in an owning RAII type; the
+raw declarations live in `src/ffi.rs` and are **hand-written** — no bindgen,
+so no libclang prerequisite, but the declarations are kept in sync with
+`include/apeiron/bindings/apeiron_c.h` by hand (every item in `ffi.rs`
+names the header function and line range it mirrors).
+
+## Toolchain
+
+* Verified with `rustc 1.100.1 (20ddd0171 2026-11-25)` / `cargo 1.100.1 (3acc79c0c 2026-11-05)`.
+* MSRV: **1.64** (the crate uses nothing newer than `core::ffi::*`, which
+  stabilized in 1.64). No `dependencies` or `dev-dependencies` —
+  `cargo` needs no network access for this crate.
+* Edition 2021, crate name `apeiron`, lib name `apeiron`.
+
+## How `libapeiron.so` is found
+
+The Rust side links against the shared library produced by the C++ build.
+`build.rs` resolves it at **link time**, in this order:
+
+1. `$APRN_LIB` — explicit path to a `libapeiron.so`, if the file exists.
+2. `<crate>/../../build/libapeiron.so` — the in-tree CMake build (i.e.
+   `<snapshot>/build/libapeiron.so`).
+
+If neither exists, `cargo` fails in `build.rs` with instructions that name
+`$APRN_LIB` when it is set, else the default lookup path. The resolved directory
+is emitted as both a linker search path (`cargo:rustc-link-search`) and an
+rpath (`cargo:rustc-link-arg=-Wl,-rpath,…`), so test/example binaries
+find the `.so` at run time with **no environment variables**.
+`LD_LIBRARY_PATH` still overrides the embedded rpath if you want to point
+runs at a different build.
+
+## Build
+
+Build the C++ engine first (from the snapshot root — about 40 s):
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+  -DFETCHCONTENT_SOURCE_DIR_CONFY=<main-repo>/build/_deps/confy-src \
+  -DFETCHCONTENT_SOURCE_DIR_FTXUI=<main-repo>/build/_deps/ftxui-src \
+  -DFETCHCONTENT_SOURCE_DIR_TOMLPLUSPLUS=<main-repo>/build/_deps/tomlplusplus-src \
+  -DFETCHCONTENT_SOURCE_DIR_CXXOPTS=<main-repo>/build/_deps/cxxopts-src
+cmake --build build -j16     # produces build/libapeiron.so
+```
+
+Then, from this directory (`bindings/rust/`):
+
+```sh
+cargo build                # uses ../../build/libapeiron.so
+APRN_LIB=/path/to/libapeiron.so cargo build   # or point elsewhere
+```
+
+## Test
+
+```sh
+cargo test                 # 25 integration tests + doc tests, no env vars needed
+APRN_LIB=/path/to/libapeiron.so cargo test   # equivalent, explicit lib
+LD_LIBRARY_PATH=/path/to/dir cargo test       # override at run time only
+```
+
+The integration tests are real end-to-end runs against the engine: they
+create arenas in the system temp dir, ingest generated prose through the
+stub pipeline, attach to the persisted HNSW index, search by vector, build
+graphs, and execute CQL (`HELP`, `STATS`, `NEAREST`, `SEARCH`).
+
+## Examples
+
+```sh
+cargo run --example open_and_stats      # create arena, metadata, CQL HELP/STATS
+cargo run --example ingest_and_query   # ingest -> hnsw search -> CQL NEAREST/STATS
+```
+
+Both write a small `demo.aprn` under `/tmp/apeiron-rust-eg*` and print its
+path so you can inspect it with `aprn info`.
+
+## API tour
+
+```rust
+use apeiron::prelude::*;
+
+// Arena: create-or-open, flush, metadata, vector/blob reads.
+let arena = Arena::create("/tmp/demo.aprn".as_ref(), 8, 1024)?;
+assert_eq!(arena.entity_count(), 0);
+arena.flush();
+
+// Ingestion pipeline: stub / external-command / file-backed embedders.
+let mut pipeline = Pipeline::create_stub(&arena, 16, 256, 5)?;
+let stats = pipeline.ingest_file("/tmp/input.txt".as_ref())?;
+// stats.chunks, stats.hnsw_nodes
+
+// HNSW: attach to the index the pipeline built, then search by vector.
+let hnsw = Hnsw::create(&arena, 16, 0, 0, 0)?;      // 0 = C++ defaults
+let query = arena.get_vector(0, 16).unwrap();
+let hits: Vec<SearchResult> = hnsw.search(&query, 5)?; // {entity_id, distance}
+
+// Graph: undirected edges; add_edge stores both directions.
+let mut graph = Graph::create(hits.len() as u32 + 1)?;
+graph.add_edge(0, 1, 1.0, 0.5)?;
+assert_eq!(graph.degree(0), 1);
+assert_eq!(graph.num_edges(), 2);
+
+// CQL: result strings; parse/runtime errors arrive inside the string.
+let out = cql::execute("NEAREST 0 k=5", Some(&graph), Some(&hnsw))?;
+
+version() // engine version string, e.g. "0.9.0"
+```
+
+## Error model
+
+Every fallible entry point returns `apeiron::Result<T>`. `Error` is a
+hand-rolled enum (no thiserror):
+
+| Variant | Raised when |
+|---|---|
+| `Error::LastApi(String)` | an `aprn_*` call failed; text copied from `aprn_last_error()` (a placeholder text is used when the C side fails without setting the buffer) |
+| `Error::NulString(..)` | a path/command/query contained an interior NUL byte |
+| `Error::NonUtf8(..)` | a path was not valid UTF-8 (the C API takes UTF-8) |
+| `Error::Io(..)` | a wrapper-side filesystem op failed |
+| `Error::DimensionMismatch { .. }` | a vector length (or attach-time `dim`) disagrees with what the C side would read — rejected because passing it on would read out of bounds |
+| `Error::NodeOutOfRange { .. }` | a graph node id >= `num_nodes` — rejected because the C++ side would throw `std::out_of_range` across the C ABI |
+
+CQL parse errors and in-query runtime errors (e.g. `SEARCH` without an
+embedding provider) come back **inside** the returned `String` as
+`"Error: ..."` — only a NULL return (allocation failure, NULL query) maps
+to `Err`.
+
+## Safety notes
+
+* **One handle, one owner, freed once.** Each wrapper holds exactly one raw
+  handle in a private field, is not `Clone`, and its `Drop` calls the
+  matching `_destroy` exactly once. `Hnsw`/`Pipeline` additionally
+  borrow the `Arena` (`Hnsw<'a>`), which makes the C API's "arena must
+  outlive the handle" contract a compile-time guarantee.
+* **No `Send`/`Sync`, on purpose.** The wrappers hold raw pointers,
+  Apeiron arenas are single-writer, and the C API does no internal
+  locking while its error channel (`aprn_last_error`) is thread-local.
+  Handles are meant to stay on the thread that created them; the
+  auto-trait negativity of raw pointers does this for free.
+* **Zero-copy C pointers are copied immediately** (`get_vector` →
+  `Vec<f32>`, `blob_read` → `Vec<u8>`): the C pointers are only valid
+  while the owning arena handle lives, so borrowing them out would be
+  unsound in any API that also offers `Drop`-based ownership.
+* `cql::execute` frees the engine's result string with
+  `aprn_free_string` on both the success and the NULL/error path, and
+  captures `aprn_last_error()` before any further `aprn_*` call (the
+  message pointer is only valid until the next call on that thread).
+
+## C API rough edges found while writing these bindings
+
+These are engine/header issues, not bindings issues; worth fixing on the
+C side (none of them are worked around silently — each is either
+guarded in the wrapper or documented on the method):
+
+1. `aprn_graph_add_edge` can throw `std::out_of_range` across the C
+   ABI (no try/catch in `apeiron_c.cpp`); the wrapper bounds-checks first.
+   `aprn_graph_create` likewise has no error handling at all.
+2. `aprn_blob_read`'s header contract ("may be < length if near end")
+   does not match the implementation, which is all-or-nothing: any
+   `offset + length` past the used heap returns 0 bytes. The wrapper
+   maps that to `None`.
+3. `aprn_arena_open`'s header contract ("size_mb ignored if file exists
+   and read_only") does not match the implementation: `size_mb` is
+   validated regardless (0 is rejected), and reopening an 8 MiB arena
+   with a mismatched `size_mb` silently returns garbage blob/vector data
+   (superblock fields stay correct, so it fails quietly).
+   `Arena::open_read_only` therefore derives `size_mb` from the file's
+   actual length.
+4. `aprn_hnsw_insert` signals failure with `UINT32_MAX` but never sets
+   `aprn_last_error`, so the wrapper's message is a placeholder.
+5. Through the pure C API, a *successful* `aprn_hnsw_insert` is
+   unreachable: insert requires the entity's vector to exist, and any
+   pipeline ingest persists a pre-populated HNSW index that later
+   `aprn_hnsw_create` calls attach to (the header says those nodes "must
+   not be inserted again"). The bindings cover insert via its failure
+   path and search via attach.
+6. There is no C accessor for an HNSW index's persisted dimension, so
+   when attaching, callers cannot verify the `dim` they pass. The wrapper
+   rejects a `dim` that conflicts with the arena's persisted
+   `embedding_dim` (which the pipeline keeps in sync) and enforces
+   query lengths against it.
+7. `aprn_get_vector` performs no entity validation: an id beyond the
+   stored vectors can read adjacent blob data (e.g. text bytes
+   reinterpreted as floats) and still "succeed". Use ids obtained from
+   ingestion.
+8. `aprn_cql_execute` can return NULL without setting
+   `aprn_last_error` (malloc failure), and `SEARCH` is documented to
+   fail with "No embedding provider available" until the ABI grows a
+   text→vector callback.
+
+## Upgrading to bindgen
+
+`src/ffi.rs` is a faithful, line-referenced mirror of `apeiron_c.h`, so
+switching to generated bindings later is mechanical: install `bindgen`
+(requires libclang), generate from `include/apeiron/bindings/apeiron_c.h`,
+and diff against `ffi.rs` — the declarations, names, and types match the
+header exactly, so any drift the generator finds is exactly the drift a
+hand-maintained file would need to fix. Until then, header changes must
+be applied to `ffi.rs` by hand; the layout guard at the bottom of the
+file catches ABI drift of `aprn_search_result_t` at compile time.
+
+## Layout
+
+```
+bindings/rust/
+├── build.rs              # locates libapeiron.so, emits -L and rpath
+├── Cargo.toml             # zero dependencies, MSRV 1.64, edition 2021
+├── examples/              # open_and_stats, ingest_and_query
+├── src/
+│   ├── ffi.rs              # raw extern "C" mirror of apeiron_c.h
+│   ├── error.rs            # hand-rolled Error enum + Result alias
+│   ├── arena.rs            # Arena (open/create/flush/metadata/vectors)
+│   ├── hnsw.rs             # Hnsw (insert/search/node_count), SearchResult
+│   ├── graph.rs            # Graph (add_edge/degree/num_*)
+│   ├── pipeline.rs          # Pipeline (stub/external/file), IngestStats
+│   ├── cql.rs              # cql::execute
+│   └── lib.rs              # prelude, version(), crate docs
+└── tests/                  # 5 integration suites + shared helpers
+```

@@ -1,0 +1,12 @@
+[package]
+name = "apeiron"
+version = "0.9.0"
+edition = "2021"
+# Everything used by the crate has been stable since 1.64 (core::ffi::* types);
+# verified with rustc 1.100.1 — see README.md for details.
+rust-version = "1.64"
+description = "Hand-written, zero-dependency Rust FFI bindings for the Apeiron C API (libapeiron.so)"
+publish = false
+
+[lib]
+name = "apeiron"

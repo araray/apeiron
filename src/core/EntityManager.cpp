@@ -46,7 +46,7 @@ void EntityManager::rebuild_free_stack() {
   const uint64_t num_words = (capacity_ + 63) / 64;
   uint64_t holes = 0;
   for (uint64_t w = 0; w < num_words; ++w) {
-    holes += std::popcount(~words[w]);
+    holes += static_cast<uint64_t>(std::popcount(~words[w]));
   }
   const uint64_t tail_bits = capacity_ % 64;
   if (tail_bits != 0) {
