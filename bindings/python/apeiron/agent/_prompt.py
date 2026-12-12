@@ -13,6 +13,9 @@ CQL_GRAMMAR = """\
 statement     = select | predict | pathfind | nearest | mapper | search
               | homology | consistency | community | "STATS"
               | "HELP" | "DESCRIBE"
+              | match | export | load | link | unlink | delete
+              | insert | update
+              | snapshot_export | subgraph | layout_cmd
 select        = "SELECT" select_list "FROM" source
               ["WHERE" condition] ["GROUP" "BY" field]
               ["LIMIT" integer ["OFFSET" integer]]
@@ -31,6 +34,19 @@ search        = "SEARCH" string {named_arg}
 homology      = "HOMOLOGY" {named_arg}
 consistency   = "CONSISTENCY" {named_arg}
 community     = "COMMUNITY" {named_arg}
+match        = "MATCH" "(" identifier ")" edge "(" identifier ")"
+              ["WHERE" condition] ["LIMIT" integer]
+edge         = ("->" | "-") "[" identifier [":" identifier] "]" ("->" | "-")
+export      = "EXPORT" select "INTO" string ["FORMAT" ("csv" | "json")]
+snapshot_export = "EXPORT" "SNAPSHOT" ["INTO" string] {named_arg}
+subgraph    = "SUBGRAPH" integer {named_arg}
+layout_cmd  = "LAYOUT" {named_arg}
+load        = "LOAD" string ["AS" identifier] ["MAPPING" string] ["DIM" integer]
+link        = "LINK" integer integer ["WEIGHT" float] ["TYPE" identifier]
+unlink      = "UNLINK" integer integer
+delete      = "DELETE" integer
+insert      = "INSERT" "NODE" string ["VECTOR" "[" float {"," float} "]"] ["METADATA" string]
+update      = "UPDATE" integer "SET" ("METADATA" | "TAG" | "NOTE") string
 describe      = "DESCRIBE"
 named_arg     = (identifier | keyword) "=" value
 condition     = conjunction {"OR" conjunction}
@@ -44,15 +60,20 @@ field         = identifier {"." identifier}
 op            = "=" | "!=" | "<" | ">" | "<=" | ">=" | "<>" | "CONTAINS"
 value         = integer | float | string | identifier"""
 
-# Examples the model can pattern-match against; each is valid against a
-# freshly ingested arena.
+# Examples the model can pattern-match against; the reading ones run
+# against a freshly ingested arena as-is, the mutating ones (LINK,
+# UPDATE) additionally need a --write session.
 CQL_EXAMPLES = """\
 SELECT * FROM nodes WHERE degree >= 3
 SELECT COUNT(*) FROM nodes
 SELECT * FROM edges WHERE type = "Manual"
 NEAREST 0 k=5
 SELECT * FROM nodes WHERE text CONTAINS "ice"
-STATS"""
+STATS
+MATCH (n)-[r]->(m) LIMIT 5
+EXPORT SELECT * FROM edges INTO "edges.csv"
+LINK 3 7 WEIGHT 0.5 TYPE Hallucinated
+UPDATE 4 SET NOTE "check citations\""""
 
 SYSTEM_MESSAGE = """\
 You are the Apeiron query agent. You perform two tasks.
