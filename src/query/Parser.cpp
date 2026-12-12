@@ -218,6 +218,26 @@ std::string dump_ast(const Statement& stmt) {
                              " INTO \"" + s.path + "\"";
             if (s.has_format) r += " FORMAT " + s.format;
             return r;
+        } else if constexpr (std::is_same_v<T, SnapshotExportStmt>) {
+            std::string r = "EXPORT SNAPSHOT";
+            if (s.has_path) r += " INTO \"" + s.path + "\"";
+            if (s.has_format) r += " format=" + s.format;
+            r += " layout=";
+            r += s.layout ? "true" : "false";
+            r += " persistence=";
+            r += s.persistence ? "true" : "false";
+            r += " mapper=";
+            r += s.mapper ? "true" : "false";
+            return r;
+        } else if constexpr (std::is_same_v<T, SubgraphStmt>) {
+            return "SUBGRAPH " + std::to_string(s.node_id) +
+                   " depth=" + std::to_string(s.depth);
+        } else if constexpr (std::is_same_v<T, LayoutStmt>) {
+            std::string r = "LAYOUT algorithm=";
+            r += s.barnes_hut ? "bh" : "fr";
+            r += " iterations=" + std::to_string(s.iterations);
+            if (s.has_theta) r += " theta=" + std::to_string(s.theta);
+            return r;
         } else if constexpr (std::is_same_v<T, LoadStmt>) {
             std::string r = "LOAD \"" + s.path + "\"";
             if (s.has_label) r += " AS " + s.label;
@@ -343,6 +363,8 @@ ParseResult Parser::parse_statement() {
         case TokenType::Describe:  advance(); return Statement{DescribeStmt{}};
         case TokenType::Match:    return parse_match();
         case TokenType::Export:   return parse_export();
+        case TokenType::Subgraph: return parse_subgraph();
+        case TokenType::Layout:   return parse_layout();
         case TokenType::Load:     return parse_load();
         case TokenType::Link:     return parse_link();
         case TokenType::Unlink:   return parse_unlink();
@@ -361,8 +383,8 @@ ParseResult Parser::parse_statement() {
                 "unexpected token '" + current().lexeme +
                 "'; expected SELECT, PREDICT, PATHFIND, NEAREST, MAPPER, "
                 "SEARCH, HOMOLOGY, CONSISTENCY, COMMUNITY, STATS, DESCRIBE, "
-                "MATCH, EXPORT, LOAD, LINK, UNLINK, DELETE, INSERT, UPDATE, "
-                "or HELP"));
+                "MATCH, EXPORT, SUBGRAPH, LAYOUT, LOAD, LINK, UNLINK, DELETE, "
+                "INSERT, UPDATE, or HELP"));
     }
 }
 
@@ -785,6 +807,10 @@ ParseResult Parser::parse_match() {
 ParseResult Parser::parse_export() {
     advance();  // Consume EXPORT
 
+    // EXPORT SNAPSHOT is a distinct statement (Apeiron-Viz spec §5.1),
+    // not an embedded SELECT: dispatch before trying the select list.
+    if (check(TokenType::Snapshot)) return parse_snapshot_export();
+
     ExportStmt stmt;
 
     // The embedded SELECT: parse_select() consumes SELECT itself and stops
@@ -810,6 +836,186 @@ ParseResult Parser::parse_export() {
         }
         stmt.has_format = true;
         stmt.format = ascii_lower(fmt->lexeme);
+    }
+
+    return Statement{std::move(stmt)};
+}
+
+ParseResult Parser::parse_snapshot_export() {
+    advance();  // Consume SNAPSHOT
+
+    SnapshotExportStmt stmt;
+
+    // INTO "path" is optional: without it the executor picks the
+    // format-derived default path (spec §2.2.4).
+    if (match(TokenType::Into)) {
+        auto path = expect(TokenType::String);
+        if (!path) return std::unexpected(path.error());
+        if (path->lexeme.empty()) {
+            return std::unexpected(ParseError{
+                .message = "EXPORT SNAPSHOT path must not be empty",
+                .offset = path->offset});
+        }
+        stmt.has_path = true;
+        stmt.path = path->lexeme;
+    }
+
+    bool seen_format = false, seen_layout = false,
+         seen_persistence = false, seen_mapper = false;
+    auto args = parse_named_args();
+    if (!args) return std::unexpected(args.error());
+    for (auto& arg : *args) {
+        if (ascii_iequals(arg.name, "format")) {
+            if (seen_format) {
+                return std::unexpected(error("duplicate EXPORT SNAPSHOT argument 'format'"));
+            }
+            seen_format = true;
+            auto* s = std::get_if<std::string>(&arg.value);
+            if (!s || (!ascii_iequals(*s, "msgpack") &&
+                       !ascii_iequals(*s, "json"))) {
+                return std::unexpected(error(
+                    "format must be msgpack or json, got '" +
+                    dump_value(arg.value) + "'"));
+            }
+            stmt.has_format = true;
+            stmt.format = ascii_lower(*s);
+        } else if (ascii_iequals(arg.name, "layout")) {
+            if (seen_layout) {
+                return std::unexpected(error("duplicate EXPORT SNAPSHOT argument 'layout'"));
+            }
+            seen_layout = true;
+            auto flag = parse_bool_value();
+            if (!flag) return std::unexpected(flag.error());
+            stmt.layout = *flag;
+        } else if (ascii_iequals(arg.name, "persistence")) {
+            if (seen_persistence) {
+                return std::unexpected(error("duplicate EXPORT SNAPSHOT argument 'persistence'"));
+            }
+            seen_persistence = true;
+            auto flag = parse_bool_value();
+            if (!flag) return std::unexpected(flag.error());
+            stmt.persistence = *flag;
+        } else if (ascii_iequals(arg.name, "mapper")) {
+            if (seen_mapper) {
+                return std::unexpected(error("duplicate EXPORT SNAPSHOT argument 'mapper'"));
+            }
+            seen_mapper = true;
+            auto flag = parse_bool_value();
+            if (!flag) return std::unexpected(flag.error());
+            stmt.mapper = *flag;
+        } else {
+            return std::unexpected(error(
+                "unknown EXPORT SNAPSHOT argument '" + arg.name +
+                "' (expected format, layout, persistence or mapper)"));
+        }
+    }
+
+    return Statement{std::move(stmt)};
+}
+
+ParseResult Parser::parse_subgraph() {
+    advance();  // Consume SUBGRAPH
+
+    SubgraphStmt stmt;
+    auto id = parse_node_id();
+    if (!id) return std::unexpected(id.error());
+    stmt.node_id = *id;
+
+    bool seen_depth = false;
+    auto args = parse_named_args();
+    if (!args) return std::unexpected(args.error());
+    for (auto& arg : *args) {
+        if (ascii_iequals(arg.name, "depth")) {
+            if (seen_depth) {
+                return std::unexpected(error("duplicate SUBGRAPH argument 'depth'"));
+            }
+            seen_depth = true;
+            auto* v = std::get_if<int64_t>(&arg.value);
+            if (!v || *v < 1) {
+                return std::unexpected(error(
+                    "depth must be an integer of at least 1, got '" +
+                    dump_value(arg.value) + "'"));
+            }
+            stmt.depth = static_cast<uint32_t>(*v);
+        } else {
+            return std::unexpected(error(
+                "unknown SUBGRAPH argument '" + arg.name +
+                "' (expected depth)"));
+        }
+    }
+
+    return Statement{std::move(stmt)};
+}
+
+ParseResult Parser::parse_layout() {
+    advance();  // Consume LAYOUT
+
+    LayoutStmt stmt;
+    bool seen_algorithm = false, seen_iterations = false, seen_theta = false;
+    auto args = parse_named_args();
+    if (!args) return std::unexpected(args.error());
+    for (auto& arg : *args) {
+        if (ascii_iequals(arg.name, "algorithm")) {
+            if (seen_algorithm) {
+                return std::unexpected(error("duplicate LAYOUT argument 'algorithm'"));
+            }
+            seen_algorithm = true;
+            auto* s = std::get_if<std::string>(&arg.value);
+            if (!s) {
+                return std::unexpected(error(
+                    "algorithm must be fr or bh, got '" +
+                    dump_value(arg.value) + "'"));
+            }
+            if (ascii_iequals(*s, "fr")) {
+                stmt.barnes_hut = false;
+            } else if (ascii_iequals(*s, "bh")) {
+                stmt.barnes_hut = true;
+            } else {
+                return std::unexpected(error(
+                    "algorithm must be fr or bh, got '" + *s + "'"));
+            }
+        } else if (ascii_iequals(arg.name, "iterations")) {
+            if (seen_iterations) {
+                return std::unexpected(error("duplicate LAYOUT argument 'iterations'"));
+            }
+            seen_iterations = true;
+            auto* v = std::get_if<int64_t>(&arg.value);
+            if (!v || *v < 1) {
+                return std::unexpected(error(
+                    "iterations must be an integer of at least 1, got '" +
+                    dump_value(arg.value) + "'"));
+            }
+            stmt.iterations = static_cast<uint32_t>(*v);
+        } else if (ascii_iequals(arg.name, "theta")) {
+            if (seen_theta) {
+                return std::unexpected(error("duplicate LAYOUT argument 'theta'"));
+            }
+            seen_theta = true;
+            double t = 0.0;
+            if (auto* d = std::get_if<double>(&arg.value)) {
+                t = *d;
+            } else if (auto* i = std::get_if<int64_t>(&arg.value)) {
+                t = static_cast<double>(*i);
+            } else {
+                return std::unexpected(error(
+                    "theta must be a number, got '" +
+                    dump_value(arg.value) + "'"));
+            }
+            if (t < 0.0) {
+                return std::unexpected(error("theta must be non-negative"));
+            }
+            stmt.has_theta = true;
+            stmt.theta = t;
+        } else {
+            return std::unexpected(error(
+                "unknown LAYOUT argument '" + arg.name +
+                "' (expected algorithm, iterations or theta)"));
+        }
+    }
+
+    if (seen_theta && !stmt.barnes_hut) {
+        return std::unexpected(error(
+            "theta requires algorithm=bh (fr keeps the exact all-pairs path)"));
     }
 
     return Statement{std::move(stmt)};
@@ -1014,6 +1220,28 @@ std::expected<uint32_t, ParseError> Parser::parse_node_id() {
             .offset = tok->offset});
     }
     return static_cast<uint32_t>(v);
+}
+
+std::expected<bool, ParseError> Parser::parse_bool_value() {
+    if (check(TokenType::Identifier)) {
+        if (ascii_iequals(current().lexeme, "true")) {
+            advance();
+            return true;
+        }
+        if (ascii_iequals(current().lexeme, "false")) {
+            advance();
+            return false;
+        }
+    } else if (check(TokenType::Integer)) {
+        const int64_t v = std::stoll(current().lexeme);
+        if (v == 0 || v == 1) {
+            advance();
+            return v == 1;
+        }
+    }
+    return std::unexpected(error(
+        "expected true or false (or 1/0), got '" +
+        current().lexeme + "'"));
 }
 
 // ---- Source parser -----------------------------------------------------------

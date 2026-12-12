@@ -10,6 +10,7 @@
 #include "apeiron/systems/PersistentHomology.hpp"
 #include "apeiron/systems/PhysarumSolver.hpp"
 #include "apeiron/systems/SheafConsistency.hpp"
+#include "apeiron/ui/ForceLayout.hpp"
 #include "apeiron/util/Json.hpp"
 
 #include <algorithm>
@@ -17,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <map>
 #include <set>
 #include <sstream>
@@ -99,6 +101,25 @@ QueryResult read_only_error() {
         .success = false,
         .message = "arena opened read-only: use --write to enable DML",
         .data = {}};
+}
+
+/// Pinned refusal for EXPORT SNAPSHOT in a context with no snapshot hook
+/// (graph-only test contexts, the C ABI surface): the command needs a
+/// live arena session to snapshot, which is a context limitation rather
+/// than a --write refusal.
+QueryResult snapshot_unavailable_error() {
+    return QueryResult{
+        .success = false,
+        .message = "Snapshot export unavailable in this context: "
+                    "EXPORT SNAPSHOT requires a live arena session",
+        .data = {}};
+}
+
+/// Does `s` end with `suffix`? (std::string(_view)::ends_with is C++20;
+/// kept manual to stay compatible with older standards.)
+bool ends_with(std::string_view s, std::string_view suffix) {
+    return s.size() >= suffix.size() &&
+           s.substr(s.size() - suffix.size()) == suffix;
 }
 
 /// EdgeType name → raw enum value, or nullopt for an unknown name.
@@ -787,6 +808,52 @@ std::string QueryResult::format() const {
             oss << message << "\n" << d.barcode_text;
         } else if constexpr (std::is_same_v<T, ConsistencyQueryResult>) {
             oss << message << "\n" << d.report_text;
+        } else if constexpr (std::is_same_v<T, SubgraphResult>) {
+            oss << message << "\n";
+            if (d.nodes.empty()) {
+                oss << "  (no nodes)";
+            } else {
+                oss << "  " << std::left
+                    << std::setw(8) << "NODE" << std::setw(8) << "DEGREE"
+                    << std::setw(10) << "COMMUNITY" << "\n";
+                auto shown_n = std::min(d.nodes.size(), std::size_t{50});
+                for (std::size_t i = 0; i < shown_n; ++i)
+                    oss << "  " << std::left << std::setw(8) << d.nodes[i].node_id
+                        << std::setw(8) << d.nodes[i].degree
+                        << std::setw(10) << d.nodes[i].community << "\n";
+                if (d.nodes.size() > shown_n)
+                    oss << "  ... and " << (d.nodes.size() - shown_n) << " more\n";
+            }
+            oss << "\n";
+            if (d.edges.empty()) {
+                oss << "  (no edges)";
+            } else {
+                oss << "  " << std::left
+                    << std::setw(8) << "SRC" << std::setw(8) << "DST"
+                    << std::setw(10) << "WEIGHT" << std::setw(12) << "TYPE" << "\n";
+                auto shown_e = std::min(d.edges.size(), std::size_t{50});
+                for (std::size_t i = 0; i < shown_e; ++i)
+                    oss << "  " << std::left << std::setw(8) << d.edges[i].source
+                        << std::setw(8) << d.edges[i].target
+                        << std::setw(10) << std::fixed << std::setprecision(3) << d.edges[i].weight
+                        << std::setw(12) << edge_type_str(static_cast<core::EdgeType>(d.edges[i].type))
+                        << "\n";
+                if (d.edges.size() > shown_e)
+                    oss << "  ... and " << (d.edges.size() - shown_e) << " more\n";
+            }
+        } else if constexpr (std::is_same_v<T, LayoutResult>) {
+            oss << message << "\n";
+            if (d.positions.empty()) { oss << "  (no positions)"; return; }
+            oss << "  " << std::left
+                << std::setw(8) << "NODE" << std::setw(12) << "X"
+                << std::setw(12) << "Y" << "\n";
+            auto shown = std::min(d.positions.size(), std::size_t{50});
+            for (std::size_t i = 0; i < shown; ++i)
+                oss << "  " << std::left << std::setw(8) << d.positions[i].node_id
+                    << std::setw(12) << std::fixed << std::setprecision(3) << d.positions[i].x
+                    << std::setw(12) << d.positions[i].y << "\n";
+            if (d.positions.size() > shown)
+                oss << "  ... and " << (d.positions.size() - shown) << " more\n";
         }
     }, data);
     return oss.str();
@@ -903,6 +970,38 @@ std::string consistency_row_json(const ConsistencyQueryResult& r) {
     return w.take();
 }
 
+/// SUBGRAPH row: one row, two nested arrays — the node rows then the
+/// edge rows (the PathResult shape: list cells nest as arrays).
+std::string subgraph_row_json(const SubgraphResult& r) {
+    util::JsonWriter w;
+    w.begin_array();
+    w.begin_array();
+    for (const auto& n : r.nodes) w.raw(node_row_json(n));
+    w.end_array();
+    w.begin_array();
+    for (const auto& e : r.edges) w.raw(edge_row_json(e));
+    w.end_array();
+    w.end_array();
+    return w.take();
+}
+
+/// LAYOUT row: one row holding one nested array of (node_id, x, y) triples.
+std::string layout_row_json(const LayoutResult& r) {
+    util::JsonWriter w;
+    w.begin_array();
+    w.begin_array();
+    for (const auto& p : r.positions) {
+        w.begin_array();
+        w.value(p.node_id);
+        w.value(p.x);
+        w.value(p.y);
+        w.end_array();
+    }
+    w.end_array();
+    w.end_array();
+    return w.take();
+}
+
 } // anonymous namespace
 
 std::string QueryResult::format_json() const {
@@ -951,6 +1050,12 @@ std::string QueryResult::format_json() const {
                        "metadata_no_shared_edges",
                        "metadata_conflict_fields", "report_text"};
             rows.push_back(consistency_row_json(d));
+        } else if constexpr (std::is_same_v<T, SubgraphResult>) {
+            columns = {"nodes", "edges"};
+            rows.push_back(subgraph_row_json(d));
+        } else if constexpr (std::is_same_v<T, LayoutResult>) {
+            columns = {"positions"};
+            rows.push_back(layout_row_json(d));
         }
     }, data);
 
@@ -999,6 +1104,9 @@ QueryResult Executor::execute(const Statement& stmt) {
         if constexpr (std::is_same_v<T, DescribeStmt>) return exec_describe(s);
         if constexpr (std::is_same_v<T, MatchStmt>)    return exec_match(s);
         if constexpr (std::is_same_v<T, ExportStmt>)   return exec_export(s);
+        if constexpr (std::is_same_v<T, SnapshotExportStmt>) return exec_snapshot_export(s);
+        if constexpr (std::is_same_v<T, SubgraphStmt>)  return exec_subgraph(s);
+        if constexpr (std::is_same_v<T, LayoutStmt>)    return exec_layout(s);
         if constexpr (std::is_same_v<T, LoadStmt>)    return exec_load(s);
         if constexpr (std::is_same_v<T, LinkStmt>)    return exec_link(s);
         if constexpr (std::is_same_v<T, UnlinkStmt>)  return exec_unlink(s);
@@ -1707,6 +1815,11 @@ QueryResult Executor::exec_help([[maybe_unused]] const HelpStmt& stmt) {
         "                                            Edge pattern query: src,dst,type,weight rows\n"
         "  EXPORT select INTO \"path\" [FORMAT csv|json]\n"
         "                                            Write query rows to a file (csv or json)\n"
+        "  EXPORT SNAPSHOT [INTO \"path\"] [format=msgpack|json] [layout=B] [persistence=B] [mapper=B]\n"
+        "                                            Write a viz snapshot (needs an arena session)\n"
+        "  SUBGRAPH node_id [depth=N]                   k-hop neighborhood rows (depth=1)\n"
+        "  LAYOUT [algorithm=fr|bh] [iterations=N] [theta=F]\n"
+        "                                            Force layout coordinates (iterations=100)\n"
         "  LOAD \"path\" [AS name] [MAPPING \"toml\"] [DIM n]\n"
         "                                            Ingest a file into the arena (--write only)\n"
         "  LINK a b [WEIGHT w] [TYPE name]           Add an edge (--write only)\n"
@@ -1910,6 +2023,142 @@ QueryResult Executor::exec_export(const ExportStmt& stmt) {
         note = "Exported query result to " + stmt.path + " (" + fmt + ")";
     }
     return QueryResult{.success = true, .message = note, .data = {}};
+}
+
+// ---- SUBGRAPH / LAYOUT / EXPORT SNAPSHOT (Apeiron-Viz §5) --------------------
+
+QueryResult Executor::exec_snapshot_export(const SnapshotExportStmt& stmt) {
+    if (!ctx_.export_snapshot) return snapshot_unavailable_error();
+
+    // Default path follows the format's extension convention (spec
+    // §2.2.4): .aprn-snap for msgpack, .aprn-snap.json for json.
+    const bool json = (stmt.format == "json");
+    const std::string path = stmt.has_path
+        ? stmt.path
+        : std::string(json ? "snapshot.aprn-snap.json" : "snapshot.aprn-snap");
+
+    // Honest extension check (spec §2.2.4): a path that already carries
+    // one of the two snapshot conventions must agree with the requested
+    // format; any other extension passes through as the caller's choice.
+    if (!json && ends_with(path, ".aprn-snap.json")) {
+        return QueryResult{.success = false,
+            .message = "path '" + path + "' ends with .aprn-snap.json, "
+                        "the JSON snapshot convention; use format=json or a "
+                        ".aprn-snap path",
+            .data = {}};
+    }
+    if (json && ends_with(path, ".aprn-snap")) {
+        return QueryResult{.success = false,
+            .message = "path '" + path + "' ends with .aprn-snap, "
+                        "the msgpack snapshot convention; use format=msgpack "
+                        "or a .aprn-snap.json path",
+            .data = {}};
+    }
+
+    auto r = ctx_.export_snapshot(path, stmt.format,
+                                stmt.layout, stmt.persistence, stmt.mapper);
+    if (!r) {
+        return QueryResult{.success = false, .message = r.error(), .data = {}};
+    }
+    return QueryResult{.success = true, .message = *r, .data = {}};
+}
+
+QueryResult Executor::exec_subgraph(const SubgraphStmt& stmt) {
+    if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded", .data = {}};
+    auto& g = *ctx_.graph;
+    if (stmt.node_id >= g.num_nodes()) {
+        return QueryResult{.success = false,
+                           .message = "Node out of range (graph has " +
+                                      std::to_string(g.num_nodes()) + " nodes)",
+                           .data = {}};
+    }
+
+    // BFS from the seed, capped at `depth` hops.
+    const uint32_t n = g.num_nodes();
+    constexpr uint32_t kUnreached = std::numeric_limits<uint32_t>::max();
+    std::vector<uint32_t> dist(n, kUnreached);
+    std::vector<uint32_t> frontier{stmt.node_id};
+    dist[stmt.node_id] = 0;
+    for (std::size_t head = 0; head < frontier.size(); ++head) {
+        const uint32_t u = frontier[head];
+        if (dist[u] >= stmt.depth) continue;
+        for (const auto& e : g.neighbors(u)) {
+            if (dist[e.target] != kUnreached) continue;
+            dist[e.target] = dist[u] + 1;
+            frontier.push_back(e.target);
+        }
+    }
+
+    SubgraphResult sg;
+    std::vector<bool> in_sub(n, false);
+    for (uint32_t u = 0; u < n; ++u) {
+        if (dist[u] == kUnreached) continue;
+        in_sub[u] = true;
+        sg.nodes.push_back(NodeRow{
+            .node_id = u, .degree = g.degree(u),
+            .community = (ctx_.communities && u < ctx_.communities->size())
+                         ? (*ctx_.communities)[u] : 0u, .text_snippet = {}});
+    }
+
+    // Edge rows: each undirected pair once with the lower endpoint first
+    // (the SELECT * FROM edges rule), restricted to the reached nodes.
+    for (uint32_t u = 0; u < n; ++u) {
+        if (!in_sub[u]) continue;
+        for (const auto& e : g.neighbors(u)) {
+            if (!in_sub[e.target] || u > e.target) continue;
+            sg.edges.push_back(EdgeRow{
+                .source = u, .target = e.target,
+                .weight = e.weight, .conductivity = e.conductivity,
+                .type = static_cast<uint8_t>(e.type)});
+        }
+    }
+
+    return QueryResult{
+        .success = true,
+        .message = "Subgraph of node " + std::to_string(stmt.node_id) +
+                   " (depth=" + std::to_string(stmt.depth) + "): " +
+                   std::to_string(sg.nodes.size()) + " node(s), " +
+                   std::to_string(sg.edges.size()) + " edge(s)",
+        .data = std::move(sg)};
+}
+
+QueryResult Executor::exec_layout(const LayoutStmt& stmt) {
+    if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded", .data = {}};
+    auto& g = *ctx_.graph;
+    if (g.num_nodes() == 0) {
+        return QueryResult{.success = false,
+                           .message = "Need at least 1 node for layout", .data = {}};
+    }
+
+    ui::ForceLayoutParams params;
+    params.iterations = stmt.iterations;
+    // algorithm=bh selects Barnes-Hut repulsion (theta= value or the
+    // 0.5 default); fr keeps the exact all-pairs path (theta 0).
+    if (stmt.barnes_hut) {
+        params.barnes_hut_theta = stmt.has_theta ? stmt.theta : 0.5;
+    }
+
+    ui::ForceLayout layout_engine(params);
+    layout_engine.compute(g);
+
+    LayoutResult lr;
+    const auto& pos = layout_engine.positions();
+    const std::size_t count = std::min<std::size_t>(g.num_nodes(), pos.size());
+    lr.positions.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        lr.positions.push_back(
+            LayoutResult::Position{.node_id = static_cast<uint32_t>(i),
+                                    .x = pos[i].x, .y = pos[i].y});
+    }
+
+    std::string note = "ForceLayout: " + std::to_string(lr.positions.size()) +
+                      " node(s), algorithm=" +
+                      (stmt.barnes_hut ? "bh" : "fr") +
+                      ", iterations=" + std::to_string(stmt.iterations);
+    if (stmt.barnes_hut) {
+        note += ", theta=" + format_double(params.barnes_hut_theta);
+    }
+    return QueryResult{.success = true, .message = note, .data = std::move(lr)};
 }
 
 QueryResult Executor::exec_load(const LoadStmt& stmt) {

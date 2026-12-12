@@ -11,9 +11,10 @@
 //                 | nearest_stmt | mapper_stmt | search_stmt
 //                 | homology_stmt | consistency_stmt
 //                 | community_stmt | stats_stmt | help_stmt
-//                 | describe_stmt | match_stmt | export_stmt | load_stmt
-//                 | link_stmt | unlink_stmt | delete_stmt | insert_stmt
-//                 | update_stmt
+//                 | describe_stmt | match_stmt | export_stmt
+//                 | snapshot_export_stmt | load_stmt | link_stmt
+//                 | unlink_stmt | delete_stmt | insert_stmt
+//                 | update_stmt | subgraph_stmt | layout_stmt
 //
 //   select_stmt   → SELECT select_list FROM source
 //                   [WHERE condition] [GROUP BY field]
@@ -38,6 +39,11 @@
 //                   [WHERE condition] [LIMIT INTEGER]
 //   edge          → ("->"|"-") "[" IDENTIFIER [":" IDENTIFIER] "]" ("->"|"-")
 //   export_stmt   → EXPORT select_stmt INTO STRING [FORMAT ("csv"|"json")]
+//   snapshot_export_stmt → EXPORT "SNAPSHOT" [INTO STRING]
+//                   {snapshot_arg}
+//   snapshot_arg  → "format" EQ ("msgpack"|"json")
+//                 | "layout" EQ bool | "persistence" EQ bool
+//                 | "mapper" EQ bool
 //   load_stmt     → LOAD STRING [AS IDENTIFIER] [MAPPING STRING] [DIM INTEGER]
 //   link_stmt     → LINK INTEGER INTEGER [WEIGHT (FLOAT|INTEGER)] [TYPE IDENTIFIER]
 //   unlink_stmt   → UNLINK INTEGER INTEGER
@@ -45,6 +51,10 @@
 //   insert_stmt   → INSERT "NODE" STRING [VECTOR "[" (FLOAT|INTEGER) ("," ...)* "]"]
 //                   [IDENTIFIER("METADATA") STRING]
 //   update_stmt   → UPDATE INTEGER "SET" ("METADATA"|"TAG"|"NOTE") STRING
+//   subgraph_stmt → SUBGRAPH INTEGER ["depth" EQ INTEGER]
+//   layout_stmt   → LAYOUT {layout_arg}
+//   layout_arg    → "algorithm" EQ ("fr"|"bh")
+//                 | "iterations" EQ INTEGER | "theta" EQ (FLOAT|INTEGER)
 //
 //   source        → GRAPH | NODES | EDGES | CLUSTERS
 //
@@ -170,12 +180,15 @@ private:
     [[nodiscard]] ParseResult parse_community();
     [[nodiscard]] ParseResult parse_match();
     [[nodiscard]] ParseResult parse_export();
+    [[nodiscard]] ParseResult parse_snapshot_export();
     [[nodiscard]] ParseResult parse_load();
     [[nodiscard]] ParseResult parse_link();
     [[nodiscard]] ParseResult parse_unlink();
     [[nodiscard]] ParseResult parse_delete();
     [[nodiscard]] ParseResult parse_insert();
     [[nodiscard]] ParseResult parse_update();
+    [[nodiscard]] ParseResult parse_subgraph();
+    [[nodiscard]] ParseResult parse_layout();
 
     /// A bound-variable name: a plain identifier or a keyword lexeme
     /// (keywords stay usable as variable/field names).
@@ -183,6 +196,9 @@ private:
 
     /// A non-negative integer node/entity id.
     [[nodiscard]] std::expected<uint32_t, ParseError> parse_node_id();
+
+    /// A boolean literal: true/false (case-insensitive) or 1/0.
+    [[nodiscard]] std::expected<bool, ParseError> parse_bool_value();
 
     // -- Source --------------------------------------------------------------
 
