@@ -34,6 +34,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -217,15 +218,98 @@ public:
     /// @returns false when the entity is still alive or has no node.
     bool forget_entity(EntityId eid);
 
+    // -----------------------------------------------------------------------
+    // Session mutations (T2-15: CQL LOAD / INSERT under --write)
+    // -----------------------------------------------------------------------
+
+    /// LOAD "path" [AS label] [MAPPING "toml"] [DIM n] on a writable
+    /// session: ingest `path` through the real ingestion pipeline into this
+    /// open arena and re-index the whole session around the added
+    /// entities — vectors repacked into one canonical block, texts and the
+    /// offset table merged, graph rebuilt (surviving edges + kNN edges for
+    /// the new entities), edge store rewritten, provenance line appended.
+    ///
+    /// `label` only names the load in the summary and provenance line.
+    /// `mapping_path` selects an `aprn analyze`-shaped TOML mapping.
+    /// `dim` (when `has_dim`) must match the arena's embedding dimension.
+    ///
+    /// Fails cleanly when the live entity ids (old and new together) are
+    /// not contiguous: the canonical vector block cannot be laid out for
+    /// them, so the session stays un-re-indexed and the arena should be
+    /// reopened.
+    [[nodiscard]] query::ExecutorContext::MutationResult load_file(
+        const std::string& path, const std::string& label,
+        const std::string& mapping_path, bool has_dim, uint32_t dim);
+
+    /// INSERT NODE "text" [VECTOR [..]] [METADATA "json"] on a writable
+    /// session: one new entity from `text` through the real pipeline
+    /// (exactly one chunk). `vector` is stored as-is when `has_vector`
+    /// (its size must match the arena's embedding dimension); otherwise
+    /// the text is embedded with the session's provider. `metadata`
+    /// (when `has_metadata`) must be a JSON object. Returns the new
+    /// entity id.
+    [[nodiscard]] std::expected<EntityId, std::string> insert_node(
+        const std::string& text, const std::vector<float>& vector,
+        bool has_vector, const std::string& metadata, bool has_metadata);
+
 private:
     ArenaSession() = default;
 
     /// Entity-id ↔ graph-node bookkeeping. Heap-allocated so callbacks
     /// captured in ExecutorContext keep valid addresses across session moves.
+    /// The two blob bases live here too: executor-context lambdas capture
+    /// `this`-independent pointers only, so a session mutation that
+    /// relocates a blob region (T2-15 vector repack / text merge) updates
+    /// the base here and every captured accessor sees it.
     struct EntityIndex {
         std::vector<EntityId> live;                        ///< Ascending live ids.
         std::unordered_map<EntityId, uint32_t> to_node;    ///< id → node index.
+        uint64_t vector_base = 0;   ///< Canonical vector block base (superblock mirror).
+        uint64_t text_base = 0;      ///< Text region base (derived, not persisted).
     };
+
+    /// Pre-run snapshot for adopt_ingest (T2-15): everything the ingest
+    /// pipeline overwrites or renumbers, captured before load_file /
+    /// insert_node run the pipeline.
+    struct IngestSnapshot {
+        /// Surviving graph half-edges as entity pairs.
+        struct PairEdge {
+            EntityId src;
+            EntityId dst;
+            float    weight;
+            float    length;
+            core::EdgeType type;
+            float    conductivity;
+        };
+        std::vector<PairEdge>    edges;       ///< Old edges, entity-keyed.
+        std::vector<EntityId>    live;        ///< Old live ids (ascending).
+        std::vector<uint32_t>    labels;      ///< Old community label per live[i].
+        std::vector<TextOffsetEntry> text_table;  ///< Old table, HNSW-node order.
+        uint64_t                 vector_base = 0;  ///< Old canonical vector base.
+        uint64_t                 text_base = 0;     ///< Old text region base.
+        uint32_t                 hnsw_nodes = 0;    ///< Old HNSW node count.
+    };
+
+    /// Capture the pre-mutation session state (see IngestSnapshot).
+    [[nodiscard]] IngestSnapshot take_ingest_snapshot() const;
+
+    /// Shared tail of load_file/insert_node: adopt an already-run
+    /// pipeline's outcome into the live session — repack vectors, merge
+    /// texts + table, rebuild the entity index / graph / labels / text
+    /// map, persist edges, flush, append the provenance line. Returns the
+    /// entity ids the run allocated.
+    [[nodiscard]] std::expected<std::vector<EntityId>, std::string>
+    adopt_ingest(systems::IngestPipeline& pipeline,
+                 const IngestSnapshot& snap,
+                 std::string_view provenance_op,
+                 std::string_view provenance_args);
+
+    /// Fresh embedding provider mirroring the open() wiring (embed_fn
+    /// callback wins, then embed_cmd, then the stub). A separate instance
+    /// from the session's query-time embedder_: the pipeline takes
+    /// ownership and dies with the load/insert call.
+    [[nodiscard]] std::unique_ptr<systems::EmbeddingProvider>
+    make_embedder(uint32_t dim) const;
 
     // graph_ / communities_ are heap-indirected for the same reason: the
     // executor context holds raw pointers to them and open() returns the
@@ -242,16 +326,23 @@ private:
     uint32_t               node_count_ = 0;
     uint64_t               vector_base_offset_ = 0;
 
-    // Text offset table (copied from arena blob for lifetime safety).
-    std::vector<TextOffsetEntry> text_offsets_;
-    uint64_t                     text_blob_base_ = 0;
+    // Text offset table + node→entry map are heap-indirected like graph_/
+    // communities_ above: the executor context's get_text lambda captures
+    // their addresses, and T2-15 adopt_ingest GROWS them (a realloc must
+    // not invalidate the captures).
+    std::unique_ptr<std::vector<TextOffsetEntry>> text_offsets_;
+    uint64_t                                     text_blob_base_ = 0;
 
     // Graph node id → text-table entry index (kInvalidNode when the node's
     // entity has no table entry). The persisted table is in ingest (slot)
     // order — entry i belongs to the entity inserted as HNSW node i — while
     // graph node ids are positions in the ascending live-entity list; the
     // two orders differ once entity ids are recycled.
-    std::vector<uint32_t> text_entry_for_node_;
+    std::unique_ptr<std::vector<uint32_t>> text_entry_for_node_;
+
+    // Options this session was opened with (T2-15): load_file/insert_node
+    // rebuild the embedding provider from them.
+    Options opts_;
 
     query::ExecutorContext exec_ctx_;
 };

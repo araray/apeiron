@@ -154,6 +154,11 @@ void print_usage() {
       << "  --automata        (tui only) Run background Cannistraci-Hebb link "
          "prediction\n"
       << "                    scans on the loaded arena graph.\n"
+      << "  --write           (cql/shell only) Enable CQL DML statements "
+         "(LINK, UNLINK,\n"
+      << "                    DELETE, INSERT NODE, UPDATE, LOAD). The default "
+         "session stays\n"
+      << "                    read-only and refuses them with a hint.\n"
       << "\nNotes:\n"
       << "  The vector block written by `index` is canonical: indexing an "
          "already-\n"
@@ -659,7 +664,8 @@ int cmd_query(const std::string &arena_path, const std::string &query_path,
 /// piped; a conventional file target is `<arena>.export.csv` / `.json`.
 /// (session_options_from is defined further down; forward-declared here.)
 apeiron::ArenaSession::Options session_options_from(
-    const confy::Config &cfg, const std::string &embed_cmd);
+    const confy::Config &cfg, const std::string &embed_cmd,
+    bool writable = false);
 
 int cmd_export(int argc, char *argv[], const std::string &config_path) {
   std::string arena_path;
@@ -1148,13 +1154,17 @@ apeiron::systems::LouvainConfig community_from_config(
 }
 
 /// Build ArenaSession::Options from the loaded config + CLI flags.
+/// `writable` is set only by `cql --write` / `shell --write` (T2-15).
 apeiron::ArenaSession::Options session_options_from(
-    const confy::Config &cfg, const std::string &embed_cmd) {
+    const confy::Config &cfg, const std::string &embed_cmd,
+    bool writable) {
   apeiron::ArenaSession::Options opts;
   // Query sessions never mutate the arena file (PREDICT and the automata
   // runner mutate the in-memory graph only), so open read-only — read-only
   // arenas stay usable instead of silently falling back to the demo graph.
-  opts.read_only = true;
+  // --write (T2-15) opts in: DML then runs through the Curation /
+  // ArenaSession path, which appends provenance and persists.
+  opts.read_only = !writable;
   opts.graph_k = static_cast<uint32_t>(cfg.get<int>("ingest.graph_k", 10));
   opts.embed_cmd = embed_cmd;
   opts.snippet_max_len =
@@ -1168,6 +1178,56 @@ apeiron::ArenaSession::Options session_options_from(
   return opts;
 }
 
+/// T2-15: wire the executor context's DML hooks to the Curation system
+/// and the session's own mutation entry points. Called ONLY when --write
+/// was given AND an arena session actually opened; default sessions leave
+/// the hooks unset, so every DML statement reports the pinned
+/// "arena opened read-only: use --write to enable DML" error (and the
+/// demo fallback keeps its hooks unset for the same reason).
+void wire_mutation_hooks(apeiron::query::ExecutorContext &ctx,
+                         apeiron::ArenaSession &session) {
+  using apeiron::query::ExecutorContext;
+  ctx.link = [&session](apeiron::EntityId a, apeiron::EntityId b,
+                        float weight,
+                        uint8_t type) -> ExecutorContext::MutationResult {
+    return apeiron::systems::link_typed(session, a, b, weight, type);
+  };
+  ctx.unlink = [&session](apeiron::EntityId a,
+                         apeiron::EntityId b) -> ExecutorContext::MutationResult {
+    return apeiron::systems::unlink(session, a, b);
+  };
+  ctx.delete_entity = [&session](
+      apeiron::EntityId id) -> ExecutorContext::MutationResult {
+    return apeiron::systems::delete_entity(session, id);
+  };
+  ctx.insert_node = [&session](
+      const std::string &text, const std::vector<float> &vector,
+      bool has_vector, const std::string &metadata, bool has_metadata)
+      -> std::expected<apeiron::EntityId, std::string> {
+    return session.insert_node(text, vector, has_vector, metadata,
+                              has_metadata);
+  };
+  ctx.load = [&session](const std::string &path, const std::string &label,
+                       const std::string &mapping_path, bool has_dim,
+                       uint32_t dim) -> ExecutorContext::MutationResult {
+    return session.load_file(path, label, mapping_path, has_dim, dim);
+  };
+  ctx.set_metadata = [&session](
+      apeiron::EntityId id,
+      const std::string &json) -> ExecutorContext::MutationResult {
+    return apeiron::systems::edit_meta(session, id, json);
+  };
+  ctx.set_tag = [&session](apeiron::EntityId id,
+                          const std::string &tag) -> ExecutorContext::MutationResult {
+    return apeiron::systems::set_tags(
+        session, id, std::span<const std::string>{&tag, 1});
+  };
+  ctx.add_note = [&session](apeiron::EntityId id,
+                           const std::string &note) -> ExecutorContext::MutationResult {
+    return apeiron::systems::add_note(session, id, note);
+  };
+}
+
 int cmd_cql(int argc, char *argv[], const std::string &config_path) {
   // Parse -f <arena>, --embed-cmd <cmd>, --json flags; collect the rest
   // as query
@@ -1175,6 +1235,7 @@ int cmd_cql(int argc, char *argv[], const std::string &config_path) {
   std::string query_str;
   std::string embed_cmd;
   bool json_out = false;
+  bool write_mode = false;  // T2-15: --write enables DML statements
   for (int i = 2; i < argc; ++i) {
     std::string arg = argv[i];
     if ((arg == "-f" || arg == "--file") && i + 1 < argc) {
@@ -1183,6 +1244,8 @@ int cmd_cql(int argc, char *argv[], const std::string &config_path) {
       embed_cmd = argv[++i];
     } else if (arg == "--json") {
       json_out = true;
+    } else if (arg == "--write") {
+      write_mode = true;
     } else if (arg == "--config") {
       ++i; // Handled globally in main()
     } else {
@@ -1205,9 +1268,12 @@ int cmd_cql(int argc, char *argv[], const std::string &config_path) {
     }
     try {
       auto cfg = load_config(config_path);
-      auto session =
-          apeiron::ArenaSession::open(arena_path, session_options_from(cfg, embed_cmd));
+      auto session = apeiron::ArenaSession::open(
+          arena_path, session_options_from(cfg, embed_cmd, write_mode));
       if (session) {
+        if (write_mode) {
+          wire_mutation_hooks(session->executor_context(), *session);
+        }
         apeiron::query::Executor executor(session->executor_context());
         auto result = executor.run(query_str);
         // --json: the machine object is the ONLY thing on stdout.
@@ -1606,15 +1672,19 @@ int cmd_ask(int argc, char *argv[]) {
 /// deliberately thin: escape routing, history and the NL hook live in
 /// apeiron::ui::Shell (unit-tested in tests/test_shell.cpp).
 int cmd_shell(int argc, char *argv[], const std::string &config_path) {
-  // Parse -f <arena> / --embed-cmd <cmd>; --config is handled globally.
+  // Parse -f <arena> / --embed-cmd <cmd> / --write; --config is handled
+  // globally in main().
   std::string arena_path;
   std::string embed_cmd;
+  bool write_mode = false;  // T2-15: --write enables DML statements
   for (int i = 2; i < argc; ++i) {
     std::string arg = argv[i];
     if ((arg == "-f" || arg == "--file") && i + 1 < argc) {
       arena_path = argv[++i];
     } else if (arg == "--embed-cmd" && i + 1 < argc) {
       embed_cmd = argv[++i];
+    } else if (arg == "--write") {
+      write_mode = true;
     } else if (arg == "--config") {
       ++i; // Handled globally in main()
     } else if (!arg.empty() && arg[0] == '-') {
@@ -1635,11 +1705,18 @@ int cmd_shell(int argc, char *argv[], const std::string &config_path) {
     }
     try {
       session_opt = apeiron::ArenaSession::open(
-          arena_path, session_options_from(cfg, embed_cmd));
+          arena_path, session_options_from(cfg, embed_cmd, write_mode));
     } catch (const std::exception &e) {
       std::cerr << "Error loading arena: " << e.what() << "\n";
       return 1;
     }
+  }
+
+  // T2-15: DML hooks only for --write sessions that actually opened an
+  // arena; the demo fallback keeps them unset so DML reports the pinned
+  // read-only error.
+  if (session_opt && write_mode) {
+    wire_mutation_hooks(session_opt->executor_context(), *session_opt);
   }
 
   apeiron::core::Graph demo_graph(0);

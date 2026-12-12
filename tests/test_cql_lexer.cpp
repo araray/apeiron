@@ -422,3 +422,127 @@ TEST(CQLLexer, NewTokenTypeNames) {
     EXPECT_EQ(token_type_name(TokenType::Lbracket), "LBRACKET");
     EXPECT_EQ(token_type_name(TokenType::Rbracket), "RBRACKET");
 }
+
+// ---- T2-15: MATCH / EXPORT / LOAD / DML tokenization ------------------------
+
+TEST(CQLLexer, DmlKeywords) {
+    auto tokens = tokenize(
+        "MATCH EXPORT INTO LOAD AS MAPPING DIM LINK UNLINK DELETE "
+        "INSERT UPDATE SET TAG NOTE WEIGHT TYPE FORMAT NODE VECTOR");
+    ASSERT_EQ(tokens.size(), 21u);
+    EXPECT_EQ(tokens[0].type,  TokenType::Match);
+    EXPECT_EQ(tokens[1].type,  TokenType::Export);
+    EXPECT_EQ(tokens[2].type,  TokenType::Into);
+    EXPECT_EQ(tokens[3].type,  TokenType::Load);
+    EXPECT_EQ(tokens[4].type,  TokenType::As);
+    EXPECT_EQ(tokens[5].type,  TokenType::Mapping);
+    EXPECT_EQ(tokens[6].type,  TokenType::Dim);
+    EXPECT_EQ(tokens[7].type,  TokenType::Link);
+    EXPECT_EQ(tokens[8].type,  TokenType::Unlink);
+    EXPECT_EQ(tokens[9].type,  TokenType::Delete);
+    EXPECT_EQ(tokens[10].type, TokenType::Insert);
+    EXPECT_EQ(tokens[11].type, TokenType::Update);
+    EXPECT_EQ(tokens[12].type, TokenType::Set);
+    EXPECT_EQ(tokens[13].type, TokenType::Tag);
+    EXPECT_EQ(tokens[14].type, TokenType::Note);
+    EXPECT_EQ(tokens[15].type, TokenType::Weight);
+    EXPECT_EQ(tokens[16].type, TokenType::Type);
+    EXPECT_EQ(tokens[17].type, TokenType::Format);
+    EXPECT_EQ(tokens[18].type, TokenType::Node);
+    EXPECT_EQ(tokens[19].type, TokenType::Vector);
+    EXPECT_EQ(tokens[20].type, TokenType::End);
+}
+
+TEST(CQLLexer, DmlKeywordsCaseInsensitive) {
+    EXPECT_EQ(tokenize("match")[0].type, TokenType::Match);
+    EXPECT_EQ(tokenize("export")[0].type, TokenType::Export);
+    EXPECT_EQ(tokenize("load")[0].type, TokenType::Load);
+    EXPECT_EQ(tokenize("link")[0].type, TokenType::Link);
+    EXPECT_EQ(tokenize("unlink")[0].type, TokenType::Unlink);
+    EXPECT_EQ(tokenize("delete")[0].type, TokenType::Delete);
+    EXPECT_EQ(tokenize("insert")[0].type, TokenType::Insert);
+    EXPECT_EQ(tokenize("update")[0].type, TokenType::Update);
+    EXPECT_EQ(tokenize("InSeRt")[0].type, TokenType::Insert);
+}
+
+TEST(CQLLexer, ArrowDashColonTokens) {
+    // '-' is the MATCH dash only when directly followed by '[' or '(';
+    // "->" is always the arrow.
+    auto tokens = tokenize("a -> -[b] :");
+    ASSERT_EQ(tokens.size(), 8u);
+    EXPECT_EQ(tokens[1].type, TokenType::Arrow);
+    EXPECT_EQ(tokens[1].lexeme, "->");
+    EXPECT_EQ(tokens[2].type, TokenType::Dash);
+    EXPECT_EQ(tokens[2].lexeme, "-");
+    EXPECT_EQ(tokens[3].type, TokenType::Lbracket);
+    EXPECT_EQ(tokens[5].type, TokenType::Rbracket);
+    EXPECT_EQ(tokens[6].type, TokenType::Colon);
+    EXPECT_EQ(tokens[6].lexeme, ":");
+    EXPECT_EQ(tokens[7].type, TokenType::End);
+}
+
+TEST(CQLLexer, MatchStatementTokens) {
+    auto tokens = tokenize(
+        "MATCH (a)-[e:Hallucinated]->(b) WHERE has_edge(a, b) LIMIT 5");
+    ASSERT_EQ(tokens.size(), 24u);
+    EXPECT_EQ(tokens[0].type,  TokenType::Match);
+    EXPECT_EQ(tokens[1].type,  TokenType::Lparen);
+    EXPECT_EQ(tokens[2].type,  TokenType::Identifier);
+    EXPECT_EQ(tokens[2].lexeme, "a");
+    EXPECT_EQ(tokens[3].type,  TokenType::Rparen);
+    EXPECT_EQ(tokens[4].type,  TokenType::Dash);
+    EXPECT_EQ(tokens[5].type,  TokenType::Lbracket);
+    EXPECT_EQ(tokens[6].type,  TokenType::Identifier);
+    EXPECT_EQ(tokens[6].lexeme, "e");
+    EXPECT_EQ(tokens[7].type,  TokenType::Colon);
+    EXPECT_EQ(tokens[8].type,  TokenType::Identifier);
+    EXPECT_EQ(tokens[8].lexeme, "Hallucinated");
+    EXPECT_EQ(tokens[9].type,  TokenType::Rbracket);
+    EXPECT_EQ(tokens[10].type, TokenType::Arrow);
+    EXPECT_EQ(tokens[11].type, TokenType::Lparen);
+    EXPECT_EQ(tokens[12].type, TokenType::Identifier);
+    EXPECT_EQ(tokens[12].lexeme, "b");
+    EXPECT_EQ(tokens[13].type, TokenType::Rparen);
+    EXPECT_EQ(tokens[14].type, TokenType::Where);
+    EXPECT_EQ(tokens[15].type, TokenType::Identifier);
+    EXPECT_EQ(tokens[15].lexeme, "has_edge");
+    EXPECT_EQ(tokens[18].type, TokenType::Comma);
+    EXPECT_EQ(tokens[22].type, TokenType::Integer);
+    EXPECT_EQ(tokens[22].lexeme, "5");
+    EXPECT_EQ(tokens[23].type, TokenType::End);
+}
+
+TEST(CQLLexer, MinusRulesKeepNegativeAndErrorSemantics) {
+    // '-' before a digit still lexes as a negative literal...
+    auto t1 = tokenize("-1");
+    EXPECT_EQ(t1[0].type, TokenType::Integer);
+    EXPECT_EQ(t1[0].lexeme, "-1");
+
+    // ...'-x' and 'a - 5' (minus before neither digit, '[', '(' nor '>')
+    // still produce an Error token...
+    auto t2 = tokenize("-x");
+    EXPECT_EQ(t2[0].type, TokenType::Error);
+
+    auto t3 = tokenize("a - 5");
+    bool has_error = false;
+    for (auto& t : t3) {
+        if (t.type == TokenType::Error) has_error = true;
+    }
+    EXPECT_TRUE(has_error);
+
+    // ...and '-[' / '-(' are the MATCH dash while '->' is the arrow.
+    auto t4 = tokenize("a -[e]");
+    EXPECT_EQ(t4[1].type, TokenType::Dash);
+    auto t5 = tokenize("a ->(b)");
+    EXPECT_EQ(t5[1].type, TokenType::Arrow);
+}
+
+TEST(CQLLexer, DmlTokenTypeNames) {
+    EXPECT_EQ(token_type_name(TokenType::Match), "MATCH");
+    EXPECT_EQ(token_type_name(TokenType::Into), "INTO");
+    EXPECT_EQ(token_type_name(TokenType::Load), "LOAD");
+    EXPECT_EQ(token_type_name(TokenType::Vector), "VECTOR");
+    EXPECT_EQ(token_type_name(TokenType::Colon), "COLON");
+    EXPECT_EQ(token_type_name(TokenType::Arrow), "ARROW");
+    EXPECT_EQ(token_type_name(TokenType::Dash), "DASH");
+}

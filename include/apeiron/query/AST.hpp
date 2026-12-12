@@ -22,6 +22,14 @@
 //   - StatsStmt:    STATS
 //   - HelpStmt:     HELP
 //   - DescribeStmt: DESCRIBE
+//   - MatchStmt:    MATCH (n)-[r[:TYPE]]->(m) [WHERE cond] [LIMIT n]
+//   - ExportStmt:    EXPORT <select> INTO "path" [FORMAT csv|json]
+//   - LoadStmt:      LOAD "path" [AS label] [MAPPING "toml"] [DIM n]
+//   - LinkStmt:      LINK a b [WEIGHT w] [TYPE name]
+//   - UnlinkStmt:    UNLINK a b
+//   - DeleteStmt:    DELETE id
+//   - InsertStmt:    INSERT NODE "text" [VECTOR [f,...]] [METADATA "json"]
+//   - UpdateStmt:    UPDATE id SET METADATA "json" | TAG "s" | NOTE "s"
 //
 // Condition types (for WHERE clauses):
 //   - Comparison:   field op value | metadata["key"] op value
@@ -75,11 +83,14 @@ enum class CompOp : uint8_t {
 // ---- Condition nodes (WHERE clause) ----------------------------------------
 
 /// Field comparison: field_name op literal_value.
-/// A metadata predicate (`metadata["key"] op value`) carries the JSON key
-/// in `metadata_key` and leaves `field` empty.
+/// A metadata predicate (`metadata["key"] op value`, or the MATCH form
+/// `n.metadata["key"] op value`) carries the JSON key in `metadata_key`
+/// and the optional bound-variable prefix in `metadata_var`; `field` stays
+/// empty for metadata predicates.
 struct Comparison {
-    std::string field;         ///< e.g., "degree", "cluster_id", "weight"
+    std::string field;         ///< e.g., "degree", "cluster_id", "n.id", "r.weight"
     std::string metadata_key;   ///< JSON key when this is metadata["key"] ("" otherwise)
+    std::string metadata_var;   ///< Bound variable prefix on a metadata predicate ("" = none)
     CompOp      op;
     Value       value;
 };
@@ -237,6 +248,82 @@ struct HelpStmt {};
 /// DESCRIBE — schema introspection (components, entities, edges, communities)
 struct DescribeStmt {};
 
+/// MATCH (n)-[r[:TYPE]]->(m) (directed) or (n)-[r[:TYPE]]-(m)
+/// (undirected); the closing connector picks the direction.
+/// Optional WHERE over the bound variables and LIMIT, like SELECT.
+struct MatchStmt {
+    std::string src_var;    ///< Source node variable, e.g. "n"
+    std::string edge_var;    ///< Edge variable inside the brackets, e.g. "r"
+    std::string dst_var;     ///< Destination node variable, e.g. "m"
+    bool        directed = true;
+    bool        has_type = false;   ///< -[r:TYPE] present
+    std::string edge_type;          ///< TYPE name, e.g. "Manual"
+    ConditionPtr where;             ///< nullptr if no WHERE clause
+    uint32_t    limit  = 0;        ///< Max rows (0 = unlimited)
+};
+
+/// EXPORT <select> INTO "path" [FORMAT csv|json]
+struct ExportStmt {
+    SelectStmt  select;       ///< Embedded SELECT statement
+    std::string path;         ///< Destination file path
+    bool        has_format = false;
+    std::string format;        ///< "csv" or "json" (normalized lowercase)
+};
+
+/// LOAD "path" [AS label] [MAPPING "toml"] [DIM n]
+struct LoadStmt {
+    std::string path;
+    bool        has_label = false;
+    std::string label;          ///< Symbolic label echoed in output + provenance
+    bool        has_mapping = false;
+    std::string mapping_path;    ///< Column-mapping TOML file
+    bool        has_dim = false;
+    uint32_t    dim = 0;         ///< Explicit embedding dimension
+};
+
+/// LINK a b [WEIGHT w] [TYPE name] — default weight 1.0, type Manual
+struct LinkStmt {
+    uint32_t    a = 0;
+    uint32_t    b = 0;
+    bool        has_weight = false;
+    double      weight = 1.0;
+    bool        has_type = false;
+    std::string edge_type;   ///< Raw name; validated by the executor
+};
+
+/// UNLINK a b — severs every edge between the two entities
+struct UnlinkStmt {
+    uint32_t a = 0;
+    uint32_t b = 0;
+};
+
+/// DELETE id — destroys an entity and its incident edges
+struct DeleteStmt {
+    uint32_t id = 0;
+};
+
+/// INSERT NODE "text" [VECTOR [f, ...]] [METADATA "json"]
+struct InsertStmt {
+    std::string text;
+    bool        has_vector = false;
+    std::vector<double> vector;   ///< Explicit embedding (empty + has_vector=false → provider)
+    bool        has_metadata = false;
+    std::string metadata;          ///< Raw JSON object text
+};
+
+/// UPDATE id SET METADATA "json" | TAG "s" | NOTE "s"
+struct UpdateStmt {
+    enum class Kind : uint8_t {
+        Metadata,   ///< SET METADATA <json-string>
+        Tag,        ///< SET TAG <string>
+        Note,       ///< SET NOTE <string>
+    };
+
+    uint32_t    id = 0;
+    Kind        kind = Kind::Metadata;
+    std::string value;   ///< JSON text, tag, or note depending on kind
+};
+
 /// A parsed CQL statement (variant of all statement types).
 using Statement = std::variant<
     SelectStmt,
@@ -250,7 +337,15 @@ using Statement = std::variant<
     CommunityStmt,
     StatsStmt,
     HelpStmt,
-    DescribeStmt
+    DescribeStmt,
+    MatchStmt,
+    ExportStmt,
+    LoadStmt,
+    LinkStmt,
+    UnlinkStmt,
+    DeleteStmt,
+    InsertStmt,
+    UpdateStmt
 >;
 
 /// Human-readable dump of an AST statement (for debugging/testing).

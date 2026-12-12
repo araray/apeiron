@@ -11,7 +11,9 @@
 //                 | nearest_stmt | mapper_stmt | search_stmt
 //                 | homology_stmt | consistency_stmt
 //                 | community_stmt | stats_stmt | help_stmt
-//                 | describe_stmt
+//                 | describe_stmt | match_stmt | export_stmt | load_stmt
+//                 | link_stmt | unlink_stmt | delete_stmt | insert_stmt
+//                 | update_stmt
 //
 //   select_stmt   → SELECT select_list FROM source
 //                   [WHERE condition] [GROUP BY field]
@@ -32,6 +34,17 @@
 //   stats_stmt    → STATS
 //   help_stmt     → HELP
 //   describe_stmt → DESCRIBE
+//   match_stmt    → MATCH "(" IDENTIFIER ")" edge "(" IDENTIFIER ")"
+//                   [WHERE condition] [LIMIT INTEGER]
+//   edge          → ("->"|"-") "[" IDENTIFIER [":" IDENTIFIER] "]" ("->"|"-")
+//   export_stmt   → EXPORT select_stmt INTO STRING [FORMAT ("csv"|"json")]
+//   load_stmt     → LOAD STRING [AS IDENTIFIER] [MAPPING STRING] [DIM INTEGER]
+//   link_stmt     → LINK INTEGER INTEGER [WEIGHT (FLOAT|INTEGER)] [TYPE IDENTIFIER]
+//   unlink_stmt   → UNLINK INTEGER INTEGER
+//   delete_stmt   → DELETE INTEGER
+//   insert_stmt   → INSERT "NODE" STRING [VECTOR "[" (FLOAT|INTEGER) ("," ...)* "]"]
+//                   [IDENTIFIER("METADATA") STRING]
+//   update_stmt   → UPDATE INTEGER "SET" ("METADATA"|"TAG"|"NOTE") STRING
 //
 //   source        → GRAPH | NODES | EDGES | CLUSTERS
 //
@@ -155,6 +168,21 @@ private:
     [[nodiscard]] ParseResult parse_homology();
     [[nodiscard]] ParseResult parse_consistency();
     [[nodiscard]] ParseResult parse_community();
+    [[nodiscard]] ParseResult parse_match();
+    [[nodiscard]] ParseResult parse_export();
+    [[nodiscard]] ParseResult parse_load();
+    [[nodiscard]] ParseResult parse_link();
+    [[nodiscard]] ParseResult parse_unlink();
+    [[nodiscard]] ParseResult parse_delete();
+    [[nodiscard]] ParseResult parse_insert();
+    [[nodiscard]] ParseResult parse_update();
+
+    /// A bound-variable name: a plain identifier or a keyword lexeme
+    /// (keywords stay usable as variable/field names).
+    [[nodiscard]] std::expected<Token, ParseError> expect_var_name();
+
+    /// A non-negative integer node/entity id.
+    [[nodiscard]] std::expected<uint32_t, ParseError> parse_node_id();
 
     // -- Source --------------------------------------------------------------
 

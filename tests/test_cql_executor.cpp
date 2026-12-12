@@ -8,6 +8,8 @@
 #include "apeiron/core/Graph.hpp"
 #include "apeiron/core/HNSWIndex.hpp"
 #include "apeiron/core/HyperArena.hpp"
+#include "apeiron/ArenaSession.hpp"
+#include "apeiron/systems/Curation.hpp"
 #include "apeiron/systems/Ingest.hpp"
 #include "apeiron/systems/TopologyPersistence.hpp"
 #include "test_helpers.hpp"
@@ -15,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <fstream>
 #include <map>
 #include <string>
 #include <vector>
@@ -1032,4 +1035,561 @@ TEST_F(CQLExecutorTest, DescribeWithArenaSchema) {
     EXPECT_NE(result.message.find("TopologyComponent"), std::string::npos);
     EXPECT_NE(result.message.find("MetadataRef"), std::string::npos);
     EXPECT_NE(result.message.find("3/10000 slots"), std::string::npos);
+}
+
+// ---- T2-15: MATCH -----------------------------------------------------------
+
+TEST_F(CQLExecutorTest, MatchDirectedListsEveryHalfEdge) {
+    Executor exec(ctx);
+    auto result = exec.run("MATCH (n)-[r]->(m)");
+    EXPECT_TRUE(result.success);
+    EXPECT_NE(result.message.find("24 match(es)"), std::string::npos);
+    auto* rows = std::get_if<std::vector<EdgeRow>>(&result.data);
+    ASSERT_NE(rows, nullptr);
+    EXPECT_EQ(rows->size(), 24u);  // 10 ring + 2 cross pairs, both directions
+}
+
+TEST_F(CQLExecutorTest, MatchUndirectedPairsOnce) {
+    Executor exec(ctx);
+    auto result = exec.run("MATCH (n)-[r]-(m)");
+    EXPECT_TRUE(result.success);
+    auto* rows = std::get_if<std::vector<EdgeRow>>(&result.data);
+    ASSERT_NE(rows, nullptr);
+    EXPECT_EQ(rows->size(), 12u);  // 10 ring + 2 cross pairs, each once
+    for (const auto& r : *rows) {
+        EXPECT_LE(r.source, r.target);  // lower endpoint first
+        EXPECT_TRUE(graph.has_edge(r.source, r.target));
+    }
+}
+
+TEST_F(CQLExecutorTest, MatchTypedEdgeFilter) {
+    Executor exec(ctx);
+    auto hall = exec.run("MATCH (a)-[e:Hallucinated]->(b)");
+    EXPECT_TRUE(hall.success);
+    auto* hrows = std::get_if<std::vector<EdgeRow>>(&hall.data);
+    ASSERT_NE(hrows, nullptr);
+    EXPECT_EQ(hrows->size(), 2u);  // 0-5, both directions
+
+    auto phys = exec.run("MATCH (a)-[e:Physarum]-(b)");
+    EXPECT_TRUE(phys.success);
+    auto* prows = std::get_if<std::vector<EdgeRow>>(&phys.data);
+    ASSERT_NE(prows, nullptr);
+    EXPECT_EQ(prows->size(), 1u);
+    EXPECT_EQ((*prows)[0].source, 2u);
+    EXPECT_EQ((*prows)[0].target, 7u);
+}
+
+TEST_F(CQLExecutorTest, MatchWhereHasEdgeOneArg) {
+    // The 1-arg form aliases connected_to(N) against the prefixed
+    // variable's node: b.has_edge(5) keeps rows whose destination is
+    // adjacent to node 5 (targets 0, 4, 6 — three rows arrive at 0,
+    // two each at 4 and 6).
+    Executor exec(ctx);
+    auto result = exec.run("MATCH (a)-[e]->(b) WHERE b.has_edge(5)");
+    EXPECT_TRUE(result.success);
+    auto* rows = std::get_if<std::vector<EdgeRow>>(&result.data);
+    ASSERT_NE(rows, nullptr);
+    ASSERT_EQ(rows->size(), 7u);
+    for (const auto& r : *rows) {
+        EXPECT_TRUE(r.target == 4u || r.target == 6u || r.target == 0u);
+        EXPECT_TRUE(graph.has_edge(r.target, 5u));
+    }
+}
+
+TEST_F(CQLExecutorTest, MatchWhereHasEdgeTwoArgs) {
+    // The 2-arg form is a constant pair test: true for every row or none.
+    Executor exec(ctx);
+    auto yes = exec.run(
+        "MATCH (a)-[e:Hallucinated]->(b) WHERE has_edge(0, 5)");
+    EXPECT_TRUE(yes.success);
+    auto* yrows = std::get_if<std::vector<EdgeRow>>(&yes.data);
+    ASSERT_NE(yrows, nullptr);
+    EXPECT_EQ(yrows->size(), 2u);
+
+    auto no = exec.run(
+        "MATCH (a)-[e:Physarum]-(b) WHERE has_edge(1, 5)");
+    EXPECT_TRUE(no.success);
+    auto* nrows = std::get_if<std::vector<EdgeRow>>(&no.data);
+    ASSERT_NE(nrows, nullptr);
+    EXPECT_EQ(nrows->size(), 0u);
+}
+
+TEST_F(CQLExecutorTest, MatchWhereDegreeOnBoundVariable) {
+    Executor exec(ctx);
+    // Nodes of degree 3 are 0, 2, 5, 7; each contributes 3 half-edges.
+    auto result = exec.run("MATCH (a)-[e]->(b) WHERE a.degree > 2");
+    EXPECT_TRUE(result.success);
+    EXPECT_NE(result.message.find("12 match(es)"), std::string::npos);
+}
+
+TEST_F(CQLExecutorTest, MatchLimit) {
+    Executor exec(ctx);
+    auto result = exec.run("MATCH (n)-[r]->(m) LIMIT 5");
+    EXPECT_TRUE(result.success);
+    auto* rows = std::get_if<std::vector<EdgeRow>>(&result.data);
+    ASSERT_NE(rows, nullptr);
+    EXPECT_EQ(rows->size(), 5u);
+}
+
+TEST_F(CQLExecutorTest, HasEdgePredicateOneArgAliasesConnectedTo) {
+    Executor exec(ctx);
+    auto via_alias = exec.run("SELECT * FROM nodes WHERE has_edge(5)");
+    EXPECT_TRUE(via_alias.success);
+    auto* arows = std::get_if<std::vector<NodeRow>>(&via_alias.data);
+    ASSERT_NE(arows, nullptr);
+    ASSERT_EQ(arows->size(), 3u);  // 0, 4, 6
+
+    auto via_original = exec.run(
+        "SELECT * FROM nodes WHERE connected_to(5)");
+    EXPECT_TRUE(via_original.success);
+    auto* orows = std::get_if<std::vector<NodeRow>>(&via_original.data);
+    ASSERT_NE(orows, nullptr);
+    ASSERT_EQ(orows->size(), 3u);
+    for (std::size_t i = 0; i < 3; ++i) {
+        EXPECT_EQ((*arows)[i].node_id, (*orows)[i].node_id);
+    }
+}
+
+TEST_F(CQLExecutorTest, HasEdgePredicateTwoArgsConstantPair) {
+    Executor exec(ctx);
+    auto yes = exec.run("SELECT * FROM nodes WHERE has_edge(0, 5)");
+    EXPECT_TRUE(yes.success);
+    auto* yrows = std::get_if<std::vector<NodeRow>>(&yes.data);
+    ASSERT_NE(yrows, nullptr);
+    EXPECT_EQ(yrows->size(), 10u);  // constant true: every row
+
+    auto no = exec.run("SELECT * FROM nodes WHERE has_edge(1, 5)");
+    EXPECT_TRUE(no.success);
+    auto* nrows = std::get_if<std::vector<NodeRow>>(&no.data);
+    ASSERT_NE(nrows, nullptr);
+    EXPECT_EQ(nrows->size(), 0u);   // constant false: no row
+}
+
+// ---- T2-15: EXPORT round-trips -------------------------------------------------
+
+TEST_F(CQLExecutorTest, ExportEdgesCsvRoundTrip) {
+    TempFile out(".csv");
+    const std::string q =
+        "EXPORT SELECT * FROM edges INTO \"" + out.string() + "\"";
+    Executor exec(ctx);
+    auto result = exec.run(q);
+    EXPECT_TRUE(result.success);
+    EXPECT_NE(result.message.find("Exported 12 row(s)"), std::string::npos);
+
+    std::ifstream in(out.path());
+    ASSERT_TRUE(in.good());
+    std::string header;
+    ASSERT_TRUE(std::getline(in, header));
+    EXPECT_EQ(header, "source,target,weight,conductivity,type");
+
+    std::size_t rows = 0;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.empty()) continue;
+        ++rows;
+        // Edge cells never need quoting (numbers + type names), so a plain
+        // comma split is exact.
+        std::vector<std::string> cells;
+        std::size_t pos = 0;
+        while (true) {
+            const auto comma = line.find(',', pos);
+            if (comma == std::string::npos) {
+                cells.push_back(line.substr(pos));
+                break;
+            }
+            cells.push_back(line.substr(pos, comma - pos));
+            pos = comma + 1;
+        }
+        ASSERT_EQ(cells.size(), 5u);
+        const auto s = static_cast<uint32_t>(std::stoul(cells[0]));
+        const auto t = static_cast<uint32_t>(std::stoul(cells[1]));
+        EXPECT_LE(s, t);
+        EXPECT_TRUE(graph.has_edge(s, t));
+        EXPECT_TRUE(graph.has_edge(t, s));
+        EXPECT_TRUE(cells[4] == "Original" || cells[4] == "HNSW" ||
+                    cells[4] == "Hallucinated" ||
+                    cells[4] == "Physarum" || cells[4] == "Manual");
+    }
+    EXPECT_EQ(rows, 12u);
+}
+
+TEST_F(CQLExecutorTest, ExportNodesJsonRoundTrip) {
+    TempFile out(".json");
+    const std::string q =
+        "EXPORT SELECT * FROM nodes INTO \"" + out.string() + "\"";
+    Executor exec(ctx);
+    auto result = exec.run(q);
+    EXPECT_TRUE(result.success);
+    EXPECT_NE(result.message.find("Exported 10 row(s)"), std::string::npos);
+
+    std::ifstream in(out.path());
+    ASSERT_TRUE(in.good());
+    std::string payload((std::istreambuf_iterator<char>(in)),
+                        std::istreambuf_iterator<char>());
+    EXPECT_NE(payload.find("\"success\":true"), std::string::npos);
+    EXPECT_NE(payload.find(
+                  "\"columns\":[\"node_id\",\"degree\",\"community\","
+                  "\"ch_score\",\"text_snippet\"]"),
+              std::string::npos);
+    // Compact rows: "[0,2,0,...]", so the row count is one more than the
+    // number of "],[" joins.
+    std::size_t joins = 0;
+    for (std::size_t pos = 0;
+         (pos = payload.find("],[", pos)) != std::string::npos;
+         pos += 3) {
+        ++joins;
+    }
+    EXPECT_EQ(joins + 1, 10u);
+}
+
+TEST_F(CQLExecutorTest, ExportUnwritablePathFails) {
+    Executor exec(ctx);
+    auto result = exec.run(
+        "EXPORT SELECT * FROM nodes INTO \"/nonexistent-dir/out.csv\"");
+    EXPECT_FALSE(result.success);
+    EXPECT_NE(result.message.find("cannot write"), std::string::npos);
+}
+
+// ---- T2-15: DML refusal without hooks (the default read-only session) -------------
+
+TEST_F(CQLExecutorTest, DmlRefusedWithoutHooks) {
+    Executor exec(ctx);
+    for (const char* q : {
+        "LINK 0 1",
+        "UNLINK 0 1",
+        "DELETE 0",
+        "INSERT NODE \"text\"",
+        "UPDATE 0 SET TAG \"x\"",
+        "LOAD \"whatever.txt\"",
+    }) {
+        auto result = exec.run(q);
+        EXPECT_FALSE(result.success) << q;
+        EXPECT_EQ(result.message,
+                  "arena opened read-only: use --write to enable DML") << q;
+    }
+}
+
+// ---- T2-15: DML against a real writable ArenaSession ---------------------------
+
+/// Fixture for the session-backed DML/LOAD tests: one temp arena holding
+/// two seed entities (one JSONL run), opened per test as a writable
+/// ArenaSession with the DML hooks wired exactly like `aprn cql --write`.
+class CQLDmlTest : public ::testing::Test {
+protected:
+    static constexpr uint32_t kDim = 16;
+
+    void SetUp() override {
+        core::ArenaOptions opts;
+        opts.path = arena_file_.path();
+        opts.size_mb = 16;
+        opts.entity_capacity = 10'000;
+        opts.create_if_missing = true;
+        arena_ = std::make_unique<core::HyperArena>(opts);
+
+        // Two JSONL lines → two documents → two chunks → entities 0 and 1.
+        TempFile doc(".jsonl");
+        {
+            std::ofstream out(doc.path());
+            out << "{\"text\": \"first seeded document body, long enough\"}\n"
+                << "{\"text\": \"second seeded document body, long enough\"}\n";
+        }
+        auto embedder =
+            std::make_unique<systems::StubEmbeddingProvider>(kDim, 7);
+        systems::IngestConfig cfg;
+        cfg.graph_k = 4;
+        systems::IngestPipeline pipeline(*arena_, std::move(embedder), cfg);
+        ASSERT_TRUE(pipeline.ingest_file(doc.path()).has_value());
+        arena_->flush();
+    }
+
+    /// Deterministic in-process embeddings for LOAD / INSERT-without-VECTOR.
+    static bool fill_vector(std::string_view text, std::span<float> out) {
+        for (std::size_t i = 0; i < out.size(); ++i) {
+            out[i] = 0.01f * static_cast<float>((i % 7) + 1) +
+                   0.001f * static_cast<float>(text.size() % 5);
+        }
+        return true;
+    }
+
+    /// Wire the DML hooks the same way `aprn cql --write` does (main.cpp's
+    /// wire_mutation_hooks, mirrored here because tests cannot reach the
+    /// CLI's anonymous namespace).
+    static void wire_hooks(query::ExecutorContext& ctx,
+                           ArenaSession& session) {
+        ctx.link = [&session](EntityId a, EntityId b, float weight,
+                               uint8_t type)
+            -> ExecutorContext::MutationResult {
+            return systems::link_typed(session, a, b, weight, type);
+        };
+        ctx.unlink = [&session](EntityId a, EntityId b) -> ExecutorContext::MutationResult {
+            return systems::unlink(session, a, b);
+        };
+        ctx.delete_entity = [&session](EntityId id) -> ExecutorContext::MutationResult {
+            return systems::delete_entity(session, id);
+        };
+        ctx.insert_node = [&session](
+            const std::string& text, const std::vector<float>& vector,
+            bool has_vector, const std::string& metadata,
+            bool has_metadata)
+            -> std::expected<EntityId, std::string> {
+            return session.insert_node(text, vector, has_vector, metadata,
+                                       has_metadata);
+        };
+        ctx.load = [&session](const std::string& path,
+                              const std::string& label,
+                              const std::string& mapping_path, bool has_dim,
+                              uint32_t dim) -> ExecutorContext::MutationResult {
+            return session.load_file(path, label, mapping_path, has_dim, dim);
+        };
+        ctx.set_metadata = [&session](EntityId id,
+                                     const std::string& json) -> ExecutorContext::MutationResult {
+            return systems::edit_meta(session, id, json);
+        };
+        ctx.set_tag = [&session](EntityId id,
+                                const std::string& tag) -> ExecutorContext::MutationResult {
+            return systems::set_tags(
+                session, id, std::span<const std::string>{&tag, 1});
+        };
+        ctx.add_note = [&session](EntityId id,
+                                const std::string& note) -> ExecutorContext::MutationResult {
+            return systems::add_note(session, id, note);
+        };
+    }
+
+    /// Writable session (deterministic embeddings) with the hooks wired.
+    std::optional<ArenaSession> open_writable() {
+        ArenaSession::Options opts;
+        opts.read_only = false;
+        opts.embed_fn = &fill_vector;
+        auto session = ArenaSession::open(arena_file_.string(), opts);
+        if (session) {
+            wire_hooks(session->executor_context(), *session);
+        }
+        return session;
+    }
+
+    /// Whole provenance log written beside the arena so far.
+    std::string provenance_log() const {
+        std::ifstream in(arena_file_.string() + ".log");
+        return std::string((std::istreambuf_iterator<char>(in)),
+                        std::istreambuf_iterator<char>());
+    }
+
+    TempFile arena_file_;
+    std::unique_ptr<core::HyperArena> arena_;
+};
+
+TEST_F(CQLDmlTest, DmlFlowWithProvenance) {
+    auto session = open_writable();
+    ASSERT_TRUE(session.has_value());
+    Executor exec(session->executor_context());
+
+    // LINK (default Manual) + typed LINK.
+    auto link = exec.run("LINK 0 1 WEIGHT 2");
+    EXPECT_TRUE(link.success);
+    EXPECT_NE(link.message.find("linked 0 <-> 1"), std::string::npos);
+    EXPECT_NE(link.message.find("Manual"), std::string::npos);
+
+    auto man = exec.run("MATCH (a)-[e:Manual]-(b)");
+    ASSERT_TRUE(man.success);
+    ASSERT_EQ(std::get_if<std::vector<EdgeRow>>(&man.data)->size(), 1u);
+
+    auto typed = exec.run("LINK 0 1 TYPE Physarum WEIGHT 3");
+    EXPECT_TRUE(typed.success);
+    EXPECT_NE(typed.message.find("Physarum"), std::string::npos);
+    auto phy = exec.run("MATCH (a)-[e:Physarum]-(b)");
+    ASSERT_TRUE(phy.success);
+    ASSERT_EQ(std::get_if<std::vector<EdgeRow>>(&phy.data)->size(), 1u);
+
+    // INSERT: plain, then with explicit metadata.
+    auto ins = exec.run("INSERT NODE \"inserted by cql\"");
+    EXPECT_TRUE(ins.success);
+    EXPECT_NE(ins.message.find("Inserted node 2"), std::string::npos);
+
+    auto ins_meta = exec.run(
+        "INSERT NODE \"with metadata\" METADATA \"{\\\"origin\\\":\\\"cql\\\"}\"");
+    EXPECT_TRUE(ins_meta.success);
+    EXPECT_NE(ins_meta.message.find("Inserted node 3"), std::string::npos);
+
+    auto all = exec.run("SELECT * FROM nodes");
+    ASSERT_TRUE(all.success);
+    ASSERT_EQ(std::get_if<std::vector<NodeRow>>(&all.data)->size(), 4u);
+
+    auto tagged = exec.run(
+        "SELECT * FROM nodes WHERE metadata[\"origin\"] = \"cql\"");
+    ASSERT_TRUE(tagged.success);
+    ASSERT_EQ(std::get_if<std::vector<NodeRow>>(&tagged.data)->size(), 1u);
+
+    // UPDATE of all three kinds.
+    EXPECT_TRUE(exec.run("UPDATE 2 SET TAG \"curated\"").success);
+    EXPECT_TRUE(exec.run("UPDATE 2 SET NOTE \"first note\"").success);
+    EXPECT_TRUE(
+        exec.run("UPDATE 2 SET METADATA \"{\\\"edited\\\": true}\"").success);
+
+    // UNLINK severs every (0,1) half-edge of every type.
+    auto un = exec.run("UNLINK 0 1");
+    EXPECT_TRUE(un.success);
+    EXPECT_NE(un.message.find("unlinked 0 <-> 1"), std::string::npos);
+    for (const char* q : {"MATCH (a)-[e:Manual]-(b)",
+                        "MATCH (a)-[e:Physarum]-(b)"}) {
+        auto gone = exec.run(q);
+        ASSERT_TRUE(gone.success);
+        ASSERT_EQ(std::get_if<std::vector<EdgeRow>>(&gone.data)->size(), 0u);
+    }
+
+    // DELETE (the highest id, so the live set stays contiguous).
+    auto del = exec.run("DELETE 3");
+    EXPECT_TRUE(del.success);
+    auto after = exec.run("SELECT * FROM nodes");
+    ASSERT_TRUE(after.success);
+    ASSERT_EQ(std::get_if<std::vector<NodeRow>>(&after.data)->size(), 3u);
+
+    // Provenance log: one line per mutating op, ops in run order.
+    const std::string log = provenance_log();
+    EXPECT_NE(log.find("\"op\":\"link\""), std::string::npos);
+    EXPECT_NE(log.find("\"op\":\"insert\""), std::string::npos);
+    EXPECT_NE(log.find("\"chars\":15"), std::string::npos);
+    EXPECT_NE(log.find("\"op\":\"tag\""), std::string::npos);
+    EXPECT_NE(log.find("\"op\":\"note\""), std::string::npos);
+    EXPECT_NE(log.find("\"op\":\"edit-meta\""), std::string::npos);
+    EXPECT_NE(log.find("\"op\":\"unlink\""), std::string::npos);
+    EXPECT_NE(log.find("\"op\":\"delete\""), std::string::npos);
+}
+
+TEST_F(CQLDmlTest, ReadOnlySessionRefusesDml) {
+    // read-only open + no hooks: the CLI default. Every DML statement and
+    // LOAD reports the pinned error.
+    ArenaSession::Options opts;
+    opts.read_only = true;
+    auto session = ArenaSession::open(arena_file_.string(), opts);
+    ASSERT_TRUE(session.has_value());
+    Executor exec(session->executor_context());
+    auto result = exec.run("LINK 0 1");
+    EXPECT_FALSE(result.success);
+    EXPECT_EQ(result.message,
+              "arena opened read-only: use --write to enable DML");
+}
+
+TEST_F(CQLDmlTest, LinkUnknownTypeRejected) {
+    auto session = open_writable();
+    ASSERT_TRUE(session.has_value());
+    Executor exec(session->executor_context());
+    auto result = exec.run("LINK 0 1 TYPE Bogus");
+    EXPECT_FALSE(result.success);
+    EXPECT_NE(result.message.find("Unknown edge type 'Bogus'"),
+              std::string::npos);
+}
+
+TEST_F(CQLDmlTest, LoadCsvWithMapping) {
+    // A 2-row CSV + a mapping TOML in the temp directory.
+    TempFile csv(".csv");
+    {
+        std::ofstream out(csv.path());
+        out << "id,body,author\n"
+            << "1,first csvrow body for the mapping load test,alice\n"
+            << "2,second csvrow body for the mapping load test,bob\n";
+    }
+    TempFile map(".toml");
+    {
+        std::ofstream out(map.path());
+        out << "[mapping]\n"
+            << "text_column = \"body\"\n"
+            << "metadata_columns = [\"author\"]\n";
+    }
+
+    auto session = open_writable();
+    ASSERT_TRUE(session.has_value());
+    Executor exec(session->executor_context());
+    auto result = exec.run(
+        "LOAD \"" + csv.string() + "\" AS extra MAPPING \"" +
+        map.string() + "\" DIM " + std::to_string(kDim));
+    EXPECT_TRUE(result.success) << result.message;
+    EXPECT_NE(result.message.find("loaded 2 document(s)"), std::string::npos);
+    EXPECT_NE(result.message.find("2 chunk(s), 2 entities added"),
+              std::string::npos);
+    EXPECT_NE(result.message.find("as 'extra'"), std::string::npos);
+
+    auto count = exec.run("SELECT COUNT(*) FROM nodes");
+    EXPECT_TRUE(count.success);
+    EXPECT_NE(count.message.find("4"), std::string::npos);
+
+    // The merged texts are queryable, and the mapping's metadata survived.
+    auto texts = exec.run(
+        "SELECT * FROM nodes WHERE text CONTAINS \"csvrow\"");
+    ASSERT_TRUE(texts.success);
+    ASSERT_EQ(std::get_if<std::vector<NodeRow>>(&texts.data)->size(), 2u);
+
+    auto authors = exec.run(
+        "SELECT * FROM nodes WHERE metadata[\"author\"] = \"alice\"");
+    ASSERT_TRUE(authors.success);
+    ASSERT_EQ(std::get_if<std::vector<NodeRow>>(&authors.data)->size(), 1u);
+
+    const std::string log = provenance_log();
+    EXPECT_NE(log.find("\"op\":\"load\""), std::string::npos);
+    EXPECT_NE(log.find("\"label\":\"extra\""), std::string::npos);
+    EXPECT_NE(log.find("\"documents\":2"), std::string::npos);
+    EXPECT_NE(log.find("\"chunks\":2"), std::string::npos);
+    EXPECT_NE(log.find("\"entities\":2"), std::string::npos);
+}
+
+TEST_F(CQLDmlTest, LoadDimMismatchRejected) {
+    TempFile csv(".csv");
+    {
+        std::ofstream out(csv.path());
+        out << "id,body\n1,some body text that is long enough to chunk\n";
+    }
+
+    auto session = open_writable();
+    ASSERT_TRUE(session.has_value());
+    Executor exec(session->executor_context());
+    auto result = exec.run(
+        "LOAD \"" + csv.string() + "\" DIM 32");
+    EXPECT_FALSE(result.success);
+    EXPECT_NE(result.message.find(
+                  "embedding dimension 32 does not match arena "
+                  "embedding dimension 16"),
+              std::string::npos);
+}
+
+TEST_F(CQLDmlTest, LoadMissingFileRejected) {
+    auto session = open_writable();
+    ASSERT_TRUE(session.has_value());
+    Executor exec(session->executor_context());
+    auto result = exec.run("LOAD \"/nonexistent/path/doc.txt\"");
+    EXPECT_FALSE(result.success);
+    EXPECT_NE(result.message.find("not a readable file"),
+              std::string::npos);
+}
+
+TEST_F(CQLDmlTest, InsertEmptyTextRejected) {
+    auto session = open_writable();
+    ASSERT_TRUE(session.has_value());
+    Executor exec(session->executor_context());
+    auto result = exec.run("INSERT NODE \"\"");
+    EXPECT_FALSE(result.success);
+    EXPECT_EQ(result.message, "INSERT NODE text must not be empty");
+}
+
+TEST_F(CQLDmlTest, DmlUnknownNodeRejected) {
+    // A node id with no live entity must fail with a clear message, not
+    // leak the invalid-entity sentinel into Curation's diagnostics.
+    auto session = open_writable();
+    ASSERT_TRUE(session.has_value());
+    Executor exec(session->executor_context());
+
+    auto link = exec.run("LINK 0 999");
+    EXPECT_FALSE(link.success);
+    EXPECT_EQ(link.message, "no such node: 999");
+
+    auto unlink = exec.run("UNLINK 0 999");
+    EXPECT_FALSE(unlink.success);
+    EXPECT_EQ(unlink.message, "no such node: 999");
+
+    auto del = exec.run("DELETE 999");
+    EXPECT_FALSE(del.success);
+    EXPECT_EQ(del.message, "no such node: 999");
+
+    auto update = exec.run("UPDATE 999 SET TAG \"x\"");
+    EXPECT_FALSE(update.success);
+    EXPECT_EQ(update.message, "no such node: 999");
 }

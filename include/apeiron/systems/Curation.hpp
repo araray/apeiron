@@ -6,6 +6,7 @@
 // Human curation operations over a populated, WRITABLE ArenaSession:
 //
 //   link / unlink   manual edges (EdgeType::Manual) between two entities
+//   link_typed      edge of an explicit EdgeType (CQL `LINK ... TYPE`, T2-15)
 //   delete_entity   destroy an entity, sever its edges, rewrite the store
 //   set_tags        replace an entity's tag list        (TagRef column)
 //   add_note        append a note to an entity's log   (AnnotationRef column)
@@ -108,6 +109,16 @@ static_assert(std::is_trivially_copyable_v<ListRef>,
 /// rewritten unchanged.
 [[nodiscard]] CurationResult
 link(ArenaSession& session, EntityId a, EntityId b, float weight = 1.0f);
+
+/// Typed counterpart of link() (CQL `LINK a b TYPE name`, T2-15): stores
+/// the edge with the RAW EdgeType value `type` instead of Manual. Manual
+/// delegates to link() so its provenance line keeps the exact T2-11
+/// shape; other known types (Original, HNSW, Hallucinated, Physarum)
+/// are stored with that type, weight `weight`, length 1/(1+weight),
+/// persisted, and logged with an extra `"type"` field.
+[[nodiscard]] CurationResult
+link_typed(ArenaSession& session, EntityId a, EntityId b,
+           float weight, uint8_t type);
 
 /// Sever every half-edge between entities `a` and `b` (ALL types, both
 /// directions — the inverse of link), persist, and log the op. A missing

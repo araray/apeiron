@@ -578,6 +578,33 @@ public:
     /// Returns a function that retrieves vectors from the blob heap.
     [[nodiscard]] std::function<const float*(EntityId)> vector_accessor() const;
 
+    /// Raw base of THIS run's vector block in the blob heap (chunk-slot
+    /// order, not the entity-convention base the superblock publishes).
+    /// Exposed for session-level repacking after a run (T2-15).
+    [[nodiscard]] uint64_t run_vector_base() const noexcept {
+        return vec_blob_base_;
+    }
+
+    /// Base of THIS run's appended text region (entries in the persisted
+    /// table are relative to it). Exposed for session-level text merges
+    /// after a run (T2-15).
+    [[nodiscard]] uint64_t run_text_base() const noexcept {
+        return text_blob_base_;
+    }
+
+    /// Entity ids allocated by this run, in chunk order (T2-15 callers
+    /// need the concrete ids; slot order is not id order).
+    [[nodiscard]] const std::vector<EntityId>& run_entity_ids()
+        const noexcept {
+        return entity_ids_;
+    }
+
+    /// Entity id → chunk-slot map for this run (ids are not slot indices).
+    [[nodiscard]] const std::unordered_map<EntityId, uint32_t>&
+    run_entity_slots() const noexcept {
+        return entity_slot_;
+    }
+
     /// Progress callback: called with (current_chunk, total_chunks).
     using ProgressCallback = std::function<void(uint32_t, uint32_t)>;
 

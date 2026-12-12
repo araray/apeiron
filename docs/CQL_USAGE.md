@@ -27,10 +27,22 @@ These use a demo graph. To work with your own index, use `aprn cql -f FILE 'STAT
 | [COMMUNITY](#community) | Graph | Community labels when a label vector is attached |
 | [MAPPER](#mapper) | Graph | Latest clusters |
 | [HOMOLOGY](#homology) | At least two nodes | Can save merge heights with a writable context |
-| [CONSISTENCY](#consistency) | At least two nodes with vectors | Report only |
+| [CONSISTENCY](#consistency) | Embedding mode: vectors. Metadata mode: metadata component | Report only |
 | [STATS](#stats) | Graph | No change |
 | [DESCRIBE](#describe) | Graph or arena schema | No change |
 | [HELP](#help) | None | No change |
+| [MATCH](#match) | Graph | No change |
+| [EXPORT](#export) | Any SELECT and a writable path | No change in the session; a file on disk |
+| [LOAD](#load) | Documents and the session's embedder | New entities, chunks and kNN edges |
+| [LINK](#link) | Two nodes | New edge and a provenance line |
+| [UNLINK](#unlink) | Two nodes | Severed edges and a provenance line |
+| [DELETE](#delete) | One entity | Destroyed entity and a provenance line |
+| [INSERT](#insert) | A text passage | New node and a provenance line |
+| [UPDATE](#update) | One entity | New field value and a provenance line |
+
+### Writable sessions
+
+`aprn cql -f FILE` and `aprn shell -f FILE` open the arena read-only by default; pass `--write` on the command line to enable mutation. `LOAD`, `LINK`, `UNLINK`, `DELETE`, `INSERT` and `UPDATE` then run through the Curation system, which appends a JSON provenance line for every operation to the arena's `.log` file. Without `--write` each of them fails with `arena opened read-only: use --write to enable DML`. Reading statements — including `MATCH` and `EXPORT`, which writes only its target file — never need `--write`. Deletion is a rewrite in place: destroying an entity that is not the highest live id leaves the id range non-contiguous, and a later `LOAD` then fails with a hint to reopen the arena.
 
 ### SELECT
 
@@ -161,9 +173,14 @@ HOMOLOGY max_dim=1 threshold=-1 sample=100
 
 ```sql
 CONSISTENCY threshold=1.0 sample=0
+CONSISTENCY mode=metadata fields=year,author
 ```
 
-Defaults shown. A zero sample examines all nodes. A positive smaller sample selects evenly spaced nodes. Scores summarize Euclidean disagreement across incident links. A high score is a reason to inspect the passages. `scope=global` and `scope=local` are reserved and currently give the same computation.
+Defaults shown. A zero sample examines all nodes. A positive smaller sample selects evenly spaced nodes. `scope=global` and `scope=local` are reserved and currently give the same computation.
+
+`mode=embedding` (the default) scores Euclidean disagreement across incident links; a high score is a reason to inspect the passages. `mode=metadata` compares the entities' metadata JSON blobs instead — no vectors are needed, but the arena must carry a metadata component (see [ingestion](guides/ingestion.md)) or the statement fails. `fields=` (metadata mode) restricts the comparison to a comma-separated list of comparable fields; without it every shared scalar or string field participates. A field present on only one endpoint imposes no constraint. The report's metadata section counts disagreeing edges and lists fields with a parity conflict — a cycle of documents whose pairwise agreements cannot be explained by any single assignment, the spec's "A matches B, B matches C, A conflicts C" case.
+
+Both modes now report a true H¹ gluing-obstruction dimension: in embedding mode it is the dimension of C¹/im δ₀ (with identity restriction maps this is d·β₁, the embedding dimension times the cycle rank, per connected component); in metadata mode it is the number of parity-conflicted field components over Z₂. Restriction maps default to the identity; see [the algorithm guide](design/algorithms.md#sheaf-consistency) for the restriction-map and cohomology details.
 
 ### STATS
 
@@ -181,6 +198,79 @@ Reports the schema in text form. With an arena-backed session it lists the entit
 
 `HELP` displays the built-in command summary. The CLI can override library defaults through [configuration](reference/configuration.md).
 
+### MATCH
+
+```sql
+MATCH (a)-[e]->(b) WHERE a.degree > 2 LIMIT 5
+MATCH (a)-[e:Hallucinated]-(b)
+```
+
+A graph pattern over the open graph; rows reuse the edges table (`source`, `target`, `weight`, `type`). The **trailing** connector decides the direction: `->` lists every half-edge, so each edge appears in both directions, while a trailing `-` lists each pair once with the lower endpoint first — the `SELECT * FROM edges` rule. `:[TYPE]` keeps only edges of that type.
+
+`WHERE` binds the pattern variables: a prefixed field resolves against that row's endpoint (`a.degree`, `b.community`), an edge-prefixed field against the row's edge (`r.weight`), a bare field against the source node, and `n.metadata["key"]` against either endpoint's metadata. The `has_edge` predicate takes one id against the prefixed node — `b.has_edge(5)` is the per-node adjacency alias of `connected_to` — or two constant ids (`has_edge(0, 5)`); a pattern variable inside the argument list does not resolve. `LIMIT n` caps the rows.
+
+### EXPORT
+
+```sql
+EXPORT SELECT * FROM edges INTO "edges.csv"
+EXPORT SELECT * FROM nodes WHERE degree >= 3 INTO "nodes.json" FORMAT json
+```
+
+Runs the embedded `SELECT` and writes its rows to the given path. An explicit `FORMAT` wins; otherwise a `.csv` extension means CSV and any other extension means JSON. CSV carries the table headers — `source,target,weight,conductivity,type` for edges, `node_id,degree,community,ch_score,text_snippet` for nodes — and JSON is the structured result in compact form. Aggregate output carries no rows and exports as its message text. The path must open for writing; a failure reports `cannot write '<path>'`. `EXPORT` reads the session only, so it needs no `--write`.
+
+### LOAD
+
+```sql
+LOAD "papers.jsonl" AS docs
+LOAD "rows.csv" AS extra MAPPING "map.toml"
+```
+
+Reads a document file and ingests it into the open arena through the session's embedding provider: texts are chunked (512-byte chunks with 64-byte overlap by default), embedded, adopted as entities and joined with kNN edges. `AS name` labels the load in the status message and the provenance line. `MAPPING "toml"` — an `aprn analyze`-shaped file — names the CSV text column, the metadata columns and optionally a float-array vector column. `DIM n` pins the embedding dimension: it must match the arena's, and it is required when neither the arena nor the provider carries one. A missing file or a dimension mismatch fails the statement, as does a `LOAD` after a mid-range `DELETE` (see [writable sessions](#writable-sessions)).
+
+### LINK
+
+```sql
+LINK 3 7
+LINK 3 7 WEIGHT 0.5 TYPE Hallucinated
+```
+
+Adds an edge between two node ids — default `WEIGHT 1`, `TYPE Manual`. The type names are the `SELECT` edge types; an unknown name fails. The edge and its provenance line go through Curation.
+
+### UNLINK
+
+```sql
+UNLINK 3 7
+```
+
+Severs every half-edge between the two nodes — all types, both directions — and reports how many. Unlinking a pair with no edge changes nothing.
+
+### DELETE
+
+```sql
+DELETE 4
+```
+
+Destroys one entity: every incident edge is severed, the store is rewritten in place and the id stops being alive. Destroying the highest live id keeps the remaining ids contiguous; a mid-range deletion leaves a hole that blocks a later `LOAD` (see [writable sessions](#writable-sessions)).
+
+### INSERT
+
+```sql
+INSERT NODE "ice ocean salt passage"
+INSERT NODE "ice ocean salt passage" VECTOR [0.1, 0.2, 0.3] METADATA "{\"author\": \"Grace\"}"
+```
+
+Appends a node with the given text and reports the new id. `VECTOR` supplies an explicit embedding instead of running the provider; its length must match the arena's dimension. `METADATA` attaches a JSON object. The empty text is rejected.
+
+### UPDATE
+
+```sql
+UPDATE 4 SET METADATA "{\"year\": 2024}"
+UPDATE 4 SET TAG "seedling"
+UPDATE 4 SET NOTE "check citations"
+```
+
+Sets exactly one field of one entity: `SET METADATA` replaces the metadata JSON object, `SET TAG` replaces the tag list with the given tag, and `SET NOTE` appends the text to the entity's note log.
+
 ## Natural-language questions
 
 `aprn ask PATH "QUESTION"` — and, in an arena-backed `aprn shell`, any line that fails CQL parsing — routes through the Python NL agent. It prompts a translation model with this grammar, the arena's schema context and worked examples, executes the returned statement through the C ABI, and feeds the executor's exact error text back to the model when a statement is rejected, for up to `--max-rounds` attempts (default 3) before failing honestly. The backend runs without text or metadata callbacks, so generated statements leaning on `SEARCH` or `metadata[...]` predicates are rejected in that path; the validator loop then steers the model back toward the working grammar. See [`ask` in the CLI reference](reference/cli.md#ask) and the [agent README](../bindings/python/apeiron/README.md).
@@ -193,6 +283,8 @@ Keywords are case-insensitive. Use lowercase field, function and argument names.
 statement     = select | predict | pathfind | nearest | mapper | search
               | homology | consistency | community | "STATS"
               | "HELP" | "DESCRIBE"
+              | match | export | load | link | unlink | delete
+              | insert | update
 select        = "SELECT" select_list "FROM" source
               ["WHERE" condition] ["GROUP" "BY" field]
               ["LIMIT" integer ["OFFSET" integer]]
@@ -211,6 +303,16 @@ search        = "SEARCH" string {named_arg}
 homology      = "HOMOLOGY" {named_arg}
 consistency   = "CONSISTENCY" {named_arg}
 community     = "COMMUNITY" {named_arg}
+match        = "MATCH" "(" identifier ")" edge "(" identifier ")"
+              ["WHERE" condition] ["LIMIT" integer]
+edge         = ("->" | "-") "[" identifier [":" identifier] "]" ("->" | "-")
+export      = "EXPORT" select "INTO" string ["FORMAT" ("csv" | "json")]
+load        = "LOAD" string ["AS" identifier] ["MAPPING" string] ["DIM" integer]
+link        = "LINK" integer integer ["WEIGHT" float] ["TYPE" identifier]
+unlink      = "UNLINK" integer integer
+delete      = "DELETE" integer
+insert      = "INSERT" "NODE" string ["VECTOR" "[" float {"," float} "]"] ["METADATA" string]
+update      = "UPDATE" integer "SET" ("METADATA" | "TAG" | "NOTE") string
 describe      = "DESCRIBE"
 named_arg     = (identifier | keyword) "=" value
 condition     = conjunction {"OR" conjunction}
@@ -225,4 +327,4 @@ op            = "=" | "!=" | "<" | ">" | "<=" | ">=" | "<>" | "CONTAINS"
 value         = integer | float | string | identifier
 ```
 
-The words `count`, `avg`, `sum`, `min`, `max`, `group`, `by`, `limit`, `offset`, `contains`, `filter`, `in` and `describe` are reserved keywords: they cannot serve as field or function names. As named-argument names they still parse (the parser accepts a keyword token before `=`, so `PREDICT max=100` keeps working). A legacy lone `*` or target word still parses as a one-item select list. Dotted names other than the `metadata.key` synonym parse but have no field resolver. The implementation is split across the [lexer](../src/query/Lexer.cpp), [parser](../src/query/Parser.cpp), [statement types](../include/apeiron/query/AST.hpp) and [executor](../src/query/Executor.cpp).
+The words `count`, `avg`, `sum`, `min`, `max`, `group`, `by`, `limit`, `offset`, `contains`, `filter`, `in`, `describe`, `match`, `export`, `into`, `format`, `load`, `as`, `mapping`, `dim`, `link`, `unlink`, `delete`, `insert`, `node`, `vector`, `update`, `set`, `tag`, `note`, `type` and `weight` are reserved keywords. They still parse wherever a name is expected — field names, function names, MATCH variables and named-argument names — so `PREDICT max=100`, `SELECT * FROM edges WHERE type = "HNSW"` and `MATCH (type)-[e]->(m)` keep working; `metadata` deliberately stays a plain identifier and doubles as a field name. A legacy lone `*` or target word still parses as a one-item select list. Dotted names other than the `metadata.key` synonym parse but have no field resolver. The implementation is split across the [lexer](../src/query/Lexer.cpp), [parser](../src/query/Parser.cpp), [statement types](../include/apeiron/query/AST.hpp) and [executor](../src/query/Executor.cpp).

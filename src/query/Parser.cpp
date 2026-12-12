@@ -67,7 +67,9 @@ std::string dump_value(const Value& v) {
 
 std::string dump_field(const Comparison& cmp) {
     if (!cmp.metadata_key.empty()) {
-        return "metadata[\"" + cmp.metadata_key + "\"]";
+        const std::string head =
+            cmp.metadata_var.empty() ? "metadata" : cmp.metadata_var + ".metadata";
+        return head + "[\"" + cmp.metadata_key + "\"]";
     }
     return cmp.field;
 }
@@ -133,25 +135,39 @@ bool ascii_iequals(std::string_view a, std::string_view b) {
     return true;
 }
 
+/// ASCII lowercase (manual, no locale dependency).
+std::string ascii_lower(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+    }
+    return out;
+}
+
+/// Dump of a SELECT statement (shared by the SELECT branch and EXPORT).
+std::string dump_select(const SelectStmt& s) {
+    std::string r = "SELECT ";
+    for (std::size_t i = 0; i < s.items.size(); ++i) {
+        if (i > 0) r += ", ";
+        r += item_str(s.items[i]);
+    }
+    r += " FROM " + source_str(s.source);
+    if (s.where) r += " WHERE " + dump_condition(*s.where);
+    if (!s.group_by.empty()) r += " GROUP BY " + s.group_by;
+    if (s.limit > 0) {
+        r += " LIMIT " + std::to_string(s.limit);
+        if (s.offset > 0) r += " OFFSET " + std::to_string(s.offset);
+    }
+    return r;
+}
+
 } // anon namespace
 
 std::string dump_ast(const Statement& stmt) {
     return std::visit([](auto& s) -> std::string {
         using T = std::decay_t<decltype(s)>;
         if constexpr (std::is_same_v<T, SelectStmt>) {
-            std::string r = "SELECT ";
-            for (std::size_t i = 0; i < s.items.size(); ++i) {
-                if (i > 0) r += ", ";
-                r += item_str(s.items[i]);
-            }
-            r += " FROM " + source_str(s.source);
-            if (s.where) r += " WHERE " + dump_condition(*s.where);
-            if (!s.group_by.empty()) r += " GROUP BY " + s.group_by;
-            if (s.limit > 0) {
-                r += " LIMIT " + std::to_string(s.limit);
-                if (s.offset > 0) r += " OFFSET " + std::to_string(s.offset);
-            }
-            return r;
+            return dump_select(s);
         } else if constexpr (std::is_same_v<T, PredictStmt>) {
             std::string r = "PREDICT";
             for (auto& a : s.params) r += " " + a.name + "=" + dump_value(a.value);
@@ -189,6 +205,54 @@ std::string dump_ast(const Statement& stmt) {
             return "HELP";
         } else if constexpr (std::is_same_v<T, DescribeStmt>) {
             return "DESCRIBE";
+        } else if constexpr (std::is_same_v<T, MatchStmt>) {
+            std::string r = "MATCH (" + s.src_var + ")-[" + s.edge_var;
+            if (s.has_type) r += ":" + s.edge_type;
+            r += s.directed ? "]->(" : "]-(";
+            r += s.dst_var + ")";
+            if (s.where) r += " WHERE " + dump_condition(*s.where);
+            if (s.limit > 0) r += " LIMIT " + std::to_string(s.limit);
+            return r;
+        } else if constexpr (std::is_same_v<T, ExportStmt>) {
+            std::string r = "EXPORT " + dump_select(s.select) +
+                             " INTO \"" + s.path + "\"";
+            if (s.has_format) r += " FORMAT " + s.format;
+            return r;
+        } else if constexpr (std::is_same_v<T, LoadStmt>) {
+            std::string r = "LOAD \"" + s.path + "\"";
+            if (s.has_label) r += " AS " + s.label;
+            if (s.has_mapping) r += " MAPPING \"" + s.mapping_path + "\"";
+            if (s.has_dim) r += " DIM " + std::to_string(s.dim);
+            return r;
+        } else if constexpr (std::is_same_v<T, LinkStmt>) {
+            std::string r = "LINK " + std::to_string(s.a) + " " +
+                             std::to_string(s.b);
+            if (s.has_weight) r += " WEIGHT " + std::to_string(s.weight);
+            if (s.has_type) r += " TYPE " + s.edge_type;
+            return r;
+        } else if constexpr (std::is_same_v<T, UnlinkStmt>) {
+            return "UNLINK " + std::to_string(s.a) + " " + std::to_string(s.b);
+        } else if constexpr (std::is_same_v<T, DeleteStmt>) {
+            return "DELETE " + std::to_string(s.id);
+        } else if constexpr (std::is_same_v<T, InsertStmt>) {
+            std::string r = "INSERT NODE \"" + s.text + "\"";
+            if (s.has_vector) {
+                r += " VECTOR [";
+                for (std::size_t i = 0; i < s.vector.size(); ++i) {
+                    if (i > 0) r += ", ";
+                    r += std::to_string(s.vector[i]);
+                }
+                r += "]";
+            }
+            if (s.has_metadata) r += " METADATA \"" + s.metadata + "\"";
+            return r;
+        } else if constexpr (std::is_same_v<T, UpdateStmt>) {
+            const char* kind =
+                s.kind == UpdateStmt::Kind::Metadata ? "METADATA"
+                : s.kind == UpdateStmt::Kind::Tag      ? "TAG"
+                                                         : "NOTE";
+            return "UPDATE " + std::to_string(s.id) + " SET " + kind +
+                   " \"" + s.value + "\"";
         }
     }, stmt);
 }
@@ -277,6 +341,14 @@ ParseResult Parser::parse_statement() {
         case TokenType::Stats:    advance(); return Statement{StatsStmt{}};
         case TokenType::Help:     advance(); return Statement{HelpStmt{}};
         case TokenType::Describe:  advance(); return Statement{DescribeStmt{}};
+        case TokenType::Match:    return parse_match();
+        case TokenType::Export:   return parse_export();
+        case TokenType::Load:     return parse_load();
+        case TokenType::Link:     return parse_link();
+        case TokenType::Unlink:   return parse_unlink();
+        case TokenType::Delete:   return parse_delete();
+        case TokenType::Insert:   return parse_insert();
+        case TokenType::Update:   return parse_update();
         default:
             // "community" has no dedicated keyword token (it is also a WHERE
             // field name), so the command is recognized case-insensitively
@@ -287,7 +359,10 @@ ParseResult Parser::parse_statement() {
             }
             return std::unexpected(error(
                 "unexpected token '" + current().lexeme +
-                "'; expected SELECT, PREDICT, PATHFIND, NEAREST, MAPPER, SEARCH, HOMOLOGY, CONSISTENCY, COMMUNITY, STATS, DESCRIBE, or HELP"));
+                "'; expected SELECT, PREDICT, PATHFIND, NEAREST, MAPPER, "
+                "SEARCH, HOMOLOGY, CONSISTENCY, COMMUNITY, STATS, DESCRIBE, "
+                "MATCH, EXPORT, LOAD, LINK, UNLINK, DELETE, INSERT, UPDATE, "
+                "or HELP"));
     }
 }
 
@@ -335,6 +410,13 @@ ParseResult Parser::parse_select() {
                     item.field = current().lexeme;
                     break;
                 default:
+                    if (current().is_keyword()) {
+                        // Reserved words that double as field names
+                        // (e.g. "type", "weight") stay usable here.
+                        item.kind = SelectItem::Kind::Field;
+                        item.field = current().lexeme;
+                        break;
+                    }
                     return std::unexpected(error(
                         "expected '*', a target word, an aggregate, or a field "
                         "name in the select list, got '" + current().lexeme + "'"));
@@ -350,7 +432,7 @@ ParseResult Parser::parse_select() {
                             "'*' is only a valid argument to COUNT"));
                     }
                 } else {
-                    auto f = expect(TokenType::Identifier);
+                    auto f = expect_var_name();
                     if (!f) return std::unexpected(f.error());
                     item.field = f->lexeme;
                 }
@@ -381,7 +463,7 @@ ParseResult Parser::parse_select() {
     if (match(TokenType::Group)) {
         auto by = expect(TokenType::By);
         if (!by) return std::unexpected(by.error());
-        auto f = expect(TokenType::Identifier);
+        auto f = expect_var_name();
         if (!f) return std::unexpected(f.error());
         if (stmt.items.size() == 1 &&
             stmt.items[0].kind == SelectItem::Kind::Star) {
@@ -621,6 +703,319 @@ ParseResult Parser::parse_community() {
     return Statement{std::move(stmt)};
 }
 
+// ---- Match / export / load / DML parsers -------------------------------------
+
+ParseResult Parser::parse_match() {
+    advance();  // Consume MATCH
+
+    MatchStmt stmt;
+
+    // (n)
+    auto lp = expect(TokenType::Lparen);
+    if (!lp) return std::unexpected(lp.error());
+    auto src = expect_var_name();
+    if (!src) return std::unexpected(src.error());
+    stmt.src_var = src->lexeme;
+    auto rp = expect(TokenType::Rparen);
+    if (!rp) return std::unexpected(rp.error());
+
+    // Leading connector: -> or -
+    if (!match(TokenType::Arrow) && !match(TokenType::Dash)) {
+        return std::unexpected(error(
+            "expected '->' or '-' before the edge brackets, got '" +
+            current().lexeme + "'"));
+    }
+
+    // -[r] or -[r:TYPE]
+    auto lb = expect(TokenType::Lbracket);
+    if (!lb) return std::unexpected(lb.error());
+    auto ev = expect_var_name();
+    if (!ev) return std::unexpected(ev.error());
+    stmt.edge_var = ev->lexeme;
+    if (match(TokenType::Colon)) {
+        auto t = expect_var_name();
+        if (!t) return std::unexpected(t.error());
+        stmt.has_type = true;
+        stmt.edge_type = t->lexeme;
+    }
+    auto rb = expect(TokenType::Rbracket);
+    if (!rb) return std::unexpected(rb.error());
+
+    // Trailing connector decides the direction.
+    if (match(TokenType::Arrow)) {
+        stmt.directed = true;
+    } else if (match(TokenType::Dash)) {
+        stmt.directed = false;
+    } else {
+        return std::unexpected(error(
+            "expected '->' or '-' after the edge brackets, got '" +
+            current().lexeme + "'"));
+    }
+
+    // (m)
+    auto lp2 = expect(TokenType::Lparen);
+    if (!lp2) return std::unexpected(lp2.error());
+    auto dst = expect_var_name();
+    if (!dst) return std::unexpected(dst.error());
+    stmt.dst_var = dst->lexeme;
+    auto rp2 = expect(TokenType::Rparen);
+    if (!rp2) return std::unexpected(rp2.error());
+
+    // Optional WHERE over the bound variables, then LIMIT.
+    if (match(TokenType::Where)) {
+        auto cond = parse_condition();
+        if (!cond) return std::unexpected(cond.error());
+        stmt.where = std::move(*cond);
+    }
+    if (match(TokenType::Limit)) {
+        auto n = expect(TokenType::Integer);
+        if (!n) return std::unexpected(n.error());
+        int64_t limit = std::stoll(n->lexeme);
+        if (limit < 0) {
+            return std::unexpected(ParseError{
+                .message = "LIMIT must be non-negative",
+                .offset = n->offset});
+        }
+        stmt.limit = static_cast<uint32_t>(limit);
+    }
+
+    return Statement{std::move(stmt)};
+}
+
+ParseResult Parser::parse_export() {
+    advance();  // Consume EXPORT
+
+    ExportStmt stmt;
+
+    // The embedded SELECT: parse_select() consumes SELECT itself and stops
+    // at the first clause it does not recognize, so INTO lands right here.
+    auto sel = parse_select();
+    if (!sel) return std::unexpected(sel.error());
+    stmt.select = std::move(std::get<SelectStmt>(std::move(*sel)));
+
+    auto into = expect(TokenType::Into);
+    if (!into) return std::unexpected(into.error());
+
+    auto path = expect(TokenType::String);
+    if (!path) return std::unexpected(path.error());
+    stmt.path = path->lexeme;
+
+    if (match(TokenType::Format)) {
+        auto fmt = expect_var_name();
+        if (!fmt) return std::unexpected(fmt.error());
+        if (!ascii_iequals(fmt->lexeme, "csv") &&
+            !ascii_iequals(fmt->lexeme, "json")) {
+            return std::unexpected(error(
+                "FORMAT must be csv or json, got '" + fmt->lexeme + "'"));
+        }
+        stmt.has_format = true;
+        stmt.format = ascii_lower(fmt->lexeme);
+    }
+
+    return Statement{std::move(stmt)};
+}
+
+ParseResult Parser::parse_load() {
+    advance();  // Consume LOAD
+
+    LoadStmt stmt;
+
+    auto path = expect(TokenType::String);
+    if (!path) return std::unexpected(path.error());
+    stmt.path = path->lexeme;
+
+    if (match(TokenType::As)) {
+        auto label = expect_var_name();
+        if (!label) return std::unexpected(label.error());
+        stmt.has_label = true;
+        stmt.label = label->lexeme;
+    }
+    if (match(TokenType::Mapping)) {
+        auto m = expect(TokenType::String);
+        if (!m) return std::unexpected(m.error());
+        stmt.has_mapping = true;
+        stmt.mapping_path = m->lexeme;
+    }
+    if (match(TokenType::Dim)) {
+        auto d = expect(TokenType::Integer);
+        if (!d) return std::unexpected(d.error());
+        int64_t dim = std::stoll(d->lexeme);
+        if (dim <= 0) {
+            return std::unexpected(ParseError{
+                .message = "DIM must be a positive integer",
+                .offset = d->offset});
+        }
+        stmt.has_dim = true;
+        stmt.dim = static_cast<uint32_t>(dim);
+    }
+
+    return Statement{std::move(stmt)};
+}
+
+ParseResult Parser::parse_link() {
+    advance();  // Consume LINK
+
+    LinkStmt stmt;
+
+    auto a = parse_node_id();
+    if (!a) return std::unexpected(a.error());
+    stmt.a = *a;
+    auto b = parse_node_id();
+    if (!b) return std::unexpected(b.error());
+    stmt.b = *b;
+
+    if (match(TokenType::Weight)) {
+        // Integer or float literal (WEIGHT 2 means 2.0).
+        if (!check(TokenType::Integer) && !check(TokenType::Float)) {
+            return std::unexpected(error(
+                "expected a number after WEIGHT, got '" +
+                current().lexeme + "'"));
+        }
+        stmt.has_weight = true;
+        stmt.weight = std::stod(current().lexeme);
+        advance();
+    }
+    if (match(TokenType::Type)) {
+        auto t = expect_var_name();
+        if (!t) return std::unexpected(t.error());
+        stmt.has_type = true;
+        stmt.edge_type = t->lexeme;
+    }
+
+    return Statement{std::move(stmt)};
+}
+
+ParseResult Parser::parse_unlink() {
+    advance();  // Consume UNLINK
+
+    UnlinkStmt stmt;
+
+    auto a = parse_node_id();
+    if (!a) return std::unexpected(a.error());
+    stmt.a = *a;
+    auto b = parse_node_id();
+    if (!b) return std::unexpected(b.error());
+    stmt.b = *b;
+
+    return Statement{std::move(stmt)};
+}
+
+ParseResult Parser::parse_delete() {
+    advance();  // Consume DELETE
+
+    DeleteStmt stmt;
+
+    auto id = parse_node_id();
+    if (!id) return std::unexpected(id.error());
+    stmt.id = *id;
+
+    return Statement{std::move(stmt)};
+}
+
+ParseResult Parser::parse_insert() {
+    advance();  // Consume INSERT
+
+    auto node = expect(TokenType::Node);
+    if (!node) return std::unexpected(node.error());
+
+    auto text = expect(TokenType::String);
+    if (!text) return std::unexpected(text.error());
+
+    InsertStmt stmt;
+    stmt.text = text->lexeme;
+
+    if (match(TokenType::Vector)) {
+        auto lb = expect(TokenType::Lbracket);
+        if (!lb) return std::unexpected(lb.error());
+        if (check(TokenType::Rbracket)) {
+            return std::unexpected(error(
+                "VECTOR needs at least one component"));
+        }
+        while (true) {
+            if (!check(TokenType::Float) && !check(TokenType::Integer)) {
+                return std::unexpected(error(
+                    "expected a number in the VECTOR list, got '" +
+                    current().lexeme + "'"));
+            }
+            stmt.vector.push_back(std::stod(current().lexeme));
+            advance();
+            if (!match(TokenType::Comma)) break;
+        }
+        auto rb = expect(TokenType::Rbracket);
+        if (!rb) return std::unexpected(rb.error());
+        stmt.has_vector = true;
+    }
+
+    // METADATA stays a plain identifier (it doubles as a WHERE field name).
+    if (check(TokenType::Identifier) &&
+        ascii_iequals(current().lexeme, "metadata")) {
+        advance();
+        auto meta = expect(TokenType::String);
+        if (!meta) return std::unexpected(meta.error());
+        stmt.has_metadata = true;
+        stmt.metadata = meta->lexeme;
+    }
+
+    return Statement{std::move(stmt)};
+}
+
+ParseResult Parser::parse_update() {
+    advance();  // Consume UPDATE
+
+    UpdateStmt stmt;
+
+    auto id = parse_node_id();
+    if (!id) return std::unexpected(id.error());
+    stmt.id = *id;
+
+    auto set = expect(TokenType::Set);
+    if (!set) return std::unexpected(set.error());
+
+    if (match(TokenType::Tag)) {
+        stmt.kind = UpdateStmt::Kind::Tag;
+    } else if (match(TokenType::Note)) {
+        stmt.kind = UpdateStmt::Kind::Note;
+    } else if (check(TokenType::Identifier) &&
+               ascii_iequals(current().lexeme, "metadata")) {
+        advance();
+        stmt.kind = UpdateStmt::Kind::Metadata;
+    } else {
+        return std::unexpected(error(
+            "expected METADATA, TAG, or NOTE after SET, got '" +
+            current().lexeme + "'"));
+    }
+
+    auto val = expect(TokenType::String);
+    if (!val) return std::unexpected(val.error());
+    stmt.value = val->lexeme;
+
+    return Statement{std::move(stmt)};
+}
+
+// ---- Name / node-id helpers ---------------------------------------------------
+
+std::expected<Token, ParseError> Parser::expect_var_name() {
+    // Keyword lexemes count as names: reserved words such as "type" stay
+    // usable as field, variable, and argument names.
+    if (check(TokenType::Identifier) || current().is_keyword()) {
+        return advance();
+    }
+    return std::unexpected(error(
+        "expected a name, got '" + current().lexeme + "'"));
+}
+
+std::expected<uint32_t, ParseError> Parser::parse_node_id() {
+    auto tok = expect(TokenType::Integer);
+    if (!tok) return std::unexpected(tok.error());
+    const int64_t v = std::stoll(tok->lexeme);
+    if (v < 0) {
+        return std::unexpected(ParseError{
+            .message = "node/entity ids must be non-negative",
+            .offset = tok->offset});
+    }
+    return static_cast<uint32_t>(v);
+}
+
 // ---- Source parser -----------------------------------------------------------
 
 std::expected<SelectSource, ParseError> Parser::parse_source() {
@@ -697,7 +1092,9 @@ std::expected<ConditionPtr, ParseError> Parser::parse_primary_cond() {
     }
 
     // Must be either: identifier op value  OR  identifier(args...)
-    if (!check(TokenType::Identifier)) {
+    // Keyword lexemes count as names too: reserved words such as "type"
+    // stay usable as field names.
+    if (!check(TokenType::Identifier) && !current().is_keyword()) {
         return std::unexpected(error(
             "expected field name or function call, got '" + current().lexeme + "'"));
     }
@@ -706,8 +1103,18 @@ std::expected<ConditionPtr, ParseError> Parser::parse_primary_cond() {
     uint32_t name_offset = current().offset;
     advance();
 
-    // Metadata predicate: metadata["key"] (bracket form) or metadata.key.
-    if (ascii_iequals(name, "metadata")) {
+    // Metadata predicate: metadata["key"] (bracket form), metadata.key,
+    // or the MATCH bound-variable forms n.metadata["key"] / n.metadata.key.
+    bool metadata_head = ascii_iequals(name, "metadata");
+    std::string meta_var;
+    if (!metadata_head && check(TokenType::Dot) &&
+        ascii_iequals(peek(1).lexeme, "metadata")) {
+        meta_var = name;
+        advance();  // consume '.'
+        advance();  // consume 'metadata'
+        metadata_head = true;
+    }
+    if (metadata_head) {
         std::string meta_key;
         if (match(TokenType::Lbracket)) {
             auto key = expect(TokenType::String);
@@ -716,15 +1123,17 @@ std::expected<ConditionPtr, ParseError> Parser::parse_primary_cond() {
             if (!rb) return std::unexpected(rb.error());
             meta_key = key->lexeme;
         } else if (match(TokenType::Dot)) {
-            auto sub = expect(TokenType::Identifier);
+            auto sub = expect_var_name();
             if (!sub) return std::unexpected(sub.error());
             meta_key = sub->lexeme;
         }
         if (!meta_key.empty()) {
             if (!current().is_comparison() && !check(TokenType::Contains)) {
                 return std::unexpected(ParseError{
-                    .message = "expected comparison operator after 'metadata[\"" +
-                                 meta_key + "\"]'",
+                    .message = "expected comparison operator after '" +
+                                 (meta_var.empty() ? std::string("metadata")
+                                                    : meta_var + ".metadata") +
+                                 "[\"" + meta_key + "\"]",
                     .offset = name_offset
                 });
             }
@@ -746,16 +1155,21 @@ std::expected<ConditionPtr, ParseError> Parser::parse_primary_cond() {
             return make_condition(Comparison{
                 .field = "",
                 .metadata_key = std::move(meta_key),
+                .metadata_var = std::move(meta_var),
                 .op = mop,
                 .value = std::move(*mval)
             });
         }
-        // Bare "metadata" without a key: fall through to the plain-field path.
+        // Bare "metadata" without a key: fall through to the plain-field
+        // path (a var-prefixed head keeps its dotted spelling).
+        if (!meta_var.empty()) {
+            name = meta_var + ".metadata";
+        }
     }
 
     // Check for dotted field: field.subfield
     while (match(TokenType::Dot)) {
-        auto sub = expect(TokenType::Identifier);
+        auto sub = expect_var_name();
         if (!sub) return std::unexpected(sub.error());
         name += "." + sub->lexeme;
     }
@@ -812,6 +1226,7 @@ std::expected<ConditionPtr, ParseError> Parser::parse_primary_cond() {
     return make_condition(Comparison{
         .field = std::move(name),
         .metadata_key = "",
+        .metadata_var = "",
         .op = op,
         .value = std::move(*val)
     });

@@ -107,6 +107,25 @@ inline std::string edge_type_name(uint8_t type) {
     return "Unknown";
 }
 
+// ---- CSV emission (T2-15 EXPORT) -------------------------------------------
+
+/// RFC 4180 CSV field: quote only when the text holds a quote, comma,
+/// CR or LF, doubling embedded quotes; unquoted otherwise.
+inline std::string csv_field(std::string_view s) {
+    const bool needs_quotes =
+        s.find_first_of(",\"\r\n") != std::string_view::npos;
+    if (!needs_quotes) return std::string(s);
+    std::string out;
+    out.reserve(s.size() + 2);
+    out += '"';
+    for (char c : s) {
+        out += c;
+        if (c == '"') out += '"';
+    }
+    out += '"';
+    return out;
+}
+
 // ---- Streaming writer --------------------------------------------------------
 //
 // JsonWriter builds one compact JSON value with automatic comma placement:

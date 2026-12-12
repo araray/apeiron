@@ -586,3 +586,264 @@ TEST(CQLParser, DumpAstDescribe) {
     std::string dump = dump_ast(stmt);
     EXPECT_NE(dump.find("DESCRIBE"), std::string::npos);
 }
+
+// ---- T2-15: MATCH / EXPORT / LOAD / DML statements --------------------------
+
+TEST(CQLParser, MatchDirected) {
+    auto stmt = parse_ok("MATCH (n)-[r]->(m)");
+    auto& s = std::get<MatchStmt>(stmt);
+    EXPECT_EQ(s.src_var, "n");
+    EXPECT_EQ(s.edge_var, "r");
+    EXPECT_EQ(s.dst_var, "m");
+    EXPECT_TRUE(s.directed);
+    EXPECT_FALSE(s.has_type);
+    EXPECT_EQ(s.where, nullptr);
+    EXPECT_EQ(s.limit, 0u);
+}
+
+TEST(CQLParser, MatchUndirectedTrailingDash) {
+    // The TRAILING connector decides the direction: "-(" means undirected.
+    auto stmt = parse_ok("MATCH (a)-[e]-(b)");
+    auto& s = std::get<MatchStmt>(stmt);
+    EXPECT_FALSE(s.directed);
+    EXPECT_EQ(s.src_var, "a");
+    EXPECT_EQ(s.dst_var, "b");
+}
+
+TEST(CQLParser, MatchTypedEdge) {
+    auto stmt = parse_ok("MATCH (a)-[e:Hallucinated]->(b)");
+    auto& s = std::get<MatchStmt>(stmt);
+    EXPECT_TRUE(s.has_type);
+    EXPECT_EQ(s.edge_type, "Hallucinated");
+    EXPECT_TRUE(s.directed);
+}
+
+TEST(CQLParser, MatchWhereAndLimit) {
+    auto stmt = parse_ok(
+        "MATCH (a)-[e]->(b) WHERE has_edge(a, b) LIMIT 5");
+    auto& s = std::get<MatchStmt>(stmt);
+    ASSERT_NE(s.where, nullptr);
+    EXPECT_EQ(s.limit, 5u);
+}
+
+TEST(CQLParser, MatchMissingLeadingConnectorRejected) {
+    auto result = parse("MATCH (a)[e]->(b)");
+    EXPECT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find("expected '->' or '-'"),
+              std::string::npos);
+}
+
+TEST(CQLParser, ExportDefaultFormat) {
+    auto stmt = parse_ok("EXPORT SELECT * FROM nodes INTO \"out.csv\"");
+    auto& s = std::get<ExportStmt>(stmt);
+    EXPECT_EQ(s.path, "out.csv");
+    EXPECT_FALSE(s.has_format);
+    EXPECT_EQ(s.select.source, SelectSource::Nodes);
+}
+
+TEST(CQLParser, ExportFormatNormalized) {
+    auto stmt = parse_ok(
+        "EXPORT SELECT * FROM edges INTO \"out.json\" FORMAT JSON");
+    auto& s = std::get<ExportStmt>(stmt);
+    EXPECT_TRUE(s.has_format);
+    EXPECT_EQ(s.format, "json");
+    EXPECT_EQ(s.select.source, SelectSource::Edges);
+}
+
+TEST(CQLParser, ExportRequiresInto) {
+    auto result = parse("EXPORT SELECT * FROM nodes \"out.csv\"");
+    EXPECT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find("INTO"), std::string::npos);
+}
+
+TEST(CQLParser, LoadAllClauses) {
+    auto stmt = parse_ok(
+        "LOAD \"corpus.txt\" AS corpus MAPPING \"map.toml\" DIM 64");
+    auto& s = std::get<LoadStmt>(stmt);
+    EXPECT_EQ(s.path, "corpus.txt");
+    EXPECT_TRUE(s.has_label);
+    EXPECT_EQ(s.label, "corpus");
+    EXPECT_TRUE(s.has_mapping);
+    EXPECT_EQ(s.mapping_path, "map.toml");
+    EXPECT_TRUE(s.has_dim);
+    EXPECT_EQ(s.dim, 64u);
+}
+
+TEST(CQLParser, LoadPathOnly) {
+    auto stmt = parse_ok("LOAD \"corpus.txt\"");
+    auto& s = std::get<LoadStmt>(stmt);
+    EXPECT_EQ(s.path, "corpus.txt");
+    EXPECT_FALSE(s.has_label);
+    EXPECT_FALSE(s.has_mapping);
+    EXPECT_FALSE(s.has_dim);
+}
+
+TEST(CQLParser, LinkDefaults) {
+    auto stmt = parse_ok("LINK 3 7");
+    auto& s = std::get<LinkStmt>(stmt);
+    EXPECT_EQ(s.a, 3u);
+    EXPECT_EQ(s.b, 7u);
+    EXPECT_FALSE(s.has_weight);
+    EXPECT_DOUBLE_EQ(s.weight, 1.0);
+    EXPECT_FALSE(s.has_type);
+}
+
+TEST(CQLParser, LinkWeightAndType) {
+    auto stmt = parse_ok("LINK 3 7 WEIGHT 2.5 TYPE Physarum");
+    auto& s = std::get<LinkStmt>(stmt);
+    EXPECT_TRUE(s.has_weight);
+    EXPECT_DOUBLE_EQ(s.weight, 2.5);
+    EXPECT_TRUE(s.has_type);
+    EXPECT_EQ(s.edge_type, "Physarum");
+}
+
+TEST(CQLParser, UnlinkStatement) {
+    auto stmt = parse_ok("UNLINK 3 7");
+    auto& s = std::get<UnlinkStmt>(stmt);
+    EXPECT_EQ(s.a, 3u);
+    EXPECT_EQ(s.b, 7u);
+}
+
+TEST(CQLParser, DeleteStatement) {
+    auto stmt = parse_ok("DELETE 4");
+    auto& s = std::get<DeleteStmt>(stmt);
+    EXPECT_EQ(s.id, 4u);
+}
+
+TEST(CQLParser, InsertTextOnly) {
+    auto stmt = parse_ok("INSERT NODE \"hello world\"");
+    auto& s = std::get<InsertStmt>(stmt);
+    EXPECT_EQ(s.text, "hello world");
+    EXPECT_FALSE(s.has_vector);
+    EXPECT_TRUE(s.vector.empty());
+    EXPECT_FALSE(s.has_metadata);
+}
+
+TEST(CQLParser, InsertWithVectorAndMetadata) {
+    auto stmt = parse_ok(
+        "INSERT NODE \"hello\" VECTOR [0.5, -0.25, 1] "
+        "METADATA \"{\\\"k\\\": 1}\"");
+    auto& s = std::get<InsertStmt>(stmt);
+    EXPECT_EQ(s.text, "hello");
+    EXPECT_TRUE(s.has_vector);
+    ASSERT_EQ(s.vector.size(), 3u);
+    EXPECT_DOUBLE_EQ(s.vector[0], 0.5);
+    EXPECT_DOUBLE_EQ(s.vector[1], -0.25);
+    EXPECT_DOUBLE_EQ(s.vector[2], 1.0);
+    EXPECT_TRUE(s.has_metadata);
+    EXPECT_EQ(s.metadata, "{\"k\": 1}");
+}
+
+TEST(CQLParser, InsertEmptyVectorRejected) {
+    auto result = parse("INSERT NODE \"hello\" VECTOR []");
+    EXPECT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find("at least one component"),
+              std::string::npos);
+}
+
+TEST(CQLParser, UpdateMetadataKind) {
+    auto stmt = parse_ok("UPDATE 3 SET METADATA \"{\\\"k\\\": 2}\"");
+    auto& s = std::get<UpdateStmt>(stmt);
+    EXPECT_EQ(s.id, 3u);
+    EXPECT_EQ(s.kind, UpdateStmt::Kind::Metadata);
+    EXPECT_EQ(s.value, "{\"k\": 2}");
+}
+
+TEST(CQLParser, UpdateTagKind) {
+    auto stmt = parse_ok("UPDATE 3 SET TAG \"important\"");
+    auto& s = std::get<UpdateStmt>(stmt);
+    EXPECT_EQ(s.kind, UpdateStmt::Kind::Tag);
+    EXPECT_EQ(s.value, "important");
+}
+
+TEST(CQLParser, UpdateNoteKind) {
+    auto stmt = parse_ok("UPDATE 3 SET NOTE \"see ticket 42\"");
+    auto& s = std::get<UpdateStmt>(stmt);
+    EXPECT_EQ(s.kind, UpdateStmt::Kind::Note);
+    EXPECT_EQ(s.value, "see ticket 42");
+}
+
+// ---- T2-15: keyword-named fields keep parsing (parser leniency) ----------------
+
+TEST(CQLParser, KeywordNamedFieldsStillParse) {
+    // `type` and `weight` became keywords in T2-15 (TYPE/WEIGHT of LINK),
+    // `tag`/`note` of UPDATE — the field parser accepts them as plain
+    // field names so existing WHERE clauses keep working.
+    auto s1 = parse_ok("SELECT * FROM edges WHERE type = \"Hallucinated\"");
+    auto* c1 = std::get_if<Comparison>(
+        &std::get<SelectStmt>(s1).where->node);
+    ASSERT_NE(c1, nullptr);
+    EXPECT_EQ(c1->field, "type");
+
+    auto s2 = parse_ok("SELECT * FROM edges WHERE weight >= 0.5");
+    auto* c2 = std::get_if<Comparison>(
+        &std::get<SelectStmt>(s2).where->node);
+    ASSERT_NE(c2, nullptr);
+    EXPECT_EQ(c2->field, "weight");
+
+    auto s3 = parse_ok("SELECT * FROM nodes WHERE tag = \"x\"");
+    auto* c3 = std::get_if<Comparison>(
+        &std::get<SelectStmt>(s3).where->node);
+    ASSERT_NE(c3, nullptr);
+    EXPECT_EQ(c3->field, "tag");
+
+    auto s4 = parse_ok("SELECT * FROM nodes WHERE note = \"y\"");
+    auto* c4 = std::get_if<Comparison>(
+        &std::get<SelectStmt>(s4).where->node);
+    ASSERT_NE(c4, nullptr);
+    EXPECT_EQ(c4->field, "note");
+}
+
+// ---- T2-15: AST dump round-trips for the new statements -----------------------
+
+TEST(CQLParser, DumpAstMatchDirected) {
+    auto stmt = parse_ok("MATCH (n)-[r:Manual]->(m) LIMIT 4");
+    std::string dump = dump_ast(stmt);
+    EXPECT_NE(dump.find("MATCH (n)-[r:Manual]->(m)"), std::string::npos);
+    EXPECT_NE(dump.find("LIMIT 4"), std::string::npos);
+}
+
+TEST(CQLParser, DumpAstMatchUndirected) {
+    auto stmt = parse_ok("MATCH (a)-[e]-(b)");
+    std::string dump = dump_ast(stmt);
+    EXPECT_NE(dump.find("MATCH (a)-[e]-(b)"), std::string::npos);
+}
+
+TEST(CQLParser, DumpAstExport) {
+    auto stmt = parse_ok(
+        "EXPORT SELECT * FROM edges INTO \"out.csv\" FORMAT csv");
+    std::string dump = dump_ast(stmt);
+    EXPECT_NE(dump.find("EXPORT SELECT * FROM EDGES"), std::string::npos);
+    EXPECT_NE(dump.find("INTO \"out.csv\""), std::string::npos);
+    EXPECT_NE(dump.find("FORMAT csv"), std::string::npos);
+}
+
+TEST(CQLParser, DumpAstLoad) {
+    auto stmt = parse_ok(
+        "LOAD \"corpus.txt\" AS corpus MAPPING \"map.toml\" DIM 64");
+    std::string dump = dump_ast(stmt);
+    EXPECT_NE(dump.find("LOAD \"corpus.txt\""), std::string::npos);
+    EXPECT_NE(dump.find("AS corpus"), std::string::npos);
+    EXPECT_NE(dump.find("MAPPING \"map.toml\""), std::string::npos);
+    EXPECT_NE(dump.find("DIM 64"), std::string::npos);
+}
+
+TEST(CQLParser, DumpAstDmlStatements) {
+    EXPECT_NE(dump_ast(parse_ok("LINK 3 7 WEIGHT 2.5 TYPE Physarum"))
+        .find("LINK 3 7"), std::string::npos);
+    EXPECT_NE(dump_ast(parse_ok("UNLINK 3 7")).find("UNLINK 3 7"),
+              std::string::npos);
+    EXPECT_NE(dump_ast(parse_ok("DELETE 4")).find("DELETE 4"),
+              std::string::npos);
+    EXPECT_NE(dump_ast(parse_ok("UPDATE 3 SET TAG \"important\""))
+        .find("UPDATE 3 SET TAG \"important\""), std::string::npos);
+}
+
+TEST(CQLParser, DumpAstInsert) {
+    auto stmt = parse_ok(
+        "INSERT NODE \"hi\" VECTOR [0.5, -0.25] METADATA \"{}\"");
+    std::string dump = dump_ast(stmt);
+    EXPECT_NE(dump.find("INSERT NODE \"hi\""), std::string::npos);
+    EXPECT_NE(dump.find("VECTOR [0.500000, -0.250000]"), std::string::npos);
+    EXPECT_NE(dump.find("METADATA \"{}\""), std::string::npos);
+}

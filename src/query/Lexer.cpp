@@ -52,6 +52,26 @@ std::string_view token_type_name(TokenType type) noexcept {
         case TokenType::Contains:   return "CONTAINS";
         case TokenType::Filter:      return "FILTER";
         case TokenType::In:          return "IN";
+        case TokenType::Match:       return "MATCH";
+        case TokenType::Export:      return "EXPORT";
+        case TokenType::Into:        return "INTO";
+        case TokenType::Load:        return "LOAD";
+        case TokenType::As:          return "AS";
+        case TokenType::Mapping:     return "MAPPING";
+        case TokenType::Dim:         return "DIM";
+        case TokenType::Link:        return "LINK";
+        case TokenType::Unlink:      return "UNLINK";
+        case TokenType::Delete:      return "DELETE";
+        case TokenType::Insert:      return "INSERT";
+        case TokenType::Update:      return "UPDATE";
+        case TokenType::Set:         return "SET";
+        case TokenType::Tag:         return "TAG";
+        case TokenType::Note:        return "NOTE";
+        case TokenType::Weight:      return "WEIGHT";
+        case TokenType::Type:        return "TYPE";
+        case TokenType::Format:      return "FORMAT";
+        case TokenType::Node:        return "NODE";
+        case TokenType::Vector:      return "VECTOR";
         case TokenType::Star:       return "STAR";
         case TokenType::Comma:      return "COMMA";
         case TokenType::Lparen:     return "LPAREN";
@@ -65,6 +85,9 @@ std::string_view token_type_name(TokenType type) noexcept {
         case TokenType::Dot:         return "DOT";
         case TokenType::Lbracket:   return "LBRACKET";
         case TokenType::Rbracket:   return "RBRACKET";
+        case TokenType::Colon:       return "COLON";
+        case TokenType::Arrow:       return "ARROW";
+        case TokenType::Dash:        return "DASH";
         case TokenType::End:         return "END";
         case TokenType::Error:      return "ERROR";
     }
@@ -129,6 +152,26 @@ TokenType Lexer::classify_keyword(std::string_view word) {
         {"CONTAINS",  TokenType::Contains},
         {"FILTER",    TokenType::Filter},
         {"IN",        TokenType::In},
+        {"MATCH",     TokenType::Match},
+        {"EXPORT",    TokenType::Export},
+        {"INTO",      TokenType::Into},
+        {"LOAD",      TokenType::Load},
+        {"AS",        TokenType::As},
+        {"MAPPING",   TokenType::Mapping},
+        {"DIM",       TokenType::Dim},
+        {"LINK",      TokenType::Link},
+        {"UNLINK",    TokenType::Unlink},
+        {"DELETE",     TokenType::Delete},
+        {"INSERT",    TokenType::Insert},
+        {"UPDATE",    TokenType::Update},
+        {"SET",       TokenType::Set},
+        {"TAG",       TokenType::Tag},
+        {"NOTE",      TokenType::Note},
+        {"WEIGHT",    TokenType::Weight},
+        {"TYPE",      TokenType::Type},
+        {"FORMAT",    TokenType::Format},
+        {"NODE",      TokenType::Node},
+        {"VECTOR",    TokenType::Vector},
     };
 
     std::string upper(word);
@@ -243,6 +286,23 @@ Token Lexer::next_token() {
         return read_identifier();
     }
 
+    // --- Arrow / dash (MATCH edge syntax) ---
+    // A '-' followed by '>' is the arrow; a '-' followed by '[' or '(' is
+    // the bare dash of a MATCH edge. Anything else falls through, so
+    // negative literals keep working and stray minuses stay errors.
+    if (c == '-') {
+        const char n = pos_ + 1 < input_.size() ? input_[pos_ + 1] : '\0';
+        if (n == '>') {
+            advance();
+            advance();
+            return Token{.type = TokenType::Arrow, .lexeme = "->", .offset = start};
+        }
+        if (n == '[' || n == '(') {
+            advance();
+            return Token{.type = TokenType::Dash, .lexeme = "-", .offset = start};
+        }
+    }
+
     // --- Numbers (a '-' immediately before digits starts a negative literal) ---
     if (std::isdigit(static_cast<unsigned char>(c)) ||
         (c == '-' && starts_number_at(pos_ + 1))) {
@@ -264,6 +324,7 @@ Token Lexer::next_token() {
         case '.': return Token{.type = TokenType::Dot,    .lexeme = ".", .offset = start};
         case '[': return Token{.type = TokenType::Lbracket, .lexeme = "[", .offset = start};
         case ']': return Token{.type = TokenType::Rbracket, .lexeme = "]", .offset = start};
+        case ':': return Token{.type = TokenType::Colon,  .lexeme = ":", .offset = start};
 
         case '=':
             return Token{.type = TokenType::Eq, .lexeme = "=", .offset = start};

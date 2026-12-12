@@ -12,23 +12,49 @@
 //   a "restriction map" ρ_{e,v}: F(v) → F(e) to each incidence (edge e,
 //   node v). The coboundary operator δ₀: C⁰ → C¹ measures disagreement:
 //
-//       δ₀(F)(e=(u,v)) = ρ_{e,v}(F(v)) − ρ_{e,u}(F(u))
+//       δ₀(F)(e=(u,v)) = ρ_{e,u}(F(u)) − ρ_{e,v}(F(v))
 //
 //   When δ₀ ≠ 0 on an edge, the data at its endpoints is inconsistent
 //   under the sheaf structure. The cohomology H⁰ = ker(δ₀) captures
-//   globally consistent sections; H¹ = ker(δ₁)/im(δ₀) captures
-//   topological obstructions to consistency.
+//   globally consistent sections. The base space is a graph (no
+//   2-simplices), so C² = 0 and H¹ = C¹/im(δ₀) exactly: its dimension
+//   is dim C¹ − rank(δ₀), the number of independent edge measurements
+//   that no assignment of node data can explain — the "A matches B,
+//   B matches C, A conflicts C" obstruction.
+//
+// Two sheaves are supported (SheafMode):
+//
+//   Embedding — stalks F(v) = R^d are the node's embedding vectors.
+//     Restriction maps are projection spaces (RestrictionSpec): identity
+//     (compare whole embeddings, the historical default) or per-endpoint
+//     coordinate selection with optional per-coordinate weights. Both keep
+//     δ₀'s rows a signed ±1 incidence pattern on a blown-up vertex
+//     set {(v, j)}, so rank(δ₀) has the exact combinatorial closed form
+//     |V| − #components (spanning-forest greedy); under identity with
+//     uniform stalk dim d this is d·(β₁ of the component). Dense linear
+//     restriction maps would need numeric rank and are not offered.
+//
+//   Metadata — stalks are the node's discrete metadata fields (the
+//     MetadataRef JSON blob) compared over Z₂. The restriction map
+//     selects the comparable fields (top-level numbers, booleans and
+//     strings; nested objects/arrays are skipped). An edge's coboundary
+//     is a disagreement indicator: 1 iff any shared selected field
+//     differs. A field present at only one endpoint imposes no
+//     comparison (skip policy). H¹ counts parity-conflicting cycles:
+//     a spanning forest plus back-edge parity over each field's
+//     constraint graph (fundamental-cycle basis over Z₂) flags exactly
+//     the cycles whose measured disagreements cannot be explained by any
+//     assignment of field values to nodes.
 //
 // Practical implementation:
-//   - Stalks: embedding vectors F(v) ∈ R^d (from the HNSW/blob heap).
-//   - Restriction maps: identity (compare raw embeddings). This is the
-//     simplest meaningful sheaf — it checks whether neighbors have
-//     similar representations. Future versions can add projection-based
-//     or domain-specific restriction maps.
-//   - Coboundary: δ(u,v) = ‖F(u) − F(v)‖₂ per edge.
-//   - Per-node score: mean coboundary norm over incident edges.
-//   - Global H⁰ ≈ connected components where all edges are consistent.
-//   - Flagged nodes: score exceeds a user-specified threshold.
+//   - Per-edge coboundary norm δ (or indicator), per-node mean score.
+//   - H⁰ ≈ consistent connected components (embedding: components of
+//     the consistent-edge subgraph; metadata: components with zero
+//     disagreement on every edge).
+//   - True H¹ per component (see above), reported on ConsistencyResult.
+//   - Edge statistics are computed in fixed deterministic chunks with
+//     util::parallel_reduce (order-preserving combine tree), so results
+//     are identical at every thread count.
 //
 // References:
 //   - Hansen, Ghrist: "Toward a Spectral Theory of Cellular Sheaves"
@@ -38,7 +64,9 @@
 //   - Apeiron Spec §2.1.1: "Sheaf-Theoretic Data Model"
 //   - Apeiron Spec §2.1.2: "Monoidal Aggregation"
 //
-// Thread safety: NOT thread-safe (reads graph + vectors).
+// Thread safety: NOT thread-safe (reads graph + vectors). The concurrent
+// chunk map inside compute_consistency only reads the accessors, which
+// must themselves be safe for concurrent reads.
 //
 // ============================================================================
 
@@ -59,12 +87,77 @@ enum class ConsistencyScope : uint8_t {
     Local,     ///< Compute per-node (neighborhood only)
 };
 
+/// Which stalks and restriction maps define the sheaf (T2-20).
+enum class SheafMode : uint8_t {
+    Embedding,  ///< Stalks = embedding vectors R^d; restriction = projection
+    Metadata,   ///< Stalks = discrete metadata fields over Z₂
+};
+
+/// Restriction-map specification for embedding stalks.
+///
+/// Identity compares whole embeddings (the historical behavior). Coordinates
+/// selects per-endpoint stalk-coordinate subsets P_e^u, P_e^v with
+/// optional per-comparison-coordinate weights — a diagonal linear map.
+/// Keeping the map diagonal preserves the ±1 incidence structure of δ₀,
+/// which is what makes the exact spanning-forest H¹ closed form available.
+struct RestrictionSpec {
+    enum class Kind : uint8_t { Identity, Coordinates };
+
+    Kind kind = Kind::Identity;
+
+    /// Stalk coordinates compared at the source endpoint (u < v).
+    /// Duplicates are allowed (parallel comparison rows).
+    std::vector<uint32_t> source_indices;
+
+    /// Stalk coordinates compared at the target endpoint. Empty mirrors
+    /// source_indices (symmetric projection).
+    std::vector<uint32_t> target_indices;
+
+    /// Per-comparison-coordinate weights. Empty = all 1. A zero weight
+    /// drops that comparison coordinate entirely (from δ, from dim C¹ and
+    /// from H¹).
+    std::vector<float> weights;
+
+    /// Comparison dimension k (number of comparison coordinates).
+    /// Identity reports 0, meaning "the full stalk" (k = embed_dim).
+    [[nodiscard]] uint32_t comparison_dim() const noexcept {
+        return kind == Kind::Identity
+            ? 0u
+            : static_cast<uint32_t>(source_indices.size());
+    }
+
+    /// True when this spec is usable with stalks of dimension embed_dim.
+    /// An invalid Coordinates spec makes compute_consistency fall back to
+    /// identity (reported as such in ConsistencyResult::restriction_mode).
+    [[nodiscard]] bool valid(uint32_t embed_dim) const noexcept;
+};
+
 /// Configuration for sheaf consistency computation.
 struct SheafConfig {
-    float threshold        = 1.0f;     ///< Coboundary norm above which an edge is "inconsistent"
+    float threshold        = 1.0f;     ///< Coboundary norm above which an edge is "inconsistent" (embedding mode; not applied in metadata mode)
     ConsistencyScope scope = ConsistencyScope::Global; ///< Reserved — no-op: the implementation never reads it (computation is always global).
     uint32_t sample        = 0;        ///< 0 = use all nodes; >0 = sample N nodes
     bool use_embeddings    = true;     ///< Reserved — no-op: the implementation never reads it.
+
+    // -- T2-20: sheaf selection --
+
+    /// Which stalks/restriction maps to use. The default (Embedding with
+    /// identity restriction) reproduces the historical numbers exactly.
+    SheafMode mode = SheafMode::Embedding;
+
+    /// Restriction maps for embedding mode.
+    RestrictionSpec restriction;
+
+    /// Metadata-mode field selection: the comparable fields to compare.
+    /// Empty = auto-detect (every top-level scalar field name that
+    /// appears on at least one node).
+    std::vector<std::string> metadata_fields;
+
+    /// Worker threads for the parallel edge/metadata scan. 0 = one per
+    /// hardware thread (capped at 16, matching util::parallel_reduce).
+    /// Any value gives identical results: chunks are fixed by the input
+    /// size and combined in a deterministic order.
+    uint32_t threads = 0;
 };
 
 // ---- Result types -----------------------------------------------------------
@@ -75,15 +168,22 @@ struct NodeConsistency {
     float    score          = 0.0f;    ///< Mean coboundary norm (0 = perfectly consistent)
     float    max_edge_delta = 0.0f;    ///< Worst-case edge disagreement
     uint32_t degree         = 0;       ///< Number of edges contributing
-    bool     flagged        = false;   ///< score > threshold
+    bool     flagged        = false;   ///< score > threshold (embedding) / score > 0 (metadata)
 };
 
 /// Per-edge coboundary measurement.
 struct EdgeCoboundary {
     uint32_t source = 0;
     uint32_t target = 0;
-    float    delta  = 0.0f;           ///< ‖F(u) − F(v)‖₂
-    bool     consistent = true;       ///< delta <= threshold
+    float    delta  = 0.0f;           ///< ‖ρ_u·F(u) − ρ_v·F(v)‖₂ (metadata: 0/1 disagreement indicator)
+    bool     consistent = true;       ///< delta <= threshold (embedding) / zero disagreement (metadata)
+};
+
+/// True-H¹ detail for one connected component (embedding mode).
+struct ComponentH1 {
+    uint32_t nodes         = 0;      ///< Nodes in the component
+    uint32_t edges         = 0;      ///< Examined edges inside the component
+    uint32_t h1_dimension  = 0;      ///< dim C¹_c − rank δ₀_c
 };
 
 /// Full result of a sheaf consistency computation.
@@ -110,6 +210,28 @@ struct ConsistencyResult {
     // -- Top-K worst edges (for diagnostics) --
     std::vector<EdgeCoboundary> worst_edges; ///< Up to 10 highest-delta edges
 
+    // -- Restriction-map provenance (T2-20) --
+    /// "identity", "identity (fallback: invalid restriction spec)",
+    /// "coordinates[k]" or "metadata".
+    std::string restriction_mode;
+
+    // -- True H¹ (T2-20): obstructions to gluing --
+    /// Embedding mode: dim C¹ − rank δ₀ (identity: d·β₁ summed over
+    /// components). Metadata mode: number of Z₂ parity-conflicting
+    /// field components (see metadata_conflict_fields).
+    uint32_t h1_dimension = 0;
+    /// Per-connected-component detail (embedding mode only).
+    std::vector<ComponentH1> h1_components;
+
+    // -- Metadata sheaf (Z₂) --
+    uint32_t metadata_fields_compared        = 0;  ///< Selected comparable fields (auto-detected or configured)
+    uint32_t metadata_edges_with_disagreement = 0;  ///< Edges where ≥1 shared field differs
+    uint32_t metadata_edges_without_shared_fields = 0; ///< Edges sharing no comparable field (no constraint)
+    /// Sorted names of fields that have a parity-conflicting cycle:
+    /// measured disagreements around a loop that no assignment of field
+    /// values can explain.
+    std::vector<std::string> metadata_conflict_fields;
+
     /// Number of nodes examined.
     [[nodiscard]] uint32_t num_nodes() const noexcept {
         return static_cast<uint32_t>(node_scores.size());
@@ -133,28 +255,39 @@ using VectorAccessor = std::function<const float*(uint32_t node_id)>;
 using NeighborAccessor = std::function<
     std::vector<std::pair<uint32_t, float>>(uint32_t node_id)>;
 
+/// Type alias for the metadata accessor callback.
+/// Given a node_id, returns the node's metadata JSON blob (the entity's
+/// MetadataRef target), or an empty string when the node carries none.
+using MetadataAccessor = std::function<std::string(uint32_t node_id)>;
+
 /// Compute sheaf consistency over a graph.
 ///
-/// @param get_vector      Callback to access embedding vectors per node.
+/// @param get_vector      Callback to access embedding vectors per node
+///                        (embedding mode; may be null in metadata mode).
 /// @param get_neighbors   Callback to access neighbors per node.
 /// @param num_nodes       Total number of nodes in the graph.
-/// @param embed_dim       Embedding dimension (number of floats per vector).
-/// @param config          Computation parameters.
-/// @returns               Full consistency result with per-node scores and
-///                        global cohomological measures.
+/// @param embed_dim       Embedding dimension (embedding mode; ignored in
+///                        metadata mode).
+/// @param config          Computation parameters (mode, restriction, fields).
+/// @param get_metadata    Callback to access per-node metadata JSON blobs
+///                        (metadata mode; optional otherwise).
+/// @returns               Full consistency result with per-node scores,
+///                        H⁰ approximation and true H¹ measures.
 [[nodiscard]] ConsistencyResult compute_consistency(
     const VectorAccessor& get_vector,
     const NeighborAccessor& get_neighbors,
     uint32_t num_nodes,
     uint32_t embed_dim,
-    const SheafConfig& config = {});
+    const SheafConfig& config = {},
+    const MetadataAccessor& get_metadata = {});
 
 /// Compute per-node consistency score for a single node.
-/// Useful for local/incremental updates.
+/// Useful for local/incremental updates. Always uses the identity
+/// restriction (this entry point takes no restriction config).
 ///
 /// @param node_id         The node to score.
 /// @param get_vector      Callback to access embedding vectors.
-/// @param get_neighbors   Callback to access neighbors.
+/// @param get_neighbors   Callback to access neighbors per node.
 /// @param embed_dim       Embedding dimension.
 /// @param threshold       Consistency threshold.
 /// @returns               Node consistency data.
@@ -168,7 +301,8 @@ using NeighborAccessor = std::function<
 /// Format a consistency result as a human-readable report string.
 ///
 /// @param result   The consistency result to format.
-/// @param verbose  If true, include per-node breakdown (up to 50 nodes).
+/// @param verbose  If true, include per-node breakdown (up to 50 nodes)
+///                 and per-component H¹ detail (up to 10 components).
 /// @returns        Formatted report string.
 [[nodiscard]] std::string format_consistency(
     const ConsistencyResult& result,

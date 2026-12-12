@@ -634,6 +634,11 @@ TEST(FormatJson, ConsistencyRow) {
     c.max_delta = 0.5f;
     c.frobenius_norm = 1.5f;
     c.threshold = 0.5f;
+    c.restriction_mode = "identity";
+    c.h1_dimension = 2;
+    c.metadata_disagree_edges = 0;
+    c.metadata_no_shared_edges = 0;
+    c.metadata_conflict_fields = "";
     c.report_text = "OK";
     query::QueryResult r{.success = true, .message = "consistency",
                          .data = std::move(c)};
@@ -643,8 +648,11 @@ TEST(FormatJson, ConsistencyRow) {
               "\"flagged_count\",\"consistent_components\","
               "\"total_components\",\"inconsistent_edges\","
               "\"mean_delta\",\"max_delta\",\"frobenius_norm\","
-              "\"threshold\",\"report_text\"],"
-              "\"rows\":[[6,5,1,2,3,0,0.25,0.5,1.5,0.5,\"OK\"]],"
+              "\"threshold\",\"restriction_mode\",\"h1_dimension\","
+              "\"metadata_disagree_edges\",\"metadata_no_shared_edges\","
+              "\"metadata_conflict_fields\",\"report_text\"],"
+              "\"rows\":[[6,5,1,2,3,0,0.25,0.5,1.5,0.5,"
+              "\"identity\",2,0,0,\"\",\"OK\"]],"
               "\"message\":\"consistency\"}");
 }
 

@@ -18,6 +18,7 @@
 #include "apeiron/systems/Curation.hpp"
 #include "apeiron/core/EdgeStore.hpp"
 #include "apeiron/systems/Ingest.hpp"
+#include "apeiron/util/Json.hpp"
 
 #include <confy/Value.hpp>
 
@@ -314,6 +315,46 @@ CurationResult link(ArenaSession& session, EntityId a, EntityId b,
     log_op(session, "link", a,
           "{\"a\":" + std::to_string(a) + ",\"b\":" + std::to_string(b) +
               ",\"weight\":" + json_number(weight) + "}");
+    return done;
+}
+
+CurationResult link_typed(ArenaSession& session, EntityId a, EntityId b,
+                          float weight, uint8_t type) {
+    // Manual goes through link() so its provenance line keeps the exact
+    // T2-11 shape (no "type" field).
+    if (type == static_cast<uint8_t>(core::EdgeType::Manual)) {
+        return link(session, a, b, weight);
+    }
+    if (type > static_cast<uint8_t>(core::EdgeType::Manual)) {
+        return std::unexpected("unknown edge type");
+    }
+    if (!std::isfinite(weight) || weight <= 0.0f) {
+        return std::unexpected("weight must be a positive finite number");
+    }
+    auto nodes = resolve_pair(session, a, b);
+    if (!nodes) {
+        return std::unexpected(nodes.error());
+    }
+
+    const std::string tname = util::edge_type_name(type);
+    auto& g = session.graph();
+    const float length = 1.0f / (1.0f + weight);
+    const bool inserted = g.add_edge(
+        nodes->a, nodes->b, weight, length,
+        static_cast<core::EdgeType>(type));
+
+    std::string msg =
+        "linked " + std::to_string(a) + " <-> " + std::to_string(b) +
+        " (" + tname + ", weight " + json_number(weight) + ")" +
+        (inserted ? "" : " — link already present, nothing changed");
+    auto done = finish(session, std::move(msg));
+    if (!done) {
+        return done;
+    }
+    log_op(session, "link", a,
+          "{\"a\":" + std::to_string(a) + ",\"b\":" + std::to_string(b) +
+              ",\"weight\":" + json_number(weight) +
+              ",\"type\":\"" + tname + "\"}");
     return done;
 }
 

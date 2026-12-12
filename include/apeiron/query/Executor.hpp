@@ -31,6 +31,7 @@
 #include "apeiron/systems/TopologyPersistence.hpp"
 
 #include <cstdint>
+#include <expected>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -115,6 +116,11 @@ struct ConsistencyQueryResult {
     float    max_delta             = 0.0f;
     float    frobenius_norm        = 0.0f;
     float    threshold             = 1.0f;
+    std::string restriction_mode;         ///< "identity", "coordinates[k]" or "metadata"
+    uint32_t h1_dimension             = 0; ///< True H¹: gluing obstructions (T2-20)
+    uint32_t metadata_disagree_edges    = 0; ///< Metadata mode: edges with ≥1 differing shared field
+    uint32_t metadata_no_shared_edges = 0; ///< Metadata mode: edges sharing no comparable field
+    std::string metadata_conflict_fields;  ///< Comma-joined fields with parity-conflicting cycles
     std::string report_text;          ///< Full formatted report
 };
 
@@ -271,6 +277,63 @@ struct ExecutorContext {
     /// ≤ 0 disables rerank. HNSW itself is never modified — reranking
     /// influences result order only, never the index's edges.
     float graph_rerank_weight = core::kDefaultGraphRerankWeight;
+
+    // -- Mutation hooks (--write sessions) ----------------------------------
+    //
+    // DML and LOAD statements dispatch through these hooks so the query
+    // layer stays independent of the session/curation layer (the
+    // include graph runs Executor.hpp → ArenaSession.hpp → Curation.hpp,
+    // so Curation types cannot appear here). main.cpp wires them to the
+    // Curation free functions / ArenaSession when `--write` opened a
+    // writable session; a read-only session leaves them unset and every
+    // DML/LOAD statement fails with a clear error.
+
+    /// Result of a mutation hook: a human-readable summary or an error.
+    using MutationResult = std::expected<std::string, std::string>;
+
+    /// LINK a b [WEIGHT w] [TYPE name] — creates + persists an edge.
+    /// `type` is the raw EdgeType value.
+    using LinkHook = std::function<
+        MutationResult(EntityId a, EntityId b, float weight, uint8_t type)>;
+    LinkHook link = nullptr;
+
+    /// UNLINK a b — severs every edge between the pair.
+    using UnlinkHook = std::function<MutationResult(EntityId a, EntityId b)>;
+    UnlinkHook unlink = nullptr;
+
+    /// DELETE id — destroys an entity and its incident edges.
+    using DeleteHook = std::function<MutationResult(EntityId id)>;
+    DeleteHook delete_entity = nullptr;
+
+    /// INSERT NODE ... — adds one node; returns the new entity id.
+    using InsertHook = std::function<
+        std::expected<EntityId, std::string>(
+            const std::string& text, const std::vector<float>& vector,
+            bool has_vector, const std::string& metadata, bool has_metadata)>;
+    InsertHook insert_node = nullptr;
+
+    /// UPDATE id SET METADATA <json> — replaces the entity's metadata.
+    using SetMetaHook =
+        std::function<MutationResult(EntityId id, const std::string& json)>;
+    SetMetaHook set_metadata = nullptr;
+
+    /// UPDATE id SET TAG <s> — replaces the entity's whole tag list.
+    using SetTagHook =
+        std::function<MutationResult(EntityId id, const std::string& tag)>;
+    SetTagHook set_tag = nullptr;
+
+    /// UPDATE id SET NOTE <s> — appends one note.
+    using AddNoteHook =
+        std::function<MutationResult(EntityId id, const std::string& note)>;
+    AddNoteHook add_note = nullptr;
+
+    /// LOAD "path" [AS label] [MAPPING "toml"] [DIM n] — ingests a file
+    /// into the session's arena through the ingest pipeline.
+    using LoadHook = std::function<
+        MutationResult(const std::string& path, const std::string& label,
+                         const std::string& mapping_path, bool has_dim,
+                         uint32_t dim)>;
+    LoadHook load = nullptr;
 };
 
 // ---- Executor --------------------------------------------------------------
@@ -319,6 +382,14 @@ private:
     [[nodiscard]] QueryResult exec_stats(const StatsStmt& stmt);
     [[nodiscard]] QueryResult exec_help(const HelpStmt& stmt);
     [[nodiscard]] QueryResult exec_describe(const DescribeStmt& stmt);
+    [[nodiscard]] QueryResult exec_match(const MatchStmt& stmt);
+    [[nodiscard]] QueryResult exec_export(const ExportStmt& stmt);
+    [[nodiscard]] QueryResult exec_load(const LoadStmt& stmt);
+    [[nodiscard]] QueryResult exec_link(const LinkStmt& stmt);
+    [[nodiscard]] QueryResult exec_unlink(const UnlinkStmt& stmt);
+    [[nodiscard]] QueryResult exec_delete(const DeleteStmt& stmt);
+    [[nodiscard]] QueryResult exec_insert(const InsertStmt& stmt);
+    [[nodiscard]] QueryResult exec_update(const UpdateStmt& stmt);
 
     // -- Condition evaluation ------------------------------------------------
 
@@ -329,6 +400,16 @@ private:
     /// Evaluate a condition against an edge.
     [[nodiscard]] bool eval_edge_condition(
         const Condition& cond, uint32_t src, const core::HalfEdge& edge) const;
+
+    /// Evaluate a MATCH WHERE condition over a candidate row.
+    /// Field names may carry a bound-variable prefix: "n." resolves
+    /// against the source node, "m." against the destination node, and
+    /// the edge variable against the row's edge; a bare field resolves
+    /// against the source node.
+    [[nodiscard]] bool eval_match_condition(
+        const Condition& cond, uint32_t src, uint32_t dst,
+        const core::HalfEdge& edge, std::string_view src_var,
+        std::string_view dst_var, std::string_view edge_var) const;
 
     // -- Helpers -------------------------------------------------------------
 
@@ -345,6 +426,10 @@ private:
     template<typename T>
     [[nodiscard]] T get_arg(const std::vector<NamedArg>& args,
                             const std::string& name, T default_val) const;
+
+    /// Translate an executor node id to an arena entity id. Identity when
+    /// no translation is wired (graph-only test contexts).
+    [[nodiscard]] EntityId node_to_entity(uint32_t node_id) const;
 };
 
 } // namespace apeiron::query

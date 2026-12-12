@@ -14,6 +14,8 @@
 
 #include <algorithm>
 #include <charconv>
+#include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <map>
 #include <set>
@@ -73,28 +75,98 @@ std::string edge_type_str(core::EdgeType type) {
     return "Unknown";
 }
 
-bool eval_func_pred(
-    const FunctionPred& pred, uint32_t node_id, const core::Graph& g) {
+/// ASCII case-insensitive equality (manual, no locale dependency).
+bool ascii_iequals(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const char ca = a[i];
+        const char cb = b[i];
+        const char la = (ca >= 'A' && ca <= 'Z') ? static_cast<char>(ca + ('a' - 'A')) : ca;
+        const char lb = (cb >= 'A' && cb <= 'Z') ? static_cast<char>(cb + ('a' - 'A')) : cb;
+        if (la != lb) {
+            return false;
+        }
+    }
+    return true;
+}
 
-    if (pred.name == "connected_to") {
-        if (pred.args.empty()) return false;
-        auto target = value_as_double(pred.args[0]);
+/// Shared refusal for DML/LOAD statements in a session without mutation
+/// hooks (read-only open, or a graph-only test context).
+QueryResult read_only_error() {
+    return QueryResult{
+        .success = false,
+        .message = "arena opened read-only: use --write to enable DML",
+        .data = {}};
+}
+
+/// EdgeType name → raw enum value, or nullopt for an unknown name.
+std::optional<uint8_t> parse_edge_type(std::string_view name) {
+    if (ascii_iequals(name, "Original"))
+        return static_cast<uint8_t>(core::EdgeType::Original);
+    if (ascii_iequals(name, "HNSW"))
+        return static_cast<uint8_t>(core::EdgeType::HNSW);
+    if (ascii_iequals(name, "Hallucinated"))
+        return static_cast<uint8_t>(core::EdgeType::Hallucinated);
+    if (ascii_iequals(name, "Physarum"))
+        return static_cast<uint8_t>(core::EdgeType::Physarum);
+    if (ascii_iequals(name, "Manual"))
+        return static_cast<uint8_t>(core::EdgeType::Manual);
+    return std::nullopt;
+}
+
+/// Translate a graph node id to the entity id the Curation hooks speak.
+/// A node with no live entity has no Curation target; say so instead of
+/// leaking the invalid-entity sentinel into Curation's diagnostics.
+std::expected<EntityId, std::string> dml_entity_for_node(
+    const ExecutorContext& ctx, uint32_t node_id) {
+    const EntityId eid = ctx.node_entity
+                             ? ctx.node_entity(node_id)
+                             : static_cast<EntityId>(node_id);
+    if (eid == kInvalidEntity) {
+        return std::unexpected("no such node: " + std::to_string(node_id));
+    }
+    return eid;
+}
+
+bool eval_func_pred(
+    std::string_view name, const std::vector<Value>& args,
+    uint32_t node_id, const core::Graph& g) {
+
+    if (name == "connected_to") {
+        if (args.empty()) return false;
+        auto target = value_as_double(args[0]);
         if (!target) return false;
         return g.has_edge(node_id, static_cast<uint32_t>(*target));
     }
-    if (pred.name == "has_type") {
-        if (pred.args.empty()) return false;
-        auto type_name = value_as_string(pred.args[0]);
+    if (name == "has_edge") {
+        // The spec's graph-pattern predicate. The 1-arg form aliases
+        // connected_to(N) (per-node adjacency against a fixed id); the
+        // 2-arg form is a constant pair test has_edge(a, b).
+        if (args.empty()) return false;
+        auto a = value_as_double(args[0]);
+        if (!a) return false;
+        if (args.size() == 1) {
+            return g.has_edge(node_id, static_cast<uint32_t>(*a));
+        }
+        auto b = value_as_double(args[1]);
+        if (!b) return false;
+        return g.has_edge(static_cast<uint32_t>(*a), static_cast<uint32_t>(*b));
+    }
+    if (name == "has_type") {
+        if (args.empty()) return false;
+        auto type_name = value_as_string(args[0]);
         if (!type_name) return false;
         for (auto& e : g.neighbors(node_id)) {
             if (edge_type_str(e.type) == *type_name) return true;
         }
         return false;
     }
-    if (pred.name == "isolated") {
+    if (name == "isolated") {
         return g.degree(node_id) == 0;
     }
-    if (pred.name == "hub") {
+    if (name == "hub") {
         double avg_deg = 0.0;
         uint32_t n = g.num_nodes();
         if (n == 0) return false;
@@ -579,6 +651,57 @@ void apply_paging(std::vector<Row>& rows, uint32_t limit, uint32_t offset) {
     }
 }
 
+// ---- EXPORT CSV rendering -----------------------------------------------------
+//
+// Column sets mirror QueryResult::format_json() exactly; numbers use the
+// same util::json_number shortest round-trip form so a CSV cell and the
+// matching JSON cell render identically.
+
+/// CSV cells of a node row.
+std::vector<std::string> csv_row(const NodeRow& r) {
+    return {std::to_string(r.node_id), std::to_string(r.degree),
+            std::to_string(r.community), util::json_number(r.ch_score),
+            r.text_snippet};
+}
+
+/// CSV cells of an edge row.
+std::vector<std::string> csv_row(const EdgeRow& r) {
+    return {std::to_string(r.source), std::to_string(r.target),
+            util::json_number(r.weight), util::json_number(r.conductivity),
+            util::edge_type_name(r.type)};
+}
+
+/// CSV cells of a cluster row (members joined with ';').
+std::vector<std::string> csv_row(const ClusterRow& r) {
+    std::string members;
+    for (uint32_t i = 0; i < r.members.size(); ++i) {
+        if (i > 0) members += ';';
+        members += std::to_string(r.members[i]);
+    }
+    return {std::to_string(r.cluster_id), std::to_string(r.member_count),
+            util::json_number(r.center_value), members};
+}
+
+/// Render a header + row set as CSV text (fields escaped by util::csv_field).
+std::string render_csv(
+    const std::vector<std::string>& header,
+    const std::vector<std::vector<std::string>>& rows) {
+    std::ostringstream oss;
+    for (std::size_t i = 0; i < header.size(); ++i) {
+        if (i > 0) oss << ',';
+        oss << util::csv_field(header[i]);
+    }
+    oss << '\n';
+    for (const auto& row : rows) {
+        for (std::size_t i = 0; i < row.size(); ++i) {
+            if (i > 0) oss << ',';
+            oss << util::csv_field(row[i]);
+        }
+        oss << '\n';
+    }
+    return oss.str();
+}
+
 } // anonymous namespace
 
 // ---- QueryResult::format ----------------------------------------------------
@@ -770,6 +893,11 @@ std::string consistency_row_json(const ConsistencyQueryResult& r) {
     w.value(r.max_delta);
     w.value(r.frobenius_norm);
     w.value(r.threshold);
+    w.value(r.restriction_mode);
+    w.value(r.h1_dimension);
+    w.value(r.metadata_disagree_edges);
+    w.value(r.metadata_no_shared_edges);
+    w.value(r.metadata_conflict_fields);
     w.value(r.report_text);
     w.end_array();
     return w.take();
@@ -818,7 +946,10 @@ std::string QueryResult::format_json() const {
             columns = {"nodes_examined", "edges_examined", "flagged_count",
                        "consistent_components", "total_components",
                        "inconsistent_edges", "mean_delta", "max_delta",
-                       "frobenius_norm", "threshold", "report_text"};
+                       "frobenius_norm", "threshold", "restriction_mode",
+                       "h1_dimension", "metadata_disagree_edges",
+                       "metadata_no_shared_edges",
+                       "metadata_conflict_fields", "report_text"};
             rows.push_back(consistency_row_json(d));
         }
     }, data);
@@ -866,6 +997,14 @@ QueryResult Executor::execute(const Statement& stmt) {
         if constexpr (std::is_same_v<T, StatsStmt>)    return exec_stats(s);
         if constexpr (std::is_same_v<T, HelpStmt>)     return exec_help(s);
         if constexpr (std::is_same_v<T, DescribeStmt>) return exec_describe(s);
+        if constexpr (std::is_same_v<T, MatchStmt>)    return exec_match(s);
+        if constexpr (std::is_same_v<T, ExportStmt>)   return exec_export(s);
+        if constexpr (std::is_same_v<T, LoadStmt>)    return exec_load(s);
+        if constexpr (std::is_same_v<T, LinkStmt>)    return exec_link(s);
+        if constexpr (std::is_same_v<T, UnlinkStmt>)  return exec_unlink(s);
+        if constexpr (std::is_same_v<T, DeleteStmt>)  return exec_delete(s);
+        if constexpr (std::is_same_v<T, InsertStmt>)  return exec_insert(s);
+        if constexpr (std::is_same_v<T, UpdateStmt>)  return exec_update(s);
     }, stmt);
 }
 
@@ -1340,7 +1479,28 @@ QueryResult Executor::exec_consistency(const ConsistencyStmt& stmt) {
     if (!ctx_.graph) {
         return QueryResult{.success = false, .message = "No graph loaded", .data = {}};
     }
-    if (!ctx_.get_vector || ctx_.embed_dim == 0) {
+
+    // T2-20: mode= selects the sheaf's stalks and restriction maps
+    // (engine-level: systems::SheafConfig::mode). "embedding" (default)
+    // compares projected embedding vectors; "metadata" compares the
+    // MetadataRef JSON fields over Z₂.
+    auto mode_str = get_arg(stmt.params, "mode", std::string{"embedding"});
+    if (mode_str != "embedding" && mode_str != "metadata") {
+        return QueryResult{.success = false,
+                           .message = "Unknown sheaf mode '" + mode_str +
+                                      "' (expected embedding or metadata)",
+                           .data = {}};
+    }
+    const bool metadata_mode = (mode_str == "metadata");
+
+    if (metadata_mode) {
+        if (!ctx_.get_metadata) {
+            return QueryResult{.success = false,
+                               .message = "mode=metadata requires metadata "
+                                          "(ingest data with metadata first)",
+                               .data = {}};
+        }
+    } else if (!ctx_.get_vector || ctx_.embed_dim == 0) {
         return QueryResult{.success = false,
                            .message = "No embedding vectors available. "
                                       "CONSISTENCY requires vectors (load data with embeddings first).", .data = {}};
@@ -1358,6 +1518,29 @@ QueryResult Executor::exec_consistency(const ConsistencyStmt& stmt) {
     cfg.threshold = get_arg(stmt.params, "threshold", cfg.threshold);
     cfg.sample = static_cast<uint32_t>(
         get_arg(stmt.params, "sample", static_cast<int64_t>(0)));
+    cfg.mode = metadata_mode ? systems::SheafMode::Metadata
+                            : systems::SheafMode::Embedding;
+    if (metadata_mode) {
+        // fields= restricts the metadata sheaf to a comma-separated
+        // field allowlist (empty = auto-detect every scalar field).
+        auto fields_str = get_arg(stmt.params, "fields", std::string{""});
+        auto trim = [](std::string_view s) {
+            while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+            while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+            return s;
+        };
+        for (std::size_t at = 0; at <= fields_str.size();) {
+            const std::size_t comma = fields_str.find(',', at);
+            const std::size_t end = (comma == std::string::npos)
+                ? fields_str.size() : comma;
+            auto piece = trim(std::string_view(fields_str).substr(at, end - at));
+            if (!piece.empty()) {
+                cfg.metadata_fields.emplace_back(piece);
+            }
+            if (comma == std::string::npos) break;
+            at = comma + 1;
+        }
+    }
 
     // scope= is accepted for forward compatibility but reserved: the
     // sheaf implementation does not currently read the scope setting.
@@ -1380,8 +1563,12 @@ QueryResult Executor::exec_consistency(const ConsistencyStmt& stmt) {
         return result;
     };
 
+    systems::MetadataAccessor meta_fn = [this](uint32_t nid) -> std::string {
+        return ctx_.get_metadata ? ctx_.get_metadata(nid) : std::string{};
+    };
+
     auto result = systems::compute_consistency(
-        vec_fn, nbr_fn, n, ctx_.embed_dim, cfg);
+        vec_fn, nbr_fn, n, ctx_.embed_dim, cfg, meta_fn);
 
     auto report = systems::format_consistency(result, /*verbose=*/true);
 
@@ -1396,6 +1583,18 @@ QueryResult Executor::exec_consistency(const ConsistencyStmt& stmt) {
     cqr.max_delta = result.max_delta;
     cqr.frobenius_norm = result.global_frobenius;
     cqr.threshold = result.threshold_used;
+    cqr.restriction_mode = result.restriction_mode;
+    cqr.h1_dimension = result.h1_dimension;
+    cqr.metadata_disagree_edges = result.metadata_edges_with_disagreement;
+    cqr.metadata_no_shared_edges = result.metadata_edges_without_shared_fields;
+    {
+        std::string joined;
+        for (std::size_t i = 0; i < result.metadata_conflict_fields.size(); ++i) {
+            if (i > 0) joined += ", ";
+            joined += result.metadata_conflict_fields[i];
+        }
+        cqr.metadata_conflict_fields = std::move(joined);
+    }
     cqr.report_text = std::move(report);
 
     return QueryResult{
@@ -1504,17 +1703,31 @@ QueryResult Executor::exec_help([[maybe_unused]] const HelpStmt& stmt) {
         "  COMMUNITY [iterations=N] [seed=N]            Louvain communities (persisted when arena writable)\n"
         "  STATS                                     Show graph statistics\n"
         "  DESCRIBE                                  Schema: components, entities, edges, communities\n"
+        "  MATCH (n)-[r:TYPE]->(m) [WHERE cond] [LIMIT n]\n"
+        "                                            Edge pattern query: src,dst,type,weight rows\n"
+        "  EXPORT select INTO \"path\" [FORMAT csv|json]\n"
+        "                                            Write query rows to a file (csv or json)\n"
+        "  LOAD \"path\" [AS name] [MAPPING \"toml\"] [DIM n]\n"
+        "                                            Ingest a file into the arena (--write only)\n"
+        "  LINK a b [WEIGHT w] [TYPE name]           Add an edge (--write only)\n"
+        "  UNLINK a b                                Remove an edge (--write only)\n"
+        "  DELETE id                                 Destroy an entity (--write only)\n"
+        "  INSERT NODE \"text\" [VECTOR [..]] [METADATA \"json\"]\n"
+        "                                            Add one entity from text (--write only)\n"
+        "  UPDATE id SET METADATA|TAG|NOTE \"value\"   Set one field (--write only)\n"
         "  HELP                                      This help text\n\n"
         "WHERE conditions:\n"
         "  degree > N         Node degree filter\n"
         "  community = N      Community/cluster membership (alias: cluster_id)\n"
         "  node_id = N        Node identity (alias: id)\n"
-        "  type = Name        Edge type (Original/Hallucinated/Physarum/HNSW)\n"
+        "  type = Name        Edge type (Original/Hallucinated/Physarum/HNSW/Manual)\n"
         "  weight > F         Edge weight filter\n"
         "  conductivity > F   Edge conductivity filter\n"
         "  text CONTAINS \"s\"   Node text snippet contains s (case-insensitive)\n"
         "  metadata[\"k\"] > V   Top-level metadata JSON key comparison\n"
         "  connected_to(N)    Node is neighbor of N\n"
+        "  has_edge(N)        Alias of connected_to(N)\n"
+        "  has_edge(a, b)     Fixed pair adjacency test\n"
         "  has_type(Name)     Node has edge of given type\n"
         "  isolated()         Node has degree 0\n"
         "  hub()              Node degree above graph mean\n"
@@ -1581,6 +1794,253 @@ QueryResult Executor::exec_describe([[maybe_unused]] const DescribeStmt& stmt) {
     return QueryResult{.success = true, .message = oss.str(), .data = {}};
 }
 
+// ---- MATCH / EXPORT / LOAD / DML (T2-15) --------------------------------------
+
+QueryResult Executor::exec_match(const MatchStmt& stmt) {
+    if (!ctx_.graph) {
+        return QueryResult{.success = false, .message = "No graph loaded", .data = {}};
+    }
+    auto& g = *ctx_.graph;
+
+    // Rows reuse the edge table: SRC DST WEIGHT TYPE. Directed patterns list
+    // every half-edge; undirected patterns show each pair once with the
+    // lower endpoint first (the SELECT FROM edges rule).
+    std::vector<EdgeRow> rows;
+    g.for_each_edge([&](uint32_t src, const core::HalfEdge& e) {
+        if (!stmt.directed && src > e.target) return;
+        if (stmt.has_type && !ascii_iequals(edge_type_str(e.type), stmt.edge_type)) {
+            return;
+        }
+        if (stmt.where && !eval_match_condition(
+                *stmt.where, src, e.target, e,
+                stmt.src_var, stmt.dst_var, stmt.edge_var)) {
+            return;
+        }
+        rows.push_back(EdgeRow{
+            .source = src, .target = e.target,
+            .weight = e.weight, .conductivity = e.conductivity,
+            .type = static_cast<uint8_t>(e.type)});
+    });
+    apply_paging(rows, stmt.limit, 0);
+
+    return QueryResult{.success = true,
+                       .message = std::to_string(rows.size()) + " match(es)",
+                       .data = std::move(rows)};
+}
+
+QueryResult Executor::exec_export(const ExportStmt& stmt) {
+    // Run the embedded SELECT, then serialize its rows.
+    auto result = exec_select(stmt.select);
+    if (!result.success) return result;
+
+    // Format: an explicit FORMAT wins; otherwise .csv → csv, anything
+    // else json.
+    std::string fmt = stmt.format;
+    if (!stmt.has_format) {
+        const std::string ext =
+            std::filesystem::path(stmt.path).extension().string();
+        fmt = ascii_iequals(ext, ".csv") ? "csv" : "json";
+    }
+
+    // Row count for the message (table payloads; 0 for monostate).
+    std::size_t row_count = 0;
+    std::visit([&](auto& d) {
+        using T = std::decay_t<decltype(d)>;
+        if constexpr (std::is_same_v<T, std::vector<NodeRow>> ||
+                      std::is_same_v<T, std::vector<EdgeRow>> ||
+                      std::is_same_v<T, std::vector<ClusterRow>>) {
+            row_count = d.size();
+        }
+    }, result.data);
+
+    std::string payload;
+    if (fmt == "json") {
+        payload = result.format_json();
+    } else {
+        std::vector<std::string> header;
+        std::vector<std::vector<std::string>> csv_rows;
+        std::visit([&](auto& d) {
+            using T = std::decay_t<decltype(d)>;
+            if constexpr (std::is_same_v<T, std::vector<NodeRow>>) {
+                header = {"node_id", "degree", "community",
+                           "ch_score", "text_snippet"};
+                csv_rows.reserve(d.size());
+                for (const auto& r : d) csv_rows.push_back(csv_row(r));
+            } else if constexpr (std::is_same_v<T, std::vector<EdgeRow>>) {
+                header = {"source", "target", "weight", "conductivity",
+                           "type"};
+                csv_rows.reserve(d.size());
+                for (const auto& r : d) csv_rows.push_back(csv_row(r));
+            } else if constexpr (std::is_same_v<T, std::vector<ClusterRow>>) {
+                header = {"cluster_id", "member_count", "center_value",
+                           "members"};
+                csv_rows.reserve(d.size());
+                for (const auto& r : d) csv_rows.push_back(csv_row(r));
+            }
+            // Other payloads cannot come from a SELECT; monostate (aggregate
+            // output) yields no table and the message becomes the body.
+        }, result.data);
+
+        if (header.empty()) {
+            payload = result.message;
+        } else {
+            payload = render_csv(header, csv_rows);
+        }
+    }
+
+    std::ofstream out(stmt.path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        return QueryResult{.success = false,
+                           .message = "cannot write '" + stmt.path + "'",
+                           .data = {}};
+    }
+    out << payload;
+    out.flush();
+    if (!out.good()) {
+        return QueryResult{.success = false,
+                           .message = "failed writing '" + stmt.path + "'",
+                           .data = {}};
+    }
+
+    std::string note;
+    if (row_count > 0) {
+        note = "Exported " + std::to_string(row_count) +
+              " row(s) to " + stmt.path + " (" + fmt + ")";
+    } else {
+        note = "Exported query result to " + stmt.path + " (" + fmt + ")";
+    }
+    return QueryResult{.success = true, .message = note, .data = {}};
+}
+
+QueryResult Executor::exec_load(const LoadStmt& stmt) {
+    if (!ctx_.load) return read_only_error();
+    auto r = ctx_.load(stmt.path,
+                          stmt.has_label ? stmt.label : std::string{},
+                          stmt.has_mapping ? stmt.mapping_path : std::string{},
+                          stmt.has_dim, stmt.dim);
+    if (!r) {
+        return QueryResult{.success = false, .message = r.error(), .data = {}};
+    }
+    return QueryResult{.success = true, .message = *r, .data = {}};
+}
+
+QueryResult Executor::exec_link(const LinkStmt& stmt) {
+    if (!ctx_.link) return read_only_error();
+
+    uint8_t type_byte = static_cast<uint8_t>(core::EdgeType::Manual);
+    if (stmt.has_type) {
+        auto t = parse_edge_type(stmt.edge_type);
+        if (!t) {
+            return QueryResult{
+                .success = false,
+                .message = "Unknown edge type '" + stmt.edge_type +
+                            "'. Expected Original, HNSW, Hallucinated, "
+                            "Physarum or Manual",
+                .data = {}};
+        }
+        type_byte = *t;
+    }
+
+    const float weight =
+        stmt.has_weight ? static_cast<float>(stmt.weight) : 1.0f;
+    auto ea = dml_entity_for_node(ctx_, stmt.a);
+    if (!ea) return QueryResult{.success = false, .message = ea.error(), .data = {}};
+    auto eb = dml_entity_for_node(ctx_, stmt.b);
+    if (!eb) return QueryResult{.success = false, .message = eb.error(), .data = {}};
+    auto r = ctx_.link(*ea, *eb, weight, type_byte);
+    if (!r) {
+        return QueryResult{.success = false, .message = r.error(), .data = {}};
+    }
+    return QueryResult{.success = true, .message = *r, .data = {}};
+}
+
+QueryResult Executor::exec_unlink(const UnlinkStmt& stmt) {
+    if (!ctx_.unlink) return read_only_error();
+    auto ea = dml_entity_for_node(ctx_, stmt.a);
+    if (!ea) return QueryResult{.success = false, .message = ea.error(), .data = {}};
+    auto eb = dml_entity_for_node(ctx_, stmt.b);
+    if (!eb) return QueryResult{.success = false, .message = eb.error(), .data = {}};
+    auto r = ctx_.unlink(*ea, *eb);
+    if (!r) {
+        return QueryResult{.success = false, .message = r.error(), .data = {}};
+    }
+    return QueryResult{.success = true, .message = *r, .data = {}};
+}
+
+QueryResult Executor::exec_delete(const DeleteStmt& stmt) {
+    if (!ctx_.delete_entity) return read_only_error();
+    auto eid = dml_entity_for_node(ctx_, stmt.id);
+    if (!eid) return QueryResult{.success = false, .message = eid.error(), .data = {}};
+    auto r = ctx_.delete_entity(*eid);
+    if (!r) {
+        return QueryResult{.success = false, .message = r.error(), .data = {}};
+    }
+    return QueryResult{.success = true, .message = *r, .data = {}};
+}
+
+QueryResult Executor::exec_insert(const InsertStmt& stmt) {
+    if (!ctx_.insert_node) return read_only_error();
+
+    std::vector<float> vec;
+    if (stmt.has_vector) {
+        vec.reserve(stmt.vector.size());
+        for (double d : stmt.vector) {
+            vec.push_back(static_cast<float>(d));
+        }
+    }
+
+    auto r = ctx_.insert_node(
+        stmt.text, vec, stmt.has_vector,
+        stmt.has_metadata ? stmt.metadata : std::string{},
+        stmt.has_metadata);
+    if (!r) {
+        return QueryResult{.success = false, .message = r.error(), .data = {}};
+    }
+    // Report the new node in the executor's node-id convention.
+    const uint32_t nid = ctx_.entity_to_node
+        ? ctx_.entity_to_node(*r)
+        : static_cast<uint32_t>(*r);
+    return QueryResult{.success = true,
+                       .message = "Inserted node " + std::to_string(nid),
+                       .data = {}};
+}
+
+QueryResult Executor::exec_update(const UpdateStmt& stmt) {
+    auto eid_or_err = dml_entity_for_node(ctx_, stmt.id);
+    if (!eid_or_err) {
+        return QueryResult{.success = false,
+                           .message = eid_or_err.error(), .data = {}};
+    }
+    const EntityId eid = *eid_or_err;
+    ExecutorContext::MutationResult r = std::unexpected(std::string{"unreachable"});
+    bool hooked = false;
+    switch (stmt.kind) {
+        case UpdateStmt::Kind::Metadata:
+            if (ctx_.set_metadata) {
+                r = ctx_.set_metadata(eid, stmt.value);
+                hooked = true;
+            }
+            break;
+        case UpdateStmt::Kind::Tag:
+            if (ctx_.set_tag) {
+                r = ctx_.set_tag(eid, stmt.value);
+                hooked = true;
+            }
+            break;
+        case UpdateStmt::Kind::Note:
+            if (ctx_.add_note) {
+                r = ctx_.add_note(eid, stmt.value);
+                hooked = true;
+            }
+            break;
+    }
+    if (!hooked) return read_only_error();
+    if (!r) {
+        return QueryResult{.success = false, .message = r.error(), .data = {}};
+    }
+    return QueryResult{.success = true, .message = *r, .data = {}};
+}
+
 // ---- Condition evaluation ---------------------------------------------------
 
 bool Executor::eval_condition(const Condition& cond, uint32_t node_id) const {
@@ -1617,7 +2077,7 @@ bool Executor::eval_condition(const Condition& cond, uint32_t node_id) const {
             if (ls && rs) return compare_string(*ls, n.op, *rs);
             return false;
         } else if constexpr (std::is_same_v<T, FunctionPred>) {
-            return eval_func_pred(n, node_id, *ctx_.graph);
+            return eval_func_pred(n.name, n.args, node_id, *ctx_.graph);
         } else if constexpr (std::is_same_v<T, BoolOp>) {
             bool l = eval_condition(*n.left, node_id);
             return (n.op == BoolOpType::And) ? (l && eval_condition(*n.right, node_id))
@@ -1658,6 +2118,120 @@ bool Executor::eval_edge_condition(
     }, cond.node);
 }
 
+bool Executor::eval_match_condition(
+    const Condition& cond, uint32_t src, uint32_t dst,
+    const core::HalfEdge& edge, std::string_view src_var,
+    std::string_view dst_var, std::string_view edge_var) const {
+    return std::visit([&](auto& n) -> bool {
+        using T = std::decay_t<decltype(n)>;
+        if constexpr (std::is_same_v<T, Comparison>) {
+            // Metadata predicates bind to the prefixed variable (default src).
+            if (!n.metadata_key.empty()) {
+                uint32_t node = src;
+                if (!n.metadata_var.empty()) {
+                    if (ascii_iequals(n.metadata_var, dst_var)) {
+                        node = dst;
+                    } else if (!ascii_iequals(n.metadata_var, src_var)) {
+                        return false;  // unbound variable
+                    }
+                }
+                if (!ctx_.get_metadata) return false;
+                std::string json = ctx_.get_metadata(node);
+                if (json.empty()) return false;
+                auto mv = json_top_level_value(json, n.metadata_key);
+                if (!mv) return false;
+                return compare_metadata_value(*mv, n.op, n.value);
+            }
+            // Split a bound-variable prefix off the field name: the source
+            // variable resolves against src, the destination variable
+            // against dst, the edge variable against the row's edge.
+            // A bare field resolves against the source node.
+            std::string_view f = n.field;
+            uint32_t node = src;
+            bool as_edge = false;
+            const auto dot = f.find('.');
+            if (dot != std::string_view::npos) {
+                const std::string_view var = f.substr(0, dot);
+                f.remove_prefix(dot + 1);
+                if (ascii_iequals(var, src_var)) {
+                    node = src;
+                } else if (ascii_iequals(var, dst_var)) {
+                    node = dst;
+                } else if (ascii_iequals(var, edge_var)) {
+                    as_edge = true;
+                } else {
+                    return false;  // unbound variable
+                }
+            }
+            if (as_edge) {
+                if (n.op == CompOp::Contains) {
+                    auto fv = edge_field(src, edge, std::string(f));
+                    if (!fv) return false;
+                    return ascii_icontains(format_value(*fv),
+                                           format_value(n.value));
+                }
+                auto fv = edge_field(src, edge, std::string(f));
+                if (!fv) return false;
+                auto lhs = value_as_double(*fv);
+                auto rhs = value_as_double(n.value);
+                if (lhs && rhs) return compare_double(*lhs, n.op, *rhs);
+                auto ls = value_as_string(*fv);
+                auto rs = value_as_string(n.value);
+                if (ls && rs) return compare_string(*ls, n.op, *rs);
+                return false;
+            }
+            if (n.op == CompOp::Contains) {
+                std::string haystack;
+                if (f == "text") {
+                    if (!ctx_.get_text) return false;
+                    haystack = ctx_.get_text(node);
+                } else {
+                    auto fv = node_field(node, std::string(f));
+                    if (!fv) return false;
+                    haystack = format_value(*fv);
+                }
+                return ascii_icontains(haystack, format_value(n.value));
+            }
+            auto fv = node_field(node, std::string(f));
+            if (!fv) return false;
+            auto lhs = value_as_double(*fv);
+            auto rhs = value_as_double(n.value);
+            if (lhs && rhs) return compare_double(*lhs, n.op, *rhs);
+            auto ls = value_as_string(*fv);
+            auto rs = value_as_string(n.value);
+            if (ls && rs) return compare_string(*ls, n.op, *rs);
+            return false;
+        } else if constexpr (std::is_same_v<T, FunctionPred>) {
+            // Predicates evaluate against the prefixed variable's node
+            // (source by default).
+            std::string_view fname = n.name;
+            uint32_t fn_node = src;
+            const auto dot = fname.find('.');
+            if (dot != std::string_view::npos) {
+                const std::string_view var = fname.substr(0, dot);
+                fname.remove_prefix(dot + 1);
+                if (ascii_iequals(var, dst_var)) {
+                    fn_node = dst;
+                } else if (!ascii_iequals(var, src_var)) {
+                    return false;  // unbound variable
+                }
+            }
+            return eval_func_pred(fname, n.args, fn_node, *ctx_.graph);
+        } else if constexpr (std::is_same_v<T, BoolOp>) {
+            const bool l = eval_match_condition(
+                *n.left, src, dst, edge, src_var, dst_var, edge_var);
+            return (n.op == BoolOpType::And)
+                ? (l && eval_match_condition(
+                       *n.right, src, dst, edge, src_var, dst_var, edge_var))
+                : (l || eval_match_condition(
+                       *n.right, src, dst, edge, src_var, dst_var, edge_var));
+        } else if constexpr (std::is_same_v<T, NotOp>) {
+            return !eval_match_condition(
+                *n.operand, src, dst, edge, src_var, dst_var, edge_var);
+        } else { return false; }
+    }, cond.node);
+}
+
 // ---- Field accessors --------------------------------------------------------
 
 std::optional<Value> Executor::node_field(uint32_t node_id, const std::string& field) const {
@@ -1681,6 +2255,11 @@ std::optional<Value> Executor::edge_field(
     if (field == "source" || field == "src") return Value{static_cast<int64_t>(src)};
     if (field == "target" || field == "dst") return Value{static_cast<int64_t>(edge.target)};
     return std::nullopt;
+}
+
+EntityId Executor::node_to_entity(uint32_t node_id) const {
+    if (ctx_.node_entity) return ctx_.node_entity(node_id);
+    return static_cast<EntityId>(node_id);
 }
 
 } // namespace apeiron::query

@@ -10,13 +10,18 @@
 
 #include "apeiron/ArenaSession.hpp"
 #include "apeiron/core/EdgeStore.hpp"
+#include "apeiron/systems/Curation.hpp"
 #include "apeiron/util/Json.hpp"
 
+#include <confy/Value.hpp>
+
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <utility>
 
@@ -34,6 +39,7 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
     }
 
     ArenaSession session;
+    session.opts_ = options;
 
     try {
         auto file_size = std::filesystem::file_size(path);
@@ -91,17 +97,39 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
             : hnsw_cfg.dim) * sizeof(float);
 
     // -----------------------------------------------------------------------
+    // Entity ↔ graph-node index
+    //
+    // HNSW node metadata carries real entity ids, which are NOT node indices
+    // once ids are recycled. Graph node i is the position of entity
+    // live[i] in the ascending list of live entity ids.
+    //
+    // Built BEFORE the HNSW index: the vector accessor below reads the
+    // canonical blob bases through this heap-stable struct, so a session
+    // mutation that relocates a blob region (T2-15 vector repack / text
+    // merge) stays visible to every captured accessor.
+    // -----------------------------------------------------------------------
+
+    session.entity_index_ = std::make_unique<EntityIndex>();
+    auto* ix = session.entity_index_.get();
+    ix->vector_base = session.vector_base_offset_;
+    session.arena_->entities().for_each_alive(
+        [&ix](EntityId eid) { ix->live.push_back(eid); });
+    ix->to_node.reserve(ix->live.size() * 2);
+    for (uint32_t p = 0; p < ix->live.size(); ++p) {
+        ix->to_node.emplace(ix->live[p], p);
+    }
+
+    // -----------------------------------------------------------------------
     // HNSW index
     // -----------------------------------------------------------------------
 
     // Capture raw pointer for lambdas (session.arena_ outlives them).
     auto* arena_raw = session.arena_.get();
-    const auto vec_base = session.vector_base_offset_;
     const auto vb       = session.vec_bytes_;
 
-    auto get_vec_fn = [arena_raw, vec_base, vb](EntityId eid) -> const float* {
+    auto get_vec_fn = [arena_raw, ix, vb](EntityId eid) -> const float* {
         auto data = arena_raw->blob_read(
-            vec_base + static_cast<uint64_t>(eid) * vb,
+            ix->vector_base + static_cast<uint64_t>(eid) * vb,
             static_cast<uint32_t>(vb));
         if (data.empty()) return nullptr;
         return reinterpret_cast<const float*>(data.data());
@@ -125,23 +153,6 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
     if (session.node_count_ == 0) {
         std::cerr << "Warning: HNSW has no nodes.\n";
         return std::nullopt;
-    }
-
-    // -----------------------------------------------------------------------
-    // Entity ↔ graph-node index
-    //
-    // HNSW node metadata carries real entity ids, which are NOT node indices
-    // once ids are recycled. Graph node i is the position of entity
-    // live[i] in the ascending list of live entity ids.
-    // -----------------------------------------------------------------------
-
-    session.entity_index_ = std::make_unique<EntityIndex>();
-    auto* ix = session.entity_index_.get();
-    session.arena_->entities().for_each_alive(
-        [&ix](EntityId eid) { ix->live.push_back(eid); });
-    ix->to_node.reserve(ix->live.size() * 2);
-    for (uint32_t p = 0; p < ix->live.size(); ++p) {
-        ix->to_node.emplace(ix->live[p], p);
     }
 
     // Graph node count is the length of the live-entity list, which can
@@ -239,6 +250,11 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
     // back-to-back invariant.
     // -----------------------------------------------------------------------
 
+    session.text_offsets_ =
+        std::make_unique<std::vector<TextOffsetEntry>>();
+    session.text_entry_for_node_ =
+        std::make_unique<std::vector<uint32_t>>();
+
     if (sb.text_offset_count > 0 && sb.text_offset_table > 0) {
         auto table_bytes = session.arena_->blob_read(
             sb.text_offset_table,
@@ -246,10 +262,10 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
         if (!table_bytes.empty()) {
             const auto* entries = reinterpret_cast<const TextOffsetEntry*>(
                 table_bytes.data());
-            session.text_offsets_.assign(
+            session.text_offsets_->assign(
                 entries, entries + sb.text_offset_count);
 
-            const auto& last = session.text_offsets_.back();
+            const auto& last = session.text_offsets_->back();
             const uint64_t text_end = last.offset + last.length;
             if (text_end <= sb.text_offset_table) {
                 session.text_blob_base_ = sb.text_offset_table - text_end;
@@ -262,19 +278,24 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
         }
     }
 
+    // Mirror the derived text base into the heap-stable index: the
+    // executor-context get_text lambda reads it there, so a T2-15 text
+    // merge that relocates the region stays visible to the captured hook.
+    ix->text_base = session.text_blob_base_;
+
     // Map graph nodes to table entries through HNSW insertion order:
     // table entry i belongs to the entity inserted as HNSW node i, while
     // graph node ids are positions in the ascending live-entity list.
-    if (!session.text_offsets_.empty()) {
+    if (!session.text_offsets_->empty()) {
         uint32_t n_nodes = static_cast<uint32_t>(ix->live.size());
-        session.text_entry_for_node_.assign(n_nodes, core::kInvalidNode);
+        session.text_entry_for_node_->assign(n_nodes, core::kInvalidNode);
         uint32_t limit = std::min(
             session.hnsw_->node_count(),
-            static_cast<uint32_t>(session.text_offsets_.size()));
+            static_cast<uint32_t>(session.text_offsets_->size()));
         for (uint32_t i = 0; i < limit; ++i) {
             auto node = session.node_of(session.hnsw_->node_entity(i));
             if (node && *node < n_nodes) {
-                session.text_entry_for_node_[*node] = i;
+                (*session.text_entry_for_node_)[*node] = i;
             }
         }
     }
@@ -365,25 +386,25 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
                                                : it->second;
         };
 
-    // Text accessor (graph node → table entry → blob).
-    if (!session.text_offsets_.empty()) {
-        const auto* offsets_ptr = session.text_offsets_.data();
-        auto  offsets_size = session.text_offsets_.size();
-        auto  text_base    = session.text_blob_base_;
-        const auto* entry_map_ptr = session.text_entry_for_node_.data();
-        auto  entry_map_size = session.text_entry_for_node_.size();
+    // Text accessor (graph node → table entry → blob). The table, the
+    // entry map and the text base are read through heap-stable pointers
+    // so a T2-15 merge that grows or relocates them stays visible here.
+    if (!session.text_offsets_->empty()) {
+        const auto* offsets_vec = session.text_offsets_.get();
+        const auto* entry_vec  = session.text_entry_for_node_.get();
 
         session.exec_ctx_.get_text =
-            [arena_raw, offsets_ptr, offsets_size, text_base,
-             entry_map_ptr, entry_map_size](
-                uint32_t node_id) -> std::string {
-                if (node_id >= entry_map_size) return {};
-                auto entry = entry_map_ptr[node_id];
-                if (entry == core::kInvalidNode || entry >= offsets_size)
+            [arena_raw, offsets_vec, entry_vec,
+             ix_ptr](uint32_t node_id) -> std::string {
+                if (!entry_vec || node_id >= entry_vec->size()) return {};
+                auto entry = (*entry_vec)[node_id];
+                if (entry == core::kInvalidNode ||
+                    entry >= offsets_vec->size())
                     return {};
-                auto abs_offset = text_base + offsets_ptr[entry].offset;
+                auto abs_offset =
+                    ix_ptr->text_base + (*offsets_vec)[entry].offset;
                 auto sv = arena_raw->blob_read_string(
-                    abs_offset, offsets_ptr[entry].length);
+                    abs_offset, (*offsets_vec)[entry].length);
                 return std::string(sv);
             };
     }
@@ -441,9 +462,9 @@ EntityId ArenaSession::entity_of(uint32_t node_id) const noexcept {
 }
 
 const float* ArenaSession::get_vector(EntityId eid) const {
-    if (!arena_) return nullptr;
+    if (!arena_ || !entity_index_) return nullptr;
     auto data = arena_->blob_read(
-        vector_base_offset_ + static_cast<uint64_t>(eid) * vec_bytes_,
+        entity_index_->vector_base + static_cast<uint64_t>(eid) * vec_bytes_,
         static_cast<uint32_t>(vec_bytes_));
     if (data.empty()) return nullptr;
     return reinterpret_cast<const float*>(data.data());
@@ -456,13 +477,18 @@ const float* ArenaSession::get_node_vector(uint32_t node_id) const {
 }
 
 std::string ArenaSession::get_text(uint32_t node_id) const {
-    if (node_id >= text_entry_for_node_.size() || !arena_) return {};
-    auto entry = text_entry_for_node_[node_id];
-    if (entry == core::kInvalidNode || entry >= text_offsets_.size())
+    if (!text_entry_for_node_ || !text_offsets_ || !entity_index_ ||
+        !arena_) {
         return {};
-    auto abs_offset = text_blob_base_ + text_offsets_[entry].offset;
+    }
+    if (node_id >= text_entry_for_node_->size()) return {};
+    auto entry = (*text_entry_for_node_)[node_id];
+    if (entry == core::kInvalidNode || entry >= text_offsets_->size())
+        return {};
+    auto abs_offset =
+        entity_index_->text_base + (*text_offsets_)[entry].offset;
     auto sv = arena_->blob_read_string(
-        abs_offset, text_offsets_[entry].length);
+        abs_offset, (*text_offsets_)[entry].length);
     return std::string(sv);
 }
 
@@ -539,24 +565,529 @@ bool ArenaSession::forget_entity(EntityId eid) {
     // 5. Rebuild the node → text-entry map in the new indexing, mirroring
     //    open(). Filled in place (no growth), so the pointer captured in
     //    executor_context().get_text stays valid.
-    if (!text_offsets_.empty()) {
-        if (text_entry_for_node_.size() > n) {
-            text_entry_for_node_.resize(n);
+    if (text_offsets_ && !text_offsets_->empty()) {
+        if (text_entry_for_node_->size() > n) {
+            text_entry_for_node_->resize(n);
         }
-        std::fill(text_entry_for_node_.begin(), text_entry_for_node_.end(),
+        std::fill(text_entry_for_node_->begin(),
+                  text_entry_for_node_->end(),
                   core::kInvalidNode);
         const uint32_t limit = std::min(
             hnsw_->node_count(),
-            static_cast<uint32_t>(text_offsets_.size()));
+            static_cast<uint32_t>(text_offsets_->size()));
         for (uint32_t i = 0; i < limit; ++i) {
             auto node = node_of(hnsw_->node_entity(i));
             if (node && *node < n) {
-                text_entry_for_node_[*node] = i;
+                (*text_entry_for_node_)[*node] = i;
             }
         }
     }
 
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Session mutations (T2-15: CQL LOAD / INSERT under --write)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// EmbeddingProvider adapter around an in-process callback
+/// (ArenaSession::Options::embed_fn) — the load/insert pipelines get
+/// their own provider instance mirroring the session's open() wiring.
+class CallbackEmbeddingProvider final : public systems::EmbeddingProvider {
+public:
+    using Fn = std::function<bool(std::string_view, std::span<float>)>;
+
+    CallbackEmbeddingProvider(Fn fn, uint32_t dim)
+        : fn_(std::move(fn)), dim_(dim) {}
+
+    [[nodiscard]] bool embed(std::string_view text,
+                             std::span<float> out) override {
+        return fn_(text, out);
+    }
+    [[nodiscard]] uint32_t dim() const noexcept override { return dim_; }
+    [[nodiscard]] std::string_view name() const noexcept override {
+        return "CallbackEmbeddingProvider";
+    }
+
+private:
+    Fn fn_;
+    uint32_t dim_;
+};
+
+/// Escape `s` into a JSON string BODY (no surrounding quotes), mirroring
+/// the curation helper so provenance args stay machine-readable.
+std::string json_escape(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (const char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n";  break;
+            case '\r': out += "\\r";  break;
+            case '\t': out += "\\t";  break;
+            default:
+                if (static_cast<unsigned char>(c) < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof buf, "\\u%04x",
+                                 static_cast<unsigned>(
+                                     static_cast<unsigned char>(c)));
+                    out += buf;
+                } else {
+                    out += c;
+                }
+        }
+    }
+    return out;
+}
+
+} // anonymous namespace
+
+ArenaSession::IngestSnapshot ArenaSession::take_ingest_snapshot()
+    const {
+    IngestSnapshot snap;
+    if (!entity_index_ || !graph_ || !hnsw_) {
+        return snap;
+    }
+    const auto& live = entity_index_->live;
+    snap.live = live;
+    snap.labels.reserve(live.size());
+    for (std::size_t i = 0; i < live.size(); ++i) {
+        snap.labels.push_back(
+            i < communities_->size() ? (*communities_)[i] : 0u);
+    }
+    graph_->for_each_edge(
+        [&snap, &live](uint32_t src, const core::HalfEdge& e) {
+            snap.edges.push_back(IngestSnapshot::PairEdge{
+                live[src], live[e.target],
+                e.weight, e.length, e.type, e.conductivity});
+        });
+    snap.vector_base = entity_index_->vector_base;
+    if (text_offsets_) {
+        snap.text_table = *text_offsets_;
+    }
+    snap.text_base = entity_index_->text_base;
+    snap.hnsw_nodes = hnsw_->node_count();
+    return snap;
+}
+
+std::unique_ptr<systems::EmbeddingProvider>
+ArenaSession::make_embedder(uint32_t dim) const {
+    if (opts_.embed_fn) {
+        return std::make_unique<CallbackEmbeddingProvider>(
+            opts_.embed_fn, dim);
+    }
+    if (!opts_.embed_cmd.empty()) {
+        return std::make_unique<systems::ExternalEmbeddingProvider>(
+            opts_.embed_cmd, dim);
+    }
+    return std::make_unique<systems::StubEmbeddingProvider>(dim);
+}
+
+query::ExecutorContext::MutationResult
+ArenaSession::load_file(const std::string& path,
+                        const std::string& label,
+                        const std::string& mapping_path, bool has_dim,
+                        uint32_t dim) {
+    if (!arena_) {
+        return std::unexpected(std::string{"session is not initialized"});
+    }
+    if (arena_->read_only()) {
+        return std::unexpected(std::string{"arena is open read-only"});
+    }
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec)) {
+        return std::unexpected("not a readable file: " + path);
+    }
+
+    systems::FieldMapping mapping;
+    if (!mapping_path.empty()) {
+        auto loaded = systems::load_field_mapping(mapping_path);
+        if (!loaded) {
+            return std::unexpected("mapping load failed: " +
+                                    loaded.error());
+        }
+        mapping = *loaded;
+    }
+
+    // DIM asserts the arena's embedding dimension (absent → the arena's).
+    const uint32_t provider_dim = has_dim ? dim : embed_dim_;
+    if (provider_dim == 0) {
+        return std::unexpected(
+            "arena has no embedding dimension; specify DIM <n>");
+    }
+    if (embed_dim_ != 0 && provider_dim != embed_dim_) {
+        return std::unexpected(
+            "embedding dimension " + std::to_string(provider_dim) +
+            " does not match arena embedding dimension " +
+            std::to_string(embed_dim_));
+    }
+    if (embed_dim_ == 0) {  // only reachable when DIM was given
+        embed_dim_ = provider_dim;
+        vec_bytes_ =
+            static_cast<std::size_t>(provider_dim) * sizeof(float);
+    }
+
+    const IngestSnapshot snap = take_ingest_snapshot();
+
+    systems::IngestConfig icfg{};
+    icfg.build_graph = false;  // the session graph is rebuilt below
+    icfg.hnsw.dim = provider_dim;
+    icfg.hnsw.seed = 42;  // deterministic layer assignment (CLI default)
+    systems::IngestPipeline pipeline(
+        *arena_, make_embedder(provider_dim), icfg);
+    auto result = pipeline.ingest_file(path, mapping);
+    if (!result) {
+        return std::unexpected("ingest failed: " + result.error());
+    }
+
+    // Provenance args: machine-readable summary of the load.
+    std::string args = "{\"path\":\"" + json_escape(path) + "\"";
+    if (!label.empty()) {
+        args += ",\"label\":\"" + json_escape(label) + "\"";
+    }
+    args +=
+        ",\"documents\":" + std::to_string(result->documents_read) +
+        ",\"chunks\":" + std::to_string(result->chunks_created) +
+        ",\"entities\":" + std::to_string(result->entities_stored) +
+        "}";
+
+    auto adopted = adopt_ingest(pipeline, snap, "load", args);
+    if (!adopted) {
+        return std::unexpected(adopted.error());
+    }
+
+    std::string msg =
+        "loaded " + std::to_string(result->documents_read) +
+        " document(s) from " + path + ": " +
+        std::to_string(result->chunks_created) + " chunk(s), " +
+        std::to_string(result->entities_stored) +
+        (result->entities_stored == 1 ? " entity" : " entities") +
+        " added";
+    if (!label.empty()) {
+        msg += " as '" + label + "'";
+    }
+    return msg;
+}
+
+std::expected<EntityId, std::string>
+ArenaSession::insert_node(const std::string& text,
+                          const std::vector<float>& vector,
+                          bool has_vector, const std::string& metadata,
+                          bool has_metadata) {
+    if (!arena_) {
+        return std::unexpected(std::string{"session is not initialized"});
+    }
+    if (arena_->read_only()) {
+        return std::unexpected(std::string{"arena is open read-only"});
+    }
+    if (text.empty()) {
+        return std::unexpected(
+            "INSERT NODE text must not be empty");
+    }
+
+    // Metadata must be a JSON object (mirrors curation edit_meta); the
+    // pipeline persists it verbatim, so validate + compact up front.
+    std::string metadata_json;
+    if (has_metadata) {
+        confy::Value value;
+        try {
+            value = confy::Value::parse(metadata);
+        } catch (const std::exception& e) {
+            return std::unexpected(std::string("invalid JSON: ") +
+                                   e.what());
+        }
+        if (!value.is_object()) {
+            return std::unexpected(
+                std::string{"metadata must be a JSON object"});
+        }
+        metadata_json = value.dump();
+    }
+
+    if (embed_dim_ == 0) {
+        return std::unexpected(
+            "arena has no embedding dimension; cannot embed text");
+    }
+    const uint32_t provider_dim = embed_dim_;
+
+    const IngestSnapshot snap = take_ingest_snapshot();
+
+    systems::StructuredDocument doc{
+        .text = text,
+        .embedding = has_vector ? vector : std::vector<float>{},
+        .metadata_json = metadata_json,
+    };
+
+    // Exactly one chunk: chunk the text whole (the chunker emits the
+    // full-length chunk once at overlap 0 / min length 0).
+    systems::IngestConfig icfg{};
+    icfg.build_graph = false;
+    icfg.chunk.chunk_size = static_cast<uint32_t>(
+        std::min<std::uint64_t>(std::numeric_limits<uint32_t>::max(),
+                                  text.size()));
+    icfg.chunk.chunk_overlap = 0;
+    icfg.chunk.min_chunk_len = 0;
+    icfg.hnsw.dim = provider_dim;
+    icfg.hnsw.seed = 42;
+    systems::IngestPipeline pipeline(
+        *arena_, make_embedder(provider_dim), icfg);
+    auto result = pipeline.ingest_structured({doc});
+    if (!result) {
+        return std::unexpected("ingest failed: " + result.error());
+    }
+
+    std::string args =
+        "{\"chars\":" + std::to_string(text.size()) +
+        ",\"vector\":" + std::string(has_vector ? "true" : "false") +
+        ",\"metadata\":" + std::string(has_metadata ? "true" : "false") +
+        "}";
+    auto adopted = adopt_ingest(pipeline, snap, "insert", args);
+    if (!adopted) {
+        return std::unexpected(adopted.error());
+    }
+    if (adopted->size() != 1) {
+        return std::unexpected("pipeline stored " +
+                               std::to_string(adopted->size()) +
+                               " entities, expected exactly 1");
+    }
+    return adopted->front();
+}
+
+std::expected<std::vector<EntityId>, std::string>
+ArenaSession::adopt_ingest(systems::IngestPipeline& pipeline,
+                            const IngestSnapshot& snap,
+                            std::string_view provenance_op,
+                            std::string_view provenance_args) {
+    if (!arena_ || !graph_ || !communities_ || !entity_index_ ||
+        !hnsw_ || !text_offsets_ || !text_entry_for_node_) {
+        return std::unexpected(std::string{"session is not initialized"});
+    }
+    if (arena_->read_only()) {
+        return std::unexpected(std::string{"arena is open read-only"});
+    }
+
+    auto& arena = *arena_;
+    auto& sb   = arena.superblock();
+    auto* ix   = entity_index_.get();
+    const uint64_t vb = static_cast<uint64_t>(vec_bytes_);
+    const auto& new_ids = pipeline.run_entity_ids();
+    const auto& new_slots = pipeline.run_entity_slots();
+    if (new_ids.empty()) {
+        return std::unexpected(
+            std::string{"ingest produced no entities"});
+    }
+
+    // 1. Merged live list + contiguity gate: the canonical block formula
+    //    (base + eid * vec_bytes) needs a hole-free live id range.
+    ix->live.clear();
+    arena.entities().for_each_alive(
+        [&ix](EntityId eid) { ix->live.push_back(eid); });
+    bool contiguous = true;
+    for (std::size_t i = 1; i < ix->live.size(); ++i) {
+        if (ix->live[i] != ix->live[i - 1] + 1) {
+            contiguous = false;
+            break;
+        }
+    }
+    const uint64_t first_id = ix->live.front();
+    const uint64_t block_start = sb.blob_heap_used;
+    if (!contiguous || first_id * vb > block_start) {
+        return std::unexpected(
+            "non-contiguous live entity ids prevent vector repack — "
+            "the arena was appended; reopen it to resynchronize");
+    }
+
+    // 2. Vector repack: one fresh block with every live entity's vector
+    //    in ascending entity order — old vectors read through the
+    //    snapshotted base, run vectors through the pipeline's raw block —
+    //    then publish the entity-convention base.
+    const uint64_t run_vec_base = pipeline.run_vector_base();
+    for (EntityId eid : ix->live) {
+        std::span<const std::byte> bytes;
+        if (auto it = new_slots.find(eid); it != new_slots.end()) {
+            bytes = arena.blob_read(
+                run_vec_base + static_cast<uint64_t>(it->second) * vb,
+                static_cast<uint32_t>(vb));
+        } else {
+            bytes = arena.blob_read(
+                snap.vector_base + static_cast<uint64_t>(eid) * vb,
+                static_cast<uint32_t>(vb));
+        }
+        if (bytes.empty()) {
+            return std::unexpected(
+                "vector block for entity " + std::to_string(eid) +
+                " is unreadable — arena state inconsistent");
+        }
+        if (!arena.blob_append(bytes)) {
+            return std::unexpected(
+                std::string{"blob heap full (vector repack)"});
+        }
+    }
+    const uint64_t repack_base = block_start - first_id * vb;
+    sb.vector_base_offset = repack_base;
+    ix->vector_base = repack_base;
+    vector_base_offset_ = repack_base;
+
+    // 3. Text merge: re-append the old live texts, then the run's texts,
+    //    back to back; then one merged table keyed by HNSW node order
+    //    (old nodes keep their slots — the pipeline's index appended its
+    //    nodes after them; dead old slots keep length-0 placeholders).
+    std::vector<TextOffsetEntry> run_table;
+    {
+        auto table_bytes = arena.blob_read(
+            sb.text_offset_table,
+            static_cast<uint32_t>(
+                sb.text_offset_count * sizeof(TextOffsetEntry)));
+        if (table_bytes.empty()) {
+            return std::unexpected(
+                std::string{"text offset table unreadable"});
+        }
+        const auto* entries =
+            reinterpret_cast<const TextOffsetEntry*>(table_bytes.data());
+        run_table.assign(entries, entries + sb.text_offset_count);
+    }
+    const uint64_t run_text_base = pipeline.run_text_base();
+    const uint64_t text_start = sb.blob_heap_used;
+    const uint64_t old_nodes = snap.hnsw_nodes;
+
+    // Real texts are appended immediately (offset recorded); length-0 slots
+    // are placeholders whose offset is pinned once appending is done, so
+    // the merged table's last entry always ends at the table position and
+    // open()'s base derivation stays exact.
+    std::vector<std::optional<std::pair<uint64_t, uint32_t>>> cells(
+        static_cast<std::size_t>(old_nodes) + run_table.size());
+    auto append_text = [&](std::string_view s, std::size_t slot) -> bool {
+        if (s.empty()) return true;
+        const uint64_t rel = sb.blob_heap_used - text_start;
+        if (!arena.blob_append(s)) return false;
+        cells[slot] = std::make_pair(rel, static_cast<uint32_t>(s.size()));
+        return true;
+    };
+
+    for (uint32_t i = 0; i < old_nodes; ++i) {
+        const EntityId e = hnsw_->node_entity(i);
+        if (!arena.entities().is_alive(e) ||
+            i >= snap.text_table.size() ||
+            snap.text_table[static_cast<std::size_t>(i)].length == 0) {
+            continue;  // placeholder slot
+        }
+        const auto& ent = snap.text_table[static_cast<std::size_t>(i)];
+        auto sv = arena.blob_read_string(snap.text_base + ent.offset,
+                                        ent.length);
+        if (!append_text(sv, i)) {
+            return std::unexpected(
+                std::string{"blob heap full (text merge)"});
+        }
+    }
+    for (std::size_t j = 0; j < run_table.size(); ++j) {
+        const auto& ent = run_table[j];
+        if (ent.length == 0) continue;
+        auto sv = arena.blob_read_string(run_text_base + ent.offset,
+                                        ent.length);
+        if (!append_text(sv, static_cast<std::size_t>(old_nodes) + j)) {
+            return std::unexpected(
+                std::string{"blob heap full (text merge)"});
+        }
+    }
+
+    const uint64_t pad = sb.blob_heap_used - text_start;
+    std::vector<TextOffsetEntry> merged;
+    merged.reserve(cells.size());
+    for (const auto& cell : cells) {
+        merged.push_back(cell
+            ? TextOffsetEntry{cell->first, cell->second, 0}
+            : TextOffsetEntry{pad, 0, 0});
+    }
+    const uint64_t table_pos = sb.blob_heap_used;
+    auto table_blob = std::as_bytes(
+        std::span<const TextOffsetEntry>{merged.data(), merged.size()});
+    if (!arena.blob_append(table_blob)) {
+        return std::unexpected(
+            std::string{"blob heap full (text table)"});
+    }
+    sb.text_offset_count = static_cast<uint32_t>(merged.size());
+    sb.text_offset_table = table_pos;
+    text_blob_base_ = text_start;
+    ix->text_base = text_start;
+    text_offsets_->swap(merged);
+
+    // 4. Entity index + graph rebuild: surviving edges keep their
+    //    entities; kNN edges are added for the NEW entities only
+    //    (accepted limitation: older nodes gain no new edges).
+    const uint32_t n = static_cast<uint32_t>(ix->live.size());
+    ix->to_node.clear();
+    ix->to_node.reserve(static_cast<std::size_t>(n) * 2);
+    for (uint32_t p = 0; p < n; ++p) {
+        ix->to_node.emplace(ix->live[p], p);
+    }
+
+    graph_->clear();
+    graph_->ensure_nodes(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        graph_->set_entity_map(i, ix->live[i]);
+    }
+    for (const auto& pe : snap.edges) {
+        graph_->add_directed_edge(
+            ix->to_node.at(pe.src), ix->to_node.at(pe.dst),
+            pe.weight, pe.length, pe.type, pe.conductivity);
+    }
+    for (EntityId neid : new_ids) {
+        const float* vec = get_vector(neid);  // reads the repacked base
+        if (!vec) continue;
+        const uint32_t src_node = ix->to_node.at(neid);
+        auto results = hnsw_->search(vec, opts_.graph_k);
+        for (const auto& r : results) {
+            auto it = ix->to_node.find(r.entity_id);
+            if (it == ix->to_node.end() || it->second == src_node) {
+                continue;
+            }
+            graph_->add_edge(src_node, it->second,
+                             1.0f / (1.0f + r.distance), r.distance,
+                             core::EdgeType::HNSW);
+        }
+    }
+
+    // 5. Communities follow entities (old labels kept, new entities → 0).
+    communities_->assign(n, 0u);
+    for (uint32_t i = 0; i < n; ++i) {
+        const EntityId eid = ix->live[i];
+        const auto pos = std::lower_bound(
+            snap.live.begin(), snap.live.end(), eid);
+        if (pos != snap.live.end() && *pos == eid) {
+            const auto k = static_cast<std::size_t>(
+                pos - snap.live.begin());
+            (*communities_)[i] =
+                k < snap.labels.size() ? snap.labels[k] : 0u;
+        }
+    }
+
+    // 6. Node → text-entry map in the new indexing (mirrors open()).
+    text_entry_for_node_->assign(n, core::kInvalidNode);
+    const uint32_t limit = std::min(
+        hnsw_->node_count(),
+        static_cast<uint32_t>(text_offsets_->size()));
+    for (uint32_t i = 0; i < limit; ++i) {
+        auto node = node_of(hnsw_->node_entity(i));
+        if (node && *node < n) {
+            (*text_entry_for_node_)[*node] = i;
+        }
+    }
+    node_count_ = n;
+
+    // 7. Persist the rebuilt graph, flush, append the provenance line
+    //    (best-effort: a warning, never a failure — curation rule).
+    arena.flush();
+    if (!persist_edges()) {
+        return std::unexpected(
+            std::string{"edge persistence failed (store left as-is)"});
+    }
+    arena.flush();
+    const EntityId primary = new_ids.front();
+    (void)systems::append_provenance_line(
+        arena.path(), provenance_op, primary, provenance_args);
+    return new_ids;
 }
 
 // ---------------------------------------------------------------------------
@@ -584,23 +1115,6 @@ bool communities_present(const std::vector<uint32_t>& labels) {
                         [](uint32_t v) { return v != 0; });
 }
 
-/// One CSV field, RFC 4180: quoted only when it contains a comma, quote, CR or
-/// LF; embedded quotes are doubled.
-std::string csv_field(std::string_view field) {
-    if (field.find_first_of(",\"\r\n") == std::string_view::npos) {
-        return std::string(field);
-    }
-    std::string out;
-    out.reserve(field.size() + 2);
-    out += '"';
-    for (char c : field) {
-        if (c == '"') out += "\"\"";
-        else out += c;
-    }
-    out += '"';
-    return out;
-}
-
 } // anonymous namespace
 
 std::string session_graph_export(const ArenaSession& session,
@@ -623,8 +1137,8 @@ std::string session_graph_export(const ArenaSession& session,
                 out += ',' + std::to_string(
                             i < labels.size() ? labels[i] : 0u);
             }
-            out += ',' + csv_field(clip_snippet(session.get_text(i),
-                                          snippet_max_len));
+            out += ',' + util::csv_field(clip_snippet(session.get_text(i),
+                                                snippet_max_len));
             out += '\n';
         }
         out += '\n';  // separator between the node and edge blocks

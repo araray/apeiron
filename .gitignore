@@ -99,3 +99,4 @@ CoverageReport/
 .ropeproject
 venv/
 .venv-nb/
+__pycache__/

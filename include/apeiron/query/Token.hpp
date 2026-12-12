@@ -73,6 +73,28 @@ enum class TokenType : uint8_t {
     Filter,         ///< FILTER   (SEARCH post-filter clause)
     In,             ///< IN       (SEARCH FILTER IN community[M])
 
+    // --- Match / export / load / DML keywords ---
+    Match,          ///< MATCH    (pattern query)
+    Export,         ///< EXPORT   (write a SELECT result to a file)
+    Into,           ///< INTO     (export destination)
+    Load,           ///< LOAD      (ingest a file into the open arena)
+    As,             ///< AS        (load label)
+    Mapping,        ///< MAPPING   (load column mapping file)
+    Dim,            ///< DIM       (load embedding dimension)
+    Link,           ///< LINK      (manual edge between two entities)
+    Unlink,         ///< UNLINK    (remove every edge between two entities)
+    Delete,         ///< DELETE    (destroy an entity)
+    Insert,         ///< INSERT    (add one node)
+    Update,         ///< UPDATE    (edit an entity's metadata, tags or notes)
+    Set,            ///< SET       (update target)
+    Tag,            ///< TAG       (update kind: replace the tag list)
+    Note,           ///< NOTE      (update kind: append a note)
+    Weight,         ///< WEIGHT    (link weight argument)
+    Type,           ///< TYPE      (link edge type argument)
+    Format,         ///< FORMAT    (export format argument)
+    Node,           ///< NODE      (insert node marker)
+    Vector,         ///< VECTOR    (insert explicit vector literal)
+
     // --- Operators ---
     Star,           ///< *
     Comma,          ///< ,
@@ -87,6 +109,9 @@ enum class TokenType : uint8_t {
     Dot,            ///< .
     Lbracket,       ///< [
     Rbracket,       ///< ]
+    Colon,          ///< :        (MATCH edge type annotation)
+    Arrow,          ///< ->       (MATCH directed edge)
+    Dash,           ///< -        (MATCH undirected edge marker)
 
     // --- Special ---
     End,            ///< End of input
@@ -106,7 +131,7 @@ struct Token {
 
     /// Check if this is a keyword token.
     [[nodiscard]] bool is_keyword() const noexcept {
-        return type >= TokenType::Select && type <= TokenType::In;
+        return type >= TokenType::Select && type <= TokenType::Vector;
     }
 
     /// Check if this is a comparison operator.

@@ -82,6 +82,12 @@ The executor measures Euclidean distances on available vectors. Without vectors 
 
 [SheafConsistency](../../src/systems/SheafConsistency.cpp) uses the difference of endpoint embeddings on each undirected edge. Both endpoints must be in the active sample. Edge disagreement is the Euclidean norm of that difference. The node score averages incident disagreements without edge-weight scaling. A score strictly above the threshold flags a node. The global Frobenius statistic is the square root of the sum of squared edge disagreements.
 
+A restriction map chooses what each stalk compares. The default identity map compares full embeddings, so the true gluing obstruction H¹ has the closed form d·β₁: embedding dimension times the cycle rank of the underlying graph, summed per component. A `coordinates` restriction projects each endpoint onto chosen axes before comparing, optionally weighting axes; per-endpoint index lists allow a twisted map, such as source axis 0 against target axis 1, and a zero weight drops an axis. Projections keep the difference map on ±1 incidence rows, so H¹ stays combinatorial: touched node-axis pairs minus the connected components of the blown-up graph joining those pairs along edges. An invalid or empty projection falls back to the identity and the report says so.
+
+`CONSISTENCY mode=metadata` compares no embeddings at all. Stalks become the comparable top-level fields of each node's JSON metadata blob, and each edge carries a Z₂ label per field: 1 when both endpoints hold the field with differing values, 0 when they agree. A field present at only one endpoint imposes no comparison. Around a cycle the labels add modulo 2; an odd cycle makes the field a parity conflict, a disagreement pattern no single choice of values explains. H¹ counts conflicted fields per connected component and the report names them. Numbers compare numerically, text compares exactly, and a kind mismatch counts as disagreement. This binary view is conservative: it reports that documents disagree, never by how much. `fields=` narrows the compared set.
+
+Edge work is chunked by input size alone and combined in a fixed order, so different `threads` values yield identical reports.
+
 An unusual connection can be a useful bridge, a vocabulary artifact, a document boundary or a bad embedding. Read the source passages. This computation cannot verify a factual claim.
 
 ## Layout and display
