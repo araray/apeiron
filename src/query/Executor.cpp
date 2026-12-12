@@ -1280,6 +1280,7 @@ QueryResult Executor::exec_pathfind(const PathfindStmt& stmt) {
         get_arg(stmt.params, "decay", static_cast<double>(cfg.decay_rate)));
     systems::PhysarumSolver solver(cfg);
     auto result = solver.solve(g, stmt.source, stmt.target, ctx_.event_log);
+    if (ctx_.physarum_out) *ctx_.physarum_out = result;
     return QueryResult{.success = true,
                        .message = "Physarum: " + std::to_string(stmt.source) +
                                   " -> " + std::to_string(stmt.target),

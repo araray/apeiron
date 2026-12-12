@@ -1,7 +1,7 @@
 // include/apeiron/viz/panels.hpp
 // ============================================================================
 // Apeiron — panel contracts (viz spec §4.2 Inspector, §4.6 Command Bar,
-// phase-8d Lens Controls, phase-9a FeatureHighlight)
+// phase-8d Lens Controls, phase-9a FeatureHighlight, phase-9b PhysarumOverlay)
 // ============================================================================
 //
 // The 8d panels live in their own TUs (InspectorPanel, CommandBar,
@@ -53,6 +53,25 @@ struct FeatureHighlight {
     std::vector<std::pair<uint32_t, uint32_t>> edges;
     [[nodiscard]] bool empty() const noexcept {
         return nodes.empty() && edges.empty();
+    }
+};
+
+/// A Physarum flow overlay (9b: viz spec §4.4): the structured result of
+/// the last PATHFIND solve, extracted by the snapshot-CQL bridge from
+/// the executor's out-hook + its post-solve local graph. Indices are
+/// snapshot-aligned (node i ↔ graph node i; edges parallel to
+/// snap.edges). `pressures` empty = no overlay active.
+struct PhysarumOverlay {
+    /// Pressure field per node after convergence (index-aligned).
+    std::vector<float> pressures;
+    /// Post-solve conductivity per snapshot edge (index-aligned).
+    std::vector<float> edge_conductivity;
+    /// Node ids of the primary path (source → sink).
+    std::vector<uint32_t> path;
+    /// Bottleneck conductivity along the primary path.
+    float path_conductivity = 0.0f;
+    [[nodiscard]] bool empty() const noexcept {
+        return pressures.empty();
     }
 };
 

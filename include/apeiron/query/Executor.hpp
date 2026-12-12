@@ -386,6 +386,17 @@ struct ExecutorContext {
 
     /// Optional viz-replay event sink; null = no recording.
     core::EventLog* event_log = nullptr;
+
+    // -- Physarum overlay (viz spec §4.4) -----------------------------------
+    //
+    // The §4.4 flow overlay needs the structured solver result — the
+    // text QueryResult cannot carry a pressure field. Optional out-param
+    // filled by exec_pathfind with the full result right after the solve
+    // (before the path is moved out). Unset → PATHFIND unchanged; the
+    // caller-owned result outlives the executor run.
+
+    /// Optional: exec_pathfind copies the PhysarumResult here.
+    systems::PhysarumResult* physarum_out = nullptr;
 };
 
 // ---- Executor --------------------------------------------------------------
