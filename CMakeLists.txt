@@ -510,6 +510,7 @@ if(BUILD_TESTING)
         tests/test_graph.cpp
         tests/test_physarum.cpp
         tests/test_cannistraci_hebb.cpp
+        tests/test_selection_model.cpp
         tests/test_braille_canvas.cpp
         tests/test_force_layout.cpp
         tests/test_dbscan.cpp
