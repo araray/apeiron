@@ -435,6 +435,7 @@ if(APEIRON_BUILD_VIZ)
         src/viz/MapperPanel.cpp
         src/viz/Theme.cpp
         src/viz/CommandBar.cpp
+        src/viz/ReplayPanel.cpp
     )
     target_link_libraries(apeiron_viz PUBLIC apeiron_viz_core apeiron_ipc
                          imgui implot)
@@ -573,6 +574,7 @@ if(BUILD_TESTING)
         tests/test_camera2d.cpp
         # 9c: viz-side IPC client (pure apply helpers + loopback round-trips)
         tests/test_ipc_viz.cpp
+        tests/test_replay_model.cpp
         # Tier-3: GraphRenderer §4.1 decision math (header-inline — every tree)
         tests/test_graph_renderer_math.cpp
         # Tier-3: InspectorPanel §4.2 model helpers (header-inline)
