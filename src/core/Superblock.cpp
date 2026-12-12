@@ -38,6 +38,27 @@ const char *validate_superblock(const Superblock &sb) noexcept {
   if (sb.blob_heap_used > sb.blob_heap_size) {
     return "Blob heap used exceeds capacity";
   }
+  if (sb.edge_store_offset != 0 || sb.edge_store_capacity != 0) {
+    if (sb.edge_store_offset < sb.graph_offset ||
+        sb.edge_store_offset + sb.edge_store_capacity >
+            sb.graph_offset + sb.graph_size) {
+      return "Edge store lies outside the graph region";
+    }
+    if (sb.edge_store_used > sb.edge_store_capacity) {
+      return "Edge store used exceeds capacity";
+    }
+    if (sb.edge_record_size == 0) {
+      return "Edge store present but edge_record_size is zero";
+    }
+  }
+  if (sb.backup_sb_offset != 0) {
+    if (sb.backup_sb_offset % sizeof(Superblock) != 0) {
+      return "Backup superblock offset is not page-aligned";
+    }
+    if (sb.backup_sb_offset < sb.blob_heap_offset) {
+      return "Backup superblock overlaps a data region";
+    }
+  }
   return nullptr; // Valid
 }
 

@@ -75,9 +75,30 @@ struct alignas(64) Superblock {
     // 0 here, which means "vectors assumed at blob-heap offset 0".
     uint64_t vector_base_offset;       ///< Blob-heap byte offset where the vector block begins
 
+    // ---- Graph-edge persistence (vNext, T2-01) --------------------------
+    // The persisted edge store lives INSIDE the graph region, at its tail.
+    // All-zero (the legacy state) means "no edge store" — the heap Graph is
+    // rebuilt from HNSW on open, exactly as before. HNSW growth is capped
+    // below edge_store_offset once a store exists.
+    uint64_t edge_store_offset;     ///< File-absolute byte offset of the edge store (0 = absent)
+    uint64_t edge_store_capacity;   ///< Bytes reserved for the edge store
+    uint64_t edge_store_used;      ///< Bytes currently consumed by the edge store
+    uint64_t edge_count;           ///< Number of persisted edge records
+
+    // ---- Crash-safe superblock (vNext, T2-02) ----------------------------
+    // Copy-on-write flip protocol: flush() writes the backup copy at
+    /// backup_sb_offset with epoch+1 and checksum first, then flips the
+    /// primary. All-zero = no CoW yet (legacy or fresh arena).
+    uint64_t sb_epoch;              ///< Monotonic flip epoch (0 = never flipped)
+    uint64_t sb_checksum;           ///< Checksum of the primary superblock (0 = unchecked)
+    uint64_t backup_sb_offset;       ///< File-absolute offset of the backup superblock page (0 = none)
+
+    uint32_t edge_record_size;       ///< Bytes per persisted edge record (24 when a store exists, else 0)
+    uint32_t sb_flags;                ///< Reserved superblock flags (0)
+
     // ---- Reserved (padding to fill 4096 bytes) ----------------------------
-    // 16 (ident) + 24 (entity) + 96 (regions) + 16 (extended) + 8 (vector meta) = 160
-    uint8_t reserved[4096 - 16 - 24 - 96 - 16 - 8];
+    // 16 + 24 + 96 + 16 + 8 + 32 + 24 + 8 = 224
+    uint8_t reserved[4096 - 224];
 };
 
 static_assert(sizeof(Superblock) == 4096,
@@ -86,6 +107,16 @@ static_assert(alignof(Superblock) == 64,
               "Superblock must be cache-line aligned");
 static_assert(offsetof(Superblock, vector_base_offset) == 152,
               "vector_base_offset must live at byte offset 152 (former reserved space)");
+static_assert(offsetof(Superblock, edge_store_offset) == 160,
+              "edge_store_offset must live at byte offset 160");
+static_assert(offsetof(Superblock, sb_epoch) == 192,
+              "sb_epoch must live at byte offset 192");
+static_assert(offsetof(Superblock, backup_sb_offset) == 208,
+              "backup_sb_offset must live at byte offset 208");
+static_assert(offsetof(Superblock, edge_record_size) == 216,
+              "edge_record_size must live at byte offset 216");
+static_assert(offsetof(Superblock, sb_flags) == 220,
+              "sb_flags must live at byte offset 220");
 
 // ---- Superblock utility functions -----------------------------------------
 
