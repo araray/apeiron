@@ -22,8 +22,13 @@
 // loaded snapshot and the results land in the bar. The 9a persistence
 // panel (§4.3, left beside the lens dock) computes PH on demand and
 // links diagram clicks back to the canvas (§5.4: the picked feature's
-// nodes/edges draw as a highlight overlay). ESC / window close
-// exits.
+// nodes/edges draw as a highlight overlay). The 9b additions: the
+// Mapper skeleton panel (§4.5, right column below the inspector) links
+// Reeb boxes/edges to the canvas the same way, and the §4.4 Physarum
+// flow overlay — every PATHFIND through the command bar or the context
+// menu paints Viridis pressure discs + conductivity rivers + flow
+// particles with the primary path on top, fading over 5 s. ESC /
+// window close exits.
 //
 // Configuration comes from the [viz] section of the TOML config (§7.1),
 // located like the aprn CLI does it: explicit --config path, else
@@ -44,6 +49,7 @@
 #include "apeiron/viz/GraphRenderer.hpp"
 #include "apeiron/viz/InspectorPanel.hpp"
 #include "apeiron/viz/LensControls.hpp"
+#include "apeiron/viz/MapperPanel.hpp"
 #include "apeiron/viz/PersistencePanel.hpp"
 #include "apeiron/viz/panels.hpp"
 #include "apeiron/viz/SnapshotQuery.hpp"
@@ -70,6 +76,7 @@
 #include <cstdio>
 #include <expected>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -482,6 +489,9 @@ constexpr float kLensWidth = 280.0f;         // §4.1.5 left dock
 constexpr float kCommandBarHeight = 180.0f;   // §4.6 bottom bar
 constexpr float kPersistenceWidth = 340.0f;   // §4.3 diagram pane
 constexpr float kPersistenceHeight = 420.0f;
+constexpr float kMapperWidth = 320.0f;   // §4.5 skeleton pane (right column, below the inspector)
+constexpr float kMapperHeight = 280.0f;
+constexpr float kOverlayFadeSeconds = 5.0f;  // §4.4: "fades over 5 seconds" (mirrors the renderer's duration)
 
 struct AppState {
     GraphSnapshot snap;
@@ -499,6 +509,13 @@ struct AppState {
     apeiron::viz::CommandBarState command_bar;
     apeiron::viz::LensState lens_state;
     apeiron::viz::PersistencePanel persistence_panel;  // 9a (§4.3)
+    apeiron::viz::MapperPanel mapper_panel;  // 9b (§4.5)
+    // §4.4 Physarum flow overlay: the last PATHFIND solve's structured
+    // result plus the clocks that drive its 5 s fade (the renderer owns
+    // the fade curve; the app retires the state once it expires).
+    std::optional<apeiron::viz::PhysarumOverlay> physarum_overlay;
+    std::chrono::steady_clock::time_point overlay_start;
+    bool overlay_active = false;
     // §4.1.5 right-click context menu (menu_node picked on canvas).
     uint32_t menu_node = apeiron::core::kInvalidNode;
     bool menu_open = false;
@@ -601,15 +618,42 @@ void update_camera(AppState& app, int pw, int ph) {
 }
 
 /// §3.2 step 4a: the graph canvas on the background draw list (overlay
-/// windows render on top of it). The §5.4 feature highlight from the
-/// persistence panel rides along: empty → nullptr → zero overlay work.
+/// windows render on top of it). The §5.4 feature highlight rides
+/// along with documented precedence — persistence > mapper: both panels
+/// fill the same overlay style, and a persistence pick outranks the
+/// mapper's while both are set — and the §4.4 Physarum overlay adds
+/// its transient flow layers while the 5 s fade lasts. Empty picks or an
+/// expired fade → nullptr / null data → zero overlay work.
 void draw_graph_canvas(AppState& app, int pw, int ph) {
-    const apeiron::viz::FeatureHighlight& hl =
+    const apeiron::viz::FeatureHighlight& persistence_hl =
         app.persistence_panel.current_highlight();
+    const apeiron::viz::FeatureHighlight* hl =
+        persistence_hl.empty() ? &app.mapper_panel.current_highlight()
+                               : &persistence_hl;
+
+    // §4.4: report the clocks, let the renderer fade; once the fade is
+    // spent, retire the overlay state so later frames pay nothing.
+    apeiron::viz::PhysarumFrame pf{};
+    if (app.overlay_active && app.physarum_overlay &&
+        !app.physarum_overlay->empty()) {
+        const float age_s =
+            std::chrono::duration<float>(std::chrono::steady_clock::now() -
+                                         app.overlay_start)
+                .count();
+        if (apeiron::viz::GraphRenderer::overlay_alpha(
+                age_s, kOverlayFadeSeconds) <= 0.0f) {
+            app.overlay_active = false;
+        } else {
+            pf.data = &*app.physarum_overlay;
+            pf.age_s = age_s;
+            pf.dt_s = ImGui::GetIO().DeltaTime;
+        }
+    }
+
     app.renderer.render(ImGui::GetBackgroundDrawList(), app.snap,
                        app.camera, 0.0f, 0.0f, static_cast<float>(pw),
-                       static_cast<float>(ph), app.selected, app.hovered,
-                       hl.empty() ? nullptr : &hl);
+                       static_cast<float>(ph), app.selected, app.hovered, hl,
+                       pf);
 }
 
 /// Status overlay: live layout/theme/pacing state (8c item 5). It sits
@@ -794,19 +838,34 @@ bool frame(AppState& app, apeiron::viz::VizEngine& engine,
     app.persistence_panel.render(app.snap, kLensWidth + 10.0f, 10.0f,
                                 kPersistenceWidth, kPersistenceHeight);
 
+    // §4.5 Mapper skeleton panel (9b; right column, below the inspector):
+    // the snapshot's Reeb graph as draggable boxes; a box/edge click
+    // fills the §5.4 highlight (shown while the persistence panel has
+    // no pick of its own — the precedence draw_graph_canvas applies).
+    // Same-frame ordering as the persistence panel above.
+    app.mapper_panel.render(app.snap, fw - kMapperWidth,
+                            fh - kCommandBarHeight - kMapperHeight,
+                            kMapperWidth, kMapperHeight);
+
     // §3.2 step 4a: the graph canvas on the background draw list; the
     // panels above/below are ImGui windows floating over it (4b
-    // inspector, 4c lens, 4f command bar, §4.3 persistence; the Mapper
-    // view is a later wave).
+    // inspector, 4c lens, 4f command bar, §4.3 persistence, §4.5 mapper).
     draw_graph_canvas(app, pw, ph);
 
-    // 8d sinks (the panels.hpp contract): CQL runs against the loaded
-    // snapshot through the real executor and the results land in the
-    // command bar; selection changes highlight on the canvas.
+    // 8d/9b sinks (the panels.hpp contract): CQL runs against the loaded
+    // snapshot through the real executor, the text lands in the command
+    // bar, and a PATHFIND solve additionally arms the §4.4 flow
+    // overlay on the canvas; selection changes highlight on the canvas.
     const apeiron::viz::CqlSink cql_sink = [&app](std::string_view cql) {
-        apeiron::viz::append_result_lines(
-            app.command_bar,
-            apeiron::viz::run_snapshot_query(app.snap, cql));
+        apeiron::viz::SnapshotRun run =
+            apeiron::viz::run_snapshot_query_full(app.snap, cql);
+        apeiron::viz::append_result_lines(app.command_bar, run.qr);
+        if (run.overlay) {
+            // A real solve completed: start (or restart) the 5 s fade.
+            app.physarum_overlay = std::move(*run.overlay);
+            app.overlay_start = std::chrono::steady_clock::now();
+            app.overlay_active = true;
+        }
     };
     const apeiron::viz::SelectionSink selection_sink =
         [&app](uint32_t node_id) {
@@ -829,10 +888,13 @@ bool frame(AppState& app, apeiron::viz::VizEngine& engine,
     app.layout.layout.set_params(lens_params);
     if (relayout_requested) relayout(app);
 
-    // §4.2 inspector (right pane) — consumes the canvas selection.
+    // §4.2 inspector (right pane, upper) — consumes the canvas selection;
+    // the §4.5 mapper pane takes the rest of the right column below it.
     app.inspector.render(app.snap, app.selected, fw - kInspectorWidth, 0.0f,
-                         kInspectorWidth, fh - kCommandBarHeight, cql_sink,
-                         selection_sink);
+                         kInspectorWidth,
+                         std::max(60.0f, fh - kCommandBarHeight -
+                                            kMapperHeight - 10.0f),
+                         cql_sink, selection_sink);
 
     // §4.6 command bar (bottom, full width).
     apeiron::viz::draw_command_bar(app.command_bar, fw, kCommandBarHeight,
