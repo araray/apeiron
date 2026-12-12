@@ -5,7 +5,7 @@
 //
 // Usage:
 //   aprn-viz [snapshot.aprn-snap] [--config PATH]
-//           [--width N --height N] [--check]
+//           [--connect PATH] [--width N --height N] [--check]
 //
 // Loads a GraphSnapshot (.aprn-snap msgpack or .aprn-snap.json JSON,
 // auto-detected by extension) and renders it; with no argument a
@@ -41,9 +41,23 @@
 // one frame (at most one bounded layout step), tear down, exit 0 (nonzero
 // + reason on a headless host).
 //
+// The 9c IPC client (§6.4): --connect PATH attaches to a running
+// engine. Each frame drains the socket within a ≤2 ms budget and
+// applies FullSnapshot/EdgeDelta/NodeDelta/LayoutUpdate/EventBatch
+// frames to the in-memory snapshot, so a CH-added edge appears within
+// one frame of the engine broadcasting it. While connected, command-bar
+// CQL routes to the engine as a CommandRequest (a "→ engine (id N)"
+// hint acknowledges it) and the text-only CommandResult lands in the
+// bar through the same append path local runs use — PINNED: the §4.4
+// Physarum overlay stays a local-snapshot feature and never arms on a
+// connected run. A failed connect is a stderr note only: the app keeps
+// rendering the file/demo snapshot, with the status line reporting
+// "IPC: <path> (offline)" until an engine shows up.
+//
 // ============================================================================
 
 #include "apeiron/Apeiron.hpp"
+#include "apeiron/ipc/IpcClient.hpp"
 
 #include "apeiron/viz/CommandBar.hpp"
 #include "apeiron/viz/GraphRenderer.hpp"
@@ -492,6 +506,7 @@ constexpr float kPersistenceHeight = 420.0f;
 constexpr float kMapperWidth = 320.0f;   // §4.5 skeleton pane (right column, below the inspector)
 constexpr float kMapperHeight = 280.0f;
 constexpr float kOverlayFadeSeconds = 5.0f;  // §4.4: "fades over 5 seconds" (mirrors the renderer's duration)
+constexpr uint32_t kIpcPollBudgetMs = 2;  // §6.4: per-frame IPC drain budget (ms), the §3.2 pattern
 
 struct AppState {
     GraphSnapshot snap;
@@ -521,6 +536,14 @@ struct AppState {
     bool menu_open = false;
     float menu_pos_x = 0.0f;
     float menu_pos_y = 0.0f;
+    // 9c (§6.4): live engine link. connect_path stays set even while the
+    // client is down — the status line's "(offline)" state needs it; the
+    // replay log is the phase-10 seam: every drained EventBatch
+    // accumulates there for the time-lapse replay.
+    std::string connect_path;
+    std::optional<apeiron::ipc::IpcClient> ipc;
+    uint32_t next_cmd_id = 1;  // CommandRequest ids, echoed by the engine
+    apeiron::core::EventLog replay;
 };
 
 /// §4.7 runtime selection: T cycles dark → light → solarized.
@@ -671,6 +694,14 @@ void draw_status_overlay(const AppState& app, const VizConfig& cfg,
         ImGui::Text("%zu nodes, %zu edges",
                     app.snap.nodes.size(), app.snap.edges.size());
 
+        // §6.4 (9c): the engine link state — live, offline, or absent
+        // (no --connect: no line at all).
+        if (!app.connect_path.empty()) {
+            ImGui::Text("IPC: %s (%s)", app.connect_path.c_str(),
+                        app.ipc && app.ipc->is_connected() ? "live"
+                                                            : "offline");
+        }
+
         if (app.layout.active) {
             ImGui::Text("layout: converging — iter %u/%u (%.2f ms)",
                         app.layout.iteration, app.layout.max_iterations,
@@ -785,6 +816,22 @@ bool frame(AppState& app, apeiron::viz::VizEngine& engine,
     const float fw = static_cast<float>(pw);
     const float fh = static_cast<float>(ph);
 
+    // §3.2 step 1 + §6.4 step 3: drain engine frames within the ≤2 ms
+    // budget and apply them to the in-memory snapshot BEFORE any UI region
+    // reads it — an edge the engine broadcast this instant is on the
+    // canvas this same frame. CommandResults land in the command bar as
+    // text: a synthesized QueryResult through the same append path the
+    // local runs use (IPC results are text-only — the 9c pin).
+    if (app.ipc && app.ipc->is_connected()) {
+        app.ipc->poll(kIpcPollBudgetMs, app.snap, app.replay,
+                      [&app](const apeiron::ipc::CommandResult& result) {
+                          apeiron::query::QueryResult qr;
+                          qr.success = result.ok;
+                          qr.message = result.message;
+                          apeiron::viz::append_result_lines(app.command_bar, qr);
+                      });
+    }
+
     // §3.2 step 2: layout stepping (progressive, ≤2 ms budget).
     step_layout(app.snap, app.layout, cfg, app.single_frame);
 
@@ -805,7 +852,6 @@ bool frame(AppState& app, apeiron::viz::VizEngine& engine,
         app.fitted = true;
     }
 
-    // §3.2 step 1: IPC check for updates — detached-engine seam (§6 wave).
     // §4.7: T cycles the theme at runtime.
     ImGuiIO& io = ImGui::GetIO();
     if (!io.WantCaptureKeyboard && ImGui::IsKeyPressed(ImGuiKey_T, false)) {
@@ -852,11 +898,35 @@ bool frame(AppState& app, apeiron::viz::VizEngine& engine,
     // inspector, 4c lens, 4f command bar, §4.3 persistence, §4.5 mapper).
     draw_graph_canvas(app, pw, ph);
 
-    // 8d/9b sinks (the panels.hpp contract): CQL runs against the loaded
-    // snapshot through the real executor, the text lands in the command
-    // bar, and a PATHFIND solve additionally arms the §4.4 flow
-    // overlay on the canvas; selection changes highlight on the canvas.
+    // 8d/9b sinks (the panels.hpp contract): while offline, CQL runs
+    // against the loaded snapshot through the real executor, the text
+    // lands in the command bar, and a PATHFIND solve additionally arms
+    // the §4.4 flow overlay on the canvas; selection changes highlight
+    // on the canvas. 9c: while the engine is connected the statement
+    // belongs to IT — it goes over IPC as a CommandRequest and the
+    // text-only result arrives through the per-frame drain.
     const apeiron::viz::CqlSink cql_sink = [&app](std::string_view cql) {
+        // §6.4: route to the engine instead of the local snapshot.
+        // PINNED (9c): connected results are text-only — the §4.4
+        // overlay never arms on this path, so a connected PATHFIND
+        // draws nothing.
+        if (app.ipc && app.ipc->is_connected()) {
+            const uint32_t id = app.next_cmd_id++;
+            if (app.ipc->send_command(id, std::string(cql))) {
+                app.command_bar.output_lines.push_back(
+                    "→ engine (id " + std::to_string(id) + ")");
+                app.command_bar.scroll_to_bottom = true;
+            } else {
+                // The link died mid-send: say so instead of silently
+                // running a stale local copy.
+                apeiron::query::QueryResult lost;
+                lost.success = false;
+                lost.message = "engine connection lost; command not sent";
+                apeiron::viz::append_result_lines(app.command_bar, lost);
+            }
+            return;
+        }
+
         apeiron::viz::SnapshotRun run =
             apeiron::viz::run_snapshot_query_full(app.snap, cql);
         apeiron::viz::append_result_lines(app.command_bar, run.qr);
@@ -914,6 +984,7 @@ bool frame(AppState& app, apeiron::viz::VizEngine& engine,
 int main(int argc, char* argv[]) {
     std::string snapshot_path;
     std::string config_path_arg;
+    std::string connect_path_arg;
     bool check_only = false;
     bool have_width = false;
     bool have_height = false;
@@ -925,6 +996,8 @@ int main(int argc, char* argv[]) {
             check_only = true;
         } else if (arg == "--config" && i + 1 < argc) {
             config_path_arg = argv[++i];
+        } else if (arg == "--connect" && i + 1 < argc) {
+            connect_path_arg = argv[++i];
         } else if (arg == "--width" && i + 1 < argc) {
             cli_width = std::atoi(argv[++i]);
             have_width = true;
@@ -933,7 +1006,7 @@ int main(int argc, char* argv[]) {
             have_height = true;
         } else if (arg == "--help" || arg == "-h") {
             std::puts("usage: aprn-viz [snapshot.aprn-snap] [--config PATH] "
-                      "[--width N --height N] [--check]");
+                      "[--connect PATH] [--width N --height N] [--check]");
             return 0;
         } else {
             snapshot_path = arg;
@@ -970,6 +1043,27 @@ int main(int argc, char* argv[]) {
     app.renderer.set_options(build_renderer_options(cfg));
     app.single_frame = check_only;
 
+    // §6.4 steps 1–2 (9c): attach to a running engine when --connect
+    // asked. A failed connect is a note, never a crash — the app
+    // renders the snapshot it already has and the status line reports
+    // the offline state; on success the opening Heartbeat invites the
+    // engine's FullSnapshot, which the first frame's drain applies.
+    if (!connect_path_arg.empty()) {
+        app.connect_path = connect_path_arg;
+        app.ipc.emplace(connect_path_arg);
+        // The §6.4 step-2 heartbeat doubles as the liveness probe: a
+        // connect that cannot even send it is reported like no engine.
+        if (app.ipc->connect() && app.ipc->send_heartbeat()) {
+            std::fprintf(stderr, "aprn-viz: connected to engine at %s\n",
+                          connect_path_arg.c_str());
+        } else {
+            std::fprintf(stderr,
+                          "aprn-viz: no engine at '%s'; rendering the "
+                          "file snapshot (IPC offline)\n",
+                          connect_path_arg.c_str());
+        }
+    }
+
     apeiron::viz::VizEngine::Options options;
     options.width = cfg.window_width;
     options.height = cfg.window_height;
@@ -991,6 +1085,8 @@ int main(int argc, char* argv[]) {
             (void)frame(app, engine, cfg);
             return false;  // render exactly one frame, then stop
         });
+        // §6.4 step 4: drop the engine link before the SDL teardown.
+        if (app.ipc) app.ipc->disconnect();
         engine.shutdown();
         std::puts("aprn-viz check: window created, one frame rendered, "
                   "clean shutdown — OK");
@@ -1000,6 +1096,8 @@ int main(int argc, char* argv[]) {
     engine.run([&app, &engine, &cfg]() -> bool {
         return frame(app, engine, cfg);
     });
+    // §6.4 step 4: drop the engine link before the SDL teardown.
+    if (app.ipc) app.ipc->disconnect();
     engine.shutdown();
     return 0;
 }
