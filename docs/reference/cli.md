@@ -374,12 +374,14 @@ The overlay in the corner shows the snapshot's source, the node and edge counts 
 
 ### Panels and fit shortcuts
 
-Three panels and a set of §4.1.5 fit shortcuts arrive with the 8d app wiring — the panel code and the fit helpers land first, the app-layer window follows. The 9a persistence panel joins the docks the same way:
+Three panels and a set of §4.1.5 fit shortcuts arrive with the 8d app wiring — the panel code and the fit helpers land first, the app-layer window follows. The 9a persistence panel and the 9b Mapper skeleton join the docks the same way, and the 9b flow overlay rides the canvas:
 
 - **Inspector** docks the right side: the selected node's community, label, degree, sheaf score and snippet, its neighbors as a clickable table, and actions that run as CQL ("Run Physarum from here" runs `PATHFIND`, "Check consistency" runs `CONSISTENCY`).
 - **Command Bar** docks the bottom: one CQL statement at a time against the loaded snapshot, results in a shared output area, and node ids in results clickable (they select the node in the canvas).
 - **Lens Controls** gathers the layout knobs: `repulsion (0 = auto)`, `gravity`, `temperature (0 = auto)`, `min temperature` and `iterations` sliders bound directly to the layout parameters, plus the exact-Fruchterman-Reingold/Barnes-Hut radio and its θ slider (`0.0` = exact FR, disabled while FR runs). **Re-layout** reruns the progressive layout with the current settings; **Reset** restores the defaults without relayouting.
 - **Persistence** reads the loaded graph: **Compute from graph** runs persistent homology on demand, a minimum-persistence slider hides the short-lived intervals, and a diagram/barcode toggle switches between the persistence diagram and the barcode view. Clicking a point or a bar highlights that feature's nodes and edges on the canvas — a bright yellow halo ring around each node and a thick yellow edge overlay, visually distinct from the selection border and the hover halo; the highlight rides the canvas zoom ladder and clears in the far-overview band where no individual node is drawn.
+- **Flow overlay** (§4.4): running `PATHFIND` — from the command bar or the inspector's "Run Physarum to..." action — paints the canvas with the solve: the Viridis pressure field (warm = high pressure), conductivity-width rivers along the alive edges, animated flow particles riding them, and the primary path drawn bright and thick. The overlay fades out over about five seconds.
+- **Mapper** (§4.5): renders the loaded snapshot's Reeb skeleton as draggable, color-graded boxes — each box labeled with its interval index, member count and interval center, its size scaled to the member count, drawn with plain ImGui rather than ImNodes. Clicking a box highlights its member nodes on the canvas; clicking an edge between boxes highlights the members the two clusters share; a snapshot without a skeleton says so honestly (a `MAPPER` run through the command bar reports text only in the visualizer — live skeletons arrive with the IPC wave).
 
 The fit shortcuts:
 

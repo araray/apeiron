@@ -129,6 +129,8 @@ The 8d window adds three panels and fit shortcuts, arriving with the 8d app wiri
 
 The 9a wave adds the **Persistence** panel: **Compute from graph** runs persistent homology over the loaded graph on demand, a minimum-persistence slider hides the short-lived intervals, and a diagram/barcode toggle switches between the diagram and barcode views. Clicking a point or a bar highlights that feature's nodes and edges on the canvas — a bright yellow halo ring around each node and a thick yellow edge overlay, distinct from the selection border and the hover halo.
 
+The 9b wave adds the **Mapper** skeleton panel and the `PATHFIND` flow overlay. The Mapper panel draws the snapshot's Reeb skeleton as draggable, color-graded boxes — interval index, member count and center value on each box, size scaled to the member count, plain ImGui rather than ImNodes — where clicking a box highlights its member nodes on the canvas, clicking an edge highlights the members the two clusters share, and a snapshot without a skeleton says so honestly. Running `PATHFIND` (from the command bar or the inspector's action) paints the canvas with the Viridis pressure field (warm = high pressure), conductivity-width rivers, animated flow particles and the bright, thick primary path; the overlay fades over about five seconds.
+
 ## Where to go next
 
 - [Explore the dashboard](docs/guides/exploration.md) and compare a network before and after prediction.
