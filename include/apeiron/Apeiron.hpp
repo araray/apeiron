@@ -22,6 +22,11 @@
 #include "apeiron/core/HNSWIndex.hpp"
 #include "apeiron/core/Graph.hpp"
 #include "apeiron/core/EdgeStore.hpp"
+// Tier-3 (viz spec): snapshot interchange + evolution event log.
+// apeiron::core::GraphSnapshot is the viz struct; the unrelated
+// apeiron::systems::GraphSnapshot (PluginManager.hpp) stays as-is.
+#include "apeiron/core/GraphSnapshot.hpp"
+#include "apeiron/core/EventLog.hpp"
 
 // Components
 #include "apeiron/components/Components.hpp"
@@ -43,6 +48,7 @@
 // UI (Phase 3: Experience)
 #include "apeiron/ui/BrailleCanvas.hpp"
 #include "apeiron/ui/ForceLayout.hpp"
+#include "apeiron/ui/GraphRender.hpp"
 #include "apeiron/ui/TuiApp.hpp"
 #include "apeiron/ui/Shell.hpp"
 

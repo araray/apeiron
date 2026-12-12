@@ -485,6 +485,7 @@ std::vector<ScenarioReport> run_render(const RenderParams& p) {
     row.label = std::to_string(p.chars_w) + "x" + std::to_string(p.chars_h) +
                " cells, N=" + human_count(p.nodes);
 
+#ifdef APEIRON_HAS_TUI
     try {
         const auto graph = make_benchmark_graph(p.nodes, p.edges, p.seed);
 
@@ -528,6 +529,12 @@ std::vector<ScenarioReport> run_render(const RenderParams& p) {
         row.ok = false;
         row.error = e.what();
     }
+#else
+    (void)p;
+    row.ok = false;
+    row.error = "skipped: this binary was built without TUI "
+                "(APEIRON_BUILD_TUI=OFF)";
+#endif
 
     return {row};
 }

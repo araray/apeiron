@@ -102,6 +102,7 @@ TEST(BenchHarnessSmoke, ChPredictTinyRun_ReportsBothModes) {
         << "parallel result must match the sequential one";
 }
 
+#ifdef APEIRON_HAS_TUI
 TEST(BenchHarnessSmoke, RenderTinyRun) {
     bench::RenderParams p;
     p.nodes = 100;
@@ -126,6 +127,14 @@ TEST(BenchHarnessSmoke, RenderTinyRun) {
     EXPECT_GE(std::stoul(*frames), 1u);
     EXPECT_GT(std::stod(*fps), 0.0);
 }
+#else
+TEST(BenchHarnessSmoke, RenderSkippedWithoutTui) {
+    auto rows = bench::run_render(bench::RenderParams{});
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_FALSE(rows.front().ok);
+    EXPECT_NE(rows.front().error.find("without TUI"), std::string::npos);
+}
+#endif
 
 // ============================================================================
 // Determinism proof: parallel CH predict == sequential CH predict

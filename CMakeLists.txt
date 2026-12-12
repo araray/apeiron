@@ -154,6 +154,12 @@ list(JOIN APEIRON_FMV_BACKENDS ", " APEIRON_FMV_BACKENDS_STR)
 # passed, but defining it here keeps the CLI, tests and consumers consistent.
 set(APEIRON_EMBED_DIM 128 CACHE STRING "Embedding dimension for VectorComponent (spec 6.1)")
 
+# Tier-3 (viz spec §2.3): the FTXUI dashboard becomes its own optional
+# layer. OFF builds a fully working `aprn` without the `tui` command (and
+# without the shell's :tui escape); core consumers — libapeiron.so, plugins,
+# bench — stop transitively depending on FTXUI.
+option(APEIRON_BUILD_TUI "Build the FTXUI terminal dashboard (TuiApp) and the `tui` command" ON)
+
 # ============================================================================
 # Dependencies
 # ============================================================================
@@ -169,16 +175,35 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(confy)
 
-# --- FTXUI: Terminal User Interface library (Phase 3) ---
+# --- msgpack-c: binary serialization for GraphSnapshot (viz spec §2.2) ---
+# The cpp branch's CMake defines only the header-only INTERFACE library
+# msgpack-cxx (<msgpack.hpp>) — no compiled code. Its CMakeLists still
+# declares cmake_minimum_required(3.1), which CMake >= 4.0 refuses unless
+# CMAKE_POLICY_VERSION_MINIMUM is raised; the variable is scoped to the
+# FetchContent'd project's own minimum-required call, not ours (3.25).
+set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 FetchContent_Declare(
-    ftxui
-    GIT_REPOSITORY https://github.com/ArthurSonzogni/FTXUI.git
-    GIT_TAG        v5.0.0
+    msgpack
+    GIT_REPOSITORY https://github.com/msgpack/msgpack-c.git
+    GIT_TAG        cpp-6.1.1
     GIT_SHALLOW    TRUE
 )
-set(FTXUI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-set(FTXUI_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(ftxui)
+set(MSGPACK_BUILD_DOCS OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(msgpack)
+unset(CMAKE_POLICY_VERSION_MINIMUM)
+
+# --- FTXUI: Terminal User Interface library (Phase 3; optional layer) ---
+if(APEIRON_BUILD_TUI)
+    FetchContent_Declare(
+        ftxui
+        GIT_REPOSITORY https://github.com/ArthurSonzogni/FTXUI.git
+        GIT_TAG        v5.0.0
+        GIT_SHALLOW    TRUE
+    )
+    set(FTXUI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(FTXUI_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    FetchContent_MakeAvailable(ftxui)
+endif()
 
 # ============================================================================
 # Library: libapeiron
@@ -198,6 +223,11 @@ add_library(apeiron_core_obj OBJECT
     src/core/Graph.cpp
     # T2-01: persisted graph-edge store
     src/core/EdgeStore.cpp
+    # Tier-3: viz interchange snapshot (viz spec §2.2; seeded stub —
+    # implementation lands with the wave)
+    src/core/GraphSnapshot.cpp
+    # Tier-3: graph-evolution event log (viz spec §5.5; seeded stub)
+    src/core/EventLog.cpp
 
     # Phase 2: Dynamics (systems)
     src/systems/PhysarumSolver.cpp
@@ -223,10 +253,12 @@ add_library(apeiron_core_obj OBJECT
     # Phase 6: Cross-Language Bindings (C API)
     src/bindings/apeiron_c.cpp
 
-    # Phase 3: Experience (UI)
+    # Phase 3: Experience (UI) — TuiApp.cpp lives in the optional
+    # apeiron_tui layer (APEIRON_BUILD_TUI, viz spec §2.3)
     src/ui/BrailleCanvas.cpp
+    # Tier-3: headless graph rendering split out of TuiApp (no FTXUI)
+    src/ui/GraphRender.cpp
     src/ui/ForceLayout.cpp
-    src/ui/TuiApp.cpp
     # T2-09: shell REPL core (routing/history/NL hook; terminal in main.cpp)
     src/ui/Shell.cpp
 
@@ -255,9 +287,7 @@ target_include_directories(apeiron_core_obj PUBLIC
 
 target_link_libraries(apeiron_core_obj PUBLIC
     confy
-    ftxui::screen
-    ftxui::dom
-    ftxui::component
+    msgpack-cxx
 )
 
 # Compile definitions for platform/arch and the embedding dimension.
@@ -284,6 +314,17 @@ target_link_libraries(apeiron_core PUBLIC apeiron_core_obj)
 add_library(apeiron SHARED $<TARGET_OBJECTS:apeiron_core_obj>)
 target_link_libraries(apeiron PUBLIC apeiron_core_obj)
 
+# Tier-3 (viz spec §2.3): the FTXUI dashboard as its own static layer.
+# apeiron_tui PUBLIC-exports APEIRON_HAS_TUI so targets that link it
+# (aprn, apeiron_tests) compile their TUI code paths; everything else stays
+# FTXUI-free.
+if(APEIRON_BUILD_TUI)
+    add_library(apeiron_tui STATIC src/ui/TuiApp.cpp)
+    target_link_libraries(apeiron_tui
+        PUBLIC apeiron_core ftxui::screen ftxui::dom ftxui::component)
+    target_compile_definitions(apeiron_tui PUBLIC APEIRON_HAS_TUI=1)
+endif()
+
 # Platform-specific link dependencies
 if(WIN32)
     # Nothing extra — Win32 APIs are always available
@@ -309,6 +350,9 @@ endif()
 
 add_executable(aprn src/main.cpp)
 target_link_libraries(aprn PRIVATE apeiron_core)
+if(APEIRON_BUILD_TUI)
+    target_link_libraries(aprn PRIVATE apeiron_tui)
+endif()
 set_target_properties(aprn PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
@@ -346,7 +390,6 @@ if(BUILD_TESTING)
         tests/test_cannistraci_hebb.cpp
         tests/test_braille_canvas.cpp
         tests/test_force_layout.cpp
-        tests/test_tui_app.cpp
         tests/test_dbscan.cpp
         tests/test_mapper.cpp
         tests/test_persistent_homology.cpp
@@ -371,6 +414,10 @@ if(BUILD_TESTING)
         tests/test_bench_harness.cpp
         # T2-01: persisted graph-edge store (append/migrate/load/ceiling)
         tests/test_edge_store.cpp
+        # Tier-3: GraphSnapshot interchange (viz spec §2.2)
+        tests/test_graph_snapshot.cpp
+        # Tier-3: EventLog for evolution replay (viz spec §5.5)
+        tests/test_event_log.cpp
         # T2-02/T2-03: durability (CoW superblock + resize)
         tests/test_durability.cpp
         # T2-07/T2-08: structured-field ingestion + ingest ergonomics tests
@@ -396,6 +443,11 @@ if(BUILD_TESTING)
         # T2-16: raw dlopen/dlsym probes in test_plugins.cpp
         ${CMAKE_DL_LIBS}
     )
+    # Tier-3: the TUI tests ride along only when the dashboard is built.
+    if(APEIRON_BUILD_TUI)
+        target_sources(apeiron_tests PRIVATE tests/test_tui_app.cpp)
+        target_link_libraries(apeiron_tests PRIVATE apeiron_tui)
+    endif()
     # T2-16: where the example plugin .so files are built (see the
     # Plugins section below). Tests guard on the directory existing, so an
     # APEIRON_BUILD_PLUGINS=OFF build skips the dlopen cases cleanly.
@@ -463,6 +515,10 @@ if(BUILD_TESTING OR APEIRON_BUILD_BENCH)
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     )
     target_link_libraries(apeiron_bench PUBLIC apeiron_core)
+    # The render scenario drives the TUI canvas; ride the optional layer.
+    if(APEIRON_BUILD_TUI)
+        target_link_libraries(apeiron_bench PUBLIC apeiron_tui)
+    endif()
 
     if(BUILD_TESTING)
         target_link_libraries(apeiron_tests PRIVATE apeiron_bench)
@@ -542,6 +598,7 @@ message(STATUS "Architecture: ${APEIRON_ARCH}")
 message(STATUS "SIMD:         runtime dispatch; compiled backends: ${APEIRON_FMV_BACKENDS_STR}")
 message(STATUS "Platform:     ${CMAKE_SYSTEM_NAME}")
 message(STATUS "Testing:      ${BUILD_TESTING}")
+message(STATUS "TUI layer:    ${APEIRON_BUILD_TUI}")
 message(STATUS "")
 message(STATUS "Phase 1a: Core Substrate ✓")
 message(STATUS "  - Platform MemoryMap abstraction")
@@ -563,7 +620,7 @@ message(STATUS "")
 message(STATUS "Phase 3: Experience (CLI) ✓")
 message(STATUS "  - Braille canvas rasterizer")
 message(STATUS "  - Fruchterman-Reingold force layout")
-message(STATUS "  - FTXUI split-pane dashboard")
+message(STATUS "  - FTXUI split-pane dashboard (optional: APEIRON_BUILD_TUI)")
 message(STATUS "")
 message(STATUS "Phase 4: Interface (CQL) ✓")
 message(STATUS "  - Lexer/tokenizer")
@@ -588,4 +645,9 @@ message(STATUS "  - TextOffsetEntry promoted to Types.hpp")
 message(STATUS "  - Named constants (snippet_max, homology_cap, history_lines)")
 message(STATUS "  - DBSCAN auto-epsilon (k-NN distance heuristic)")
 message(STATUS "  - AutomataRunner (background CH via std::jthread)")
+message(STATUS "")
+message(STATUS "Tier-3: Viz Foundation (in progress)")
+message(STATUS "  - TUI build split: apeiron_tui layer (APEIRON_BUILD_TUI)")
+message(STATUS "  - msgpack-c headers fetched (GraphSnapshot serialization)")
+message(STATUS "  - GraphSnapshot / EventLog interfaces seeded (wave lands next)")
 message(STATUS "")

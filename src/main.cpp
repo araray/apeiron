@@ -114,8 +114,10 @@ void print_usage() {
          "neighbors\n"
       << "                                        [--json: one JSON object "
          "per query row]\n"
+#ifdef APEIRON_HAS_TUI
       << "  aprn tui    [-f arena.aprn] [flags]   Launch interactive TUI "
          "dashboard\n"
+#endif
       << "  aprn cql    [-f arena.aprn] <query>   Run a CQL query "
          "(one-shot)\n"
       << "  aprn shell  [-f arena.aprn] [flags]   Interactive CQL shell "
@@ -2062,6 +2064,7 @@ int cmd_cql(int argc, char *argv[], const std::string &config_path) {
   return result.success ? 0 : 1;
 }
 
+#ifdef APEIRON_HAS_TUI
 /// Build the FTXUI dashboard over the given graph/communities/executor
 /// binding and run it until quit. Shared by `aprn tui` and the shell's
 /// :tui escape (T2-09) so both launch exactly the same dashboard;
@@ -2490,8 +2493,10 @@ apeiron::ui::ExitMode run_tui_dashboard(
   }
   return app.exit_mode();
 }
+#endif // APEIRON_HAS_TUI
 
 int cmd_tui(int argc, char *argv[], const std::string &config_path) {
+#ifdef APEIRON_HAS_TUI
   // Parse flags
   std::string arena_path;
   std::string embed_cmd;
@@ -2622,6 +2627,14 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
     }
   }
   return 0;
+#else
+  (void)argc;
+  (void)argv;
+  (void)config_path;
+  std::cerr << "Error: this aprn was built without TUI support "
+               "(APEIRON_BUILD_TUI=OFF)\n";
+  return 1;
+#endif // APEIRON_HAS_TUI
 }
 
 /// Repo `bindings/python` directory that owns this executable, found by
@@ -2868,6 +2881,7 @@ int cmd_shell(int argc, char *argv[], const std::string &config_path) {
   }
   apeiron::ui::Shell shell(executor, shell_opts);
 
+#ifdef APEIRON_HAS_TUI
   // :tui — exactly the dashboard cmd_tui runs, over the same session
   // and executor; the shell resumes when it exits (T2-17: ":repl" in
   // the dashboard also lands back here).
@@ -2883,6 +2897,7 @@ int cmd_shell(int argc, char *argv[], const std::string &config_path) {
                ? "Dashboard switched to the REPL — back to the shell."
                : "TUI closed — back to the shell.";
   });
+#endif // APEIRON_HAS_TUI
 
   // T2-10: natural-language lines that fail CQL parsing fall through
   // to the NL hook. Route them to the same `aprn ask` subprocess the

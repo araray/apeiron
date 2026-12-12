@@ -45,6 +45,8 @@
 #include "apeiron/core/Graph.hpp"
 #include "apeiron/ui/BrailleCanvas.hpp"
 #include "apeiron/ui/ForceLayout.hpp"
+// draw_map + the standalone render_graph() entry point (headless, no FTXUI)
+#include "apeiron/ui/GraphRender.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -398,25 +400,5 @@ private:
 [[nodiscard]] std::vector<InspectorLine>
 vector_stats_pane_lines(NodeVectorSource source, uint32_t node_count,
                        uint32_t dim, uint32_t max_rows = 12);
-
-// ---- Standalone rendering (no FTXUI) ----------------------------------------
-
-/// Render a graph to a Braille canvas string without launching the TUI.
-/// Useful for headless/batch rendering or testing.
-///
-/// @param graph      The graph to render.
-/// @param canvas_w   Canvas width in pixels (Braille cells = w/2).
-/// @param canvas_h    Canvas height in pixels (Braille cells = h/4).
-/// @param communities Optional community IDs for node coloring.
-/// @param ansi_color  Include ANSI 24-bit color escapes.
-/// @param params      Layout parameters (pass default for auto).
-/// @return UTF-8 string with Braille rendering.
-[[nodiscard]] std::string render_graph(
-    const core::Graph& graph,
-    uint32_t canvas_w = 160,
-    uint32_t canvas_h = 100,
-    const std::vector<uint32_t>& communities = {},
-    bool ansi_color = false,
-    ForceLayoutParams params = {});
 
 } // namespace apeiron::ui
