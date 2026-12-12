@@ -21,13 +21,15 @@
 //                  when the flag is absent)
 //   --hnsw-1m      also run the optional 1M-vector HNSW scenario
 //   --filter NAME   run only scenarios whose name contains NAME
-//                   (one of: hnsw, ingest, ch, render)
+//                   (one of: hnsw, ingest, ch, render, layout,
+//                   louvain, snapshot, ipc)
 //   --quick         reduced sizes for a fast smoke pass
 //   --out PATH      report output path (default benchmarks/BENCHMARKS.md)
 //   --help          this message
 //
 // No OpenMP, no TBB: the only parallelism exercised is the std::thread
-// worker pool inside CannistraciHebbSystem::predict().
+// worker pool inside CannistraciHebbSystem::predict() and the IPC
+// loopback's viz-side drain thread.
 // ============================================================================
 
 #include "benchmarks/bench_scenarios.hpp"
@@ -105,6 +107,53 @@ std::vector<ScenarioReport> render_quick() {
 
 std::vector<ScenarioReport> render_full() {
     return apeiron::bench::run_render({});
+}
+
+std::vector<ScenarioReport> layout_quick() {
+    apeiron::bench::LayoutParams p;
+    p.exact_nodes = 500;
+    p.bh_nodes_10k = 1'000;
+    p.bh_nodes_50k = 2'000;
+    p.iterations = 5;
+    return apeiron::bench::run_layout(p);
+}
+
+std::vector<ScenarioReport> layout_full() {
+    return apeiron::bench::run_layout({});
+}
+
+std::vector<ScenarioReport> louvain_quick() {
+    apeiron::bench::LouvainParams p;
+    p.nodes = 2'000;
+    p.edges = 10'000;
+    return apeiron::bench::run_louvain(p);
+}
+
+std::vector<ScenarioReport> louvain_full() {
+    return apeiron::bench::run_louvain({});
+}
+
+std::vector<ScenarioReport> snapshot_quick() {
+    apeiron::bench::SnapshotParams p;
+    p.nodes = 500;
+    return apeiron::bench::run_snapshot(p);
+}
+
+std::vector<ScenarioReport> snapshot_full() {
+    return apeiron::bench::run_snapshot({});
+}
+
+std::vector<ScenarioReport> ipc_quick() {
+    apeiron::bench::IpcParams p;
+    p.deltas = 2'000;
+    p.warmup_deltas = 64;
+    p.nodes = 32;
+    p.deadline_s = 10;
+    return apeiron::bench::run_ipc(p);
+}
+
+std::vector<ScenarioReport> ipc_full() {
+    return apeiron::bench::run_ipc({});
 }
 
 /// Render one row of the console table.
@@ -243,7 +292,9 @@ int main(int argc, char* argv[]) {
         if (arg == "--help" || arg == "-h") {
             std::cout
                 << "usage: aprn_bench [--threads N] [--hnsw-1m] "
-                   "[--filter NAME] [--quick] [--out PATH]\n";
+                   "[--filter NAME] [--quick] [--out PATH]\n"
+                << "  --filter: hnsw|ingest|ch|render|layout|louvain|"
+                   "snapshot|ipc\n";
             return 0;
         } else if (arg == "--threads") {
             const char* v = next();
@@ -301,6 +352,10 @@ int main(int argc, char* argv[]) {
         {"ingest", ingest_quick, ingest_full, false},
         {"ch", ch_quick, nullptr, false},  // full pass wired below
         {"render", render_quick, render_full, false},
+        {"layout", layout_quick, layout_full, false},
+        {"louvain", louvain_quick, louvain_full, false},
+        {"snapshot", snapshot_quick, snapshot_full, false},
+        {"ipc", ipc_quick, ipc_full, false},
     };
 
     std::vector<ScenarioReport> rows;

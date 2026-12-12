@@ -14,18 +14,27 @@
 // generators) and returns machine-readable rows. All synthetic data is
 // generated in-process; no corpus files are required.
 //
+// Scenario set (viz spec §9.3 benchmark table): hnsw, ingest,
+// ch-predict, render, layout (exact + Barnes-Hut rows), louvain,
+// snapshot (msgpack write/read), ipc (EdgeDelta loopback).
+//
 // Thread safety: scenarios are single-threaded drivers except where a scenario
-// itself exercises a parallel code path (CH threaded mode). Run scenarios
-// sequentially; each opens its own temporary arena.
+// itself exercises a parallel code path (CH threaded mode, the IPC loopback's
+// viz-side drain thread). Run scenarios sequentially; each opens its own
+// temporary arena.
 // ============================================================================
 
 #pragma once
 
 #include "apeiron/core/Graph.hpp"
+#include "apeiron/core/GraphSnapshot.hpp"
 #include "apeiron/core/HNSWIndex.hpp"
 #include "apeiron/core/HyperArena.hpp"
+#include "apeiron/ipc/IpcClient.hpp"
 #include "apeiron/systems/CannistraciHebb.hpp"
 #include "apeiron/systems/Ingest.hpp"
+#include "apeiron/systems/Louvain.hpp"
+#include "apeiron/ui/ForceLayout.hpp"
 #include "apeiron/ui/TuiApp.hpp"
 
 #include <cstddef>
@@ -48,6 +57,7 @@ struct Metric {
 /// Result of one measured run (one table row).
 struct ScenarioReport {
     std::string scenario;             ///< hnsw | ingest | ch-predict | render
+                                       ///< | layout | louvain | snapshot | ipc
     std::string label;                 ///< e.g. "N=10K dim=128"
     double seconds = 0.0;              ///< Wall time of the measured phase.
     std::vector<Metric> metrics;       ///< Ordered key/value cells.
@@ -100,15 +110,68 @@ struct RenderParams {
     uint64_t seed = 5;
 };
 
+/// Force-layout scenario (§9.3 rows 1-3): ms/iteration on three
+/// configurations — exact O(N²) at 1K nodes and Barnes-Hut at 10K/50K.
+/// The Barnes-Hut rows drive the EXISTING ForceLayout's core approximation
+/// path (ForceLayoutParams::barnes_hut_theta > 0); the standalone
+/// ForceLayoutBH engine is sibling wave-11 work. Each row's "path" metric
+/// records which engine was measured, so a post-merge rerun on
+/// ForceLayoutBH is a comparable row.
+struct LayoutParams {
+    uint32_t exact_nodes = 1'000;     ///< exact O(N²) row node count
+    uint32_t bh_nodes_10k = 10'000;    ///< Barnes-Hut row node counts
+    uint32_t bh_nodes_50k = 50'000;
+    uint32_t edges_per_node = 5;        ///< undirected edges per node
+    uint32_t iterations = 20;          ///< timed iterations per row
+    double bh_theta = 0.5;             ///< Barnes-Hut opening angle
+    uint64_t seed = 11;
+};
+
+/// Louvain community detection (§9.3 row 4): total wall ms, one seeded graph.
+struct LouvainParams {
+    uint32_t nodes = 10'000;
+    uint32_t edges = 50'000;            ///< undirected edges target
+    uint64_t seed = 23;
+};
+
+/// GraphSnapshot persistence (§9.3 rows 5-6): msgpack write (ms + file
+/// size) and read (ms) of one seeded snapshot — a ring graph with
+/// per-node label/snippet, mirroring the canonical large-snapshot shape
+/// of tests/test_graph_snapshot.cpp.
+struct SnapshotParams {
+    uint32_t nodes = 10'000;
+    uint64_t seed = 31;                 ///< edge weight / sheaf score stream
+};
+
+/// IPC delta throughput (§9.3 row 7): framed EdgeDelta messages/sec over
+/// an in-process UnixSocketServer <-> IpcClient loopback. The engine
+/// side frames + sends N deltas; the viz side drains them through
+/// IpcClient::poll (the real §6.4 receive path: framing, decode, apply).
+struct IpcParams {
+    uint32_t deltas = 50'000;          ///< timed EdgeDelta frames
+    uint32_t warmup_deltas = 256;       ///< untimed priming frames
+    uint32_t nodes = 256;               ///< viz-side snapshot node count
+                                       ///< (raised if too few for distinct
+                                       ///< delta pairs)
+    uint32_t poll_budget_ms = 5;        ///< viz-side poll() budget
+    uint32_t deadline_s = 20;           ///< drain failsafe
+    uint64_t seed = 77;
+};
+
 // ---- Scenario runners ---------------------------------------------------------
 //
 // Each returns one row per measured configuration (CH returns the sequential
-// row, the threaded row — carrying the speedup — and nothing else).
+// row and the threaded row — carrying the speedup; layout returns the
+// exact row and the two Barnes-Hut rows).
 
 [[nodiscard]] std::vector<ScenarioReport> run_hnsw(const HnswParams& p);
 [[nodiscard]] std::vector<ScenarioReport> run_ingest(const IngestParams& p);
 [[nodiscard]] std::vector<ScenarioReport> run_ch_predict(const ChPredictParams& p);
 [[nodiscard]] std::vector<ScenarioReport> run_render(const RenderParams& p);
+[[nodiscard]] std::vector<ScenarioReport> run_layout(const LayoutParams& p);
+[[nodiscard]] std::vector<ScenarioReport> run_louvain(const LouvainParams& p);
+[[nodiscard]] std::vector<ScenarioReport> run_snapshot(const SnapshotParams& p);
+[[nodiscard]] std::vector<ScenarioReport> run_ipc(const IpcParams& p);
 
 // ---- Shared seeded generators --------------------------------------------------
 
@@ -139,6 +202,24 @@ public:
 
 private:
     std::filesystem::path path_;
+};
+
+/// RAII temporary Unix-socket path (unique name, auto-unlinked). The IPC
+/// loopback scenario and its smoke test both bind throwaway sockets.
+class TempSocketPath {
+public:
+    TempSocketPath();
+    ~TempSocketPath();
+
+    TempSocketPath(const TempSocketPath&) = delete;
+    TempSocketPath& operator=(const TempSocketPath&) = delete;
+
+    [[nodiscard]] const std::string& path() const noexcept {
+        return path_;
+    }
+
+private:
+    std::string path_;
 };
 
 } // namespace apeiron::bench

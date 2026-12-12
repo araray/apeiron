@@ -690,8 +690,9 @@ endif()
 # ============================================================================
 #
 # apeiron_bench — standalone measurement harness (HNSW scale, ingest
-# throughput, CH predict sequential-vs-threaded, Braille render). OFF by
-# default so plain builds gain nothing; enable with:
+# throughput, CH predict sequential-vs-threaded, Braille render, force
+# layout exact/Barnes-Hut, Louvain, snapshot msgpack, IPC loopback). OFF
+# by default so plain builds gain nothing; enable with:
 #
 #   cmake -B build -DAPEIRON_BUILD_BENCH=ON
 #   ./build/bin/aprn_bench            (see benchmarks/README.md)
@@ -712,6 +713,9 @@ if(BUILD_TESTING OR APEIRON_BUILD_BENCH)
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     )
     target_link_libraries(apeiron_bench PUBLIC apeiron_core)
+    # §9.3 scenarios: the IPC loopback drives apeiron_ipc's transport,
+    # framing and the viz-side IpcClient drain (link-only, no edits there).
+    target_link_libraries(apeiron_bench PUBLIC apeiron_ipc)
     # The render scenario drives the TUI canvas; ride the optional layer.
     if(APEIRON_BUILD_TUI)
         target_link_libraries(apeiron_bench PUBLIC apeiron_tui)

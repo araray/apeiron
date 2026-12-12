@@ -9,6 +9,10 @@
 //      (benchmarks/bench_scenarios.cpp), asserting each reports sane,
 //      non-empty metrics.
 //
+//      §9.3 coverage (wave 11): layout (exact + Barnes-Hut rows),
+//      louvain, snapshot (msgpack write/read) and ipc (EdgeDelta
+//      loopback) smoke here alongside the original four.
+//
 //   2. Determinism proof: on a seeded 5K-node graph, the thread-parallel
 //      CannistraciHebbSystem::predict() must produce EXACTLY the same
 //      proposal list (sources, targets, bitwise-equal scores), the same
@@ -135,6 +139,109 @@ TEST(BenchHarnessSmoke, RenderSkippedWithoutTui) {
     EXPECT_NE(rows.front().error.find("without TUI"), std::string::npos);
 }
 #endif
+
+TEST(BenchHarnessSmoke, LayoutTinyRun_ThreeRows) {
+    bench::LayoutParams p;
+    p.exact_nodes = 60;
+    p.bh_nodes_10k = 80;
+    p.bh_nodes_50k = 100;
+    p.edges_per_node = 3;
+    p.iterations = 3;
+
+    auto rows = bench::run_layout(p);
+    ASSERT_EQ(rows.size(), 3u) << "exact + two Barnes-Hut rows";
+    for (const auto& r : rows) {
+        ASSERT_TRUE(r.ok) << r.error;
+        ASSERT_NE(r.find("ms/iter"), nullptr);
+        ASSERT_NE(r.find("iters"), nullptr);
+        ASSERT_NE(r.find("path"), nullptr) << "records which engine ran";
+        EXPECT_GT(r.seconds, 0.0);
+    }
+    // Row order is fixed: exact first, Barnes-Hut rows after.
+    EXPECT_NE(rows[0].find("path")->find("exact"), std::string::npos);
+    EXPECT_NE(rows[1].find("path")->find("Barnes-Hut"), std::string::npos);
+    EXPECT_NE(rows[2].find("path")->find("Barnes-Hut"), std::string::npos);
+}
+
+TEST(BenchHarnessSmoke, LouvainTinyRun) {
+    bench::LouvainParams p;
+    p.nodes = 800;
+    p.edges = 3'000;
+
+    auto rows = bench::run_louvain(p);
+    ASSERT_EQ(rows.size(), 1u);
+    const auto& r = rows.front();
+    ASSERT_TRUE(r.ok) << r.error;
+
+    const std::string* communities = r.find("communities");
+    const std::string* modularity = r.find("modularity");
+    const std::string* levels = r.find("levels");
+    const std::string* total_ms = r.find("total-ms");
+    ASSERT_NE(communities, nullptr);
+    ASSERT_NE(modularity, nullptr);
+    ASSERT_NE(levels, nullptr);
+    ASSERT_NE(total_ms, nullptr);
+
+    EXPECT_GE(std::stoul(*communities), 1u);
+    EXPECT_LE(std::stoul(*communities),
+              static_cast<unsigned long long>(p.nodes));
+    EXPECT_GT(r.seconds, 0.0);
+    // Modularity is a signed score in [-0.5, 1]; stod accepts the sign.
+    EXPECT_GE(std::stod(*modularity), -0.5);
+    EXPECT_LE(std::stod(*modularity), 1.0);
+}
+
+TEST(BenchHarnessSmoke, SnapshotTinyRun) {
+    bench::SnapshotParams p;
+    p.nodes = 300;
+
+    auto rows = bench::run_snapshot(p);
+    ASSERT_EQ(rows.size(), 1u);
+    const auto& r = rows.front();
+    ASSERT_TRUE(r.ok) << r.error;
+
+    const std::string* write_ms = r.find("write-ms");
+    const std::string* size_kb = r.find("size-KB");
+    const std::string* read_ms = r.find("read-ms");
+    const std::string* nodes = r.find("nodes");
+    const std::string* edges = r.find("edges");
+    ASSERT_NE(write_ms, nullptr);
+    ASSERT_NE(size_kb, nullptr);
+    ASSERT_NE(read_ms, nullptr);
+    ASSERT_NE(nodes, nullptr);
+    ASSERT_NE(edges, nullptr);
+
+    EXPECT_GT(std::stod(*write_ms), 0.0);
+    EXPECT_GT(std::stod(*size_kb), 0.0) << "file must exist and be nonzero";
+    EXPECT_GT(std::stod(*read_ms), 0.0);
+    EXPECT_EQ(*nodes, std::to_string(p.nodes));
+    EXPECT_EQ(*edges, std::to_string(p.nodes)) << "ring backbone";
+}
+
+TEST(BenchHarnessSmoke, IpcTinyRun) {
+    bench::IpcParams p;
+    p.deltas = 300;
+    p.warmup_deltas = 50;
+    p.nodes = 16;   // too few for 350 distinct pairs: the runner raises it
+    p.deadline_s = 10;
+
+    auto rows = bench::run_ipc(p);
+    ASSERT_EQ(rows.size(), 1u);
+    const auto& r = rows.front();
+    ASSERT_TRUE(r.ok) << r.error;
+
+    const std::string* mps = r.find("msgs/s");
+    const std::string* applied = r.find("applied");
+    const std::string* path = r.find("path");
+    ASSERT_NE(mps, nullptr);
+    ASSERT_NE(applied, nullptr);
+    ASSERT_NE(path, nullptr);
+
+    EXPECT_GT(std::stod(*mps), 0.0);
+    EXPECT_EQ(*applied, std::to_string(p.deltas + p.warmup_deltas))
+        << "every distinct Add must have landed as one edge";
+    EXPECT_NE(path->find("IpcClient"), std::string::npos);
+}
 
 // ============================================================================
 // Determinism proof: parallel CH predict == sequential CH predict
