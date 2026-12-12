@@ -847,3 +847,273 @@ TEST(CQLParser, DumpAstInsert) {
     EXPECT_NE(dump.find("VECTOR [0.500000, -0.250000]"), std::string::npos);
     EXPECT_NE(dump.find("METADATA \"{}\""), std::string::npos);
 }
+
+// ---- T3: EXPORT SNAPSHOT / SUBGRAPH / LAYOUT ----------------------------------
+
+TEST(CQLParser, SnapshotExportDefaults) {
+    auto stmt = parse_ok("EXPORT SNAPSHOT");
+    auto& s = std::get<SnapshotExportStmt>(stmt);
+    EXPECT_FALSE(s.has_path);
+    EXPECT_FALSE(s.has_format);
+    EXPECT_EQ(s.format, "msgpack");
+    EXPECT_TRUE(s.layout);
+    EXPECT_FALSE(s.persistence);
+    EXPECT_FALSE(s.mapper);
+}
+
+TEST(CQLParser, SnapshotExportIntoPath) {
+    auto stmt = parse_ok("EXPORT SNAPSHOT INTO \"vis.aprn-snap\"");
+    auto& s = std::get<SnapshotExportStmt>(stmt);
+    EXPECT_TRUE(s.has_path);
+    EXPECT_EQ(s.path, "vis.aprn-snap");
+    EXPECT_FALSE(s.has_format);
+    EXPECT_EQ(s.format, "msgpack");
+}
+
+TEST(CQLParser, SnapshotExportAllArguments) {
+    auto stmt = parse_ok(
+        "EXPORT SNAPSHOT INTO \"vis.aprn-snap.json\" format=JSON "
+        "layout=false persistence=true mapper=true");
+    auto& s = std::get<SnapshotExportStmt>(stmt);
+    EXPECT_TRUE(s.has_path);
+    EXPECT_EQ(s.path, "vis.aprn-snap.json");
+    EXPECT_TRUE(s.has_format);
+    EXPECT_EQ(s.format, "json");
+    EXPECT_FALSE(s.layout);
+    EXPECT_TRUE(s.persistence);
+    EXPECT_TRUE(s.mapper);
+}
+
+TEST(CQLParser, SnapshotExportKeywordArgumentNames) {
+    // Argument names are keyword lexemes in any case; FORMAT= / PERSISTENCE=
+    // must parse like format= / persistence=.
+    auto stmt = parse_ok(
+        "EXPORT SNAPSHOT FORMAT=MsgPack PERSISTENCE=true");
+    auto& s = std::get<SnapshotExportStmt>(stmt);
+    EXPECT_TRUE(s.has_format);
+    EXPECT_EQ(s.format, "msgpack");
+    EXPECT_TRUE(s.persistence);
+}
+
+TEST(CQLParser, SnapshotExportUnknownFormatRejected) {
+    auto result = parse("EXPORT SNAPSHOT format=xml");
+    EXPECT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find("format must be msgpack or json"),
+              std::string::npos);
+}
+
+TEST(CQLParser, SnapshotExportBadFlagRejected) {
+    auto result = parse("EXPORT SNAPSHOT layout=maybe");
+    EXPECT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find("expected true or false"),
+              std::string::npos);
+}
+
+TEST(CQLParser, SnapshotExportIntFlagAccepted) {
+    // 1/0 spell the booleans too.
+    auto stmt = parse_ok("EXPORT SNAPSHOT layout=0 persistence=1");
+    auto& s = std::get<SnapshotExportStmt>(stmt);
+    EXPECT_FALSE(s.layout);
+    EXPECT_TRUE(s.persistence);
+}
+
+TEST(CQLParser, SnapshotExportUnknownArgRejected) {
+    auto result = parse("EXPORT SNAPSHOT INTO \"x.aprn-snap\" bogus=1");
+    EXPECT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find(
+                  "unknown EXPORT SNAPSHOT argument 'bogus'"),
+              std::string::npos);
+}
+
+TEST(CQLParser, SnapshotExportDuplicateArgRejected) {
+    auto result = parse("EXPORT SNAPSHOT format=msgpack format=json");
+    EXPECT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find(
+                  "duplicate EXPORT SNAPSHOT argument 'format'"),
+              std::string::npos);
+}
+
+TEST(CQLParser, SnapshotExportEmptyPathRejected) {
+    auto result = parse("EXPORT SNAPSHOT INTO \"\"");
+    EXPECT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find(
+                  "EXPORT SNAPSHOT path must not be empty"),
+              std::string::npos);
+}
+
+TEST(CQLParser, SnapshotExportIsNotASelect) {
+    // The snapshot form takes the EXPORT slot without an embedded SELECT.
+    auto stmt = parse_ok("EXPORT SNAPSHOT");
+    EXPECT_TRUE(std::holds_alternative<SnapshotExportStmt>(stmt));
+    // And the legacy form still produces the plain ExportStmt statement.
+    auto stmt2 = parse_ok("EXPORT SELECT * FROM nodes INTO \"out.csv\"");
+    EXPECT_TRUE(std::holds_alternative<ExportStmt>(stmt2));
+}
+
+TEST(CQLParser, ExportSelectStillParses) {
+    // The pre-existing EXPORT <select> grammar is untouched.
+    auto stmt = parse_ok("EXPORT SELECT * FROM nodes INTO \"out.csv\" FORMAT csv");
+    auto& s = std::get<ExportStmt>(stmt);
+    EXPECT_EQ(s.path, "out.csv");
+    EXPECT_TRUE(s.has_format);
+    EXPECT_EQ(s.format, "csv");
+}
+
+TEST(CQLParser, SubgraphDefaults) {
+    auto stmt = parse_ok("SUBGRAPH 5");
+    auto& s = std::get<SubgraphStmt>(stmt);
+    EXPECT_EQ(s.node_id, 5u);
+    EXPECT_EQ(s.depth, 1u);
+}
+
+TEST(CQLParser, SubgraphDepth) {
+    auto stmt = parse_ok("SUBGRAPH 5 DEPTH=3");
+    auto& s = std::get<SubgraphStmt>(stmt);
+    EXPECT_EQ(s.node_id, 5u);
+    EXPECT_EQ(s.depth, 3u);
+}
+
+TEST(CQLParser, SubgraphDepthZeroRejected) {
+    auto result = parse("SUBGRAPH 5 depth=0");
+    EXPECT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find(
+                  "depth must be an integer of at least 1"),
+              std::string::npos);
+}
+
+TEST(CQLParser, SubgraphNegativeDepthRejected) {
+    auto result = parse("SUBGRAPH 5 depth=-1");
+    EXPECT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find(
+                  "depth must be an integer of at least 1"),
+              std::string::npos);
+}
+
+TEST(CQLParser, SubgraphFloatDepthRejected) {
+    auto result = parse("SUBGRAPH 5 depth=1.5");
+    EXPECT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find(
+                  "depth must be an integer of at least 1"),
+              std::string::npos);
+}
+
+TEST(CQLParser, SubgraphDuplicateDepthRejected) {
+    auto result = parse("SUBGRAPH 5 depth=1 depth=2");
+    EXPECT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find(
+                  "duplicate SUBGRAPH argument 'depth'"),
+              std::string::npos);
+}
+
+TEST(CQLParser, SubgraphUnknownArgRejected) {
+    auto result = parse("SUBGRAPH 5 radius=2");
+    EXPECT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find(
+                  "unknown SUBGRAPH argument 'radius'"),
+              std::string::npos);
+}
+
+TEST(CQLParser, SubgraphMissingIdRejected) {
+    auto result = parse("SUBGRAPH depth=2");
+    EXPECT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find("INTEGER"), std::string::npos);
+}
+
+TEST(CQLParser, SubgraphNegativeIdRejected) {
+    auto result = parse("SUBGRAPH -1");
+    EXPECT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find("non-negative"), std::string::npos);
+}
+
+TEST(CQLParser, LayoutDefaults) {
+    auto stmt = parse_ok("LAYOUT");
+    auto& s = std::get<LayoutStmt>(stmt);
+    EXPECT_FALSE(s.barnes_hut);
+    EXPECT_EQ(s.iterations, 100u);
+    EXPECT_FALSE(s.has_theta);
+    EXPECT_DOUBLE_EQ(s.theta, 0.5);
+}
+
+TEST(CQLParser, LayoutFrExplicit) {
+    auto stmt = parse_ok("LAYOUT algorithm=fr");
+    auto& s = std::get<LayoutStmt>(stmt);
+    EXPECT_FALSE(s.barnes_hut);
+}
+
+TEST(CQLParser, LayoutBarnesHut) {
+    auto stmt = parse_ok("LAYOUT ALGORITHM=BH ITERATIONS=50 THETA=0.75");
+    auto& s = std::get<LayoutStmt>(stmt);
+    EXPECT_TRUE(s.barnes_hut);
+    EXPECT_EQ(s.iterations, 50u);
+    EXPECT_TRUE(s.has_theta);
+    EXPECT_DOUBLE_EQ(s.theta, 0.75);
+}
+
+TEST(CQLParser, LayoutBhIntegerTheta) {
+    auto stmt = parse_ok("LAYOUT algorithm=bh theta=1");
+    auto& s = std::get<LayoutStmt>(stmt);
+    EXPECT_TRUE(s.has_theta);
+    EXPECT_DOUBLE_EQ(s.theta, 1.0);
+}
+
+TEST(CQLParser, LayoutUnknownAlgorithmRejected) {
+    auto result = parse("LAYOUT algorithm=spectral");
+    EXPECT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find("algorithm must be fr or bh"),
+              std::string::npos);
+}
+
+TEST(CQLParser, LayoutThetaWithoutBhRejected) {
+    auto result = parse("LAYOUT theta=0.5");
+    EXPECT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find("theta requires algorithm=bh"),
+              std::string::npos);
+}
+
+TEST(CQLParser, LayoutNegativeThetaRejected) {
+    auto result = parse("LAYOUT algorithm=bh theta=-0.5");
+    EXPECT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find("theta must be non-negative"),
+              std::string::npos);
+}
+
+TEST(CQLParser, LayoutZeroIterationsRejected) {
+    auto result = parse("LAYOUT iterations=0");
+    EXPECT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find(
+                  "iterations must be an integer of at least 1"),
+              std::string::npos);
+}
+
+TEST(CQLParser, LayoutUnknownArgRejected) {
+    auto result = parse("LAYOUT seed=42");
+    EXPECT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find("unknown LAYOUT argument 'seed'"),
+              std::string::npos);
+}
+
+TEST(CQLParser, DumpAstSnapshotExport) {
+    auto stmt = parse_ok(
+        "EXPORT SNAPSHOT INTO \"vis.aprn-snap\" format=json "
+        "layout=false persistence=true mapper=false");
+    std::string dump = dump_ast(stmt);
+    EXPECT_NE(dump.find("EXPORT SNAPSHOT"), std::string::npos);
+    EXPECT_NE(dump.find("INTO \"vis.aprn-snap\""), std::string::npos);
+    EXPECT_NE(dump.find("format=json"), std::string::npos);
+    EXPECT_NE(dump.find("layout=false"), std::string::npos);
+    EXPECT_NE(dump.find("persistence=true"), std::string::npos);
+    EXPECT_NE(dump.find("mapper=false"), std::string::npos);
+}
+
+TEST(CQLParser, DumpAstSubgraph) {
+    auto stmt = parse_ok("SUBGRAPH 7 depth=2");
+    EXPECT_NE(dump_ast(stmt).find("SUBGRAPH 7 depth=2"), std::string::npos);
+}
+
+TEST(CQLParser, DumpAstLayout) {
+    auto stmt = parse_ok("LAYOUT algorithm=bh iterations=50");
+    std::string dump = dump_ast(stmt);
+    EXPECT_NE(dump.find("LAYOUT algorithm=bh"), std::string::npos);
+    EXPECT_NE(dump.find("iterations=50"), std::string::npos);
+    EXPECT_EQ(dump.find("theta="), std::string::npos);
+}

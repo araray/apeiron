@@ -546,3 +546,119 @@ TEST(CQLLexer, DmlTokenTypeNames) {
     EXPECT_EQ(token_type_name(TokenType::Arrow), "ARROW");
     EXPECT_EQ(token_type_name(TokenType::Dash), "DASH");
 }
+
+// ---- T3: viz keywords (SNAPSHOT / SUBGRAPH / LAYOUT) ------------------------
+
+TEST(CQLLexer, VizKeywords) {
+    auto tokens = tokenize(
+        "SNAPSHOT SUBGRAPH LAYOUT DEPTH ALGORITHM ITERATIONS THETA "
+        "PERSISTENCE");
+    ASSERT_EQ(tokens.size(), 9u);
+    EXPECT_EQ(tokens[0].type, TokenType::Snapshot);
+    EXPECT_EQ(tokens[1].type, TokenType::Subgraph);
+    EXPECT_EQ(tokens[2].type, TokenType::Layout);
+    EXPECT_EQ(tokens[3].type, TokenType::Depth);
+    EXPECT_EQ(tokens[4].type, TokenType::Algorithm);
+    EXPECT_EQ(tokens[5].type, TokenType::Iterations);
+    EXPECT_EQ(tokens[6].type, TokenType::Theta);
+    EXPECT_EQ(tokens[7].type, TokenType::Persistence);
+    EXPECT_EQ(tokens[8].type, TokenType::End);
+}
+
+TEST(CQLLexer, VizKeywordsCaseInsensitive) {
+    EXPECT_EQ(tokenize("snapshot")[0].type, TokenType::Snapshot);
+    EXPECT_EQ(tokenize("subgraph")[0].type, TokenType::Subgraph);
+    EXPECT_EQ(tokenize("layout")[0].type, TokenType::Layout);
+    EXPECT_EQ(tokenize("SuBgraph")[0].type, TokenType::Subgraph);
+    EXPECT_EQ(tokenize("LaYoUt")[0].type, TokenType::Layout);
+    EXPECT_EQ(tokenize("iterations")[0].type, TokenType::Iterations);
+}
+
+TEST(CQLLexer, VizKeywordLexemesPreserved) {
+    // The lexeme keeps the user's spelling (parsers normalize case).
+    auto tokens = tokenize("Subgraph");
+    EXPECT_EQ(tokens[0].type, TokenType::Subgraph);
+    EXPECT_EQ(tokens[0].lexeme, "Subgraph");
+}
+
+TEST(CQLLexer, SnapshotExportStatementTokens) {
+    auto tokens = tokenize(
+        "EXPORT SNAPSHOT INTO \"vis.aprn-snap\" format=json "
+        "layout=false persistence=true mapper=true");
+    // EXPORT SNAPSHOT INTO STRING format EQ STRING layout EQ false ...
+    ASSERT_GE(tokens.size(), 17u);
+    EXPECT_EQ(tokens[0].type, TokenType::Export);
+    EXPECT_EQ(tokens[1].type, TokenType::Snapshot);
+    EXPECT_EQ(tokens[2].type, TokenType::Into);
+    EXPECT_EQ(tokens[3].type, TokenType::String);
+    EXPECT_EQ(tokens[3].lexeme, "vis.aprn-snap");
+    // format= is a keyword-named argument; the value stays a string.
+    EXPECT_EQ(tokens[4].type, TokenType::Format);
+    EXPECT_EQ(tokens[4].lexeme, "format");
+    EXPECT_EQ(tokens[5].type, TokenType::Eq);
+    EXPECT_EQ(tokens[6].type, TokenType::Identifier);
+    EXPECT_EQ(tokens[6].lexeme, "json");
+    EXPECT_EQ(tokens[7].type, TokenType::Layout);
+    EXPECT_EQ(tokens[7].lexeme, "layout");
+    EXPECT_EQ(tokens[8].type, TokenType::Eq);
+    EXPECT_EQ(tokens[9].type, TokenType::Identifier);
+    EXPECT_EQ(tokens[9].lexeme, "false");
+    EXPECT_EQ(tokens[10].type, TokenType::Persistence);
+    EXPECT_EQ(tokens[11].type, TokenType::Eq);
+    EXPECT_EQ(tokens[12].type, TokenType::Identifier);
+    EXPECT_EQ(tokens[13].type, TokenType::Mapper);
+    EXPECT_EQ(tokens[14].type, TokenType::Eq);
+    EXPECT_EQ(tokens[15].type, TokenType::Identifier);
+    EXPECT_EQ(tokens[tokens.size() - 1].type, TokenType::End);
+}
+
+TEST(CQLLexer, SubgraphLayoutStatementTokens) {
+    auto tokens = tokenize("SUBGRAPH 4 depth=2");
+    ASSERT_EQ(tokens.size(), 6u);
+    EXPECT_EQ(tokens[0].type, TokenType::Subgraph);
+    EXPECT_EQ(tokens[1].type, TokenType::Integer);
+    EXPECT_EQ(tokens[1].lexeme, "4");
+    EXPECT_EQ(tokens[2].type, TokenType::Depth);
+    EXPECT_EQ(tokens[3].type, TokenType::Eq);
+    EXPECT_EQ(tokens[4].type, TokenType::Integer);
+    EXPECT_EQ(tokens[4].lexeme, "2");
+    EXPECT_EQ(tokens[5].type, TokenType::End);
+
+    auto tokens2 = tokenize("LAYOUT algorithm=bh iterations=50 theta=0.6");
+    ASSERT_EQ(tokens2.size(), 11u);
+    EXPECT_EQ(tokens2[0].type, TokenType::Layout);
+    EXPECT_EQ(tokens2[1].type, TokenType::Algorithm);
+    EXPECT_EQ(tokens2[2].type, TokenType::Eq);
+    EXPECT_EQ(tokens2[3].type, TokenType::Identifier);
+    EXPECT_EQ(tokens2[3].lexeme, "bh");
+    EXPECT_EQ(tokens2[4].type, TokenType::Iterations);
+    EXPECT_EQ(tokens2[5].type, TokenType::Eq);
+    EXPECT_EQ(tokens2[6].type, TokenType::Integer);
+    EXPECT_EQ(tokens2[7].type, TokenType::Theta);
+    EXPECT_EQ(tokens2[8].type, TokenType::Eq);
+    EXPECT_EQ(tokens2[9].type, TokenType::Float);
+    EXPECT_EQ(tokens2[9].lexeme, "0.6");
+    EXPECT_EQ(tokens2[10].type, TokenType::End);
+}
+
+TEST(CQLLexer, VizKeywordsStillNameUsable) {
+    // New keywords must lex as names too (is_keyword): the field/argument
+    // leniency rule of T2-15 keeps holding for the viz words.
+    auto t = tokenize("SELECT * FROM nodes WHERE depth > 2");
+    EXPECT_EQ(t[5].type, TokenType::Depth);
+    EXPECT_TRUE(t[5].is_keyword());
+    auto t2 = tokenize("SELECT layout, theta FROM nodes");
+    EXPECT_EQ(t2[1].type, TokenType::Layout);
+    EXPECT_EQ(t2[3].type, TokenType::Theta);
+}
+
+TEST(CQLLexer, VizTokenTypeNames) {
+    EXPECT_EQ(token_type_name(TokenType::Snapshot), "SNAPSHOT");
+    EXPECT_EQ(token_type_name(TokenType::Subgraph), "SUBGRAPH");
+    EXPECT_EQ(token_type_name(TokenType::Layout), "LAYOUT");
+    EXPECT_EQ(token_type_name(TokenType::Depth), "DEPTH");
+    EXPECT_EQ(token_type_name(TokenType::Algorithm), "ALGORITHM");
+    EXPECT_EQ(token_type_name(TokenType::Iterations), "ITERATIONS");
+    EXPECT_EQ(token_type_name(TokenType::Theta), "THETA");
+    EXPECT_EQ(token_type_name(TokenType::Persistence), "PERSISTENCE");
+}
