@@ -394,6 +394,7 @@ if(APEIRON_BUILD_VIZ)
         src/viz/GraphRenderer.cpp
         src/viz/VizEngine.cpp
         src/viz/Theme.cpp
+        src/viz/CommandBar.cpp
     )
     target_link_libraries(apeiron_viz PUBLIC apeiron_viz_core imgui)
     target_compile_definitions(apeiron_viz PUBLIC APEIRON_HAS_VIZ=1)
@@ -477,6 +478,7 @@ if(BUILD_TESTING)
         tests/test_cql_lexer.cpp
         tests/test_cql_parser.cpp
         tests/test_cql_executor.cpp
+        tests/test_snapshot_query.cpp
         tests/test_ingest.cpp
         # T2-06: schema discovery tests
         tests/test_schema_discoverer.cpp
