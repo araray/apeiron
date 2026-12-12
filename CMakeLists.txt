@@ -280,6 +280,22 @@ if(APEIRON_BUILD_VIZ)
     )
     target_include_directories(implot PUBLIC ${implot_SOURCE_DIR})
     target_link_libraries(implot PUBLIC imgui)
+
+    # Phase 10 item 4: stb_image_write — the PNG screenshot encoder.
+    # stb ships single headers with no CMake project, so MakeAvailable
+    # only populates stb_SOURCE_DIR (the implementation TU is
+    # src/viz/GraphExport.cpp). stb publishes no tags, so the pin is
+    # the upstream master commit; GIT_SHALLOW FALSE because a bare hash
+    # is unfetchable from a shallow clone (the confy precedent). The
+    # include dir + APEIRON_HAS_STB_IMAGE_WRITE switch are wired onto
+    # apeiron_viz_core below (the target does not exist yet here).
+    FetchContent_Declare(
+        stb
+        GIT_REPOSITORY https://github.com/nothings/stb.git
+        GIT_TAG        21866938dc8288aec83f31bb02e655a0d3847cd7 # pinned for reproducible builds; stb has no tags
+        GIT_SHALLOW    FALSE # shallow clones cannot fetch a bare commit hash
+    )
+    FetchContent_MakeAvailable(stb)
 endif()
 
 # ============================================================================
@@ -405,9 +421,24 @@ endif()
 # Tier-3 (viz spec §2.3): the graphical visualizer layers. Camera2D is pure
 # geometry and builds unconditionally — its tests must run in CI's GUI-less
 # APEIRON_BUILD_VIZ=OFF trees — while the SDL3/ImGui-bound renderer, engine
-# and theme plus the aprn-viz binary ride the gated layer.
-add_library(apeiron_viz_core STATIC src/viz/Camera2D.cpp)
+# and theme plus the aprn-viz binary ride the gated layer. Phase 10 item 4
+# adds GraphExport to the pure layer: the GraphML/GEXF/snapshot writers
+# link everywhere; its PNG encoder compiles only where stb was fetched.
+add_library(apeiron_viz_core STATIC
+    src/viz/Camera2D.cpp
+    # Phase 10 item 4: export writers (viz spec phase 10 item 4)
+    src/viz/GraphExport.cpp
+)
 target_link_libraries(apeiron_viz_core PUBLIC apeiron_core)
+if(APEIRON_BUILD_VIZ)
+    # The stb fetch above is guarded by the same option, so GUI-less trees
+    # never fetch it. PRIVATE include dir: only GraphExport.cpp includes
+    # <stb_image_write.h>. PUBLIC switch: the viz-tree test binary and
+    # aprn-viz reach write_png through this always-linked layer, while
+    # GUI-less trees keep the honest-false refusal.
+    target_include_directories(apeiron_viz_core PRIVATE ${stb_SOURCE_DIR})
+    target_compile_definitions(apeiron_viz_core PUBLIC APEIRON_HAS_STB_IMAGE_WRITE=1)
+endif()
 
 # Tier-3 (viz spec §6): the engine<->viz wire layer — shared contracts
 # (transport interface, message codecs, framing, [ipc] config) for the
@@ -548,6 +579,9 @@ if(BUILD_TESTING)
         tests/test_graph_snapshot.cpp
         # Tier-3: EventLog for evolution replay (viz spec §5.5)
         tests/test_event_log.cpp
+        # Phase 10 item 4: GraphExport writers (GraphML/GEXF golden,
+        # .aprn-snap round-trip, PNG synthetic-frame encoder)
+        tests/test_graph_export.cpp
         # Tier-3: IPC framing + codecs loopback (viz spec §6.2/§6.3)
         tests/test_ipc_framing.cpp
         # 9c: IPC transport hardening (split-prefix stitching, timeout
