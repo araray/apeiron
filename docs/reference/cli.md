@@ -368,7 +368,28 @@ Without a snapshot the viewer renders a deterministic 30-node demo: three commun
 - **Click** picks a node; the overlay names it with its community and label.
 - **ESC** or closing the window quits.
 
+The 8d panels and the §4.1.5 fit shortcuts are covered in [Panels and fit shortcuts](#panels-and-fit-shortcuts).
+
 The overlay in the corner shows the snapshot's source, the node and edge counts and the current zoom.
+
+### Panels and fit shortcuts
+
+Three panels and a set of §4.1.5 fit shortcuts arrive with the 8d app wiring — the panel code and the fit helpers land first, the app-layer window follows:
+
+- **Inspector** docks the right side: the selected node's community, label, degree, sheaf score and snippet, its neighbors as a clickable table, and actions that run as CQL ("Run Physarum from here" runs `PATHFIND`, "Check consistency" runs `CONSISTENCY`).
+- **Command Bar** docks the bottom: one CQL statement at a time against the loaded snapshot, results in a shared output area, and node ids in results clickable (they select the node in the canvas).
+- **Lens Controls** gathers the layout knobs: `repulsion (0 = auto)`, `gravity`, `temperature (0 = auto)`, `min temperature` and `iterations` sliders bound directly to the layout parameters, plus the exact-Fruchterman-Reingold/Barnes-Hut radio and its θ slider (`0.0` = exact FR, disabled while FR runs). **Re-layout** reruns the progressive layout with the current settings; **Reset** restores the defaults without relayouting.
+
+The fit shortcuts:
+
+| Input | Effect |
+| --- | --- |
+| `F` | Fit the whole graph in the window again — the start-up fit, on demand |
+| `L` | Re-run the layout with the current lens settings (the Re-layout button on a key) |
+| Double-click a node | Frame that node plus everything within two hops of it |
+| `T` | Cycle the theme, dark → light → solarized (already wired) |
+
+`F` and double-click share the subset-fit math: double-click collects the two-hop neighborhood and frames exactly those nodes, centered and padded, leaving unrelated regions off screen.
 
 ### Configuration
 

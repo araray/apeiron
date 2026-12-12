@@ -125,6 +125,8 @@ A Braille cell spans 2 × 4 dots, so this requests 80 columns by 20 rows. Use a 
 
 `aprn-viz` is `aprn`'s graphical companion — an SDL3 + Dear ImGui window over the same graph, with nodes colored by community and typed edges styled. Drag pans, the mouse wheel zooms on the cursor, a click selects a node and ESC quits. Run it without a file to see a deterministic 30-node demo graph; the two lines above show this walkthrough's notes instead. The binary needs a build configured with `-DAPEIRON_BUILD_VIZ=ON`. Every flag and the `[viz]` settings are in the [CLI reference](docs/reference/cli.md#aprn-viz).
 
+The 8d window adds three panels and fit shortcuts, arriving with the 8d app wiring: an **Inspector** on the right — the selected node's details, a clickable neighbor table, and CQL actions like "Run Physarum from here"; a **Command Bar** along the bottom that runs CQL statements against the loaded snapshot; and **Lens Controls**, the layout knobs — repulsion, gravity, temperature and iteration sliders, the exact-FR/Barnes-Hut switch, with Re-layout and Reset buttons. `F` fits the whole graph again, `L` reruns the layout, and double-clicking a node frames it plus its two-hop neighborhood; `T` cycles the theme. The [panels section](docs/reference/cli.md#panels-and-fit-shortcuts) has the details.
+
 ## Where to go next
 
 - [Explore the dashboard](docs/guides/exploration.md) and compare a network before and after prediction.
