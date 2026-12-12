@@ -416,6 +416,8 @@ target_link_libraries(apeiron_viz_core PUBLIC apeiron_core)
 add_library(apeiron_ipc STATIC
     src/ipc/FrameCodec.cpp
     src/ipc/UnixConnection.cpp
+    # 9c: viz-side IPC client (non-inline poller/send half)
+    src/ipc/IpcClient.cpp
     src/ipc/Protocol.cpp
     src/ipc/IpcConfig.cpp
     # 9c: engine-side server — listener, event fan-out, CQL bridge (§6.4)
@@ -569,6 +571,8 @@ if(BUILD_TESTING)
         tests/test_pipeline.cpp
         # Tier-3: Camera2D viz geometry (pure math — runs in every tree)
         tests/test_camera2d.cpp
+        # 9c: viz-side IPC client (pure apply helpers + loopback round-trips)
+        tests/test_ipc_viz.cpp
         # Tier-3: GraphRenderer §4.1 decision math (header-inline — every tree)
         tests/test_graph_renderer_math.cpp
         # Tier-3: InspectorPanel §4.2 model helpers (header-inline)

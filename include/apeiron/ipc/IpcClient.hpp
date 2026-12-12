@@ -1,0 +1,232 @@
+// include/apeiron/ipc/IpcClient.hpp
+// ============================================================================
+// Apeiron — viz-side IPC client (Tier-3, viz spec §6.4, phase 9c)
+// ============================================================================
+//
+// The visualizer's half of the engine<->viz link, in two GUI-free pieces:
+//
+//   1. PURE apply helpers — free functions that merge one decoded IPC
+//      message into an in-memory core::GraphSnapshot / core::EventLog.
+//      They are inline in this header on purpose (the SnapshotQuery
+//      precedent) so the always-built test suite exercises them in
+//      GUI-less trees, with no display and no engine.
+//
+//   2. IpcClient — a non-blocking poller over a UnixSocketClient:
+//      connect() once at startup, then poll(budget) once per render
+//      frame drains whole frames that arrived and dispatches each through
+//      the matching apply helper; send_command()/send_heartbeat() cover
+//      the viz -> engine direction.
+//
+// §6.4 success criterion, model side: an EdgeDelta the engine
+// broadcasts is applied to the snapshot inside ONE poll call, and the
+// same render frame's canvas reads the updated vectors — so a
+// CH-added edge appears within one frame of its broadcast.
+//
+// ID convention (the corrupt-id rule the renderer and the layout
+// seeding already follow): node ids in these helpers are INDICES into
+// snap.nodes — the writer-built convention where Node.id == index. An
+// id >= nodes.size() is ignored honestly (skipped, never fatal, never
+// inventing a node), because an edge or position for a node that does
+// not exist could not keep the snapshot's own bookkeeping consistent.
+//
+// ============================================================================
+
+#pragma once
+
+#include "apeiron/core/EventLog.hpp"
+#include "apeiron/core/GraphSnapshot.hpp"
+#include "apeiron/ipc/Protocol.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace apeiron::ipc {
+
+// ---- Pure apply helpers (§6.4 step 3) --------------------------------------
+
+/// Wholesale replace: the engine's FullSnapshot is ground truth, nothing
+/// is merged. The old snapshot (including its optional persistence /
+/// mapper sections) is gone after this call.
+inline void apply_snapshot(core::GraphSnapshot& snap,
+                          const core::GraphSnapshot& full)
+{
+    snap = full;
+}
+
+/// Upsert one edge, keyed on the oriented (source, target) pair — the same
+/// orientation the engine stores its edge rows in, so Add(a,b) and
+/// Add(b,a) address two distinct rows exactly like the snapshot's edge
+/// list does. `kind` is advisory; absence decides: an Add whose pair is
+/// absent inserts (bumping BOTH endpoint degrees), an Add whose pair is
+/// already present rewrites the row instead of double-inserting; a
+/// Remove erases only when present; an Update rewrites the fields of
+/// the row it finds and never inserts. Degree bookkeeping follows the
+/// structural change only: erase decrements both endpoints, clamped at
+/// 0 (a counter never wraps past zero). A delta whose source or target
+/// is not a live node index is ignored whole — see the header's ID
+/// convention note.
+inline void apply_edge_delta(core::GraphSnapshot& snap, const EdgeDelta& d)
+{
+    if (d.source >= snap.nodes.size() || d.target >= snap.nodes.size()) {
+        return;  // corrupt endpoints: skip rather than crash
+    }
+
+    const auto same_pair = [&d](const core::GraphSnapshot::Edge& e) {
+        return e.source == d.source && e.target == d.target;
+    };
+    const auto found =
+        std::find_if(snap.edges.begin(), snap.edges.end(), same_pair);
+
+    // Structural degree bump: up on insert, down on erase, clamped at 0.
+    const auto bump = [&snap](uint32_t id, bool up) {
+        uint32_t& degree = snap.nodes[id].degree;
+        if (up) {
+            degree += 1u;
+        } else if (degree > 0u) {
+            degree -= 1u;
+        }
+    };
+
+    const auto rewrite = [&d](core::GraphSnapshot::Edge& e) {
+        e.weight = d.weight;
+        e.conductivity = d.conductivity;
+        e.length = d.length;
+        e.type = d.edge_type;
+    };
+
+    switch (d.kind) {
+    case EdgeDeltaKind::Add:
+        if (found == snap.edges.end()) {
+            snap.edges.push_back(core::GraphSnapshot::Edge{
+                d.source, d.target, d.weight, d.conductivity, d.length,
+                d.edge_type});
+            bump(d.source, true);
+            bump(d.target, true);
+        } else {
+            rewrite(*found);  // duplicate broadcast: update, not re-insert
+        }
+        break;
+    case EdgeDeltaKind::Remove:
+        if (found != snap.edges.end()) {
+            snap.edges.erase(found);
+            bump(d.source, false);
+            bump(d.target, false);
+        }
+        break;
+    case EdgeDeltaKind::Update:
+        if (found != snap.edges.end()) {
+            rewrite(*found);
+        }
+        break;
+    }
+}
+
+/// Upsert one node's community + sheaf score. An out-of-range id is
+/// ignored (the header's ID convention): the engine may legitimately
+/// race a NodeDelta ahead of the snapshot that carries the node.
+inline void apply_node_delta(core::GraphSnapshot& snap, const NodeDelta& d)
+{
+    if (d.id >= snap.nodes.size()) return;
+    snap.nodes[d.id].community = d.community;
+    snap.nodes[d.id].sheaf_score = d.sheaf_score;
+}
+
+/// Position upsert by id (in-range only): each entry rewrites one
+/// node's pos_x/pos_y; out-of-range entries are skipped and the rest
+/// of the update still applies.
+inline void apply_layout_update(core::GraphSnapshot& snap,
+                               const LayoutUpdate& u)
+{
+    for (const LayoutUpdate::NodePos& pos : u.positions) {
+        if (pos.id >= snap.nodes.size()) continue;
+        snap.nodes[pos.id].pos_x = pos.x;
+        snap.nodes[pos.id].pos_y = pos.y;
+    }
+}
+
+/// Appends a decoded EventBatch into the viz-side replay log (the phase-10
+/// seam: drained events accumulate here for the time-lapse replay).
+/// record(const GraphEvent&) keeps each event's WIRE timestamp — replay
+/// wants the engine's timeline (µs since the engine's context opened),
+/// not the moment the viz happened to drain it.
+inline void append_event_batch(core::EventLog& replay,
+                              const std::vector<core::GraphEvent>& events)
+{
+    for (const core::GraphEvent& event : events) {
+        replay.record(event);
+    }
+}
+
+// ---- IpcClient (§6.4 steps 2–4) --------------------------------------------
+
+/// Per-frame payload ceiling (§6.5 buffer_size_kb default, 1024 KiB): a
+/// frame declaring more than this is a protocol violation and the
+/// connection is dropped rather than buffered blind.
+inline constexpr std::size_t kMaxIpcPayloadBytes = 1024u * 1024u;
+
+/// Where engine CommandResults land; the viz wires this to the command
+/// bar's output area.
+using CommandResultSink = std::function<void(const CommandResult&)>;
+
+/// Non-blocking poller over a Unix-domain client socket. One instance
+/// serves one engine connection; it is created, polled and closed by
+/// exactly one owner (the viz main loop), mirroring the Connection
+/// threading contract.
+class IpcClient {
+public:
+    explicit IpcClient(std::string socket_path);
+
+    /// Connects to the engine's listener (the transport retries briefly
+    /// against a listener that is still binding). Returns false —
+    /// never throws — when the engine is not reachable, so the caller
+    /// keeps running on its file snapshot instead of dying.
+    [[nodiscard]] bool connect();
+
+    /// Closes the socket and forgets partial frames; a later connect()
+    /// reconnects fresh (§6.4 step 4: the engine keeps running either
+    /// way, and so does the viz).
+    void disconnect();
+
+    [[nodiscard]] bool is_connected() const;
+
+    /// Drains whole frames that arrived, within budget_ms overall, and
+    /// applies each through the matching apply helper above
+    /// (FullSnapshot/EdgeDelta/NodeDelta/LayoutUpdate/EventBatch;
+    /// CommandResult goes to the sink, a Heartbeat is acknowledged by
+    /// nothing). A quiet engine costs the frame ~nothing: the socket
+    /// is probed without blocking while no bytes are pending, and the
+    /// budget is only spent stitching split frames and dispatching a
+    /// backlog — so the render loop never blocks the whole budget on an
+    /// idle peer. A dead peer or a poisoned (oversized) stream drops
+    /// the connection: is_connected() turns false and the caller
+    /// decides when to reconnect. Decode failures skip the frame; its
+    /// bytes are already consumed, so the stream resynchronizes.
+    void poll(uint32_t budget_ms, core::GraphSnapshot& snap,
+             core::EventLog& replay, CommandResultSink result_sink);
+
+    /// Routes one CQL statement to the engine as a CommandRequest.
+    /// Returns false when the link is down (the send failed).
+    [[nodiscard]] bool send_command(uint32_t id, const std::string& cql);
+
+    /// §6.4 step 2 keep-alive; the engine answers with a FullSnapshot.
+    [[nodiscard]] bool send_heartbeat();
+
+    [[nodiscard]] const std::string& socket_path() const noexcept;
+
+private:
+    std::string path_;
+    /// POSIX transport, held by pointer because UnixSocketClient is
+    /// neither copyable nor movable and connect() must be able to
+    /// rebuild it on a reconnect.
+    std::unique_ptr<UnixSocketClient> connection_;
+    /// §6.2 partial frames stitched across receive calls; one buffer
+    /// per connection, cleared on (re)connect and on disconnect.
+    std::vector<std::byte> buffered_;
+};
+
+} // namespace apeiron::ipc
