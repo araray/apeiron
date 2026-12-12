@@ -52,8 +52,9 @@
 #include "apeiron/query/Parser.hpp"
 #include "apeiron/query/Executor.hpp"
 
-// Util (T2-12: machine-readable output)
+// Util (T2-12: machine-readable output, T2-19: monoidal aggregation)
 #include "apeiron/util/Json.hpp"
+#include "apeiron/util/Monoid.hpp"
 
 // Session (v0.9.0) — depends on the core, systems and query headers above
 #include "apeiron/ArenaSession.hpp"

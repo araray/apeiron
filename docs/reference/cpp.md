@@ -203,3 +203,17 @@ else
 `link` adds a persisted `EdgeType::Manual` pair and overrides a derived edge of the same nodes in place; `unlink` severs every edge between two entities; `delete_entity` removes an entity, severs its half-edges, clears its tags, notes and metadata, then calls `forget_entity` to re-index the session. `set_tags` replaces the whole tag list, `add_note` appends, `edit_meta` takes a JSON object and stores it compact; `get_tags`, `get_notes` and `read_meta` read them back. Every successful mutation re-persists the edge store and appends one JSON line to the arena's provenance log, `PATH.log`. See the [operations guide](../guides/operations.md#curation-and-the-provenance-log).
 
 See the [algorithm guide](../design/algorithms.md) for score interpretation and the [test sources](../../tests/) for smaller API examples.
+
+## Monoid primitives
+
+[util/Monoid.hpp](../../include/apeiron/util/Monoid.hpp) types the two recurring data-combination patterns as monoids (the v1r0 mathematical-foundation spec, §2.1.2): `ListMergeMonoid<T>` — ordered list concatenation with the empty list as identity — and `FilterMonoid<X>` — predicates under logical AND, with accept-everything as identity. Because both operations are associative, partial results computed on any partition recombine to the same outcome; `parallel_reduce(threads, units, make_part)` exploits exactly that: it computes one partial value per unit on a work-stealing worker pool, then recombines the partials with an adjacent-pair combine tree that preserves unit order, so the result equals the sequential fold at every thread count.
+
+```cpp
+namespace au = apeiron::util;
+using M = au::ListMergeMonoid<std::uint32_t>;
+// scan_chunk(u) filters unit u's slice and returns its survivors;
+// the merged result is exactly the sequential scan's output.
+M::Value hits = au::parallel_reduce<M>(8, units, scan_chunk);
+```
+
+See the [test sources](../../tests/test_monoids.cpp) for the law proofs (identity, associativity, commutativity of the filter monoid) and the parallel-equals-sequential evidence.

@@ -375,6 +375,8 @@ if(BUILD_TESTING)
         tests/test_shell.cpp
         # T2-12: JSON output / export / info introspection tests
         tests/test_json_output.cpp
+        # T2-19: monoidal aggregation primitives (laws + ordered parallel reduce)
+        tests/test_monoids.cpp
     )
 
     target_link_libraries(apeiron_tests PRIVATE
