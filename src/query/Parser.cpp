@@ -884,7 +884,7 @@ ParseResult Parser::parse_snapshot_export() {
                 return std::unexpected(error("duplicate EXPORT SNAPSHOT argument 'layout'"));
             }
             seen_layout = true;
-            auto flag = parse_bool_value();
+            auto flag = value_as_bool(arg.value);
             if (!flag) return std::unexpected(flag.error());
             stmt.layout = *flag;
         } else if (ascii_iequals(arg.name, "persistence")) {
@@ -892,7 +892,7 @@ ParseResult Parser::parse_snapshot_export() {
                 return std::unexpected(error("duplicate EXPORT SNAPSHOT argument 'persistence'"));
             }
             seen_persistence = true;
-            auto flag = parse_bool_value();
+            auto flag = value_as_bool(arg.value);
             if (!flag) return std::unexpected(flag.error());
             stmt.persistence = *flag;
         } else if (ascii_iequals(arg.name, "mapper")) {
@@ -900,7 +900,7 @@ ParseResult Parser::parse_snapshot_export() {
                 return std::unexpected(error("duplicate EXPORT SNAPSHOT argument 'mapper'"));
             }
             seen_mapper = true;
-            auto flag = parse_bool_value();
+            auto flag = value_as_bool(arg.value);
             if (!flag) return std::unexpected(flag.error());
             stmt.mapper = *flag;
         } else {
@@ -1222,26 +1222,17 @@ std::expected<uint32_t, ParseError> Parser::parse_node_id() {
     return static_cast<uint32_t>(v);
 }
 
-std::expected<bool, ParseError> Parser::parse_bool_value() {
-    if (check(TokenType::Identifier)) {
-        if (ascii_iequals(current().lexeme, "true")) {
-            advance();
-            return true;
-        }
-        if (ascii_iequals(current().lexeme, "false")) {
-            advance();
-            return false;
-        }
-    } else if (check(TokenType::Integer)) {
-        const int64_t v = std::stoll(current().lexeme);
-        if (v == 0 || v == 1) {
-            advance();
-            return v == 1;
-        }
+std::expected<bool, ParseError> Parser::value_as_bool(const Value& v) const {
+    // parse_named_args() has already consumed the name=value pair, so the
+    // flag decodes from the parsed Value, not from the token stream.
+    if (auto* s = std::get_if<std::string>(&v)) {
+        if (ascii_iequals(*s, "true"))  return true;
+        if (ascii_iequals(*s, "false")) return false;
+    } else if (auto* i = std::get_if<int64_t>(&v)) {
+        if (*i == 0 || *i == 1) return *i == 1;
     }
     return std::unexpected(error(
-        "expected true or false (or 1/0), got '" +
-        current().lexeme + "'"));
+        "expected true or false (or 1/0), got '" + dump_value(v) + "'"));
 }
 
 // ---- Source parser -----------------------------------------------------------

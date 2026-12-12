@@ -197,8 +197,9 @@ private:
     /// A non-negative integer node/entity id.
     [[nodiscard]] std::expected<uint32_t, ParseError> parse_node_id();
 
-    /// A boolean literal: true/false (case-insensitive) or 1/0.
-    [[nodiscard]] std::expected<bool, ParseError> parse_bool_value();
+    /// Decode an already-parsed named-argument value as a boolean:
+    /// true/false (case-insensitive) or 1/0.
+    [[nodiscard]] std::expected<bool, ParseError> value_as_bool(const Value& v) const;
 
     // -- Source --------------------------------------------------------------
 
