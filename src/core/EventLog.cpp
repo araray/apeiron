@@ -3,17 +3,69 @@
 // Apeiron — EventLog implementation (Tier-3, viz spec §5.5)
 // ============================================================================
 //
-// The in-memory operations land with the groundwork; the byte serialization
-// (write_to/read_from) lands with the wave together with the CH/Physarum
-// wiring.
+// In-memory record/replay landed with the groundwork; this file adds the
+// timeline (origin + stamped record) and the fixed-layout byte
+// serialization consumed by GraphSnapshot's extended data.
 //
 // ============================================================================
 
 #include "apeiron/core/EventLog.hpp"
 
+#include <cstring>
+
 namespace apeiron::core {
 
+namespace {
+
+// Serialized image geometry (see EventLog.hpp for the layout table).
+constexpr std::size_t kCountBytes = 8;  // uint64 event count
+constexpr std::size_t kEventBytes = 22;   // one GraphEvent record
+
+/// Append one fixed-width field (host-endian) to the output buffer.
+template <typename T>
+void append_field(std::vector<std::byte>& out, const T& value) {
+    const auto* bytes = reinterpret_cast<const std::byte*>(&value);
+    out.insert(out.end(), bytes, bytes + sizeof(T));
+}
+
+/// Read one fixed-width field (host-endian), advancing the cursor.
+template <typename T>
+T read_field(const std::byte*& cursor) {
+    T value;
+    std::memcpy(&value, cursor, sizeof(T));
+    cursor += sizeof(T);
+    return value;
+}
+
+} // namespace
+
+// ---- Construction / timeline -------------------------------------------------
+
+EventLog::EventLog()
+    : origin_(std::chrono::steady_clock::now()) {}
+
+uint64_t EventLog::timestamp_us() const {
+    const auto elapsed = std::chrono::steady_clock::now() - origin_;
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(elapsed)
+            .count());
+}
+
+// ---- Recording ---------------------------------------------------------------
+
 void EventLog::record(const GraphEvent& event) {
+    events_.push_back(event);
+}
+
+void EventLog::record(EventType type, uint32_t source, uint32_t target,
+                      float value, uint8_t edge_type) {
+    GraphEvent event{};
+    event.type = type;
+    event.timestamp = timestamp_us();
+    event.source = source;
+    event.target = target;
+    event.value = value;
+    event.edge_type = edge_type;
     events_.push_back(event);
 }
 
@@ -30,7 +82,53 @@ std::vector<GraphEvent> EventLog::events_since(uint64_t timestamp) const {
 }
 
 void EventLog::clear() {
+    // Events are dropped; the timeline origin is retained so timestamps
+    // stay comparable across a clear/record cycle.
     events_.clear();
+}
+
+// ---- Byte serialization --------------------------------------------------------
+
+void EventLog::write_to(std::vector<std::byte>& buffer) const {
+    append_field(buffer, static_cast<uint64_t>(events_.size()));
+    for (const auto& e : events_) {
+        append_field(buffer, static_cast<uint8_t>(e.type));
+        append_field(buffer, e.timestamp);
+        append_field(buffer, e.source);
+        append_field(buffer, e.target);
+        append_field(buffer, e.value);
+        append_field(buffer, e.edge_type);
+    }
+}
+
+void EventLog::read_from(std::span<const std::byte> buffer) {
+    if (buffer.size() < kCountBytes) {
+        return; // Not an image: current contents untouched.
+    }
+
+    const std::byte* cursor = buffer.data();
+    const uint64_t count = read_field<uint64_t>(cursor);
+
+    const uint64_t available =
+        static_cast<uint64_t>(buffer.size() - kCountBytes);
+    if (count > available / kEventBytes) {
+        return; // Truncated image: current contents untouched.
+    }
+
+    // Parse fully first; only a complete image replaces the log.
+    std::vector<GraphEvent> parsed;
+    parsed.reserve(static_cast<std::size_t>(count));
+    for (uint64_t i = 0; i < count; ++i) {
+        GraphEvent e{};
+        e.type = static_cast<EventType>(read_field<uint8_t>(cursor));
+        e.timestamp = read_field<uint64_t>(cursor);
+        e.source = read_field<uint32_t>(cursor);
+        e.target = read_field<uint32_t>(cursor);
+        e.value = read_field<float>(cursor);
+        e.edge_type = read_field<uint8_t>(cursor);
+        parsed.push_back(e);
+    }
+    events_ = std::move(parsed);
 }
 
 } // namespace apeiron::core
