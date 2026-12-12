@@ -3,18 +3,255 @@
 // Apeiron — GraphSnapshot tests (Tier-3, viz spec §2.2 / §9.1)
 // ============================================================================
 //
-// Groundwork: struct shape + defaults only. The wave fills in the round-trip
-// cases (msgpack + JSON, empty graph / single node / 1000 nodes).
+// Coverage required by the viz plan (Phase 8a checklist):
+//   - MessagePack round-trip: write to a temp file, read back, field-by-field
+//     equality — rich snapshot, empty graph, single node, 1000 nodes.
+//   - JSON round-trip over the same graphs (spec: "write manually", read with
+//     the built-in parser; no external JSON dependency).
+//   - Corrupt/garbage files come back as error results — never crash:
+//     missing file, empty file, non-pack bytes, truncated stream, trailing
+//     bytes, non-map roots, wrong/missing version, wrongly-typed fields.
+//   - Schema evolution: unknown keys skipped, absent optional fields default.
+//   - from_session() on a live ingested arena: node/edge contents mirror
+//     the session, layout positions land inside the canvas, the
+//     include_persistence / include_mapper plumbing keeps its vectors empty.
 //
 // ============================================================================
 
+#include "apeiron/Apeiron.hpp"
+
+#include "test_helpers.hpp"
+
+#include <msgpack.hpp>
 #include <gtest/gtest.h>
 
-#include "apeiron/core/GraphSnapshot.hpp"
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <set>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
-TEST(GraphSnapshot, StructShapeAndDefaults)
-{
-    apeiron::core::GraphSnapshot snap;
+using namespace apeiron;
+using apeiron::test::TempFile;
+
+namespace {
+
+using Snapshot = apeiron::core::GraphSnapshot;
+
+/// Test-side twin of the production clip rule: first max_len bytes, cut back
+/// to a UTF-8 character boundary.
+[[nodiscard]] std::string clip_text(std::string_view text,
+                                  std::size_t max_len) {
+    if (text.size() <= max_len) return std::string(text);
+    std::size_t cut = max_len;
+    while (cut > 0 &&
+           (static_cast<unsigned char>(text[cut]) & 0xC0u) == 0x80u) {
+        --cut;
+    }
+    return std::string(text.substr(0, cut));
+}
+
+[[nodiscard]] std::string_view first_line(std::string_view text) {
+    const std::size_t nl = text.find('\n');
+    return nl == std::string_view::npos ? text : text.substr(0, nl);
+}
+
+[[nodiscard]] std::string read_bytes(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    std::ostringstream buffer;
+    buffer << in.rdbuf();
+    return buffer.str();
+}
+
+void write_bytes(const std::filesystem::path& path, std::string_view bytes) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    assert(out && "test helper write_bytes could not open the file");
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+
+/// A snapshot exercising every vector and the awkward corners: embedded
+/// NUL/del bytes, UTF-8, escapes, integral vs raw float32 packing.
+[[nodiscard]] Snapshot rich_snapshot() {
+    Snapshot snap;
+    snap.arena_path = "arenas/main.aprn";
+    snap.embed_dim = 64;
+    snap.timestamp = 1734000000;
+
+    const char raw[] = "nul[\x00]del[\x7f]";
+    const std::string tricky(raw, sizeof(raw) - 1);
+
+    Snapshot::Node a{};
+    a.id = 0;
+    a.community = 2;
+    a.sheaf_score = 0.25f;
+    a.pos_x = 1.5f;
+    a.pos_y = -2.25f;
+    a.degree = 3;
+    a.label = "quote \" slash \\ newline \n tab \t";
+    a.snippet = "plain ascii snippet";
+    snap.nodes.push_back(a);
+
+    Snapshot::Node b{};
+    b.id = 1;
+    b.community = 0;
+    b.sheaf_score = -0.75f;
+    b.pos_x = 3.0e38f;  // above uint64 range: exercises raw float32 packing
+    b.pos_y = 1e-20f;
+    b.degree = 1;
+    b.label = "utf8 \xc3\xa7\xc3\xa3\xe2\x82\xac \xf0\x9f\x98\x80 label";
+    b.snippet = tricky;
+    snap.nodes.push_back(b);
+
+    snap.edges.push_back(Snapshot::Edge{0, 1, 0.5f, 0.0f, 0.0f, 1});
+    snap.edges.push_back(Snapshot::Edge{1, 7, 0.0f, 0.125f, 2.5f, 4});
+
+    snap.persistence_bars.push_back(Snapshot::PersistenceBar{0, 0.0f, 1.0f});
+    snap.persistence_bars.push_back(Snapshot::PersistenceBar{1, 0.5f, 2.25f});
+
+    snap.worst_sheaf_edges.push_back(Snapshot::SheafEdge{0, 1, 0.1f});
+    snap.worst_sheaf_edges.push_back(Snapshot::SheafEdge{1, 2, 0.9f});
+
+    snap.mapper_nodes.push_back(Snapshot::MapperNode{0, 0, 0.1f, {0, 1, 2}});
+    snap.mapper_nodes.push_back(
+        Snapshot::MapperNode{1, 1, 0.5f, {3, 4, 5, 6}});
+    snap.mapper_edges.push_back(Snapshot::Edge{0, 1, 0.75f, 0.0f, 0.0f, 3});
+    return snap;
+}
+
+[[nodiscard]] Snapshot single_node_snapshot() {
+    Snapshot snap;
+    snap.arena_path = "single.aprn";
+    snap.embed_dim = 3;
+    snap.timestamp = 1734000002;
+    snap.nodes.push_back(
+        Snapshot::Node{7, 1, 0.5f, 80.0f, 99.0f, 0, "only", "one node"});
+    return snap;
+}
+
+/// 1000 nodes in a ring (999 undirected edges) — the size the Phase 8a
+/// checklist calls out.
+[[nodiscard]] Snapshot thousand_node_snapshot() {
+    Snapshot snap;
+    snap.arena_path = "big.aprn";
+    snap.embed_dim = 8;
+    snap.timestamp = 42;
+    snap.nodes.reserve(1000);
+    for (uint32_t i = 0; i < 1000; ++i) {
+        Snapshot::Node node{};
+        node.id = i;
+        node.community = i / 100u;
+        node.sheaf_score = static_cast<float>(i) / 1000.0f;
+        node.pos_x = static_cast<float>(i % 160u);
+        node.pos_y = static_cast<float>(i / 160u);
+        node.degree = 2;
+        node.label = "node " + std::to_string(i);
+        node.snippet = "content of node " + std::to_string(i);
+        snap.nodes.push_back(node);
+    }
+    snap.edges.reserve(999);
+    for (uint32_t i = 0; i + 1 < 1000; ++i) {
+        snap.edges.push_back(Snapshot::Edge{i, i + 1, 0.5f, 0.0f, 1.0f,
+                                         static_cast<uint8_t>(i % 5u)});
+    }
+    return snap;
+}
+
+/// Field-by-field lossless-equality check (floats compare exactly — the
+/// MessagePack path is bit-exact and the JSON path re-parses with strtof).
+void expect_identical(const Snapshot& want, const Snapshot& got) {
+    EXPECT_EQ(want.version, got.version);
+    EXPECT_EQ(want.arena_path, got.arena_path);
+    EXPECT_EQ(want.embed_dim, got.embed_dim);
+    EXPECT_EQ(want.timestamp, got.timestamp);
+
+    ASSERT_EQ(want.nodes.size(), got.nodes.size());
+    for (std::size_t i = 0; i < want.nodes.size(); ++i) {
+        SCOPED_TRACE("node " + std::to_string(i));
+        EXPECT_EQ(want.nodes[i].id, got.nodes[i].id);
+        EXPECT_EQ(want.nodes[i].community, got.nodes[i].community);
+        EXPECT_EQ(want.nodes[i].degree, got.nodes[i].degree);
+        EXPECT_EQ(want.nodes[i].sheaf_score, got.nodes[i].sheaf_score);
+        EXPECT_EQ(want.nodes[i].pos_x, got.nodes[i].pos_x);
+        EXPECT_EQ(want.nodes[i].pos_y, got.nodes[i].pos_y);
+        EXPECT_EQ(want.nodes[i].label, got.nodes[i].label);
+        EXPECT_EQ(want.nodes[i].snippet, got.nodes[i].snippet);
+    }
+
+    ASSERT_EQ(want.edges.size(), got.edges.size());
+    for (std::size_t i = 0; i < want.edges.size(); ++i) {
+        SCOPED_TRACE("edge " + std::to_string(i));
+        EXPECT_EQ(want.edges[i].source, got.edges[i].source);
+        EXPECT_EQ(want.edges[i].target, got.edges[i].target);
+        EXPECT_EQ(want.edges[i].weight, got.edges[i].weight);
+        EXPECT_EQ(want.edges[i].conductivity, got.edges[i].conductivity);
+        EXPECT_EQ(want.edges[i].length, got.edges[i].length);
+        EXPECT_EQ(want.edges[i].type, got.edges[i].type);
+    }
+
+    ASSERT_EQ(want.persistence_bars.size(), got.persistence_bars.size());
+    for (std::size_t i = 0; i < want.persistence_bars.size(); ++i) {
+        SCOPED_TRACE("bar " + std::to_string(i));
+        EXPECT_EQ(want.persistence_bars[i].dimension,
+                  got.persistence_bars[i].dimension);
+        EXPECT_EQ(want.persistence_bars[i].birth,
+                  got.persistence_bars[i].birth);
+        EXPECT_EQ(want.persistence_bars[i].death, got.persistence_bars[i].death);
+    }
+
+    ASSERT_EQ(want.worst_sheaf_edges.size(), got.worst_sheaf_edges.size());
+    for (std::size_t i = 0; i < want.worst_sheaf_edges.size(); ++i) {
+        SCOPED_TRACE("sheaf edge " + std::to_string(i));
+        EXPECT_EQ(want.worst_sheaf_edges[i].source,
+                  got.worst_sheaf_edges[i].source);
+        EXPECT_EQ(want.worst_sheaf_edges[i].target,
+                  got.worst_sheaf_edges[i].target);
+        EXPECT_EQ(want.worst_sheaf_edges[i].delta,
+                  got.worst_sheaf_edges[i].delta);
+    }
+
+    ASSERT_EQ(want.mapper_nodes.size(), got.mapper_nodes.size());
+    for (std::size_t i = 0; i < want.mapper_nodes.size(); ++i) {
+        SCOPED_TRACE("mapper node " + std::to_string(i));
+        EXPECT_EQ(want.mapper_nodes[i].id, got.mapper_nodes[i].id);
+        EXPECT_EQ(want.mapper_nodes[i].interval_index,
+                  got.mapper_nodes[i].interval_index);
+        EXPECT_EQ(want.mapper_nodes[i].interval_center,
+                  got.mapper_nodes[i].interval_center);
+        ASSERT_EQ(want.mapper_nodes[i].members.size(),
+                  got.mapper_nodes[i].members.size());
+        for (std::size_t j = 0; j < want.mapper_nodes[i].members.size(); ++j) {
+            EXPECT_EQ(want.mapper_nodes[i].members[j],
+                      got.mapper_nodes[i].members[j]);
+        }
+    }
+
+    ASSERT_EQ(want.mapper_edges.size(), got.mapper_edges.size());
+    for (std::size_t i = 0; i < want.mapper_edges.size(); ++i) {
+        SCOPED_TRACE("mapper edge " + std::to_string(i));
+        EXPECT_EQ(want.mapper_edges[i].source, got.mapper_edges[i].source);
+        EXPECT_EQ(want.mapper_edges[i].target, got.mapper_edges[i].target);
+        EXPECT_EQ(want.mapper_edges[i].weight, got.mapper_edges[i].weight);
+        EXPECT_EQ(want.mapper_edges[i].conductivity,
+                  got.mapper_edges[i].conductivity);
+        EXPECT_EQ(want.mapper_edges[i].length, got.mapper_edges[i].length);
+        EXPECT_EQ(want.mapper_edges[i].type, got.mapper_edges[i].type);
+    }
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Struct shape (groundwork placeholder, kept)
+// ---------------------------------------------------------------------------
+
+TEST(GraphSnapshot, StructShapeAndDefaults) {
+    Snapshot snap;
     EXPECT_EQ(snap.version, 1u);
     EXPECT_EQ(snap.embed_dim, 0u);
     EXPECT_EQ(snap.timestamp, std::uint64_t{0});
@@ -40,4 +277,616 @@ TEST(GraphSnapshot, StructShapeAndDefaults)
     EXPECT_EQ(snap.nodes[0].label, "label");
     EXPECT_EQ(snap.edges.size(), 1u);
     EXPECT_FLOAT_EQ(snap.edges[0].weight, 0.25f);
+}
+
+// ---------------------------------------------------------------------------
+// MessagePack round-trips (lossless, spec §2.2 / Phase 8a)
+// ---------------------------------------------------------------------------
+
+TEST(GraphSnapshot, MsgpackRoundTripRich) {
+    const Snapshot snap = rich_snapshot();
+    TempFile file(".aprn-snap");
+    snap.write_msgpack(file.path());
+    const auto back = Snapshot::read_msgpack(file.path());
+    ASSERT_TRUE(back.has_value()) << back.error();
+    expect_identical(snap, *back);
+}
+
+TEST(GraphSnapshot, MsgpackRoundTripEmptyGraph) {
+    Snapshot snap;
+    snap.arena_path = "empty.aprn";
+    snap.embed_dim = 4;
+    snap.timestamp = 1734000001;
+    TempFile file(".aprn-snap");
+    snap.write_msgpack(file.path());
+    const auto back = Snapshot::read_msgpack(file.path());
+    ASSERT_TRUE(back.has_value()) << back.error();
+    expect_identical(snap, *back);
+    EXPECT_TRUE(back->nodes.empty());
+    EXPECT_TRUE(back->edges.empty());
+}
+
+TEST(GraphSnapshot, MsgpackRoundTripSingleNode) {
+    const Snapshot snap = single_node_snapshot();
+    TempFile file(".aprn-snap");
+    snap.write_msgpack(file.path());
+    const auto back = Snapshot::read_msgpack(file.path());
+    ASSERT_TRUE(back.has_value()) << back.error();
+    expect_identical(snap, *back);
+    EXPECT_EQ(back->nodes.size(), 1u);
+    EXPECT_EQ(back->edges.size(), 0u);
+}
+
+TEST(GraphSnapshot, MsgpackRoundTripThousandNodes) {
+    const Snapshot snap = thousand_node_snapshot();
+    ASSERT_EQ(snap.nodes.size(), std::size_t{1000});
+    ASSERT_EQ(snap.edges.size(), std::size_t{999});
+    TempFile file(".aprn-snap");
+    snap.write_msgpack(file.path());
+    const auto back = Snapshot::read_msgpack(file.path());
+    ASSERT_TRUE(back.has_value()) << back.error();
+    expect_identical(snap, *back);
+}
+
+// ---------------------------------------------------------------------------
+// MessagePack corruption / rejection (errors, never crashes)
+// ---------------------------------------------------------------------------
+
+TEST(GraphSnapshot, MsgpackReadMissingFileFails) {
+    const auto result =
+        Snapshot::read_msgpack("/nonexistent/snapshot.aprn-snap");
+    ASSERT_FALSE(result.has_value());
+    EXPECT_NE(result.error().find("cannot open"), std::string::npos)
+        << result.error();
+}
+
+TEST(GraphSnapshot, MsgpackReadEmptyFileFails) {
+    TempFile file(".aprn-snap");
+    write_bytes(file.path(), "");
+    const auto result = Snapshot::read_msgpack(file.path());
+    ASSERT_FALSE(result.has_value());
+    EXPECT_NE(result.error().find("empty"), std::string::npos)
+        << result.error();
+}
+
+TEST(GraphSnapshot, MsgpackReadGarbageBytesFails) {
+    TempFile file(".aprn-snap");
+    write_bytes(file.path(), "definitely not a msgpack snapshot at all");
+    const auto result = Snapshot::read_msgpack(file.path());
+    ASSERT_FALSE(result.has_value()) << result.error();
+}
+
+TEST(GraphSnapshot, MsgpackReadTruncatedFileFails) {
+    const Snapshot snap = rich_snapshot();
+    TempFile file(".aprn-snap");
+    snap.write_msgpack(file.path());
+    const std::string full = read_bytes(file.path());
+    ASSERT_GT(full.size(), std::size_t{10});
+    write_bytes(file.path(),
+               std::string_view(full).substr(0, full.size() / 2));
+    const auto result = Snapshot::read_msgpack(file.path());
+    ASSERT_FALSE(result.has_value()) << result.error();
+}
+
+TEST(GraphSnapshot, MsgpackTrailingBytesRejected) {
+    const Snapshot snap = rich_snapshot();
+    TempFile file(".aprn-snap");
+    snap.write_msgpack(file.path());
+    std::string full = read_bytes(file.path());
+    full += 'X';
+    write_bytes(file.path(), full);
+    const auto result = Snapshot::read_msgpack(file.path());
+    ASSERT_FALSE(result.has_value());
+    EXPECT_NE(result.error().find("trailing"), std::string::npos)
+        << result.error();
+}
+
+TEST(GraphSnapshot, MsgpackRejectsNonMapRoots) {
+    // A bare fixint parses as valid MessagePack but is not a snapshot.
+    {
+        msgpack::sbuffer buf;
+        msgpack::packer<msgpack::sbuffer> pk(buf);
+        pk.pack(7u);
+        TempFile file(".aprn-snap");
+        write_bytes(file.path(),
+                   std::string_view(buf.data(), buf.size()));
+        const auto result = Snapshot::read_msgpack(file.path());
+        ASSERT_FALSE(result.has_value());
+        EXPECT_NE(result.error().find("expected a map"), std::string::npos)
+            << result.error();
+    }
+    // An array root is equally rejected.
+    {
+        msgpack::sbuffer buf;
+        msgpack::packer<msgpack::sbuffer> pk(buf);
+        pk.pack_array(2);
+        pk.pack(1u);
+        pk.pack(2u);
+        TempFile file(".aprn-snap");
+        write_bytes(file.path(),
+                   std::string_view(buf.data(), buf.size()));
+        const auto result = Snapshot::read_msgpack(file.path());
+        ASSERT_FALSE(result.has_value());
+        EXPECT_NE(result.error().find("expected a map"), std::string::npos)
+            << result.error();
+    }
+}
+
+TEST(GraphSnapshot, MsgpackRejectsWrongVersion) {
+    msgpack::sbuffer buf;
+    msgpack::packer<msgpack::sbuffer> pk(buf);
+    pk.pack_map(1);
+    pk.pack("version");
+    pk.pack(2u);
+    TempFile file(".aprn-snap");
+    write_bytes(file.path(), std::string_view(buf.data(), buf.size()));
+    const auto result = Snapshot::read_msgpack(file.path());
+    ASSERT_FALSE(result.has_value());
+    EXPECT_NE(result.error().find("version"), std::string::npos)
+        << result.error();
+}
+
+TEST(GraphSnapshot, MsgpackRejectsMissingVersion) {
+    msgpack::sbuffer buf;
+    msgpack::packer<msgpack::sbuffer> pk(buf);
+    pk.pack_map(1);
+    pk.pack("embed_dim");
+    pk.pack(4u);
+    TempFile file(".aprn-snap");
+    write_bytes(file.path(), std::string_view(buf.data(), buf.size()));
+    const auto result = Snapshot::read_msgpack(file.path());
+    ASSERT_FALSE(result.has_value());
+    EXPECT_NE(result.error().find("version"), std::string::npos)
+        << result.error();
+}
+
+TEST(GraphSnapshot, MsgpackRejectsWronglyTypedFields) {
+    // Node entry is not a map.
+    {
+        msgpack::sbuffer buf;
+        msgpack::packer<msgpack::sbuffer> pk(buf);
+        pk.pack_map(2);
+        pk.pack("version");
+        pk.pack(1u);
+        pk.pack("nodes");
+        pk.pack_array(1);
+        pk.pack(5u);
+        TempFile file(".aprn-snap");
+        write_bytes(file.path(), std::string_view(buf.data(), buf.size()));
+        const auto result = Snapshot::read_msgpack(file.path());
+        ASSERT_FALSE(result.has_value());
+        EXPECT_NE(result.error().find("nodes[0]"), std::string::npos)
+            << result.error();
+    }
+    // label holds an integer.
+    {
+        msgpack::sbuffer buf;
+        msgpack::packer<msgpack::sbuffer> pk(buf);
+        pk.pack_map(2);
+        pk.pack("version");
+        pk.pack(1u);
+        pk.pack("nodes");
+        pk.pack_array(1);
+        pk.pack_map(2);
+        pk.pack("id");
+        pk.pack(0u);
+        pk.pack("label");
+        pk.pack(7);
+        TempFile file(".aprn-snap");
+        write_bytes(file.path(), std::string_view(buf.data(), buf.size()));
+        const auto result = Snapshot::read_msgpack(file.path());
+        ASSERT_FALSE(result.has_value());
+        EXPECT_NE(result.error().find("nodes[0].label"), std::string::npos)
+            << result.error();
+    }
+    // version holds a string.
+    {
+        msgpack::sbuffer buf;
+        msgpack::packer<msgpack::sbuffer> pk(buf);
+        pk.pack_map(1);
+        pk.pack("version");
+        pk.pack(std::string("1"));
+        TempFile file(".aprn-snap");
+        write_bytes(file.path(), std::string_view(buf.data(), buf.size()));
+        const auto result = Snapshot::read_msgpack(file.path());
+        ASSERT_FALSE(result.has_value());
+        EXPECT_NE(result.error().find("version"), std::string::npos)
+            << result.error();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MessagePack schema evolution (spec §2.2.3: map-based, new fields survive)
+// ---------------------------------------------------------------------------
+
+TEST(GraphSnapshot, MsgpackToleratesUnknownAndMissingFields) {
+    msgpack::sbuffer buf;
+    msgpack::packer<msgpack::sbuffer> pk(buf);
+    pk.pack_map(4);
+    pk.pack("version");
+    pk.pack(1u);
+    pk.pack("embed_dim");
+    pk.pack(7u);
+    pk.pack("future_field");
+    pk.pack("unknown to this reader");
+    pk.pack("timestamp");
+    pk.pack(std::uint64_t{99});
+    TempFile file(".aprn-snap");
+    write_bytes(file.path(), std::string_view(buf.data(), buf.size()));
+
+    const auto result = Snapshot::read_msgpack(file.path());
+    ASSERT_TRUE(result.has_value()) << result.error();
+    EXPECT_EQ(result->version, 1u);
+    EXPECT_EQ(result->embed_dim, 7u);
+    EXPECT_EQ(result->timestamp, std::uint64_t{99});
+    EXPECT_EQ(result->arena_path, "");
+    EXPECT_TRUE(result->nodes.empty());
+    EXPECT_TRUE(result->edges.empty());
+    EXPECT_TRUE(result->persistence_bars.empty());
+    EXPECT_TRUE(result->worst_sheaf_edges.empty());
+    EXPECT_TRUE(result->mapper_nodes.empty());
+    EXPECT_TRUE(result->mapper_edges.empty());
+}
+
+// ---------------------------------------------------------------------------
+// JSON round-trips (fallback format, .aprn-snap.json)
+// ---------------------------------------------------------------------------
+
+TEST(GraphSnapshot, JsonRoundTripRich) {
+    const Snapshot snap = rich_snapshot();
+    TempFile file(".aprn-snap.json");
+    snap.write_json(file.path());
+    const auto back = Snapshot::read_json(file.path());
+    ASSERT_TRUE(back.has_value()) << back.error();
+    expect_identical(snap, *back);
+}
+
+TEST(GraphSnapshot, JsonRoundTripEmptyGraph) {
+    Snapshot snap;
+    snap.arena_path = "empty.aprn";
+    snap.embed_dim = 4;
+    snap.timestamp = 1734000001;
+    TempFile file(".aprn-snap.json");
+    snap.write_json(file.path());
+    const auto back = Snapshot::read_json(file.path());
+    ASSERT_TRUE(back.has_value()) << back.error();
+    expect_identical(snap, *back);
+}
+
+TEST(GraphSnapshot, JsonRoundTripSingleNode) {
+    const Snapshot snap = single_node_snapshot();
+    TempFile file(".aprn-snap.json");
+    snap.write_json(file.path());
+    const auto back = Snapshot::read_json(file.path());
+    ASSERT_TRUE(back.has_value()) << back.error();
+    expect_identical(snap, *back);
+}
+
+TEST(GraphSnapshot, JsonRoundTripThousandNodes) {
+    const Snapshot snap = thousand_node_snapshot();
+    TempFile file(".aprn-snap.json");
+    snap.write_json(file.path());
+    const auto back = Snapshot::read_json(file.path());
+    ASSERT_TRUE(back.has_value()) << back.error();
+    expect_identical(snap, *back);
+}
+
+// ---------------------------------------------------------------------------
+// JSON corruption / rejection (errors, never crashes)
+// ---------------------------------------------------------------------------
+
+TEST(GraphSnapshot, JsonReadMissingFileFails) {
+    const auto result =
+        Snapshot::read_json("/nonexistent/snapshot.aprn-snap.json");
+    ASSERT_FALSE(result.has_value());
+    EXPECT_NE(result.error().find("cannot open"), std::string::npos)
+        << result.error();
+}
+
+TEST(GraphSnapshot, JsonReadGarbageDocumentsFail) {
+    const std::string bad_deep(80, '[');
+    const std::string_view bad[] = {
+        "",                                  // empty document
+        "{",                                  // unterminated object
+        "{\"version\": 1,}",                  // trailing comma
+        "{ invalid }",                        // bare token key
+        "{'single-quoted': 1}",              // single quotes
+        "{\"a\": \"\\u12\"}",                // truncated \u escape
+        "{\"a\": \"\\q\"}",                   // invalid escape char
+        "{\"version\": 1} trailing",           // trailing bytes
+        "{\"version\": 1, \"nodes\": [}",     // unterminated array
+        bad_deep,                             // nesting beyond the guard
+    };
+    for (const std::string_view text : bad) {
+        SCOPED_TRACE(text);
+        TempFile file(".aprn-snap.json");
+        write_bytes(file.path(), text);
+        const auto result = Snapshot::read_json(file.path());
+        ASSERT_FALSE(result.has_value()) << result.error();
+        EXPECT_FALSE(result.error().empty());
+    }
+}
+
+TEST(GraphSnapshot, JsonRejectsNonObjectRoots) {
+    const std::string_view roots[] = {
+        "[1, 2, 3]",
+        "\"just a string\"",
+        "123",
+        "null",
+        "true",
+    };
+    for (const std::string_view text : roots) {
+        SCOPED_TRACE(text);
+        TempFile file(".aprn-snap.json");
+        write_bytes(file.path(), text);
+        const auto result = Snapshot::read_json(file.path());
+        ASSERT_FALSE(result.has_value());
+        EXPECT_NE(result.error().find("expected a map"), std::string::npos)
+            << result.error();
+    }
+}
+
+TEST(GraphSnapshot, JsonRejectsWrongVersion) {
+    // version 2
+    {
+        TempFile file(".aprn-snap.json");
+        write_bytes(file.path(), "{\"version\": 2}");
+        const auto result = Snapshot::read_json(file.path());
+        ASSERT_FALSE(result.has_value());
+        EXPECT_NE(result.error().find("version"), std::string::npos)
+            << result.error();
+    }
+    // version as a string
+    {
+        TempFile file(".aprn-snap.json");
+        write_bytes(file.path(), "{\"version\": \"1\"}");
+        const auto result = Snapshot::read_json(file.path());
+        ASSERT_FALSE(result.has_value());
+        EXPECT_NE(result.error().find("version"), std::string::npos)
+            << result.error();
+    }
+}
+
+TEST(GraphSnapshot, JsonRejectsMissingVersion) {
+    TempFile file(".aprn-snap.json");
+    write_bytes(file.path(), "{\"embed_dim\": 3}");
+    const auto result = Snapshot::read_json(file.path());
+    ASSERT_FALSE(result.has_value());
+    EXPECT_NE(result.error().find("version"), std::string::npos)
+        << result.error();
+}
+
+TEST(GraphSnapshot, JsonRejectsWronglyTypedFields) {
+    // id holds a string.
+    {
+        TempFile file(".aprn-snap.json");
+        write_bytes(file.path(),
+                   "{\"version\": 1, \"nodes\": [{\"id\": \"zero\"}]}");
+        const auto result = Snapshot::read_json(file.path());
+        ASSERT_FALSE(result.has_value());
+        EXPECT_NE(result.error().find("nodes[0].id"), std::string::npos)
+            << result.error();
+    }
+    // label holds null.
+    {
+        TempFile file(".aprn-snap.json");
+        write_bytes(file.path(),
+                   "{\"version\": 1, \"nodes\": [{\"label\": null}]}");
+        const auto result = Snapshot::read_json(file.path());
+        ASSERT_FALSE(result.has_value());
+        EXPECT_NE(result.error().find("nodes[0].label"), std::string::npos)
+            << result.error();
+    }
+    // pos_x overflows float.
+    {
+        TempFile file(".aprn-snap.json");
+        write_bytes(file.path(),
+                   "{\"version\": 1, \"nodes\": [{\"pos_x\": 1e999}]}");
+        const auto result = Snapshot::read_json(file.path());
+        ASSERT_FALSE(result.has_value());
+        EXPECT_NE(result.error().find("pos_x"), std::string::npos)
+            << result.error();
+    }
+    // nodes holds an object instead of an array.
+    {
+        TempFile file(".aprn-snap.json");
+        write_bytes(file.path(),
+                   "{\"version\": 1, \"nodes\": {\"a\": 1}}");
+        const auto result = Snapshot::read_json(file.path());
+        ASSERT_FALSE(result.has_value());
+        EXPECT_NE(result.error().find("nodes"), std::string::npos)
+            << result.error();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON schema evolution (unknown keys skipped, absent optional fields default)
+// ---------------------------------------------------------------------------
+
+TEST(GraphSnapshot, JsonToleratesUnknownAndMissingFields) {
+    TempFile file(".aprn-snap.json");
+    write_bytes(file.path(),
+               "{\"version\": 1, \"embed_dim\": 9, "
+               "\"future_key\": {\"deep\": [1, 2, {\"deeper\": true}]}, "
+               "\"timestamp\": 88}");
+    const auto result = Snapshot::read_json(file.path());
+    ASSERT_TRUE(result.has_value()) << result.error();
+    EXPECT_EQ(result->version, 1u);
+    EXPECT_EQ(result->embed_dim, 9u);
+    EXPECT_EQ(result->timestamp, std::uint64_t{88});
+    EXPECT_EQ(result->arena_path, "");
+    EXPECT_TRUE(result->nodes.empty());
+    EXPECT_TRUE(result->edges.empty());
+    EXPECT_TRUE(result->persistence_bars.empty());
+    EXPECT_TRUE(result->worst_sheaf_edges.empty());
+    EXPECT_TRUE(result->mapper_nodes.empty());
+    EXPECT_TRUE(result->mapper_edges.empty());
+}
+
+// ---------------------------------------------------------------------------
+// from_session() — live arena fixture (pattern of test_arena_session.cpp)
+// ---------------------------------------------------------------------------
+
+class GraphSnapshotFromSessionTest : public ::testing::Test {
+protected:
+    static constexpr uint32_t kDim = 16;
+    static constexpr uint64_t kSeed = 12345;
+
+    void SetUp() override {
+        core::ArenaOptions opts;
+        opts.path = arena_file_.path();
+        opts.size_mb = 8;
+        opts.entity_capacity = 1024;
+        arena_ = std::make_unique<core::HyperArena>(opts);
+    }
+
+    /// Ingest a multi-chunk document with the stub embedder.
+    /// Keeps the writer arena open (a second read mapping is fine).
+    void ingest_document(const std::string& text) {
+        TempFile doc(".txt");
+        {
+            std::ofstream out(doc.path());
+            out << text;
+        }
+
+        auto embedder =
+            std::make_unique<systems::StubEmbeddingProvider>(kDim, kSeed);
+        systems::IngestConfig cfg;
+        cfg.chunk.chunk_size = 128;
+        cfg.chunk.chunk_overlap = 16;
+        cfg.chunk.min_chunk_len = 16;
+        cfg.graph_k = 5;
+
+        systems::IngestPipeline pipeline(*arena_, std::move(embedder), cfg);
+        auto result = pipeline.ingest_file(doc.path());
+        ASSERT_TRUE(result.has_value()) << result.error();
+        arena_->flush();
+    }
+
+    /// Title line first (it becomes the label), then a long body so the text
+    /// accessor returns chunks worth clipping.
+    [[nodiscard]] static std::string sample_document() {
+        std::string text = "Titles: the first line becomes the label.\n";
+        for (int i = 0; i < 40; ++i) {
+            text += "Sentence " + std::to_string(i) +
+                    " carries enough words to span several chunks. ";
+        }
+        return text;
+    }
+
+    TempFile arena_file_;
+    std::unique_ptr<core::HyperArena> arena_;
+};
+
+TEST_F(GraphSnapshotFromSessionTest, MirrorsLiveSession) {
+    ingest_document(sample_document());
+    auto session = ArenaSession::open(arena_file_.string());
+    ASSERT_TRUE(session.has_value());
+    const core::Graph& graph = session->graph();
+    ASSERT_GT(graph.num_nodes(), 0u);
+
+    // include_persistence / include_mapper are plumbing: pass them as true to
+    // pin that the optional vectors stay empty (honest scope, see header).
+    const Snapshot snap = Snapshot::from_session(*session,
+                                                /*include_persistence*/ true,
+                                                /*include_mapper*/ true,
+                                                /*include_layout*/ true);
+
+    EXPECT_EQ(snap.version, 1u);
+    EXPECT_EQ(snap.embed_dim, kDim);
+    EXPECT_TRUE(snap.arena_path.empty());  // the caller stamps the path
+    EXPECT_GT(snap.timestamp, std::uint64_t{1600000000});
+    EXPECT_TRUE(snap.persistence_bars.empty());
+    EXPECT_TRUE(snap.worst_sheaf_edges.empty());
+    EXPECT_TRUE(snap.mapper_nodes.empty());
+    EXPECT_TRUE(snap.mapper_edges.empty());
+
+    ASSERT_EQ(snap.nodes.size(), static_cast<std::size_t>(graph.num_nodes()));
+    const auto& labels = session->communities();
+    for (uint32_t i = 0; i < graph.num_nodes(); ++i) {
+        SCOPED_TRACE("node " + std::to_string(i));
+        const auto& node = snap.nodes[i];
+        EXPECT_EQ(node.id, i);
+        EXPECT_EQ(node.community,
+                  i < labels.size() ? labels[i] : 0u);
+        EXPECT_FLOAT_EQ(node.sheaf_score, 0.0f);  // computed on demand
+        EXPECT_EQ(node.degree, graph.degree(i));
+        const std::string text = session->get_text(i);
+        EXPECT_EQ(node.snippet, clip_text(text, kDefaultSnippetMaxLen));
+        EXPECT_EQ(node.label,
+                  clip_text(first_line(text), kDefaultSnippetMaxLen));
+        // to_pixels() clamps to [0, canvas-1].
+        EXPECT_GE(node.pos_x, 0.0f);
+        EXPECT_LE(node.pos_x, 159.0f);
+        EXPECT_GE(node.pos_y, 0.0f);
+        EXPECT_LE(node.pos_y, 99.0f);
+    }
+
+    // Edges: each undirected edge once (draw_map convention), no duplicates,
+    // mirrored weight/type from the graph, zeroed conductivity/length.
+    std::set<std::pair<uint32_t, uint32_t>> pairs;
+    for (const auto& edge : snap.edges) {
+        SCOPED_TRACE("edge " + std::to_string(edge.source) + "->" +
+                    std::to_string(edge.target));
+        EXPECT_LT(edge.source, edge.target);
+        const auto nbrs = graph.neighbors(edge.source);
+        const auto it = std::find_if(
+            nbrs.begin(), nbrs.end(), [&](const core::HalfEdge& half) {
+                return half.target == edge.target;
+            });
+        ASSERT_NE(it, nbrs.end());
+        EXPECT_EQ(edge.weight, it->weight);
+        EXPECT_EQ(edge.type, static_cast<uint8_t>(it->type));
+        EXPECT_FLOAT_EQ(edge.conductivity, 0.0f);  // not tracked per-edge yet
+        EXPECT_FLOAT_EQ(edge.length, 0.0f);       // not tracked per-edge yet
+        const auto [_, inserted] = pairs.emplace(edge.source, edge.target);
+        EXPECT_TRUE(inserted);
+    }
+    std::size_t expected_edges = 0;
+    for (uint32_t u = 0; u < graph.num_nodes(); ++u) {
+        for (const auto& half : graph.neighbors(u)) {
+            if (half.target > u) ++expected_edges;
+        }
+    }
+    EXPECT_EQ(snap.edges.size(), expected_edges);
+}
+
+TEST_F(GraphSnapshotFromSessionTest, LayoutDisabledLeavesZeroPositions) {
+    ingest_document(sample_document());
+    auto session = ArenaSession::open(arena_file_.string());
+    ASSERT_TRUE(session.has_value());
+
+    const Snapshot snap =
+        Snapshot::from_session(*session, false, false, /*include_layout*/ false);
+    ASSERT_FALSE(snap.nodes.empty());
+    for (const auto& node : snap.nodes) {
+        EXPECT_FLOAT_EQ(node.pos_x, 0.0f);
+        EXPECT_FLOAT_EQ(node.pos_y, 0.0f);
+    }
+}
+
+TEST_F(GraphSnapshotFromSessionTest, SessionSnapshotRoundTripsMsgpack) {
+    ingest_document(sample_document());
+    auto session = ArenaSession::open(arena_file_.string());
+    ASSERT_TRUE(session.has_value());
+
+    const Snapshot snap = Snapshot::from_session(*session);
+    TempFile file(".aprn-snap");
+    snap.write_msgpack(file.path());
+    const auto back = Snapshot::read_msgpack(file.path());
+    ASSERT_TRUE(back.has_value()) << back.error();
+    expect_identical(snap, *back);
+}
+
+TEST_F(GraphSnapshotFromSessionTest, SessionSnapshotRoundTripsJson) {
+    ingest_document(sample_document());
+    auto session = ArenaSession::open(arena_file_.string());
+    ASSERT_TRUE(session.has_value());
+
+    const Snapshot snap = Snapshot::from_session(*session);
+    TempFile file(".aprn-snap.json");
+    snap.write_json(file.path());
+    const auto back = Snapshot::read_json(file.path());
+    ASSERT_TRUE(back.has_value()) << back.error();
+    expect_identical(snap, *back);
 }

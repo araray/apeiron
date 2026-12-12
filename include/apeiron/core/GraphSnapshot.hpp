@@ -92,6 +92,19 @@ struct GraphSnapshot {
     std::vector<Edge> mapper_edges;       ///< Reeb graph edges
 
     // --- Serialization ---
+    //
+    // Map-based encodings with string keys, one nested map per node/edge/bar
+    // (spec §2.2.3: schema evolution): readers skip unknown keys and keep
+    // defaults for absent optional fields; only "version" is required and it
+    // must be 1.
+    //
+    // Failure policy: the writers throw std::runtime_error on IO failure (the
+    // MemoryMap precedent for void-returning IO); the readers never throw —
+    // a truncated, corrupt or wrongly-versioned file comes back as an
+    // error string. The JSON text format cannot carry non-finite floats
+    // (util::json_number writes them as null and the reader rejects a
+    // null in a float field); the MessagePack path round-trips floats
+    // bit-exactly.
     void write_msgpack(const std::filesystem::path& path) const;
     [[nodiscard]] static std::expected<GraphSnapshot, std::string>
         read_msgpack(const std::filesystem::path& path);
@@ -103,7 +116,22 @@ struct GraphSnapshot {
     // --- Construction from live state ---
     // Spec names this from_context(const DataContext&); the engine's live
     // context today is ArenaSession, so the factory reads the session
-    // (graph, communities, sheaf scores, layout state) read-only.
+    // (graph, communities, texts, layout state) read-only.
+    //
+    // Honest scope (Tier-3 wave 1):
+    //  - sheaf_score is 0 for every node — SheafConsistency runs on demand
+    //    by callers, never inside the factory.
+    //  - edge conductivity/length are 0 — per-edge live values are not
+    //    tracked meaningfully on sessions yet.
+    //  - include_persistence / include_mapper are accepted plumbing but the
+    //    corresponding vectors stay EMPTY: ArenaSession does not expose
+    //    live PH barcodes or Mapper skeletons yet.
+    //  - arena_path stays empty — the caller/hook stamps the real path.
+    //  - label = the node's first text line, snippet = its opening text;
+    //    both clipped at kDefaultSnippetMaxLen bytes, UTF-8-boundary safe.
+    //  - pos_x/pos_y come from a ForceLayout pass mapped to a 160x100
+    //    pixel canvas (0/0 when include_layout is false or the graph is
+    //    empty); layout is deterministic (fixed seed).
     [[nodiscard]] static GraphSnapshot from_session(
         const ArenaSession& session,
         bool include_persistence = false,
