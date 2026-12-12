@@ -594,6 +594,11 @@ struct AppState {
     bool menu_open = false;
     float menu_pos_x = 0.0f;
     float menu_pos_y = 0.0f;
+    // §4.1.5 node drag: the grabbed node while the left button holds
+    // (the pin outlives the drag; see update_camera).
+    uint32_t drag_node = apeiron::core::kInvalidNode;
+    // §4.7 theme sidecar path (set once in main; cycle_theme writes it).
+    std::string theme_state;
     // 9c (§6.4): live engine link. connect_path stays set even while the
     // client is down — the status line's "(offline)" state needs it; the
     // replay log is the phase-10 seam: every drained EventBatch
@@ -641,6 +646,14 @@ void cycle_theme(AppState& app, apeiron::viz::VizEngine& engine) {
     apeiron::viz::apply_theme(t);
     engine.set_clear_color(t.background.x, t.background.y, t.background.z,
                           t.background.w);
+    // §4.7: persist the choice in the sidecar next to the config —
+    // best-effort, a failed write never disturbs the live cycle.
+    if (!app.theme_state.empty()) {
+        (void)apeiron::viz::save_theme(
+            app.theme_state,
+            apeiron::viz::kThemeNames[static_cast<size_t>(
+                app.theme_index)]);
+    }
 }
 
 /// §4.1.5 "Re-layout" (the lens button and the L key): re-seed the
@@ -660,6 +673,9 @@ void relayout(AppState& app) {
                                       static_cast<apeiron::core::EdgeType>(e.type));
         }
     }
+    // §4.1.5: a user-requested relayout discards manual pins (pins
+    // survive init(), so the drop has to be explicit).
+    app.layout.layout.clear_pins();
     app.layout.layout.init(app.layout.graph);
     app.layout.active = true;
     app.layout.ran = true;
@@ -698,6 +714,43 @@ void update_camera(AppState& app, int pw, int ph) {
         // without a polygon changes nothing.
         const bool lasso = ImGui::IsKeyDown(ImGuiKey_LeftShift) ||
                             ImGui::IsKeyDown(ImGuiKey_RightShift);
+        // §4.1.5 node drag: press on a node grabs it (the §5.5 replay
+        // reconstruction is read-only, so picking there never grabs);
+        // while held, the cursor's world coords write BOTH the live
+        // snapshot and the layout engine, and pin() holds the node
+        // there across layout iterations. The pin outlives the release —
+        // manual adjustments persist until an Unpin or a relayout.
+        if (!lasso && io.MouseClicked[ImGuiMouseButton_Left]) {
+            const uint32_t grabbed =
+                apeiron::viz::GraphRenderer::pick_node(
+                    canvas_snapshot(app), app.camera, 0.0f, 0.0f, w, h,
+                    mx, my, app.renderer.options());
+            app.drag_node =
+                !app.replay_showing && grabbed != apeiron::core::kInvalidNode
+                    ? grabbed
+                    : apeiron::core::kInvalidNode;
+        }
+        const bool node_drag = app.drag_node != apeiron::core::kInvalidNode;
+        if (node_drag && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+            app.drag_node = apeiron::core::kInvalidNode;  // pin persists
+        }
+        if (node_drag && io.MouseDown[ImGuiMouseButton_Left]) {
+            const apeiron::viz::Vec2 world =
+                app.camera.screen_to_world(mx, my, viewport);
+            if (app.drag_node < app.snap.nodes.size()) {
+                app.snap.nodes[app.drag_node].pos_x = world.x;
+                app.snap.nodes[app.drag_node].pos_y = world.y;
+            }
+            if (app.layout.ran) {
+                std::vector<apeiron::ui::NodePos>& pos =
+                    app.layout.layout.positions_mut();
+                if (app.drag_node < pos.size()) {
+                    pos[app.drag_node].x = world.x;
+                    pos[app.drag_node].y = world.y;
+                }
+                app.layout.layout.pin(app.drag_node);
+            }
+        }
         if (io.MouseWheel != 0.0f) {
             const float factor =
                 std::pow(1.0f + app.camera.zoom_speed, io.MouseWheel);
@@ -705,7 +758,7 @@ void update_camera(AppState& app, int pw, int ph) {
         }
         if (lasso && io.MouseDown[ImGuiMouseButton_Left]) {
             app.lasso_points.push_back({mx, my});
-        } else if (!lasso && io.MouseDown[ImGuiMouseButton_Left]) {
+        } else if (!lasso && !node_drag && io.MouseDown[ImGuiMouseButton_Left]) {
             app.camera.pan_by(io.MouseDelta.x, io.MouseDelta.y);
         }
         if (!lasso && io.MouseClicked[ImGuiMouseButton_Left]) {
@@ -941,6 +994,15 @@ void draw_node_context_menu(AppState& app,
                                  fitted.zoom);
             app.menu_open = false;
         }
+        // §4.1.5: dragging pins a node (the layout holds it in place);
+        // Unpin releases it back to the layout's mercy. Offered greyed
+        // out while the node carries no pin.
+        const bool is_pinned =
+            app.layout.layout.pinned().count(app.menu_node) > 0;
+        if (ImGui::MenuItem("Unpin node", nullptr, false, is_pinned)) {
+            app.layout.layout.unpin(app.menu_node);
+            app.menu_open = false;
+        }
         const bool have_pair = app.selected != apeiron::core::kInvalidNode &&
                               app.selected != app.menu_node;
         const std::string pathfind_cql =
@@ -1001,7 +1063,12 @@ bool frame(AppState& app, apeiron::viz::VizEngine& engine,
     // canvas this same frame. CommandResults land in the command bar as
     // text: a synthesized QueryResult through the same append path the
     // local runs use (IPC results are text-only — the 9c pin).
-    if (app.ipc && app.ipc->is_connected()) {
+    // §6.4 step 4 + auto-reconnect: the drain runs whenever a client
+    // exists — while the link is down poll() itself retries
+    // connect()+send_heartbeat() on its fixed 2 s cadence, so a
+    // restarted engine is picked up without user action and this block
+    // starts draining again the moment it is.
+    if (app.ipc) {
         app.ipc->poll(kIpcPollBudgetMs, app.snap, app.replay,
                       [&app](const apeiron::ipc::CommandResult& result) {
                           apeiron::query::QueryResult qr;
@@ -1411,7 +1478,23 @@ int main(int argc, char* argv[]) {
     const VizConfig cfg = load_viz_config(config_path_arg);
 
     AppState app;
-    app.theme_index = theme_index_of(cfg.theme);
+    // §4.7 theme persistence: the sidecar next to the loaded config
+    // (or ~/.config/aprn when no file is in play) overrides the
+    // config's theme — the remembered cycle position wins. A saved
+    // name outside the built-in cycle is ignored, never applied.
+    app.theme_state = apeiron::viz::theme_state_path(
+        find_config_path(config_path_arg));
+    std::string theme_name = cfg.theme;
+    if (const std::optional<std::string> saved =
+            apeiron::viz::load_theme(app.theme_state)) {
+        for (int i = 0; i < apeiron::viz::kThemeCount; ++i) {
+            if (*saved == apeiron::viz::kThemeNames[i]) {
+                theme_name = *saved;
+                break;
+            }
+        }
+    }
+    app.theme_index = theme_index_of(theme_name);
     if (!snapshot_path.empty()) {
         auto snap = load_snapshot(snapshot_path);
         if (!snap) {
@@ -1464,7 +1547,7 @@ int main(int argc, char* argv[]) {
     options.height = cfg.window_height;
     if (have_width) options.width = cli_width;  // CLI beats the file
     if (have_height) options.height = cli_height;
-    options.theme = cfg.theme.c_str();
+    options.theme = theme_name.c_str();  // §4.7: the persisted choice
     options.target_fps = cfg.target_fps;
     options.msaa_samples = cfg.msaa_samples;
 

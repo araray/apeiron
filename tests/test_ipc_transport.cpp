@@ -598,7 +598,8 @@ TEST(IpcTransport, NamedPipeClassesAreWin32Only)
 {
 #ifdef _WIN32
     // Compile-level proof on Win32: both pipe classes exist and honor the
-    // Connection shape (their I/O bodies still throw — §6.1 gap log).
+    // Connection shape (their I/O bodies are the real named-pipe calls
+    // in WinConnection.cpp; runtime proof needs actual Windows).
     static_assert(std::is_base_of_v<apeiron::ipc::Connection,
                                   apeiron::ipc::NamedPipeServer>);
     static_assert(std::is_base_of_v<apeiron::ipc::Connection,
