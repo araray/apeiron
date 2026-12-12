@@ -394,6 +394,7 @@ if(APEIRON_BUILD_VIZ)
         src/viz/GraphRenderer.cpp
         src/viz/InspectorPanel.cpp
         src/viz/VizEngine.cpp
+        src/viz/LensControls.cpp
         src/viz/Theme.cpp
         src/viz/CommandBar.cpp
     )
