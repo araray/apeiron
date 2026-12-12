@@ -52,6 +52,12 @@
 #include "apeiron/ui/TuiApp.hpp"
 #include "apeiron/ui/Shell.hpp"
 
+// Viz (Tier-3: Apeiron-Viz groundwork) — ImGui-free camera geometry, safe in
+// every build (viz spec §4.1.3). The SDL3/ImGui-bound renderer/engine/theme
+// headers are intentionally NOT umbrella'd: they need the APEIRON_BUILD_VIZ
+// toolchain and are included directly by that layer's sources.
+#include "apeiron/viz/Camera2D.hpp"
+
 // Query Language (Phase 4: Interface)
 #include "apeiron/query/Token.hpp"
 #include "apeiron/query/Lexer.hpp"

@@ -160,6 +160,12 @@ set(APEIRON_EMBED_DIM 128 CACHE STRING "Embedding dimension for VectorComponent 
 # bench — stop transitively depending on FTXUI.
 option(APEIRON_BUILD_TUI "Build the FTXUI terminal dashboard (TuiApp) and the `tui` command" ON)
 
+# Tier-3 (viz spec §10.3): the graphical visualizer (aprn-viz). OFF is the
+# default — CI and headless consumers pull no SDL3/ImGui toolchain — while
+# the pure-geometry pieces it needs (Camera2D) still build everywhere so
+# the camera tests run in every tree.
+option(APEIRON_BUILD_VIZ "Build the aprn-viz graphical visualizer (SDL3 + Dear ImGui)" OFF)
+
 # ============================================================================
 # Dependencies
 # ============================================================================
@@ -203,6 +209,57 @@ if(APEIRON_BUILD_TUI)
     set(FTXUI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(FTXUI_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
     FetchContent_MakeAvailable(ftxui)
+endif()
+
+# --- SDL3 + Dear ImGui: graphical visualizer layer (viz spec §11; optional) ---
+# Fetched only for APEIRON_BUILD_VIZ builds. SDL3 is pinned to the 3.2.0
+# release; imgui ships no CMake project, so its sources (plus the SDL3 and
+# OpenGL3 backends) are compiled into a plain static library here. The
+# static/quiet pins keep the subproject from installing or building a .so
+# inside our tree; libapeiron.so is unaffected (explicit SHARED keyword).
+if(APEIRON_BUILD_VIZ)
+    FetchContent_Declare(
+        sdl3
+        GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
+        GIT_TAG        release-3.2.0
+        GIT_SHALLOW    TRUE
+    )
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+    set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
+    FetchContent_MakeAvailable(sdl3)
+
+    FetchContent_Declare(
+        imgui
+        GIT_REPOSITORY https://github.com/ocornut/imgui.git
+        GIT_TAG        v1.91.5
+        GIT_SHALLOW    TRUE
+    )
+    FetchContent_MakeAvailable(imgui)
+
+    find_package(OpenGL REQUIRED)
+    add_library(imgui STATIC
+        ${imgui_SOURCE_DIR}/imgui.cpp
+        ${imgui_SOURCE_DIR}/imgui_demo.cpp
+        ${imgui_SOURCE_DIR}/imgui_draw.cpp
+        ${imgui_SOURCE_DIR}/imgui_tables.cpp
+        ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+        ${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp
+        ${imgui_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp
+    )
+    target_include_directories(imgui PUBLIC
+        ${imgui_SOURCE_DIR}
+        ${imgui_SOURCE_DIR}/backends
+    )
+    target_link_libraries(imgui PUBLIC SDL3::SDL3 OpenGL::GL)
+    # GLVND: libOpenGL.so's internal __glDispatch* symbols live in
+    # libGLdispatch, and binutils >= 2.36 no longer resolves them through
+    # the shared object's DT_NEEDED — the dispatch library joins the link
+    # line explicitly (it ships in libglvnd-dev, the same package that
+    # provides libOpenGL.so).
+    find_library(GLDISPATCH_LIBRARY NAMES GLdispatch)
+    if(GLDISPATCH_LIBRARY)
+        target_link_libraries(imgui PUBLIC ${GLDISPATCH_LIBRARY})
+    endif()
 endif()
 
 # ============================================================================
@@ -325,6 +382,29 @@ if(APEIRON_BUILD_TUI)
     target_compile_definitions(apeiron_tui PUBLIC APEIRON_HAS_TUI=1)
 endif()
 
+# Tier-3 (viz spec §2.3): the graphical visualizer layers. Camera2D is pure
+# geometry and builds unconditionally — its tests must run in CI's GUI-less
+# APEIRON_BUILD_VIZ=OFF trees — while the SDL3/ImGui-bound renderer, engine
+# and theme plus the aprn-viz binary ride the gated layer.
+add_library(apeiron_viz_core STATIC src/viz/Camera2D.cpp)
+target_link_libraries(apeiron_viz_core PUBLIC apeiron_core)
+
+if(APEIRON_BUILD_VIZ)
+    add_library(apeiron_viz STATIC
+        src/viz/GraphRenderer.cpp
+        src/viz/VizEngine.cpp
+        src/viz/Theme.cpp
+    )
+    target_link_libraries(apeiron_viz PUBLIC apeiron_viz_core imgui)
+    target_compile_definitions(apeiron_viz PUBLIC APEIRON_HAS_VIZ=1)
+
+    add_executable(aprn-viz src/viz/main_viz.cpp)
+    target_link_libraries(aprn-viz PRIVATE apeiron_viz)
+    set_target_properties(aprn-viz PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    )
+endif()
+
 # Platform-specific link dependencies
 if(WIN32)
     # Nothing extra — Win32 APIs are always available
@@ -435,6 +515,8 @@ if(BUILD_TESTING)
         tests/test_plugins.cpp
         # T2-18: programmable data pipelines (steps schema + CLI chain + guards)
         tests/test_pipeline.cpp
+        # Tier-3: Camera2D viz geometry (pure math — runs in every tree)
+        tests/test_camera2d.cpp
     )
 
     target_link_libraries(apeiron_tests PRIVATE
@@ -448,6 +530,8 @@ if(BUILD_TESTING)
         target_sources(apeiron_tests PRIVATE tests/test_tui_app.cpp)
         target_link_libraries(apeiron_tests PRIVATE apeiron_tui)
     endif()
+    # Tier-3: camera tests link the pure viz geometry layer (always built).
+    target_link_libraries(apeiron_tests PRIVATE apeiron_viz_core)
     # T2-16: where the example plugin .so files are built (see the
     # Plugins section below). Tests guard on the directory existing, so an
     # APEIRON_BUILD_PLUGINS=OFF build skips the dlopen cases cleanly.
@@ -599,6 +683,7 @@ message(STATUS "SIMD:         runtime dispatch; compiled backends: ${APEIRON_FMV
 message(STATUS "Platform:     ${CMAKE_SYSTEM_NAME}")
 message(STATUS "Testing:      ${BUILD_TESTING}")
 message(STATUS "TUI layer:    ${APEIRON_BUILD_TUI}")
+message(STATUS "Viz layer:    ${APEIRON_BUILD_VIZ}")
 message(STATUS "")
 message(STATUS "Phase 1a: Core Substrate ✓")
 message(STATUS "  - Platform MemoryMap abstraction")
@@ -650,4 +735,5 @@ message(STATUS "Tier-3: Viz Foundation (in progress)")
 message(STATUS "  - TUI build split: apeiron_tui layer (APEIRON_BUILD_TUI)")
 message(STATUS "  - msgpack-c headers fetched (GraphSnapshot serialization)")
 message(STATUS "  - GraphSnapshot / EventLog interfaces seeded (wave lands next)")
+message(STATUS "  - GUI layer: apeiron_viz + aprn-viz binary (APEIRON_BUILD_VIZ)")
 message(STATUS "")
