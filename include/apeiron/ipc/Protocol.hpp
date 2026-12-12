@@ -200,7 +200,9 @@ bool send_frame(Connection& connection, std::span<const std::byte> payload);
 /// into out. Returns false on timeout (partials stay buffered for the next
 /// call), when the peer disconnected (the buffer is then discarded), or
 /// when the frame/payload is malformed or oversized — the caller drops
-/// the connection on those.
+/// the connection on those. A timeout of 0 is a pure non-blocking probe:
+/// one receive attempt is still made, so a frame that already arrived
+/// is drained rather than left to starve.
 bool receive_frame(Connection& connection, std::vector<std::byte>& buffered,
                   uint32_t timeout_ms, IncomingFrame& out,
                   std::size_t max_payload_bytes);

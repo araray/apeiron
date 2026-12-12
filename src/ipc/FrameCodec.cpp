@@ -86,8 +86,13 @@ bool receive_frame(Connection& connection, std::vector<std::byte>& buffered,
     // The budget bounds the WHOLE call (Protocol.hpp: "bounded by
     // timeout_ms overall polling"), not each poll: partial arrivals
     // shrink the time still owed instead of restarting the window.
+    // One exception: a zero budget still buys ONE non-blocking probe —
+    // the render loop's idle-peer pacing (IpcClient::poll) passes 0 to
+    // mean "drain what already arrived, never wait", and skipping the
+    // socket entirely would starve a fully-arrived frame.
     const auto deadline = std::chrono::steady_clock::now() +
                          std::chrono::milliseconds(timeout_ms);
+    bool probed = false;
     for (;;) {
         std::vector<std::byte> payload;
         const FrameStatus status =
@@ -103,16 +108,21 @@ bool receive_frame(Connection& connection, std::vector<std::byte>& buffered,
         }
 
         // Incomplete: pull whatever the peer sent in the meantime,
-        // within the time still owed — never past the deadline.
+        // within the time still owed — never past the deadline, and at
+        // least once per call even when nothing is owed.
         const auto remaining_ms = std::chrono::duration_cast<
             std::chrono::milliseconds>(deadline -
             std::chrono::steady_clock::now())
             .count();
-        if (remaining_ms <= 0) return false;  // out of budget; partials stay
-        const auto wait_ms =
-            static_cast<uint32_t>(remaining_ms > 0xFFFF'FFFFLL
-                                       ? 0xFFFF'FFFFLL
-                                       : remaining_ms);
+        if (remaining_ms <= 0 && probed) {
+            return false;  // out of budget; partials stay
+        }
+        const auto wait_ms = static_cast<uint32_t>(
+            remaining_ms <= 0
+                ? 0u
+                : (remaining_ms > 0xFFFF'FFFFLL ? 0xFFFF'FFFFLL
+                                                : remaining_ms));
+        probed = true;
         std::vector<std::byte> chunk = connection.receive(wait_ms);
         if (chunk.empty()) {
             if (!connection.is_connected()) {

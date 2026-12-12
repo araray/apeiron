@@ -12,6 +12,10 @@
 //     timeout for the next call.
 //   - The timeout bounds the WHOLE call: a peer trickling one byte per
 //     interval cannot stretch one request into an unbounded wait.
+//   - A zero budget is a pure non-blocking probe: a frame that already
+//     arrived is still drained (the render loop's idle-peer pacing
+//     issues one such probe every frame), silence returns promptly, and
+//     split frames keep their partials.
 //   - Oversized declarations are refused while the connection stays
 //     sane for good frames afterwards.
 //   - Three concurrent clients on one listener, frames routed to the
@@ -243,6 +247,57 @@ TEST(IpcTransport, ReceiveFrameTimesOutOnSilentOpenConnection)
     const auto delta = apeiron::ipc::decode_edge_delta(frame.payload);
     ASSERT_TRUE(delta.has_value());
     EXPECT_EQ(delta->source, 7u);
+    EXPECT_TRUE(buffer.empty());
+}
+
+TEST(IpcTransport, ZeroBudgetProbeDrainsArrivedFrame)
+{
+    const std::string path = unique_socket_path();
+    UnixSocketServer server(path);
+    UnixSocketClient client(path);
+    auto server_side = server.accept_connection(2000);
+    ASSERT_TRUE(server_side != nullptr);
+
+    // A frame already delivered, then a 0 ms receive — the pure probe
+    // the render loop's idle-peer pacing issues every frame. It must
+    // drain what arrived instead of skipping the socket entirely.
+    ASSERT_TRUE(client.send(framed_edge_delta(11)));
+    std::vector<std::byte> buffer;
+    IncomingFrame frame{};
+    ASSERT_TRUE(apeiron::ipc::receive_frame(*server_side, buffer, 0, frame,
+                                             kMaxPayload));
+    EXPECT_EQ(frame.type, MessageType::EdgeDelta);
+    const auto delta = apeiron::ipc::decode_edge_delta(frame.payload);
+    ASSERT_TRUE(delta.has_value());
+    EXPECT_EQ(delta->source, 11u);
+    EXPECT_TRUE(buffer.empty());
+
+    // Nothing pending now: the same probe returns false promptly and
+    // keeps the connection live.
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_FALSE(apeiron::ipc::receive_frame(*server_side, buffer, 0, frame,
+                                             kMaxPayload));
+    EXPECT_LE(elapsed_ms(start), 100.0);
+    EXPECT_TRUE(server_side->is_connected());
+    EXPECT_TRUE(buffer.empty());
+
+    // A split frame: the probe stitches the head half, returns false
+    // with the partials kept, and the tail completes on the next probe.
+    const std::vector<std::byte> wire = framed_edge_delta(12);
+    const std::size_t half = wire.size() / 2;
+    ASSERT_TRUE(client.send(
+        std::span<const std::byte>(wire.data(), half)));
+    EXPECT_FALSE(apeiron::ipc::receive_frame(*server_side, buffer, 0, frame,
+                                             kMaxPayload));
+    EXPECT_EQ(buffer.size(), half);
+    ASSERT_TRUE(client.send(std::span<const std::byte>(
+        wire.data() + half, wire.size() - half)));
+    ASSERT_TRUE(apeiron::ipc::receive_frame(*server_side, buffer, 0, frame,
+                                             kMaxPayload));
+    EXPECT_EQ(frame.type, MessageType::EdgeDelta);
+    const auto tail = apeiron::ipc::decode_edge_delta(frame.payload);
+    ASSERT_TRUE(tail.has_value());
+    EXPECT_EQ(tail->source, 12u);
     EXPECT_TRUE(buffer.empty());
 }
 
