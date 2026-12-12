@@ -40,9 +40,10 @@ The arena is opened lazily and one mapping at a time: the ingest step
 runs the ctypes pipeline over a private ``apeiron_native.Arena`` and
 drops any cached session first, so no two writers ever race on one file.
 One engine limitation carries over: an ingest step refuses arenas that
-already hold an HNSW index (``PipelineError``) — extending a
-populated index is not yet safe in the engine, so each run targets a
-fresh arena file.
+already hold an HNSW index (``PipelineError``) — a second plain
+ingest would clobber the arena's canonical vector base for entities
+from earlier runs (the restoring merge only runs for CQL ``LOAD``),
+so each run targets a fresh arena file.
 """
 
 from __future__ import annotations
@@ -222,14 +223,14 @@ class Pipeline:
     def _guard_reingest(self):
         """Refuse re-ingest into an arena that already holds an HNSW index.
 
-        The engine's IngestPipeline attaches to the existing index but
-        installs a vector accessor scoped to THIS run's entities, so
-        older indexed entities resolve to a null vector pointer and
-        ``HNSWIndex::connect`` dereferences it — a nondeterministic
-        segfault reproducible with two plain ``aprn ingest`` runs over
-        one arena. ``ArenaSession.open`` fails exactly when the arena
-        has no entities or no HNSW nodes (the safe cases), so a
-        successful read-only open means the unsafe precondition holds.
+        Plain ingest re-publishes the arena's canonical vector base for
+        THIS run's entities, so vectors of entities from earlier runs
+        would resolve to garbage through the canonical base. The merge
+        that restores it, ``ArenaSession::adopt_ingest``, is LOAD-only
+        today, so a second plain ingest is refused.
+        ``ArenaSession.open`` fails exactly when the arena has no
+        entities or no HNSW nodes (the safe cases), so a successful
+        read-only open means the unsafe precondition holds.
         """
         try:
             session = ap.ArenaSession.open(self.path, read_only=True)
@@ -237,11 +238,10 @@ class Pipeline:
             return  # empty / index-less arena: safe to ingest
         del session
         raise PipelineError(
-            f"re-ingest into {self.path} would attach to its existing "
-            f"HNSW index, which the engine's ingest pipeline cannot "
-            f"extend safely (run-scoped vector accessor in "
-            f"IngestPipeline + unchecked null query in "
-            f"HNSWIndex::connect). Ingest into a fresh arena instead.")
+            f"re-ingest into {self.path} refused: plain ingest would "
+            f"clobber the arena's canonical vector base for entities "
+            f"from earlier runs (the adopt_ingest merge is LOAD-only "
+            f"today). Ingest into a fresh arena or use CQL LOAD.")
 
     # -- method-chain surface (append + execute, returns self) -----------
 
@@ -254,9 +254,9 @@ class Pipeline:
         in the provenance log).
 
         Ingesting into an arena that already holds an HNSW index is
-        refused with :class:`PipelineError` (the engine's ingest path
-        cannot extend an existing index safely yet — see
-        ``_guard_reingest``).
+        refused with :class:`PipelineError` (a second plain ingest
+        would clobber the canonical vector base for entities from
+        earlier runs — see ``_guard_reingest``).
         """
         self._add_step("ingest", {"input": str(source), **params})
         self.results.append(self._execute(self.steps[-1]))

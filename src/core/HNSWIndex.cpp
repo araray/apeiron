@@ -494,6 +494,9 @@ void HNSWIndex::connect(uint32_t from, uint32_t to, float dist, uint8_t layer) {
         uint8_t max_idx = 0;
         EntityId src_eid = meta->entity_id;
         const float *src_vec = get_vector_(src_eid);
+        // Vector unavailable: keep the current neighbor list rather than
+        // refine it against a null vector (defense for any accessor).
+        if (!src_vec) return;
 
         for (uint8_t i = 0; i < count; ++i) {
           float nd = compute_distance(src_vec, nbrs[i]);
@@ -525,6 +528,9 @@ void HNSWIndex::connect(uint32_t from, uint32_t to, float dist, uint8_t layer) {
         uint8_t max_idx = 0;
         EntityId src_eid = node_meta(src)->entity_id;
         const float *src_vec = get_vector_(src_eid);
+        // Vector unavailable: keep the current neighbor list rather than
+        // refine it against a null vector (defense for any accessor).
+        if (!src_vec) return;
 
         for (uint8_t i = 0; i < count; ++i) {
           float nd = compute_distance(src_vec, nbrs[i]);

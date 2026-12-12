@@ -2001,6 +2001,7 @@ IngestPipeline::ingest_structured(
         }
         result.structured_vectors = structured_chunks;
 
+        prior_vector_base_ = arena_.superblock().vector_base_offset;
         vec_blob_base_ = arena_.superblock().blob_heap_used;
         for (uint32_t i = 0; i < total_chunks; ++i) {
             const float* vec =
@@ -2017,6 +2018,7 @@ IngestPipeline::ingest_structured(
         // Sequential path (threads == 1 or a serialized-only provider):
         // the historical interleaved embed-and-append loop.
         std::vector<float> vec_buf(dim);
+        prior_vector_base_ = arena_.superblock().vector_base_offset;
         vec_blob_base_ = arena_.superblock().blob_heap_used;
         for (uint32_t i = 0; i < total_chunks; ++i) {
             const StructuredDocument& doc =
@@ -2208,16 +2210,28 @@ IngestPipeline::vector_accessor() const {
     uint32_t dim = embedder_ ? embedder_->dim() : 0;
     std::size_t vec_bytes = static_cast<std::size_t>(dim) * sizeof(float);
     uint64_t base = vec_blob_base_;
+    uint64_t prior_base = prior_vector_base_;
 
     // Vectors are stored contiguously in chunk order: the vector for the
     // entity at chunk slot i is at vec_blob_base_ + i * vec_bytes. Entity
     // ids may be non-contiguous (recycled), so translate id → slot.
-    return [&arena = arena_, base, vec_bytes,
+    // Entities from earlier runs (re-ingest / LOAD into a populated arena)
+    // live at the pre-run canonical base: the vector for eid e is at
+    // prior_base + e * vec_bytes — the same formula the session-level
+    // merge (ArenaSession::adopt_ingest) relies on for its repack, so the
+    // two conventions agree whenever the earlier run published eids.
+    return [&arena = arena_, base, prior_base, vec_bytes,
             slots = entity_slot_](EntityId eid) -> const float* {
         auto it = slots.find(eid);
-        if (it == slots.end()) return nullptr;
+        if (it != slots.end()) {
+            auto data = arena.blob_read(
+                base + static_cast<uint64_t>(it->second) * vec_bytes,
+                static_cast<uint32_t>(vec_bytes));
+            if (!data.empty())
+                return reinterpret_cast<const float*>(data.data());
+        }
         auto data = arena.blob_read(
-            base + static_cast<uint64_t>(it->second) * vec_bytes,
+            prior_base + static_cast<uint64_t>(eid) * vec_bytes,
             static_cast<uint32_t>(vec_bytes));
         if (data.empty()) return nullptr;
         return reinterpret_cast<const float*>(data.data());

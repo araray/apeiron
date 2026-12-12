@@ -320,7 +320,8 @@ TEST(CliPipeline, ReingestIntoPopulatedArenaIsRefused) {
     ASSERT_EQ(first.exit_code, 0) << first.output;
 
     // Second run over the SAME arena: the ingest step must refuse before
-    // any writes (populated HNSW index + run-scoped vector accessor).
+    // any writes (populated HNSW index; plain ingest would clobber the
+    // canonical vector base for entities from earlier runs).
     auto second = run_cli("pipeline \"" + steps.string() + "\"");
     ASSERT_EQ(second.exit_code, 1) << second.output;
     EXPECT_NE(second.output.find("re-ingest"), std::string::npos);

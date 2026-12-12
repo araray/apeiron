@@ -701,6 +701,69 @@ TEST_F(StructuredIngestTest, ReadOnlyReopenRoundtrip) {
               R"({"author":"Ada","year":1995})");
 }
 
+// ---- Re-ingest into a populated arena ---------------------------------------
+
+TEST_F(StructuredIngestTest, ReingestIntoPopulatedArenaCompletes) {
+    // 40 short docs, each with a distinct kDim-wide vector: run 1 populates
+    // the arena, run 2 re-ingests into it on the same pipeline + arena.
+    constexpr uint32_t kCount = 40;
+    std::vector<StructuredDocument> docs;
+    for (uint32_t i = 0; i < kCount; ++i) {
+        const float fi = 0.25f + 0.01f * static_cast<float>(i);
+        docs.push_back({"Reingest regression document " + std::to_string(i) +
+                           " carrying enough text for a single chunk.",
+                       {fi, 0.5f, -1.0f, 0.125f}, ""});
+    }
+
+    auto first = pipeline_->ingest_structured(docs);
+    ASSERT_TRUE(first.has_value());
+    EXPECT_EQ(first->entities_stored, kCount);
+    EXPECT_EQ(first->hnsw_nodes, kCount);
+
+    // The re-ingest: same arena + pipeline objects, a second batch with
+    // different vectors (a realistic re-ingest adds new content rather
+    // than a byte-identical copy, and it keeps each nearest-neighbor
+    // query unambiguous).
+    std::vector<StructuredDocument> docs2;
+    for (uint32_t i = 0; i < kCount; ++i) {
+        const float fi = 0.25f + 0.01f * static_cast<float>(i);
+        docs2.push_back({"Reingest second batch document " + std::to_string(i) +
+                            " carrying enough text for a single chunk.",
+                        {-fi, -0.5f, 1.0f, -0.125f}, ""});
+    }
+    auto second = pipeline_->ingest_structured(docs2);
+    ASSERT_TRUE(second.has_value()) << second.error();
+    EXPECT_EQ(second->entities_stored, kCount);
+    EXPECT_EQ(second->structured_vectors, kCount);
+    EXPECT_EQ(pipeline_->hnsw()->node_count(), 2u * kCount);
+
+    // Entities from run 1 are outside run 2's slot map: the accessor must
+    // still resolve them through the pre-run canonical vector base, with the
+    // exact vectors run 1 wrote.
+    auto accessor = pipeline_->vector_accessor();
+    const float* vec_first = accessor(0);
+    ASSERT_NE(vec_first, nullptr);
+    EXPECT_EQ(vec_first[0], docs[0].embedding[0]);
+    const float* vec_last = accessor(kCount - 1);
+    ASSERT_NE(vec_last, nullptr);
+    EXPECT_EQ(vec_last[0], docs[kCount - 1].embedding[0]);
+
+    // End to end through HNSW: a run-1 entity stays findable at distance
+    // ~0 after the second batch (index links measured real distances
+    // across the run boundary, not garbage). A newly inserted, well-
+    // separated run-2 node can be unreachable from the persisted entry
+    // point (approximate HNSW connectivity, not an accessor property),
+    // so run-2 vectors are checked through the accessor instead.
+    const auto found_old =
+        pipeline_->hnsw()->search(docs[0].embedding.data(), 1);
+    ASSERT_EQ(found_old.size(), 1u);
+    EXPECT_EQ(found_old[0].entity_id, 0u);
+    EXPECT_NEAR(found_old[0].distance, 0.0f, 1e-6f);
+    const float* vec_new = accessor(kCount);
+    ASSERT_NE(vec_new, nullptr);
+    EXPECT_EQ(vec_new[0], docs2[0].embedding[0]);
+}
+
 // ============================================================================
 // CLI ergonomics (T2-08) — via build/bin/aprn next to the test binary
 // ============================================================================

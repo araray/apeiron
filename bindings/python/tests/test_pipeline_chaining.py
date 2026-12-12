@@ -231,9 +231,9 @@ def test_unknown_export_format(chained):
 
 def test_reingest_into_populated_arena_refused(chained, docs_jsonl):
     """The guard: a second ingest over the arena the chain just built
-    raises PipelineError instead of reaching the engine's unsafe
-    attach path (extending a populated HNSW index segfaults the
-    process — see Pipeline._guard_reingest)."""
+    raises PipelineError instead of reaching the engine (plain ingest
+    would clobber the canonical vector base for entities from earlier
+    runs — see Pipeline._guard_reingest)."""
     with pytest.raises(PipelineError, match="re-ingest"):
         Pipeline(chained.path).ingest(
             str(docs_jsonl), provider="stub", dim=8, chunk_size=64)

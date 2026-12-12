@@ -1302,10 +1302,10 @@ std::optional<long long> step_int(const confy::Value &t,
 ///   nullopt          — the arena does not exist yet (create applies)
 ///   ""                — it exists and is safe to ingest into
 ///   non-empty message — refuse: dimension mismatch, or the re-ingest
-///                       guard (a populated HNSW index cannot be extended
-///                       safely: IngestPipeline installs a run-scoped
-///                       vector accessor and HNSWIndex::connect feeds it
-///                       to compute_distance without a null check)
+///                       guard (plain ingest would clobber the arena's
+///                       canonical vector base for entities from earlier
+///                       runs; the merge that restores it,
+///                       ArenaSession::adopt_ingest, is LOAD-only today)
 /// An unreadable arena yields "" — the writable open below surfaces the
 /// real error there.
 std::optional<std::string> inspect_ingest_target(
@@ -1337,10 +1337,11 @@ std::optional<std::string> inspect_ingest_target(
       if (hdr->magic == apeiron::core::kHNSWMagic &&
           hdr->node_count > 0) {
         return "re-ingest into " + arena_path +
-               " refused: the engine's ingest pipeline cannot safely "
-               "extend its existing HNSW index (run-scoped vector "
-               "accessor in IngestPipeline + unchecked null query in "
-               "HNSWIndex::connect). Ingest into a fresh arena instead.";
+               " refused: the arena's HNSW index is populated and a "
+               "second plain ingest would clobber the canonical vector "
+               "base for entities from earlier runs (the adopt_ingest "
+               "merge is LOAD-only today). Ingest into a fresh arena "
+               "or use CQL LOAD.";
       }
     }
     return std::string{};

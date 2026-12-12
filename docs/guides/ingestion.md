@@ -189,4 +189,4 @@ pipe.set_embed2d(coords)
 pipe.export("layout.json", format="json")
 ```
 
-One engine limitation shapes every pipeline run: the `ingest` step refuses an arena that already holds an HNSW index. Extending a populated index is not yet safe in the engine — its ingest pipeline installs a vector accessor scoped to the current run, and the index can dereference a null pointer for previously indexed entities — so point each run at a **fresh** arena path. Plain `aprn ingest` over an occupied arena hits the same limitation; the pipeline guard turns it into a clean refusal instead.
+One engine limitation shapes every pipeline run: the `ingest` step refuses an arena that already holds an HNSW index. A second plain ingest would clobber the arena's canonical vector base for entities from earlier runs — the merge that restores the base only runs for CQL `LOAD` — so point each run at a **fresh** arena path, or merge more documents into an existing arena with CQL `LOAD`. Plain `aprn ingest` over an occupied arena hits the same limitation; the pipeline guard turns it into a clean refusal instead.

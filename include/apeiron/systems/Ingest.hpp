@@ -621,6 +621,12 @@ private:
 
     /// Base offset in the blob heap where vectors start.
     uint64_t vec_blob_base_ = 0;
+    /// Canonical (eid-indexed) vector base as it was BEFORE this run
+    /// appended anything — captured so the vector accessor can fall back
+    /// to it for entities from earlier runs (re-ingest / LOAD into a
+    /// populated arena). Same assumption as the session-level repack:
+    /// valid whenever the prior run published the eid convention.
+    uint64_t prior_vector_base_ = 0;
 
     /// Base offset in the blob heap where text starts.
     uint64_t text_blob_base_ = 0;
