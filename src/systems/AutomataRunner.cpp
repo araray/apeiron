@@ -3,7 +3,9 @@
 // ============================================================================
 //
 // Background thread that periodically runs Cannistraci-Hebb link prediction
-// on the live graph and inserts hallucinated edges.
+// on the live graph and inserts hallucinated edges.  Scans record one
+// EdgeAdded event per inserted link into an optional EventLog (viz spec
+// §5.5) so background-driven mutations are replayable.
 //
 // v0.9.0 — New file.
 // ============================================================================
@@ -76,6 +78,15 @@ void AutomataRunner::set_callback(AutomataScanCallback cb) {
 }
 
 // ---------------------------------------------------------------------------
+// Event log (viz spec §5.5)
+// ---------------------------------------------------------------------------
+
+void AutomataRunner::set_event_log(core::EventLog* log) {
+    std::lock_guard lock(mu_);
+    event_log_ = log;
+}
+
+// ---------------------------------------------------------------------------
 // Single scan (public, synchronous)
 // ---------------------------------------------------------------------------
 
@@ -84,13 +95,19 @@ void AutomataRunner::run_once() {
     AutomataScanCallback cb_copy;
     {
         // Serialize the entire scan: the background loop and user calls
-        // must not interleave CH scans over the same Graph.
+        // must not interleave CH scans over the same Graph.  The log
+        // pointer is copied under the same lock so a concurrent
+        // set_event_log() cannot detach the log mid-scan.
         std::unique_lock lock(mu_);
+        core::EventLog* log = event_log_;
 
         CannistraciHebbResult result;
         if (config_.auto_insert) {
-            result = ch_system_.predict_and_insert(graph_);
+            result = ch_system_.predict_and_insert(graph_, log);
         } else {
+            // Read-only scan: nothing is inserted, so there is nothing
+            // to record — parity with the executor's PREDICT, which
+            // only records on insert.
             result = ch_system_.predict(graph_);
         }
 

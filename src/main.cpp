@@ -2610,6 +2610,9 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
           cfg.get<double>("automata.ch_threshold", 0.3));
       rcfg.auto_insert = cfg.get<bool>("automata.auto_insert", true);
       automata = std::make_unique<apeiron::systems::AutomataRunner>(graph, rcfg);
+      // §5.5: route background CH mutations into the session's event
+      // log so replay shows them alongside executor-driven ones.
+      automata->set_event_log(&session_opt->event_log());
     } else {
       std::cerr << "Warning: --automata requires an arena; ignored.\n";
     }

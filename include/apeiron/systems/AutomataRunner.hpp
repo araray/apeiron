@@ -14,6 +14,11 @@
 //     is returned under the lock.
 //   - Scan callbacks are invoked without the lock held, on a snapshot
 //     copy, so they may call back into the runner (e.g. last_result()).
+//   - The attached EventLog pointer is stored under the same mutex and
+//     copied into a local inside the locked scan section, so event
+//     recording is serialized against user calls exactly like the scan
+//     itself (set_event_log() before start() is the recommended order,
+//     but the lock makes a mid-run swap safe too).
 //   - The Graph& reference must remain valid for the runner's lifetime.
 //     Concurrent reads of the graph by other threads are safe (Graph's
 //     adjacency list is append-only for add_edge); however, graph mutation
@@ -30,6 +35,7 @@
 
 #pragma once
 
+#include "apeiron/core/EventLog.hpp"
 #include "apeiron/core/Graph.hpp"
 #include "apeiron/systems/CannistraciHebb.hpp"
 
@@ -127,6 +133,21 @@ public:
     void set_callback(AutomataScanCallback cb);
 
     // -----------------------------------------------------------------------
+    // Event recording (viz spec §5.5)
+    // -----------------------------------------------------------------------
+
+    /// Attach the EventLog that scans record graph-evolution events
+    /// into: with auto_insert on, each scan appends one EdgeAdded per
+    /// inserted hallucinated link.  Pass nullptr to detach.
+    ///
+    /// The log must outlive the runner (or be detached before it dies).
+    /// The runner is the only graph writer during background scans, so it
+    /// is also the only EdgeAdded recorder for those mutations — the
+    /// executor-driven PREDICT path records its own inserts through
+    /// ExecutorContext into the same log.
+    void set_event_log(core::EventLog* log);
+
+    // -----------------------------------------------------------------------
     // Configuration
     // -----------------------------------------------------------------------
 
@@ -134,6 +155,11 @@ public:
 
     /// Run exactly one scan synchronously (on the calling thread).
     /// Useful for testing without starting the background thread.
+    ///
+    /// With auto_insert on, the scan passes the attached log into
+    /// predict_and_insert(), recording one EdgeAdded per inserted link.
+    /// The plain predict() path (auto_insert off) mutates nothing and
+    /// therefore records nothing, log or no log.
     void run_once();
 
 private:
@@ -146,6 +172,9 @@ private:
     std::atomic<uint64_t> scan_count_{0};
     std::atomic<bool>     running_{false};
     AutomataScanCallback  callback_;
+
+    /// EventLog for viz replay (§5.5); guarded by mu_ like callback_.
+    core::EventLog*       event_log_{nullptr};
 
     std::jthread          thread_;
 
