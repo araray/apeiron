@@ -453,7 +453,14 @@ add_library(apeiron_ipc STATIC
     src/ipc/IpcConfig.cpp
     # 9c: engine-side server — listener, event fan-out, CQL bridge (§6.4)
     src/ipc/IpcServer.cpp
+    # wave-11 (viz spec §6.1): WinConnection.cpp — the Win32 named-pipe
+    # half of the platform factories — joins under if(WIN32) below
+    # (the target_sources precedent apeiron_tests uses); POSIX trees
+    # never compile it.
 )
+if(WIN32)
+    target_sources(apeiron_ipc PRIVATE src/ipc/WinConnection.cpp)
+endif()
 target_link_libraries(apeiron_ipc PUBLIC apeiron_core)
 
 if(APEIRON_BUILD_VIZ)

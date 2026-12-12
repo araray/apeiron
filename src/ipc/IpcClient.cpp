@@ -3,10 +3,14 @@
 // Apeiron — viz-side IPC client, non-inline half (Tier-3, viz spec §6.4)
 // ============================================================================
 //
-// Everything that touches a real socket: connect/reconnect, the bounded
-// per-frame drain, and the viz -> engine sends. The pure apply helpers
-// live inline in the header. No GUI includes — this TU belongs to
-// apeiron_ipc, which builds in GUI-less trees.
+// Everything that touches a real transport: connect/reconnect (the
+// platform factory in Connection.hpp picks the pair), the bounded
+// per-frame drain, the viz -> engine sends, and the wave-11
+// auto-reconnect pacer (§6.4 step 4: a down link is retried on the
+// fixed kAutoReconnectIntervalMs cadence inside poll(), so the render
+// loop never needs a restart). The pure apply helpers live inline in
+// the header. No GUI includes — this TU belongs to apeiron_ipc, which
+// builds in GUI-less trees.
 //
 // ============================================================================
 
@@ -93,7 +97,7 @@ bool IpcClient::connect()
     connection_.reset();
     buffered_.clear();
     try {
-        connection_ = std::make_unique<UnixSocketClient>(path_);
+        connection_ = make_client_connection(path_);
     } catch (const std::exception&) {
         // No engine there (yet): a note for the caller, never a crash.
         return false;
@@ -112,11 +116,21 @@ bool IpcClient::is_connected() const
     return connection_ && connection_->is_connected();
 }
 
+void IpcClient::set_auto_reconnect(bool enabled)
+{
+    auto_reconnect_ = enabled;
+}
+
 void IpcClient::poll(uint32_t budget_ms, core::GraphSnapshot& snap,
                       core::EventLog& replay, CommandResultSink result_sink)
 {
     if (!connection_ || !connection_->is_connected()) {
         buffered_.clear();
+        // §6.4 step 4, viz side: the down path is also the recovery
+        // path — one factory-built connect() + heartbeat probe per
+        // interval (reconnect_if_due), so the loop calling this every
+        // render frame rides through an engine restart untouched.
+        if (auto_reconnect_) reconnect_if_due();
         return;
     }
 
@@ -178,6 +192,24 @@ bool IpcClient::send_heartbeat()
 const std::string& IpcClient::socket_path() const noexcept
 {
     return path_;
+}
+
+void IpcClient::reconnect_if_due()
+{
+    const auto now = std::chrono::steady_clock::now();
+    if (now < next_reconnect_at_) return;  // not due until the interval
+    next_reconnect_at_ =
+        now + std::chrono::milliseconds(kAutoReconnectIntervalMs);
+
+    // connect() rebuilds the transport (clearing the partial buffer)
+    // and the heartbeat asks the engine for ground truth; its
+    // FullSnapshot answer is drained and applied by a later poll, on
+    // the normal path. A failed attempt costs the transport's brief
+    // internal retry (documented on kAutoReconnectIntervalMs) and
+    // then waits out the interval.
+    if (connect() && send_heartbeat()) {
+        return;  // live again; the snapshot lands through the next drain
+    }
 }
 
 } // namespace apeiron::ipc
