@@ -21,6 +21,11 @@
 //     framing layer directly): CommandRequest -> CommandResult echo,
 //     Heartbeat -> FullSnapshot, one poll() draining a mixed burst,
 //     the poisoned-stream drop, and a clean disconnect/reconnect.
+//   - §6.4 step 4 auto-reconnect (wave-11): poll() alone picks up a
+//     restarted engine re-listening on the SAME path (within one
+//     kAutoReconnectIntervalMs) and applies its fresh FullSnapshot;
+//     a late-appearing engine is picked up the same way; and
+//     set_auto_reconnect(false) restores manual-only reconnect.
 //
 // ============================================================================
 
@@ -32,10 +37,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <span>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -557,6 +564,150 @@ TEST(IpcClient, DisconnectReconnectClean)
     std::vector<std::byte> server_buffer;
     IncomingFrame frame{};
     ASSERT_TRUE(apeiron::ipc::receive_frame(*engine_again, server_buffer, 2000,
+                                            frame,
+                                            apeiron::ipc::kMaxIpcPayloadBytes));
+    EXPECT_EQ(frame.type, MessageType::Heartbeat);
+}
+
+// ---- Auto-reconnect (§6.4 step 4, wave-11) ---------------------------------
+
+TEST(IpcClient, AutoReconnectsAfterListenerRestart)
+{
+    // The full §6.4 step 4 loop, viz side: live -> engine killed (poll
+    // shows down) -> a poll-driven attempt fails while no engine
+    // exists -> engine re-listens on the SAME path -> the plain
+    // per-frame poll() cadence reconnects within one interval (the
+    // pacing means no retry before the window reopens) and the fresh
+    // FullSnapshot lands through the normal apply path — no restart,
+    // no manual connect() anywhere.
+    const std::string path = unique_socket_path();
+    IpcClient client(path);
+    {
+        UnixSocketServer server(path);
+        ASSERT_TRUE(client.connect());
+        auto engine = server.accept_connection(2000);
+        ASSERT_TRUE(engine != nullptr);
+        engine.reset();  // the engine face dies first...
+    }                    // ...then the listener (its dtor unlinks)
+
+    Snapshot snap = base_snapshot();
+    apeiron::core::EventLog replay;
+    client.poll(100, snap, replay, {});  // drains the EOF: down, shown
+    EXPECT_FALSE(client.is_connected());
+    client.poll(100, snap, replay, {});  // the first auto-attempt
+                                         // fires against no engine: fails
+
+    // Engine restart on the same path; keep polling at a frame-ish
+    // cadence until the pacer's next due attempt lands the link.
+    UnixSocketServer server_again(path);
+    const auto reconnected_at = std::chrono::steady_clock::now();
+    const auto deadline = reconnected_at + std::chrono::seconds(8);
+    while (!client.is_connected() &&
+           std::chrono::steady_clock::now() < deadline) {
+        client.poll(50, snap, replay, {});
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_TRUE(client.is_connected());
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - reconnected_at)
+            .count();
+    // Paced: the failed attempt above holds the next one back until the
+    // interval window reopens, so the link cannot come back instantly —
+    // and it does come back within one interval (plus scheduling
+    // slack for the poll loop and the transport's internal retry).
+    EXPECT_GE(elapsed_ms, 1000);
+    EXPECT_LE(elapsed_ms,
+             static_cast<std::int64_t>(
+                 apeiron::ipc::kAutoReconnectIntervalMs) +
+                 2500);
+
+    // The reconnect attempt sent a Heartbeat; serve it and answer with
+    // the fresh FullSnapshot, which the next poll applies wholesale.
+    auto engine_again = server_again.accept_connection(2000);
+    ASSERT_TRUE(engine_again != nullptr);
+    std::vector<std::byte> server_buffer;
+    IncomingFrame frame{};
+    ASSERT_TRUE(apeiron::ipc::receive_frame(*engine_again, server_buffer,
+                                            2000, frame,
+                                            apeiron::ipc::kMaxIpcPayloadBytes));
+    EXPECT_EQ(frame.type, MessageType::Heartbeat);
+
+    ASSERT_TRUE(apeiron::ipc::send_frame(
+        *engine_again, apeiron::ipc::encode_full_snapshot(engine_snapshot())));
+    client.poll(500, snap, replay, {});
+    EXPECT_EQ(snap.arena_path, "engine.aprn");
+    ASSERT_EQ(snap.nodes.size(), 2u);
+    EXPECT_EQ(snap.nodes[1].label, "engine beta");
+    EXPECT_TRUE(client.is_connected());
+}
+
+TEST(IpcClient, AutoReconnectPicksUpLateEngine)
+{
+    // The other startup half of §6.4 step 4: the engine was never up
+    // when the viz started, then appears. The same poll() cadence —
+    // with no explicit connect() — brings the link live and the
+    // opening snapshot through.
+    const std::string path = unique_socket_path();
+    IpcClient client(path);
+    EXPECT_FALSE(client.connect());  // no engine there yet
+
+    UnixSocketServer server(path);  // the engine comes up
+    Snapshot snap = base_snapshot();
+    apeiron::core::EventLog replay;
+    const auto deadline = std::chrono::steady_clock::now() +
+                         std::chrono::seconds(8);
+    while (!client.is_connected() &&
+           std::chrono::steady_clock::now() < deadline) {
+        client.poll(50, snap, replay, {});
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_TRUE(client.is_connected());
+
+    auto engine = server.accept_connection(2000);
+    ASSERT_TRUE(engine != nullptr);
+    std::vector<std::byte> server_buffer;
+    IncomingFrame frame{};
+    ASSERT_TRUE(apeiron::ipc::receive_frame(*engine, server_buffer, 2000,
+                                            frame,
+                                            apeiron::ipc::kMaxIpcPayloadBytes));
+    EXPECT_EQ(frame.type, MessageType::Heartbeat);
+
+    ASSERT_TRUE(apeiron::ipc::send_frame(
+        *engine, apeiron::ipc::encode_full_snapshot(engine_snapshot())));
+    client.poll(500, snap, replay, {});
+    EXPECT_EQ(snap.arena_path, "engine.aprn");
+    ASSERT_EQ(snap.nodes.size(), 2u);
+}
+
+TEST(IpcClient, AutoReconnectCanBeDisabled)
+{
+    // set_auto_reconnect(false) restores the 9c behavior: a down
+    // client stays down across polls — every reconnect belongs to the
+    // caller — and the explicit connect() path still works.
+    const std::string path = unique_socket_path();
+    IpcClient client(path);
+    EXPECT_FALSE(client.connect());  // no engine yet
+    client.set_auto_reconnect(false);
+
+    UnixSocketServer server(path);  // an engine IS there now
+    Snapshot snap = base_snapshot();
+    apeiron::core::EventLog replay;
+    for (int i = 0; i < 10; ++i) {
+        client.poll(10, snap, replay, {});
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_FALSE(client.is_connected());  // polls never retried
+    EXPECT_EQ(snap.nodes.size(), 4u);    // quiet no-op, nothing applied
+
+    // The manual path is unaffected.
+    ASSERT_TRUE(client.connect());
+    auto engine = server.accept_connection(2000);
+    ASSERT_TRUE(engine != nullptr);
+    ASSERT_TRUE(client.send_heartbeat());
+    std::vector<std::byte> server_buffer;
+    IncomingFrame frame{};
+    ASSERT_TRUE(apeiron::ipc::receive_frame(*engine, server_buffer, 2000,
                                             frame,
                                             apeiron::ipc::kMaxIpcPayloadBytes));
     EXPECT_EQ(frame.type, MessageType::Heartbeat);

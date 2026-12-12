@@ -11,11 +11,21 @@
 //      precedent) so the always-built test suite exercises them in
 //      GUI-less trees, with no display and no engine.
 //
-//   2. IpcClient — a non-blocking poller over a UnixSocketClient:
-//      connect() once at startup, then poll(budget) once per render
-//      frame drains whole frames that arrived and dispatches each through
-//      the matching apply helper; send_command()/send_heartbeat() cover
-//      the viz -> engine direction.
+//   2. IpcClient — a non-blocking poller over the platform transport
+//      (Unix-domain sockets on POSIX, named pipes on Windows — the
+//      Connection.hpp factories pick the pair): connect() once at
+//      startup, then poll(budget) once per render frame drains whole
+//      frames that arrived and dispatches each through the matching
+//      apply helper; send_command()/send_heartbeat() cover the
+//      viz -> engine direction.
+//
+//      §6.4 step 4, viz side (wave-11): auto-reconnect. While the link
+//      is down, poll() itself re-attempts connect() +
+//      send_heartbeat() on the fixed kAutoReconnectIntervalMs cadence
+//      below — enabled by default, overridable per instance — so an
+//      engine that restarts (or appears late) is picked up through the
+//      plain per-frame poll() and its fresh FullSnapshot lands through
+//      the normal apply path. The render loop never needs a restart.
 //
 // §6.4 success criterion, model side: an EdgeDelta the engine
 // broadcasts is applied to the snapshot inside ONE poll call, and the
@@ -35,9 +45,11 @@
 
 #include "apeiron/core/EventLog.hpp"
 #include "apeiron/core/GraphSnapshot.hpp"
+#include "apeiron/ipc/Connection.hpp"
 #include "apeiron/ipc/Protocol.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -169,14 +181,26 @@ inline void append_event_batch(core::EventLog& replay,
 /// connection is dropped rather than buffered blind.
 inline constexpr std::size_t kMaxIpcPayloadBytes = 1024u * 1024u;
 
+/// §6.4 step 4, viz-side auto-reconnect cadence: the fixed minimum
+/// spacing between poll()-driven connect() + send_heartbeat()
+/// attempts while the link is down. §6.5 defines no config key for it,
+/// so it is a constant — 2 s bounds a down viz to one attempt per
+/// interval, while a returning engine is noticed within one interval of
+/// re-listening. A failed attempt additionally blocks for the
+/// transport's own brief internal retry (well under a second, both
+/// UnixConnection.cpp and WinConnection.cpp) once per interval; that
+/// cost only exists while the engine is absent.
+inline constexpr uint32_t kAutoReconnectIntervalMs = 2000;
+
 /// Where engine CommandResults land; the viz wires this to the command
 /// bar's output area.
 using CommandResultSink = std::function<void(const CommandResult&)>;
 
-/// Non-blocking poller over a Unix-domain client socket. One instance
-/// serves one engine connection; it is created, polled and closed by
-/// exactly one owner (the viz main loop), mirroring the Connection
-/// threading contract.
+/// Non-blocking poller over the platform transport (the Connection.hpp
+/// factories hand it the Unix-domain pair on POSIX, the named-pipe pair
+/// under _WIN32). One instance serves one engine connection; it is
+/// created, polled and closed by exactly one owner (the viz main
+/// loop), mirroring the Connection threading contract.
 class IpcClient {
 public:
     explicit IpcClient(std::string socket_path);
@@ -187,12 +211,20 @@ public:
     /// keeps running on its file snapshot instead of dying.
     [[nodiscard]] bool connect();
 
-    /// Closes the socket and forgets partial frames; a later connect()
-    /// reconnects fresh (§6.4 step 4: the engine keeps running either
-    /// way, and so does the viz).
+    /// Closes the transport and forgets partial frames; a later
+    /// connect() reconnects fresh (§6.4 step 4: the engine keeps
+    /// running either way, and so does the viz).
     void disconnect();
 
     [[nodiscard]] bool is_connected() const;
+
+    /// §6.4 step 4, viz side (wave-11): while the link is down,
+    /// poll() re-attempts connect() + send_heartbeat() on the fixed
+    /// kAutoReconnectIntervalMs cadence — on by default, so a
+    /// restarted or late-appearing engine is picked up with no app
+    /// restart and no manual connect(). Pass false to restore the 9c
+    /// behavior where the caller owns every reconnect.
+    void set_auto_reconnect(bool enabled);
 
     /// Drains whole frames that arrived, within budget_ms overall, and
     /// applies each through the matching apply helper above
@@ -203,9 +235,10 @@ public:
     /// budget is only spent stitching split frames and dispatching a
     /// backlog — so the render loop never blocks the whole budget on an
     /// idle peer. A dead peer or a poisoned (oversized) stream drops
-    /// the connection: is_connected() turns false and the caller
-    /// decides when to reconnect. Decode failures skip the frame; its
-    /// bytes are already consumed, so the stream resynchronizes.
+    /// the connection and is_connected() turns false; from there, with
+    /// auto-reconnect on, poll() itself brings the link back on the
+    /// fixed interval below. Decode failures skip the frame; its bytes
+    /// are already consumed, so the stream resynchronizes.
     void poll(uint32_t budget_ms, core::GraphSnapshot& snap,
              core::EventLog& replay, CommandResultSink result_sink);
 
@@ -220,13 +253,27 @@ public:
 
 private:
     std::string path_;
-    /// POSIX transport, held by pointer because UnixSocketClient is
-    /// neither copyable nor movable and connect() must be able to
-    /// rebuild it on a reconnect.
-    std::unique_ptr<UnixSocketClient> connection_;
+    /// Platform transport (the make_client_connection() factory's pick —
+    /// UnixSocketClient on POSIX, NamedPipeClient under _WIN32), held
+    /// by pointer because the concrete transports are neither copyable
+    /// nor movable and connect() must be able to rebuild them on a
+    /// reconnect.
+    std::unique_ptr<Connection> connection_;
     /// §6.2 partial frames stitched across receive calls; one buffer
     /// per connection, cleared on (re)connect and on disconnect.
     std::vector<std::byte> buffered_;
+    /// §6.4 step 4 auto-reconnect: enabled by default for the
+    /// path-constructed client; see set_auto_reconnect().
+    bool auto_reconnect_ = true;
+    /// Earliest instant the next auto-reconnect attempt may run (the
+    /// epoch default makes the first down-poll attempt immediately).
+    std::chrono::steady_clock::time_point next_reconnect_at_{};
+
+    /// One auto-reconnect attempt when due (poll()'s down path): one
+    /// connect() + send_heartbeat() per kAutoReconnectIntervalMs, so
+    /// the engine's answer — a fresh FullSnapshot after the heartbeat —
+    /// lands through the normal drain on a later poll.
+    void reconnect_if_due();
 };
 
 } // namespace apeiron::ipc

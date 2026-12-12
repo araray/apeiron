@@ -11,9 +11,18 @@
 // shutdown; the client retries briefly against a listener that may still
 // be coming up.
 //
+// Wave-11: this TU also defines the POSIX halves of the platform
+// factories in Connection.hpp (make_server_listener /
+// make_client_connection). Everything below the Connection.hpp include
+// is _WIN32-excluded: a Windows toolchain compiles this file as the
+// header alone (the factories bind WinConnection.cpp instead), which
+// keeps the translation unit non-empty there.
+//
 // ============================================================================
 
 #include "apeiron/ipc/Connection.hpp"
+
+#ifndef _WIN32
 
 #include <cerrno>
 #include <chrono>
@@ -223,6 +232,15 @@ void UnixSocketClient::disconnect() noexcept
 
 // ---- UnixSocketServer --------------------------------------------------------
 
+std::unique_ptr<Connection>
+UnixSocketServer::accept(uint32_t timeout_ms)
+{
+    // The portable face of accept_connection(): the same accepted
+    // wrapper, up-converted to the Connection holder (safe here, with
+    // UnixSocketClient complete).
+    return accept_connection(timeout_ms);
+}
+
 UnixSocketServer::UnixSocketServer(std::string path, int backlog)
     : path_(std::move(path))
 {
@@ -334,4 +352,18 @@ void UnixSocketServer::close_client() noexcept
     }
 }
 
+// ---- Platform factories (§6.1, POSIX half) -------------------------------------
+
+std::unique_ptr<ConnectionServer> make_server_listener(std::string path)
+{
+    return std::make_unique<UnixSocketServer>(std::move(path));
+}
+
+std::unique_ptr<Connection> make_client_connection(std::string path)
+{
+    return std::make_unique<UnixSocketClient>(std::move(path));
+}
+
 } // namespace apeiron::ipc
+
+#endif // !_WIN32

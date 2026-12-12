@@ -45,8 +45,10 @@ IpcServer::IpcServer(const IpcConfig& cfg, Delegates&& delegates)
 
     // The one operation expected to fail: binding the listener. Everything
     // that can throw stays here, ahead of any thread spawn — launch()
-    // runs only on a fully-constructed server.
-    listener_ = std::make_unique<UnixSocketServer>(socket_path_);
+    // runs only on a fully-constructed server. The platform factory
+    // picks the concrete transport (§6.1): Unix-domain on POSIX,
+    // named pipe under _WIN32.
+    listener_ = make_server_listener(socket_path_);
 }
 
 IpcServer::~IpcServer()
@@ -153,7 +155,7 @@ void IpcServer::accept_loop()
     while (!stopping_.load(std::memory_order_relaxed)) {
         reap_dead_clients();
 
-        auto accepted = listener_->accept_connection(kAcceptPollMs);
+        auto accepted = listener_->accept(kAcceptPollMs);
         if (!accepted) continue;
 
         bool at_cap = false;
@@ -330,9 +332,10 @@ void IpcServer::service_loop(const std::shared_ptr<Client>& client)
         if (!drain_outbound(*client)) break;
     }
 
-    // Single owner: this thread alone closes the connection, then flags
-    // itself for the accept thread's reaper.
-    client->conn->disconnect();
+    // Single owner: this thread alone closes the connection (the
+    // wrapper's destructor does it — Connection has no disconnect
+    // face), then flags itself for the accept thread's reaper.
+    client->conn.reset();
     client->dead.store(true);
 }
 

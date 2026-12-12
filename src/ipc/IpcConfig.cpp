@@ -89,14 +89,18 @@ std::string IpcConfig::resolved_socket_path() const
 
 IpcConfig IpcConfig::load(const std::string& config_path)
 {
+    // The defaults mirror the per-platform struct defaults — the socket
+    // path differs under _WIN32 (§6.1: named pipe vs Unix socket file),
+    // so the table cannot hardcode the POSIX path.
+    const IpcConfig fallback;
     confy::LoadOptions opts;
     opts.defaults = {
         {"ipc",
-         {{"enabled", false},
-          {"socket_path", "/tmp/aprn-{pid}.sock"},
-          {"max_clients", 4},
-          {"buffer_size_kb", 1024},
-          {"heartbeat_interval_ms", 5000}}},
+         {{"enabled", fallback.enabled},
+          {"socket_path", fallback.socket_path},
+          {"max_clients", fallback.max_clients},
+          {"buffer_size_kb", fallback.buffer_size_kb},
+          {"heartbeat_interval_ms", fallback.heartbeat_interval_ms}}},
     };
     opts.prefix = "APRN";
     opts.load_dotenv_file = false;

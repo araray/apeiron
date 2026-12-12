@@ -103,7 +103,8 @@ public:
     void enqueue(const core::GraphEvent& event);
 
     /// Joins every thread, closes all clients and unlinks the socket
-    /// file (the UnixSocketServer destructor's job). Idempotent; the
+    /// file (the listener destructor's job on POSIX; on Windows the
+    /// pipe name dies with its last instance handle). Idempotent; the
     /// destructor calls it, so a double call from the host is harmless.
     void stop();
 
@@ -117,12 +118,14 @@ private:
     /// producers (accept thread, broadcast thread, itself for replies)
     /// only append to the outbound queue under out_mutex. `dead` is the
     /// service thread's last act; the accept thread reaps flagged
-    /// entries (joining their threads), which frees the slot.
+    /// entries (joining their threads), which frees the slot. The
+    /// connection is held behind the portable Connection face — the
+    /// accept() handoff picks the concrete platform wrapper.
     struct Client {
-        explicit Client(std::unique_ptr<UnixSocketClient> connection)
+        explicit Client(std::unique_ptr<Connection> connection)
             : conn(std::move(connection)) {}
 
-        std::unique_ptr<UnixSocketClient> conn;
+        std::unique_ptr<Connection> conn;
         std::vector<std::byte> recv_buffer;  ///< partial-frame stitching
         std::mutex out_mutex;                 ///< guards out_queue
         std::deque<std::vector<std::byte>> out_queue;  ///< framed payloads
@@ -179,7 +182,11 @@ private:
 
     Delegates delegates_;
 
-    std::unique_ptr<UnixSocketServer> listener_;
+    /// The platform listener behind the portable ConnectionServer face
+    /// (make_server_listener() in Connection.hpp hands back the
+    /// Unix-domain server on POSIX, the named-pipe server under
+    /// _WIN32).
+    std::unique_ptr<ConnectionServer> listener_;
 
     std::mutex clients_mutex_;
     std::vector<std::shared_ptr<Client>> clients_;
