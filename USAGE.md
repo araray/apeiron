@@ -116,6 +116,15 @@ cat "$work/map.txt"
 
 A Braille cell spans 2 × 4 dots, so this requests 80 columns by 20 rows. Use a monospaced font with Braille support. `render` uses the default graph width of 10, even when the walkthrough uses 4. Its map can therefore have more edges.
 
+## 7. Open the graph visualizer
+
+```sh
+"$aprn" cql -f "$arena" --config "$cfg" 'EXPORT SNAPSHOT INTO "notes.aprn-snap"'
+./build/bin/aprn-viz notes.aprn-snap
+```
+
+`aprn-viz` is `aprn`'s graphical companion — an SDL3 + Dear ImGui window over the same graph, with nodes colored by community and typed edges styled. Drag pans, the mouse wheel zooms on the cursor, a click selects a node and ESC quits. Run it without a file to see a deterministic 30-node demo graph; the two lines above show this walkthrough's notes instead. The binary needs a build configured with `-DAPEIRON_BUILD_VIZ=ON`. Every flag and the `[visualization]` settings are in the [CLI reference](docs/reference/cli.md#aprn-viz).
+
 ## Where to go next
 
 - [Explore the dashboard](docs/guides/exploration.md) and compare a network before and after prediction.
