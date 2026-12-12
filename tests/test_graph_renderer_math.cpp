@@ -1,0 +1,250 @@
+// ============================================================================
+// Apeiron — GraphRenderer decision-math tests (viz spec §4.1.1/§4.1.4)
+// ============================================================================
+//
+// GraphRenderer.cpp itself is the ImGui TU (it rides the APEIRON_BUILD_VIZ
+// layer), but the pure encoding/LOD decisions are inline in the header,
+// so these run in every suite — the GUI-less CI trees included:
+//   - §4.1.1 degree→radius law (base hit, spec formula, monotonicity)
+//   - §4.1.4 LOD band classification at the spec table's exact
+//     threshold values (plus configurability of the thresholds)
+//   - §4.1.4 per-band drawn radius (the 2–4 px dot clamp)
+//   - §4.1.1 sheaf border ramp (green → yellow → red, saturating at the
+//     threshold, channel monotonicity)
+//   - §4.1.4 blend easing (lands exactly after the configured frames)
+//
+// ============================================================================
+
+#include "apeiron/Apeiron.hpp"
+// The umbrella pulls Camera2D but not the renderer header; include it
+// directly (header-only here: the inline decision math, no apeiron_viz
+// symbols, so this links in GUI-less trees).
+#include "apeiron/viz/GraphRenderer.hpp"
+
+#include <gtest/gtest.h>
+
+#include <cmath>
+#include <cstdint>
+
+using namespace apeiron;
+using apeiron::viz::GraphRenderer;
+using LodBand = GraphRenderer::LodBand;
+using Options = GraphRenderer::Options;
+using apeiron::core::GraphSnapshot;
+using apeiron::ui::Color;
+namespace colors = apeiron::ui::colors;
+
+namespace {
+
+GraphSnapshot::Node make_node(uint32_t degree, float sheaf_score = 0.0f) {
+    GraphSnapshot::Node node{};
+    node.id = 0;
+    node.community = 0;
+    node.sheaf_score = sheaf_score;
+    node.degree = degree;
+    return node;
+}
+
+/// The §4.1.1 law with default options: r = 4 + log2(1+degree) * 1.6.
+float expected_radius(uint32_t degree) {
+    return 4.0f + std::log2(1.0f + static_cast<float>(degree)) * 1.6f;
+}
+
+void expect_color(const Color& c, const Color& want) {
+    EXPECT_EQ(static_cast<int>(c.r), static_cast<int>(want.r));
+    EXPECT_EQ(static_cast<int>(c.g), static_cast<int>(want.g));
+    EXPECT_EQ(static_cast<int>(c.b), static_cast<int>(want.b));
+}
+
+} // namespace
+
+// ---- §4.1.1: degree → radius ------------------------------------------------
+
+TEST(GraphRendererMath, NodeRadiusHitsBaseRadiusAtZeroDegree) {
+    const Options options;
+    EXPECT_FLOAT_EQ(GraphRenderer::node_radius(make_node(0), options),
+                     options.base_radius);
+}
+
+TEST(GraphRendererMath, NodeRadiusFollowsSpecFormula) {
+    const Options options;
+    for (const uint32_t degree : {0u, 1u, 2u, 7u, 64u, 1000u}) {
+        EXPECT_FLOAT_EQ(GraphRenderer::node_radius(make_node(degree), options),
+                       expected_radius(degree));
+    }
+}
+
+TEST(GraphRendererMath, NodeRadiusMonotonicInDegree) {
+    const Options options;
+    float prev = 0.0f;
+    for (const uint32_t degree : {0u, 1u, 2u, 3u, 8u, 16u, 512u, 100000u}) {
+        const float r = GraphRenderer::node_radius(make_node(degree), options);
+        EXPECT_GT(r, prev);  // log2(1+degree) strictly grows
+        prev = r;
+    }
+}
+
+// ---- §4.1.4: LOD band classification ----------------------------------------
+
+TEST(GraphRendererMath, LodBandBoundariesMatchSpecTable) {
+    const Options options;
+    struct Case {
+        float zoom;
+        LodBand band;
+    };
+    // The spec table pins both extremes with strict inequalities
+    // ("< 0.1×" blobs, "> 10×" rich); the interior bands are half-open
+    // on the same ladder.
+    const Case cases[] = {
+        {0.02f, LodBand::CommunityBlobs},   {0.0999f, LodBand::CommunityBlobs},
+        {0.1f, LodBand::DotPlot},             {0.25f, LodBand::DotPlot},
+        {0.4999f, LodBand::DotPlot},           {0.5f, LodBand::FullGraph},
+        {1.0f, LodBand::FullGraph},            {1.9999f, LodBand::FullGraph},
+        {2.0f, LodBand::LabeledGraph},          {5.0f, LodBand::LabeledGraph},
+        {10.0f, LodBand::LabeledGraph},         {10.0001f, LodBand::RichDetail},
+        {50.0f, LodBand::RichDetail},
+    };
+    for (const auto& c : cases) {
+        EXPECT_EQ(GraphRenderer::lod_band(c.zoom, options), c.band)
+            << "zoom " << c.zoom;
+    }
+}
+
+TEST(GraphRendererMath, LodBandThresholdsAreConfigurable) {
+    // Spec §4.1.4: "The thresholds are configurable in apeiron.toml" —
+    // the app stamps its config into Options; the ladder follows.
+    Options options;
+    options.lod_blobs_below = 0.05f;
+    options.lod_dots_below = 0.2f;
+    options.lod_labels_above = 4.0f;
+    options.lod_rich_above = 40.0f;
+    EXPECT_EQ(GraphRenderer::lod_band(0.0499f, options),
+             LodBand::CommunityBlobs);
+    EXPECT_EQ(GraphRenderer::lod_band(0.05f, options), LodBand::DotPlot);
+    EXPECT_EQ(GraphRenderer::lod_band(0.2f, options), LodBand::FullGraph);
+    EXPECT_EQ(GraphRenderer::lod_band(4.0f, options), LodBand::LabeledGraph);
+    EXPECT_EQ(GraphRenderer::lod_band(40.0f, options), LodBand::LabeledGraph);
+    EXPECT_EQ(GraphRenderer::lod_band(40.0001f, options),
+             LodBand::RichDetail);
+
+    // Designated initializers stay the encouraged construction style.
+    const Options rich{.lod_rich_above = 20.0f};
+    EXPECT_EQ(GraphRenderer::lod_band(20.0f, rich), LodBand::LabeledGraph);
+    EXPECT_EQ(GraphRenderer::lod_band(25.0f, rich), LodBand::RichDetail);
+}
+
+// ---- §4.1.4: per-band drawn radius ------------------------------------------
+
+TEST(GraphRendererMath, DrawnRadiusClampsToSpecDotRange) {
+    // Overview band: "nodes as small dots (2–4px)" — the degree-scaled
+    // radius clamps into the dot range in both directions.
+    const Options options;
+    const float zoom = 0.2f;  // DotPlot band
+    ASSERT_EQ(GraphRenderer::lod_band(zoom, options), LodBand::DotPlot);
+    EXPECT_FLOAT_EQ(
+        GraphRenderer::drawn_radius(make_node(0), zoom, options),
+        options.dot_radius_min);
+    EXPECT_FLOAT_EQ(
+        GraphRenderer::drawn_radius(make_node(1000), zoom, options),
+        options.dot_radius_max);
+    // Mid-range degrees pass through the clamp untouched.
+    const float raw = GraphRenderer::node_radius(make_node(2), options) * zoom;
+    EXPECT_FLOAT_EQ(GraphRenderer::drawn_radius(make_node(2), zoom, options),
+                   raw);
+}
+
+TEST(GraphRendererMath, DrawnRadiusScalesWithZoomOutsideDotBand) {
+    const Options options;
+    for (const float zoom : {0.5f, 1.0f, 3.0f, 25.0f}) {
+        const auto& band = GraphRenderer::lod_band(zoom, options);
+        ASSERT_GE(band, LodBand::FullGraph);
+        EXPECT_FLOAT_EQ(
+            GraphRenderer::drawn_radius(make_node(5), zoom, options),
+            GraphRenderer::node_radius(make_node(5), options) * zoom);
+    }
+    // Extreme overview draws no individual nodes at all (§4.1.4).
+    const float blob_zoom = 0.02f;
+    ASSERT_EQ(GraphRenderer::lod_band(blob_zoom, options),
+             LodBand::CommunityBlobs);
+    EXPECT_FLOAT_EQ(
+        GraphRenderer::drawn_radius(make_node(5), blob_zoom, options), 0.0f);
+}
+
+// ---- §4.1.1: sheaf border ramp ------------------------------------------------
+
+TEST(GraphRendererMath, SheafRampSaturatesAtThreshold) {
+    const Options options;  // sheaf_threshold = 1.0
+    EXPECT_FLOAT_EQ(GraphRenderer::sheaf_ramp_t(0.0f, options), 0.0f);
+    EXPECT_FLOAT_EQ(GraphRenderer::sheaf_ramp_t(0.5f, options), 0.5f);
+    EXPECT_FLOAT_EQ(GraphRenderer::sheaf_ramp_t(1.0f, options), 1.0f);
+    EXPECT_FLOAT_EQ(GraphRenderer::sheaf_ramp_t(5.0f, options), 1.0f);
+    // Negative scores cannot be inconsistent (clamp, not extrapolate).
+    EXPECT_FLOAT_EQ(GraphRenderer::sheaf_ramp_t(-3.0f, options), 0.0f);
+
+    // A degenerate threshold never divides by zero.
+    Options zero_threshold{};
+    zero_threshold.sheaf_threshold = 0.0f;
+    EXPECT_FLOAT_EQ(GraphRenderer::sheaf_ramp_t(0.0f, zero_threshold), 0.0f);
+    EXPECT_FLOAT_EQ(GraphRenderer::sheaf_ramp_t(0.1f, zero_threshold), 1.0f);
+    EXPECT_FLOAT_EQ(GraphRenderer::sheaf_ramp_t(-1.0f, zero_threshold), 0.0f);
+}
+
+TEST(GraphRendererMath, SheafBorderColorGreenYellowRed) {
+    const Options options;  // sheaf_threshold = 1.0
+    // §4.1.1: "Green (consistent) → Yellow → Red (inconsistent)".
+    expect_color(GraphRenderer::sheaf_border_color(0.0f, options),
+                 colors::kGreen);
+    expect_color(GraphRenderer::sheaf_border_color(0.5f, options),
+                 colors::kYellow);
+    expect_color(GraphRenderer::sheaf_border_color(1.0f, options),
+                 colors::kRed);
+    expect_color(GraphRenderer::sheaf_border_color(4.0f, options),
+                 colors::kRed);
+}
+
+TEST(GraphRendererMath, SheafBorderColorIsMonotonic) {
+    const Options options;
+    int prev_r = -1;
+    int prev_g = 1 << 30;
+    int prev_b = -1;
+    bool b_constant = true;
+    for (int i = 0; i <= 20; ++i) {
+        const float score = static_cast<float>(i) * 0.1f;  // 0 .. 2.0
+        const Color c =
+            GraphRenderer::sheaf_border_color(score, options);
+        EXPECT_GE(static_cast<int>(c.r), prev_r);  // redder...
+        EXPECT_LE(static_cast<int>(c.g), prev_g);   // ...less green
+        if (i > 0 && c.b != prev_b) b_constant = false;
+        prev_r = c.r;
+        prev_g = c.g;
+        prev_b = c.b;
+    }
+    EXPECT_TRUE(b_constant);  // blue stays at the shared anchor value
+}
+
+// ---- §4.1.4: blend easing ----------------------------------------------------
+
+TEST(GraphRendererMath, BlendWeightLandsExactlyAfterTotalSteps) {
+    EXPECT_FLOAT_EQ(GraphRenderer::blend_weight(0.0f, 1.0f, 5, 5), 1.0f);
+    EXPECT_FLOAT_EQ(GraphRenderer::blend_weight(0.25f, 0.75f, 5, 5), 0.75f);
+    EXPECT_FLOAT_EQ(GraphRenderer::blend_weight(1.0f, 0.0f, 5, 5), 0.0f);
+    // Steps past the end clamp to the target; step zero is the start.
+    EXPECT_FLOAT_EQ(GraphRenderer::blend_weight(0.0f, 1.0f, 7, 5), 1.0f);
+    EXPECT_FLOAT_EQ(GraphRenderer::blend_weight(0.0f, 1.0f, 0, 5), 0.0f);
+}
+
+TEST(GraphRendererMath, BlendWeightSnapsWhenTotalIsZero) {
+    EXPECT_FLOAT_EQ(GraphRenderer::blend_weight(0.3f, 0.9f, 0, 0), 0.9f);
+    EXPECT_FLOAT_EQ(GraphRenderer::blend_weight(0.3f, 0.9f, 3, 0), 0.9f);
+}
+
+TEST(GraphRendererMath, BlendWeightIsMonotonicInSteps) {
+    float prev = 0.0f;
+    for (uint32_t elapsed = 0; elapsed <= 5; ++elapsed) {
+        const float w =
+            GraphRenderer::blend_weight(0.0f, 1.0f, elapsed, 5);
+        EXPECT_GE(w, prev);
+        prev = w;
+    }
+    EXPECT_FLOAT_EQ(prev, 1.0f);
+}

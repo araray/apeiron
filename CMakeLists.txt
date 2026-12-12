@@ -517,6 +517,8 @@ if(BUILD_TESTING)
         tests/test_pipeline.cpp
         # Tier-3: Camera2D viz geometry (pure math — runs in every tree)
         tests/test_camera2d.cpp
+        # Tier-3: GraphRenderer §4.1 decision math (header-inline — every tree)
+        tests/test_graph_renderer_math.cpp
     )
 
     target_link_libraries(apeiron_tests PRIVATE

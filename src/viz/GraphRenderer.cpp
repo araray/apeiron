@@ -1,11 +1,25 @@
 // src/viz/GraphRenderer.cpp
 // ============================================================================
-// Apeiron — GraphRenderer implementation (viz spec §4.1.1/§4.1.2)
+// Apeiron — GraphRenderer implementation (viz spec §4.1)
 // ============================================================================
 //
 // The ImGui-facing TU: converts between the ImGui-free Camera2D floats and
 // ImVec2 at this boundary, applies the §4.1 visual-encoding tables and
 // pushes primitives onto the canvas ImDrawList.
+//
+//   - §4.1.1: community fill, degree→radius, sheaf border ramp
+//     (green→yellow→red), 2/4 px selected border, hovered halo, and the
+//     diamond overlay for nodes with hallucinated links.
+//   - §4.1.2: the per-type edge table — dashed hallucinated links,
+//     Physarum width by conductivity with a translucent glow underlay,
+//     later types drawn on top.
+//   - §4.1.4: the semantic-zoom ladder — community hulls, dot plot,
+//     full graph, labeled graph, rich detail — with band transitions
+//     alpha-blended over options().blend_frames frames.
+//
+// The pure band/ramp/radius decisions live inline in the header (shared
+// with the GUI-less test suite); this TU owns everything that touches
+// ImVec2/ImU32 or the renderer's blend state.
 //
 // ============================================================================
 
@@ -28,6 +42,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdio>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
 
 namespace apeiron::viz {
 
@@ -39,6 +59,11 @@ constexpr ImU32 kEdgeHnsw        = IM_COL32(0x50, 0x82, 0xFF, 0xFF);
 constexpr ImU32 kEdgeHallucinated = IM_COL32(0xFF, 0xA0, 0x40, 0xFF);
 constexpr ImU32 kEdgePhysarum    = IM_COL32(0x50, 0xDD, 0xDD, 0xFF);
 constexpr ImU32 kEdgeManual      = IM_COL32(0xA0, 0xA0, 0xB0, 0xFF);
+
+// §4.1.4 rich detail: snippet text drawn on hover clips here (bytes; the
+// snapshot factory already clips its own snippets — this guards loaded
+// files).
+constexpr std::size_t kRichSnippetMax = 96;
 
 ImU32 edge_color(uint8_t type) {
     switch (static_cast<apeiron::core::EdgeType>(type)) {
@@ -56,11 +81,58 @@ ImU32 edge_color(uint8_t type) {
     return kEdgeOriginal;
 }
 
+/// Scale a color's alpha byte by a LOD blend weight (§4.1.4 fades).
+ImU32 with_alpha(ImU32 col, float alpha) {
+    const auto scaled = static_cast<ImU32>(
+        static_cast<float>((col >> 24) & 0xFFu) * std::clamp(alpha, 0.0f, 1.0f));
+    return (col & 0x00FFFFFFu) | (scaled << 24);
+}
+
 /// Community fill color: reuse the Braille renderer's golden-ratio hue walk
 /// so terminal and GUI palettes agree.
 ImU32 node_fill(const core::GraphSnapshot::Node& node) {
     const auto c = apeiron::ui::community_color(node.community);
     return IM_COL32(c.r, c.g, c.b, 0xE0);
+}
+
+/// First max_len bytes of `text`, cut back to a UTF-8 character boundary
+/// (the GraphSnapshot::clip_snippet rule, which is file-local there).
+[[nodiscard]] std::string clip_utf8(std::string_view text,
+                                    std::size_t max_len) {
+    if (text.size() <= max_len) return std::string(text);
+    std::size_t cut = max_len;
+    while (cut > 0 &&
+           (static_cast<unsigned char>(text[cut]) & 0xC0u) == 0x80u) {
+        --cut;
+    }
+    return std::string(text.substr(0, cut));
+}
+
+/// `text` clipped to max_len bytes with a trailing "..." marker.
+[[nodiscard]] std::string ellipsize(std::string_view text,
+                                    std::size_t max_len) {
+    if (text.size() <= max_len) return std::string(text);
+    std::string out = clip_utf8(text, max_len);
+    out += "...";
+    return out;
+}
+
+/// §4.1.1: label text is the label field or (when empty) the snippet.
+/// The detail band clips to options.label_max_chars; the close-up band
+/// shows full labels (the snippet fallback stays clipped).
+[[nodiscard]] std::string label_text(const core::GraphSnapshot::Node& node,
+                                     GraphRenderer::LodBand band,
+                                     const GraphRenderer::Options& options) {
+    const std::string_view primary = node.label.empty()
+                                         ? std::string_view{node.snippet}
+                                         : std::string_view{node.label};
+    if (primary.empty()) return {};
+    if (band == GraphRenderer::LodBand::RichDetail) {
+        return node.label.empty() ? ellipsize(primary, kRichSnippetMax)
+                                 : std::string{primary};
+    }
+    return ellipsize(
+        primary, static_cast<std::size_t>(options.label_max_chars));
 }
 
 /// One dashed segment run along the edge (§4.1.2: hallucinated links).
@@ -84,14 +156,44 @@ void add_dashed_line(ImDrawList* dl, const ImVec2& a, const ImVec2& b,
     }
 }
 
-} // namespace
-
-float GraphRenderer::node_radius(const core::GraphSnapshot::Node& node,
-                                 const Options& options) {
-    return options.base_radius +
-           std::log2(1.0f + static_cast<float>(node.degree)) *
-               options.radius_scale;
+float cross(const ImVec2& o, const ImVec2& a, const ImVec2& b) {
+    return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
 }
+
+/// Andrew's monotone chain: the convex hull of the community's node
+/// positions, for the §4.1.4 extreme-overview blobs. Fewer than three
+/// points (or fully collinear sets) come back too small to fill — callers
+/// blob those as dots instead.
+[[nodiscard]] std::vector<ImVec2> convex_hull(std::vector<ImVec2> points) {
+    if (points.size() < 3) return points;
+    std::sort(points.begin(), points.end(),
+              [](const ImVec2& a, const ImVec2& b) {
+                  return a.x < b.x || (a.x == b.x && a.y < b.y);
+              });
+    std::vector<ImVec2> hull(2 * points.size());
+    std::size_t k = 0;
+    // Lower hull.
+    for (std::size_t i = 0; i < points.size(); ++i) {
+        while (k >= 2 && cross(hull[k - 2], hull[k - 1], points[i]) <= 0.0f) {
+            --k;
+        }
+        hull[k++] = points[i];
+    }
+    // Upper hull, back to (but excluding) the leftmost point.
+    const std::size_t lower_bound = k + 1;
+    std::size_t i = points.size() - 1;
+    while (i-- > 0) {
+        while (k >= lower_bound &&
+               cross(hull[k - 2], hull[k - 1], points[i]) <= 0.0f) {
+            --k;
+        }
+        hull[k++] = points[i];
+    }
+    hull.resize(k - 1);  // the trailing point repeats hull[0]
+    return hull;
+}
+
+} // namespace
 
 uint32_t GraphRenderer::pick_node(
     const core::GraphSnapshot& snap, const Camera2D& camera,
@@ -105,12 +207,23 @@ uint32_t GraphRenderer::pick_node(
     const core::GraphSnapshot& snap, const Camera2D& camera,
     float /*origin_x*/, float /*origin_y*/, float viewport_w,
     float viewport_h, float sx, float sy, const Options& options) {
-    // Topmost = highest node id wins ties, scanning downward.
+    // §4.1.4: below the blobs threshold no individual node is rendered,
+    // so none is pickable.
+    if (lod_band(camera.zoom, options) == LodBand::CommunityBlobs) {
+        return UINT32_MAX;
+    }
+    // Topmost = highest node id wins ties, scanning downward. The pick
+    // radius covers both adjacent LOD representations (the clamped dot
+    // and the degree-scaled circle), so a node that is visible in a
+    // blend frame is never missed.
     for (uint32_t i = static_cast<uint32_t>(snap.nodes.size()); i-- > 0;) {
         const auto& node = snap.nodes[i];
         const Vec2 sp = camera.world_to_screen(node.pos_x, node.pos_y,
                                              Vec2{viewport_w, viewport_h});
-        const float r = node_radius(node, options) * camera.zoom + 2.0f;
+        const float r =
+            std::max(node_radius(node, options) * camera.zoom,
+                     drawn_radius(node, camera.zoom, options)) +
+            options.pick_slop;
         const float ddx = sp.x - sx;
         const float ddy = sp.y - sy;
         if (ddx * ddx + ddy * ddy <= r * r) return node.id;
@@ -118,68 +231,237 @@ uint32_t GraphRenderer::pick_node(
     return UINT32_MAX;
 }
 
+void GraphRenderer::step_lod_blend_(float zoom) const {
+    const LodBand band = lod_band(zoom, options_);
+    const bool targets[kLodFeatureCount] = {
+        band == LodBand::CommunityBlobs,
+        band == LodBand::DotPlot,
+        band >= LodBand::FullGraph,
+        band >= LodBand::LabeledGraph,
+        band == LodBand::RichDetail,
+    };
+    if (!lod_blend_init_) {
+        // First frame: snap to the band (no fade-in from black).
+        for (std::size_t i = 0; i < kLodFeatureCount; ++i) {
+            auto& track = lod_blend_[i];
+            track.value = track.target = targets[i] ? 1.0f : 0.0f;
+            track.elapsed = options_.blend_frames;
+        }
+        lod_blend_init_ = true;
+    }
+    for (std::size_t i = 0; i < kLodFeatureCount; ++i) {
+        auto& track = lod_blend_[i];
+        const float target = targets[i] ? 1.0f : 0.0f;
+        if (track.target != target) {
+            track.target = target;
+            track.start = track.value;
+            track.elapsed = 0;
+        }
+        if (track.elapsed < options_.blend_frames) {
+            ++track.elapsed;
+            track.value = blend_weight(track.start, track.target,
+                                     track.elapsed, options_.blend_frames);
+        } else {
+            track.value = track.target;
+        }
+    }
+}
+
 void GraphRenderer::render(ImDrawList* dl, const core::GraphSnapshot& snap,
                            const Camera2D& camera, float origin_x,
                            float origin_y, float viewport_w, float viewport_h,
                            uint32_t selected, uint32_t hovered) const {
     const Vec2 viewport{viewport_w, viewport_h};
+    const LodBand band = lod_band(camera.zoom, options_);
 
-    // -- Edges (§4.1.2), later types on top --------------------------------
-    // Stable order: draw one type bucket at a time, Original first.
-    for (uint32_t type_bucket = 0; type_bucket < 5; ++type_bucket) {
-        for (const auto& edge : snap.edges) {
-            if (edge.source >= snap.nodes.size() ||
-                edge.target >= snap.nodes.size()) {
-                continue;  // corrupt snapshot: skip rather than crash
+    // §4.1.4: one blend step per frame; weights [0,1] per feature.
+    step_lod_blend_(camera.zoom);
+    const float w_blobs =
+        lod_blend_[static_cast<std::size_t>(LodFeature::Blobs)].value;
+    const float w_dots =
+        lod_blend_[static_cast<std::size_t>(LodFeature::Dots)].value;
+    const float w_graph =
+        lod_blend_[static_cast<std::size_t>(LodFeature::Graph)].value;
+    const float w_labels =
+        lod_blend_[static_cast<std::size_t>(LodFeature::Labels)].value;
+    const float w_rich =
+        lod_blend_[static_cast<std::size_t>(LodFeature::Rich)].value;
+
+    // -- §4.1.4 extreme overview: communities as colored hulls -----------
+    if (w_blobs > 0.0f && !snap.nodes.empty()) {
+        std::unordered_map<uint32_t, std::vector<ImVec2>> by_community;
+        by_community.reserve(snap.nodes.size());
+        for (const auto& node : snap.nodes) {
+            const Vec2 sp = camera.world_to_screen(node.pos_x, node.pos_y,
+                                                   viewport);
+            by_community[node.community].emplace_back(origin_x + sp.x,
+                                                      origin_y + sp.y);
+        }
+        for (auto& [community, points] : by_community) {
+            const auto c = apeiron::ui::community_color(community);
+            const ImU32 fill =
+                with_alpha(IM_COL32(c.r, c.g, c.b, 0x50), w_blobs);
+            const ImU32 outline =
+                with_alpha(IM_COL32(c.r, c.g, c.b, 0xA0), w_blobs);
+            std::vector<ImVec2> hull = convex_hull(std::move(points));
+            if (hull.size() < 3) {
+                // Degenerate community (1–2 nodes / collinear): blob dots.
+                for (const ImVec2& p : hull) {
+                    dl->AddCircleFilled(p, 4.0f, fill, 8);
+                }
+                continue;
             }
-            if (static_cast<uint32_t>(edge.type) != type_bucket) continue;
-            const auto& na = snap.nodes[edge.source];
-            const auto& nb = snap.nodes[edge.target];
-            const Vec2 sa = camera.world_to_screen(na.pos_x, na.pos_y,
-                                                   viewport);
-            const Vec2 sb = camera.world_to_screen(nb.pos_x, nb.pos_y,
-                                                   viewport);
-            const ImVec2 pa{origin_x + sa.x, origin_y + sa.y};
-            const ImVec2 pb{origin_x + sb.x, origin_y + sb.y};
-            const ImU32 color = edge_color(edge.type);
-            if (edge.type ==
-                static_cast<uint8_t>(apeiron::core::EdgeType::
-                                         Hallucinated)) {
-                add_dashed_line(dl, pa, pb, color, 1.5f,
-                                options_.dash_length, options_.dash_gap);
-            } else if (edge.type ==
-                       static_cast<uint8_t>(apeiron::core::EdgeType::
-                                                Physarum)) {
-                const float width =
-                    1.0f + std::log2(1.0f + edge.conductivity) * 2.0f;
-                dl->AddLine(pa, pb, color, width);
-            } else {
-                dl->AddLine(pa, pb, color, 1.0f);
+            dl->AddConvexPolyFilled(hull.data(),
+                                    static_cast<int>(hull.size()), fill);
+            dl->AddPolyline(hull.data(), static_cast<int>(hull.size()),
+                            outline, ImDrawFlags_Closed, 1.5f);
+        }
+    }
+
+    // -- §4.1.2 edges (bands with the full graph), later types on top -----
+    // Stable order: one type bucket at a time, Original first.
+    if (w_graph > 0.0f) {
+        for (uint32_t type_bucket = 0; type_bucket < 5; ++type_bucket) {
+            for (const auto& edge : snap.edges) {
+                if (edge.source >= snap.nodes.size() ||
+                    edge.target >= snap.nodes.size()) {
+                    continue;  // corrupt snapshot: skip rather than crash
+                }
+                if (static_cast<uint32_t>(edge.type) != type_bucket) continue;
+                const auto& na = snap.nodes[edge.source];
+                const auto& nb = snap.nodes[edge.target];
+                const Vec2 sa = camera.world_to_screen(na.pos_x, na.pos_y,
+                                                       viewport);
+                const Vec2 sb = camera.world_to_screen(nb.pos_x, nb.pos_y,
+                                                       viewport);
+                const ImVec2 pa{origin_x + sa.x, origin_y + sa.y};
+                const ImVec2 pb{origin_x + sb.x, origin_y + sb.y};
+                const ImU32 color = with_alpha(edge_color(edge.type), w_graph);
+                if (edge.type ==
+                    static_cast<uint8_t>(apeiron::core::EdgeType::
+                                             Hallucinated)) {
+                    add_dashed_line(dl, pa, pb, color, 1.5f,
+                                    options_.dash_length, options_.dash_gap);
+                } else if (edge.type ==
+                           static_cast<uint8_t>(apeiron::core::EdgeType::
+                                                    Physarum)) {
+                    const float width =
+                        1.0f + std::log2(1.0f + edge.conductivity) * 2.0f;
+                    // §4.1.2 "Solid, glow": a translucent cyan underlay,
+                    // then the conductivity-scaled river on top.
+                    dl->AddLine(pa, pb,
+                                with_alpha(kEdgePhysarum, w_graph * 0.25f),
+                                width * 2.5f);
+                    dl->AddLine(pa, pb, color, width);
+                } else {
+                    dl->AddLine(pa, pb, color, 1.0f);
+                }
+                // §4.1.4 rich detail: edge weight annotations.
+                if (w_rich > 0.0f) {
+                    char text[16];
+                    std::snprintf(text, sizeof text, "%.2f",
+                                  static_cast<double>(edge.weight));
+                    dl->AddText(
+                        ImVec2((pa.x + pb.x) * 0.5f + 2.0f,
+                               (pa.y + pb.y) * 0.5f - 14.0f),
+                        with_alpha(IM_COL32(0xB8, 0xB8, 0xC0, 0xFF), w_rich),
+                        text);
+                }
             }
         }
     }
 
-    // -- Nodes (§4.1.1) -------------------------------------------------------
+    // -- §4.1.1 nodes -------------------------------------------------------
+    // Diamond-overlay flags: which nodes have hallucinated links
+    // (indices parallel to snap.nodes; corrupt edge ids skipped).
+    std::vector<uint8_t> has_hallucinated;
+    if (w_graph > 0.0f && !snap.nodes.empty()) {
+        has_hallucinated.assign(snap.nodes.size(), 0);
+        for (const auto& edge : snap.edges) {
+            if (edge.source >= snap.nodes.size() ||
+                edge.target >= snap.nodes.size()) {
+                continue;
+            }
+            if (edge.type ==
+                static_cast<uint8_t>(apeiron::core::EdgeType::
+                                         Hallucinated)) {
+                has_hallucinated[edge.source] = 1;
+                has_hallucinated[edge.target] = 1;
+            }
+        }
+    }
+    uint32_t node_index = 0;
     for (const auto& node : snap.nodes) {
         const Vec2 sp =
             camera.world_to_screen(node.pos_x, node.pos_y, viewport);
         const ImVec2 center{origin_x + sp.x, origin_y + sp.y};
-        const float r = node_radius(node, options_) * camera.zoom;
-        const ImU32 fill = node_fill(node);
-        const float border =
-            node.id == selected ? options_.selected_border
-                                : options_.border_width;
-        dl->AddCircleFilled(center, r, fill, 24);
-        dl->AddCircle(center, r, IM_COL32(0xE0, 0xE0, 0xE0, 0xFF), 24, border);
-        if (node.id == hovered) {
-            dl->AddCircle(center, r + 3.0f,
-                          IM_COL32(0xFF, 0xFF, 0xFF, 0x60), 24, 2.0f);
+        const float circle_r = node_radius(node, options_) * camera.zoom;
+
+        // §4.1.4 overview band: plain community dots, 2–4 px.
+        if (w_dots > 0.0f) {
+            const float dot_r = std::clamp(circle_r, options_.dot_radius_min,
+                                          options_.dot_radius_max);
+            dl->AddCircleFilled(center, dot_r, with_alpha(node_fill(node), w_dots),
+                                 8);
         }
-        // Semantic zoom (§4.1.4): labels only up close.
-        if (camera.zoom >= options_.label_zoom_threshold && r > 2.0f) {
-            dl->AddText(ImVec2(center.x + r + 2.0f, center.y - 7.0f),
-                       IM_COL32(0xD0, 0xD0, 0xD0, 0xFF), node.label.c_str());
+
+        // §4.1.4 full-graph bands: circles + the §4.1.1 encodings.
+        if (w_graph > 0.0f) {
+            dl->AddCircleFilled(center, circle_r,
+                                with_alpha(node_fill(node), w_graph), 24);
+            const auto border_col =
+                sheaf_border_color(node.sheaf_score, options_);
+            const float border_w = node.id == selected
+                                       ? options_.selected_border
+                                       : options_.border_width;
+            dl->AddCircle(
+                center, circle_r,
+                with_alpha(IM_COL32(border_col.r, border_col.g, border_col.b, 0xFF),
+                          w_graph),
+                24, border_w);
+            if (node.id == hovered) {
+                // §4.1.1: semi-transparent white halo.
+                dl->AddCircle(center, circle_r + 3.0f,
+                              with_alpha(IM_COL32(0xFF, 0xFF, 0xFF, 0x60),
+                                        w_graph),
+                              24, 2.0f);
+            }
+            if (node_index < has_hallucinated.size() &&
+                has_hallucinated[node_index] != 0) {
+                // §4.1.1: small diamond overlay at the center, in the
+                // hallucinated-link color.
+                const float s =
+                    std::clamp(circle_r * 0.5f, 2.0f, 4.0f);
+                dl->AddQuadFilled(
+                    ImVec2(center.x, center.y - s),
+                    ImVec2(center.x + s, center.y),
+                    ImVec2(center.x, center.y + s),
+                    ImVec2(center.x - s, center.y),
+                    with_alpha(kEdgeHallucinated, w_graph));
+            }
         }
+
+        // §4.1.4 detail band: node labels (§4.1.1: label or snippet).
+        if (w_labels > 0.0f && circle_r > 2.0f) {
+            const std::string text = label_text(node, band, options_);
+            if (!text.empty()) {
+                dl->AddText(
+                    ImVec2(center.x + circle_r + 2.0f, center.y - 7.0f),
+                    with_alpha(IM_COL32(0xD0, 0xD0, 0xD0, 0xFF), w_labels),
+                    text.c_str());
+            }
+        }
+
+        // §4.1.4 close-up: snippet on hover.
+        if (w_rich > 0.0f && node.id == hovered && !node.snippet.empty()) {
+            const std::string snippet =
+                ellipsize(node.snippet, kRichSnippetMax);
+            dl->AddText(
+                ImVec2(center.x + circle_r + 2.0f, center.y + 7.0f),
+                with_alpha(IM_COL32(0x9A, 0x9A, 0xA8, 0xFF), w_rich),
+                snippet.c_str());
+        }
+        ++node_index;
     }
 }
 
