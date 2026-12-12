@@ -334,7 +334,7 @@ Semantics worth knowing:
 ## aprn-viz
 
 ```text
-aprn-viz [SNAPSHOT] [--width N --height N] [--check] [--help]
+aprn-viz [SNAPSHOT] [--width N --height N] [--connect PATH] [--check] [--help]
 ```
 
 The graphical graph viewer — a companion binary beside `aprn` in `build/bin`, not an `aprn` subcommand. It opens an SDL3 + Dear ImGui window over a graph snapshot: nodes colored by community, edge types styled, drag to pan, wheel to zoom, click to select. The layer is gated behind `APEIRON_BUILD_VIZ=ON` at configure time; see [build flags](../guides/build.md#configure-the-build) for the rest of the build configuration.
@@ -343,12 +343,13 @@ The graphical graph viewer — a companion binary beside `aprn` in `build/bin`, 
 | --- | --- | --- |
 | `SNAPSHOT` | demo graph | Snapshot file to render; a second positional replaces the first |
 | `--width`, `--height` | `1280 × 800` | Initial window size in pixels; the window stays resizable |
+| `--connect PATH` | unset | Attach to a running engine's IPC socket for the [live view](#live-view-over-ipc); an unreachable socket falls back to the file snapshot |
 | `--check` | off | Render exactly one frame and exit — the smoke test below |
 | `--help`, `-h` | off | Print the usage line and exit 0 |
 
 ### Snapshots
 
-A snapshot carries one graph, frozen: per node its id, community, sheaf score, layout position, degree, label and snippet; per edge its endpoints, weight, conductivity, length and type (`Original`, `HNSW`, `Hallucinated`, `Physarum`). MessagePack is the compact form, JSON the readable one, and the extension picks the reader — a path ending in `.json` loads as JSON, anything else as MessagePack. The conventional names are `snapshot.aprn-snap` and `snapshot.aprn-snap.json`. A truncated or corrupt file reports its reason on standard error and exits 1.
+A snapshot carries one graph, frozen: per node its id, community, sheaf score, layout position, degree, label, snippet and — when the source session carried one — an embedding vector; per edge its endpoints, weight, conductivity, length and type (`Original`, `HNSW`, `Hallucinated`, `Physarum`). MessagePack is the compact form, JSON the readable one, and the extension picks the reader — a path ending in `.json` loads as JSON, anything else as MessagePack. The conventional names are `snapshot.aprn-snap` and `snapshot.aprn-snap.json`. A truncated or corrupt file reports its reason on standard error and exits 1.
 
 Produce one from an arena, then view it:
 
@@ -358,6 +359,12 @@ Produce one from an arena, then view it:
 ```
 
 `EXPORT SNAPSHOT` and its `format=json`, `layout`, `persistence` and `mapper` flags are covered with the [CQL command](../CQL_USAGE.md#export-snapshot). The export embeds layout positions by default; `aprn-viz` computes a layout itself when a snapshot carries none.
+
+### Live view over IPC
+
+A frozen file is one way to feed the viewer; the 9c IPC layer is the other. The engine side adds no CLI flag — it picks up the `[ipc]` section of the config file: `enabled` (default `false`) turns the listener on, `socket_path` (default `"/tmp/aprn-{pid}.sock"`; `{pid}` expands to the engine's process id) says where, and `max_clients` (4), `buffer_size_kb` (1024) and `heartbeat_interval_ms` (5000) size the serving. The walkthrough's [IPC table](../../USAGE.md#7-open-the-graph-visualizer) spells out the meanings.
+
+With the listener on, `aprn-viz --connect /tmp/aprn-1234.sock` attaches for a live view: one full snapshot on connect, then deltas as the graph changes. Disconnect and reconnect are clean on either side — closing the visualizer or stopping the engine each leaves the other side consistent — and an unreachable socket falls back to the file snapshot given on the command line. CQL results that travel over IPC are text-only for now.
 
 ### Demo mode and input
 
@@ -374,9 +381,9 @@ The overlay in the corner shows the snapshot's source, the node and edge counts 
 
 ### Panels and fit shortcuts
 
-Three panels and a set of §4.1.5 fit shortcuts arrive with the 8d app wiring — the panel code and the fit helpers land first, the app-layer window follows. The 9a persistence panel and the 9b Mapper skeleton join the docks the same way, and the 9b flow overlay rides the canvas:
+Three panels and a set of §4.1.5 fit shortcuts arrive with the 8d app wiring — the panel code and the fit helpers land first, the app-layer window follows. The 9a persistence panel and the 9b Mapper skeleton join the docks the same way, the 9b flow overlay rides the canvas, and the 9c embedding strip extends the inspector:
 
-- **Inspector** docks the right side: the selected node's community, label, degree, sheaf score and snippet, its neighbors as a clickable table, and actions that run as CQL ("Run Physarum from here" runs `PATHFIND`, "Check consistency" runs `CONSISTENCY`).
+- **Inspector** docks the right side: the selected node's community, label, degree, sheaf score and snippet, its embedding as a Viridis heatmap strip when the node carries a vector (an honest no-data line otherwise), its neighbors as a clickable table, and actions that run as CQL ("Run Physarum from here" runs `PATHFIND`, "Check consistency" runs `CONSISTENCY`).
 - **Command Bar** docks the bottom: one CQL statement at a time against the loaded snapshot, results in a shared output area, and node ids in results clickable (they select the node in the canvas).
 - **Lens Controls** gathers the layout knobs: `repulsion (0 = auto)`, `gravity`, `temperature (0 = auto)`, `min temperature` and `iterations` sliders bound directly to the layout parameters, plus the exact-Fruchterman-Reingold/Barnes-Hut radio and its θ slider (`0.0` = exact FR, disabled while FR runs). **Re-layout** reruns the progressive layout with the current settings; **Reset** restores the defaults without relayouting.
 - **Persistence** reads the loaded graph: **Compute from graph** runs persistent homology on demand, a minimum-persistence slider hides the short-lived intervals, and a diagram/barcode toggle switches between the persistence diagram and the barcode view. Clicking a point or a bar highlights that feature's nodes and edges on the canvas — a bright yellow halo ring around each node and a thick yellow edge overlay, visually distinct from the selection border and the hover halo; the highlight rides the canvas zoom ladder and clears in the far-overview band where no individual node is drawn.

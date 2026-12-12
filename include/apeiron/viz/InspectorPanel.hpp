@@ -9,7 +9,10 @@
 //   - wrapped content preview (UTF-8-safe 500-byte clip),
 //   - metrics: degree + sheaf score with a CONSISTENT/FLAGGED badge
 //     (the §4.1.1 border ramp collapsed to its two anchor colors),
-//   - the honest embedding note (file snapshots carry no vectors),
+//   - the embedding strip (§4.2 item 4): a node carrying a vector
+//     renders it as Viridis heatmap cells wrapped to the pane width,
+//     with a per-cell raw-value tooltip; an empty vector (old
+//     snapshots, file-less nodes) keeps the honest no-embedding line,
 //   - the sortable neighbors table; a row click selects that neighbor,
 //   - actions — "Run Physarum to...", "Predict links", "Check
 //     consistency" emit CQL through the CqlSink; "Show in Mapper"
@@ -39,10 +42,12 @@
 #include "apeiron/viz/panels.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace apeiron::viz {
@@ -167,6 +172,58 @@ public:
             }
         }
         return reeb_ids;
+    }
+
+    /// §4.2 item 4: the vector's own [min, max] — the heatmap's
+    /// normalization range is always what THIS vector holds, never the
+    /// snapshot's embed_dim metadata (a hand-loaded vector can be any
+    /// width). An empty vector reports {0, 0}; the caller draws nothing
+    /// then. A non-finite first element poisons the fold to a
+    /// non-finite range, which embedding_t below pins — no special
+    /// case needed here.
+    [[nodiscard]] static std::pair<float, float>
+        embedding_range(const std::vector<float>& v) noexcept {
+        float vmin = 0.0f;
+        float vmax = 0.0f;
+        if (!v.empty()) {
+            vmin = vmax = v.front();
+            for (const float x : v) {
+                vmin = std::min(vmin, x);
+                vmax = std::max(vmax, x);
+            }
+        }
+        return {vmin, vmax};
+    }
+
+    /// §4.2 item 4 colormap position for cell i: (value − vmin) /
+    /// (vmax − vmin), clamped to [0, 1]. Everything that carries no
+    /// ordering information — a degenerate range (the flat vector, or an
+    /// inverted one), a non-finite cell, an index past the vector —
+    /// pins to the ramp's exact middle: one calm mid color instead of a
+    /// divide-by-zero or a NaN walking into viridis's segment cast.
+    [[nodiscard]] static float embedding_t(const std::vector<float>& v,
+                                         std::size_t i, float vmin,
+                                         float vmax) noexcept {
+        if (i >= v.size()) return 0.5f;
+        const float t =
+            vmax > vmin ? (v[i] - vmin) / (vmax - vmin) : 0.5f;
+        if (std::isnan(t)) return 0.5f;
+        return std::clamp(t, 0.0f, 1.0f);
+    }
+
+    /// §4.2 item 4 wrap math: how many `cell_px` cells (with `gap_px`
+    /// between neighbors) fit one strip row of `strip_width_px` —
+    /// floor((width + gap) / (cell + gap)), so k cells never exceed
+    /// the width. A degenerate width (zero, negative, NaN) still yields
+    /// one cell — the caller draws it clipped rather than dividing by
+    /// a zero row count.
+    [[nodiscard]] static std::size_t heatmap_cells_per_row(
+        float strip_width_px, float cell_px, float gap_px) noexcept {
+        const float stride = cell_px + gap_px;
+        if (!(strip_width_px > gap_px)) return std::size_t{1};
+        const std::size_t per_row = static_cast<std::size_t>(
+            (strip_width_px + gap_px) / stride);
+        return per_row < std::size_t{1} ? std::size_t{1} : per_row;
     }
 
 private:
