@@ -28,6 +28,7 @@
 
 #pragma once
 
+#include "apeiron/core/EventLog.hpp"
 #include "apeiron/core/Graph.hpp"
 
 #include <cstddef>
@@ -97,15 +98,27 @@ public:
     /// discovered highway. HNSW-typed edges keep their type (vector-space
     /// provenance); Hallucinated edges likewise keep their type.
     ///
-    /// @param graph   The graph (edge conductivities and edge types are
-    ///                modified in-place).
-    /// @param source  Source node ID.
-    /// @param sink    Sink/target node ID.
+    /// When @p event_log is non-null, one PhysarumSolveCompleted event is
+    /// recorded after the solve (viz spec §5.5): source/target = the
+    /// solve endpoints, value = the discovered highway's bottleneck
+    /// conductivity (PhysarumResult::path_conductivity; 0.0 when no
+    /// path was found), timestamp stamped from the log's own timeline.
+    /// Trivial rejections (empty graph, out-of-range or equal
+    /// endpoints) return before any computation and record nothing.
+    /// With no log attached the call is bit-identical to the unwired
+    /// behavior.
+    ///
+    /// @param graph     The graph (edge conductivities and edge types are
+    ///                    modified in-place).
+    /// @param source     Source node ID.
+    /// @param sink       Sink/target node ID.
+    /// @param event_log  Optional EventLog for viz replay.
     /// @returns Result containing the primary path and diagnostics.
     [[nodiscard]] PhysarumResult solve(
         core::Graph& graph,
         uint32_t source,
-        uint32_t sink) const;
+        uint32_t sink,
+        core::EventLog* event_log = nullptr) const;
 
     /// Multi-source solve: find paths from multiple sources to a single sink.
     /// Useful for "find all paths to concept X".
