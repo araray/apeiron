@@ -1238,6 +1238,46 @@ NB_MODULE(_native, m) {
                         d["threshold"] = payload.threshold;
                         d["report_text"] = payload.report_text;
                         return d;
+                    } else if constexpr (std::is_same_v<T,
+                                                    aq::SubgraphResult>) {
+                        nb::dict d;
+                        nb::list nodes;
+                        for (const auto& row : payload.nodes) {
+                            nb::dict nd;
+                            nd["node_id"] = row.node_id;
+                            nd["degree"] = row.degree;
+                            nd["community"] = row.community;
+                            nd["ch_score"] = row.ch_score;
+                            nd["text_snippet"] = row.text_snippet;
+                            nodes.append(nd);
+                        }
+                        nb::list edges;
+                        for (const auto& row : payload.edges) {
+                            nb::dict ed;
+                            ed["source"] = row.source;
+                            ed["target"] = row.target;
+                            ed["weight"] = row.weight;
+                            ed["conductivity"] = row.conductivity;
+                            ed["type"] = apeiron::util::edge_type_name(
+                                row.type);
+                            edges.append(ed);
+                        }
+                        d["nodes"] = nodes;
+                        d["edges"] = edges;
+                        return d;
+                    } else if constexpr (std::is_same_v<T,
+                                                    aq::LayoutResult>) {
+                        nb::dict d;
+                        nb::list positions;
+                        for (const auto& p : payload.positions) {
+                            nb::dict pd;
+                            pd["node_id"] = p.node_id;
+                            pd["x"] = p.x;
+                            pd["y"] = p.y;
+                            positions.append(pd);
+                        }
+                        d["positions"] = positions;
+                        return d;
                     }
                 },
                 r.data);
