@@ -352,6 +352,8 @@ add_library(apeiron_core_obj OBJECT
     # Tier-3: headless graph rendering split out of TuiApp (no FTXUI)
     src/ui/GraphRender.cpp
     src/ui/ForceLayout.cpp
+    # 11-bh: viz spec §2.5 Barnes-Hut quadtree + drop-in layout wrapper
+    src/ui/ForceLayoutBH.cpp
     # T2-09: shell REPL core (routing/history/NL hook; terminal in main.cpp)
     src/ui/Shell.cpp
 
@@ -546,6 +548,10 @@ if(BUILD_TESTING)
         tests/test_selection_model.cpp
         tests/test_braille_canvas.cpp
         tests/test_force_layout.cpp
+        # 11-bh: §2.5 quadtree + wrapper tests; §4.7 theme persistence
+        tests/test_quadtree.cpp
+        tests/test_force_layout_bh.cpp
+        tests/test_theme_state.cpp
         tests/test_dbscan.cpp
         tests/test_mapper.cpp
         tests/test_persistent_homology.cpp

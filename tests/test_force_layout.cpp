@@ -557,3 +557,135 @@ TEST(ForceLayout, BarnesHut_NegativeTheta_UsesExactPath) {
         EXPECT_FLOAT_EQ(l_negative.positions()[i].y, l_zero.positions()[i].y);
     }
 }
+
+// ============================================================================
+// Drag pinning (viz spec §4.1.5)
+// ============================================================================
+
+TEST(ForceLayout, Pin_HoldsPositionWhileLayoutRuns) {
+    auto g = make_path(8);
+
+    ForceLayoutParams params;
+    params.width = 100.0f;
+    params.height = 100.0f;
+    params.iterations = 200;
+    params.seed = 3;
+
+    ForceLayout layout(params);
+    layout.init(g);
+
+    // Drag node 3 off its seed position and pin it there.
+    layout.positions_mut()[3] = {55.0f, 55.0f};
+    const NodePos before2 = layout.positions()[2];
+    const NodePos before4 = layout.positions()[4];
+    layout.pin(3);
+
+    layout.step_n(40);
+
+    // The pinned body must stay exactly where it was dropped.
+    EXPECT_FLOAT_EQ(layout.positions()[3].x, 55.0f);
+    EXPECT_FLOAT_EQ(layout.positions()[3].y, 55.0f);
+
+    // Its spring neighbors keep relaxing toward the frozen body.
+    const float d2 = std::hypot(layout.positions()[2].x - before2.x,
+                                layout.positions()[2].y - before2.y);
+    const float d4 = std::hypot(layout.positions()[4].x - before4.x,
+                                layout.positions()[4].y - before4.y);
+    EXPECT_GT(d2, 1e-3f);
+    EXPECT_GT(d4, 1e-3f);
+}
+
+TEST(ForceLayout, Unpin_Releases) {
+    auto g = make_path(8);
+    ForceLayout layout;
+    layout.init(g);
+
+    layout.positions_mut()[2] = {80.0f, 20.0f};
+    layout.pin(2);
+    layout.step_n(20);
+    EXPECT_FLOAT_EQ(layout.positions()[2].x, 80.0f);
+    EXPECT_FLOAT_EQ(layout.positions()[2].y, 20.0f);
+
+    // Released, the node drifts back toward its neighbors.
+    layout.unpin(2);
+    layout.step_n(20);
+    const float d = std::hypot(layout.positions()[2].x - 80.0f,
+                              layout.positions()[2].y - 20.0f);
+    EXPECT_GT(d, 0.1f);
+}
+
+TEST(ForceLayout, Pins_SurviveSetParams) {
+    auto g = make_path(6);
+    ForceLayout layout;
+    layout.init(g);
+    layout.pin(2);
+    layout.pin(4);
+
+    ForceLayoutParams fresh;
+    fresh.iterations = 100;
+    fresh.seed = 11;
+    layout.set_params(fresh);
+    layout.init(g);  // re-seeds positions; pins must persist
+
+    EXPECT_EQ(layout.pinned(), (std::set<uint32_t>{2u, 4u}));
+
+    layout.positions_mut()[2] = {50.0f, 50.0f};
+    layout.positions_mut()[4] = {50.0f, 50.0f};
+    layout.step_n(30);
+
+    EXPECT_FLOAT_EQ(layout.positions()[2].x, 50.0f);
+    EXPECT_FLOAT_EQ(layout.positions()[2].y, 50.0f);
+    EXPECT_FLOAT_EQ(layout.positions()[4].x, 50.0f);
+    EXPECT_FLOAT_EQ(layout.positions()[4].y, 50.0f);
+}
+
+TEST(ForceLayout, Pin_InvalidId_Ignored) {
+    auto g = make_path(5);
+    ForceLayout layout;
+    layout.init(g);
+
+    layout.pin(999);  // far beyond num_nodes() → ignored
+    layout.pin(5);    // one past the end → ignored
+    EXPECT_TRUE(layout.pinned().empty());
+
+    layout.unpin(999);  // never-pinned id → no-op
+    EXPECT_TRUE(layout.pinned().empty());
+
+    layout.pin(1);
+    layout.clear_pins();
+    EXPECT_TRUE(layout.pinned().empty());
+}
+
+TEST(ForceLayout, Pin_BeforeInit_Remembered) {
+    auto g = make_path(6);
+    ForceLayout layout;
+
+    layout.pin(1);  // no graph bound yet → remembered across init()
+    layout.init(g);
+    EXPECT_EQ(layout.pinned(), std::set<uint32_t>{1u});
+
+    layout.positions_mut()[1] = {42.0f, 42.0f};
+    layout.step_n(30);
+    EXPECT_FLOAT_EQ(layout.positions()[1].x, 42.0f);
+    EXPECT_FLOAT_EQ(layout.positions()[1].y, 42.0f);
+}
+
+TEST(ForceLayout, Pin_HoldsUnderBarnesHut) {
+    // §2.5: the Barnes-Hut path must honor pins exactly like the exact path.
+    auto g = make_path(8);
+
+    ForceLayoutParams params;
+    params.iterations = 200;
+    params.seed = 9;
+    params.barnes_hut_theta = 0.9f;
+
+    ForceLayout layout(params);
+    layout.init(g);
+    layout.positions_mut()[5] = {70.0f, 30.0f};
+    layout.pin(5);
+    layout.step_n(40);
+
+    EXPECT_FLOAT_EQ(layout.positions()[5].x, 70.0f);
+    EXPECT_FLOAT_EQ(layout.positions()[5].y, 30.0f);
+    EXPECT_EQ(layout.pinned(), std::set<uint32_t>{5u});
+}

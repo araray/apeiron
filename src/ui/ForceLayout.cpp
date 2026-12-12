@@ -4,6 +4,11 @@
 // ============================================================================
 
 #include "apeiron/ui/ForceLayout.hpp"
+// The public QuadTree (viz spec §2.5.2): the extracted quadtree machinery
+// this engine delegates its Barnes-Hut path to. Included here, never in
+// ForceLayout.hpp — ForceLayoutBH.hpp inherits ForceLayoutParams from
+// that header, so the include direction is one-way by necessity.
+#include "apeiron/ui/ForceLayoutBH.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -142,167 +147,25 @@ void ForceLayout::apply_repulsion_exact() {
 }
 
 // ---- Barnes-Hut repulsion (O(N log N)) ------------------------------------
+//
+// Delegates to the public QuadTree (ForceLayoutBH.cpp): build over the
+// current positions, then one traversal per body. The tree is rebuilt
+// every Barnes-Hut iteration — as before — with the scratch vectors
+// living inside the QuadTree object (capacity is reused across the
+// builds of one instance; the traversal dominates the cost by far).
 
 void ForceLayout::apply_repulsion_barnes_hut() {
   const uint32_t n = graph_->num_nodes();
-  build_quadtree();
+  QuadTree qtree;
+  qtree.build(pos_);
 
   const float theta = static_cast<float>(params_.barnes_hut_theta);
   for (uint32_t i = 0; i < n; i++) {
     float fx = 0.0f, fy = 0.0f;
-    qvisit(0, i, pos_[i].x, pos_[i].y, theta, fx, fy);
+    qtree.compute_force(pos_[i].x, pos_[i].y, theta, k_sq_, fx, fy, i);
     disp_[i].x += fx;
     disp_[i].y += fy;
   }
-}
-
-void ForceLayout::build_quadtree() {
-  const uint32_t n = graph_->num_nodes();
-  qtree_.clear();
-  body_next_.assign(n, -1);
-  if (n == 0)
-    return;
-
-  // Bounding box of all positions, padded to a square root cell
-  float min_x = pos_[0].x, max_x = pos_[0].x;
-  float min_y = pos_[0].y, max_y = pos_[0].y;
-  for (const auto &p : pos_) {
-    min_x = std::min(min_x, p.x);
-    max_x = std::max(max_x, p.x);
-    min_y = std::min(min_y, p.y);
-    max_y = std::max(max_y, p.y);
-  }
-  float size = std::max(max_x - min_x, max_y - min_y);
-  if (size <= 0.0f)
-    size = 1.0f; // Degenerate case: all bodies coincide
-
-  // Cells no larger than this are not subdivided further; bodies sharing
-  // such a cell are kept in a chain and interact exactly.
-  quad_min_cell_ = size * 1e-4f;
-
-  if (qtree_.capacity() < 4 * n + 1)
-    qtree_.reserve(4 * n + 1);
-  QuadNode root;
-  root.x0 = min_x;
-  root.y0 = min_y;
-  root.size = size;
-  qtree_.push_back(root);
-
-  for (uint32_t i = 0; i < n; i++)
-    qinsert(0, i);
-}
-
-void ForceLayout::qinsert(uint32_t node, uint32_t body) {
-  // Fold the body into this node's center of mass
-  {
-    QuadNode &q = qtree_[node];
-    if (q.count == 0) {
-      q.cx = pos_[body].x;
-      q.cy = pos_[body].y;
-    } else {
-      const float c = static_cast<float>(q.count);
-      q.cx = (q.cx * c + pos_[body].x) / (c + 1.0f);
-      q.cy = (q.cy * c + pos_[body].y) / (c + 1.0f);
-    }
-    q.count++;
-  }
-
-  QuadNode &q = qtree_[node];
-  if (q.child[0] == -1) {
-    // Leaf cell: take the body directly, subdivide on the second body, or
-    // (for cells too small to subdivide) chain it behind the current head.
-    if (q.first_body == -1) {
-      q.first_body = static_cast<int32_t>(body);
-      return;
-    }
-    if (q.size > quad_min_cell_) {
-      const uint32_t existing = static_cast<uint32_t>(q.first_body);
-      q.first_body = -1;
-      qsubdivide(node);
-      // qtree_[node] may have moved during qsubdivide; re-index below
-      const float mid_x = qtree_[node].x0 + qtree_[node].size * 0.5f;
-      const float mid_y = qtree_[node].y0 + qtree_[node].size * 0.5f;
-      const int quad_existing = (pos_[existing].x >= mid_x ? 1 : 0) |
-                                (pos_[existing].y >= mid_y ? 2 : 0);
-      qinsert(static_cast<uint32_t>(qtree_[node].child[quad_existing]), existing);
-      const int quad_body = (pos_[body].x >= mid_x ? 1 : 0) |
-                            (pos_[body].y >= mid_y ? 2 : 0);
-      qinsert(static_cast<uint32_t>(qtree_[node].child[quad_body]), body);
-      return;
-    }
-    body_next_[body] = q.first_body;
-    q.first_body = static_cast<int32_t>(body);
-    return;
-  }
-
-  // Interior cell: descend into the matching quadrant
-  const float mid_x = q.x0 + q.size * 0.5f;
-  const float mid_y = q.y0 + q.size * 0.5f;
-  const int quad = (pos_[body].x >= mid_x ? 1 : 0) |
-                   (pos_[body].y >= mid_y ? 2 : 0);
-  qinsert(static_cast<uint32_t>(q.child[quad]), body);
-}
-
-void ForceLayout::qsubdivide(uint32_t node) {
-  // Capture by value: resizing qtree_ may relocate the nodes
-  const float x0 = qtree_[node].x0;
-  const float y0 = qtree_[node].y0;
-  const float half = qtree_[node].size * 0.5f;
-  const uint32_t base = static_cast<uint32_t>(qtree_.size());
-  qtree_.resize(base + 4);
-  for (uint32_t c = 0; c < 4; c++) {
-    QuadNode &child = qtree_[base + c];
-    child.x0 = x0 + ((c & 1u) != 0u ? half : 0.0f);
-    child.y0 = y0 + ((c >> 1) != 0u ? half : 0.0f);
-    child.size = half;
-    qtree_[node].child[c] = static_cast<int32_t>(base + c);
-  }
-}
-
-void ForceLayout::qvisit(uint32_t node, uint32_t self, float px, float py,
-                         float theta, float &fx, float &fy) const {
-  constexpr float kEpsilon = 0.01f;
-  const QuadNode &q = qtree_[node];
-  if (q.count == 0)
-    return;
-
-  const float dx = px - q.cx;
-  const float dy = py - q.cy;
-  float dist_sq = dx * dx + dy * dy;
-  if (dist_sq < kEpsilon)
-    dist_sq = kEpsilon;
-  const float dist = std::sqrt(dist_sq);
-
-  if (q.child[0] == -1) {
-    // Leaf: exact interaction with each body in the chain
-    for (int32_t b = q.first_body; b != -1;) {
-      const uint32_t bi = static_cast<uint32_t>(b);
-      if (bi != self) {
-        const float bx = px - pos_[bi].x;
-        const float by = py - pos_[bi].y;
-        float bdist_sq = bx * bx + by * by;
-        if (bdist_sq < kEpsilon)
-          bdist_sq = kEpsilon;
-        const float bdist = std::sqrt(bdist_sq);
-        const float force = k_sq_ / bdist;
-        fx += (bx / bdist) * force;
-        fy += (by / bdist) * force;
-      }
-      b = body_next_[bi];
-    }
-    return;
-  }
-
-  if (q.size / dist < theta) {
-    // Far cell: approximate by its center of mass and total charge
-    const float force = k_sq_ * static_cast<float>(q.count) / dist;
-    fx += (dx / dist) * force;
-    fy += (dy / dist) * force;
-    return;
-  }
-
-  for (int c = 0; c < 4; c++)
-    qvisit(static_cast<uint32_t>(q.child[c]), self, px, py, theta, fx, fy);
 }
 
 // ---- Attractive forces (O(E)) ---------------------------------------------
@@ -369,6 +232,11 @@ void ForceLayout::apply_displacements() {
   const float border = 2.0f;
 
   for (uint32_t i = 0; i < n; i++) {
+    // §4.1.5: pinned bodies get zero displacement and keep their
+    // position (their forces still act on every neighbor).
+    if (pins_.count(i) != 0)
+      continue;
+
     const float dx = disp_[i].x;
     const float dy = disp_[i].y;
     float mag = std::sqrt(dx * dx + dy * dy);
@@ -385,6 +253,21 @@ void ForceLayout::apply_displacements() {
     pos_[i].y = std::clamp(pos_[i].y, border, params_.height - border);
   }
 }
+
+// ---- Drag pinning (§4.1.5) -------------------------------------------------
+
+void ForceLayout::pin(uint32_t id) {
+  // Ids that cannot name a node of the bound graph are a no-op; before
+  // any init() the id is remembered and applies once a graph with that
+  // many nodes arrives. Stale ids never match a body in step().
+  if (graph_ != nullptr && id >= graph_->num_nodes())
+    return;
+  pins_.insert(id);
+}
+
+void ForceLayout::unpin(uint32_t id) { pins_.erase(id); }
+
+void ForceLayout::clear_pins() { pins_.clear(); }
 
 // ---- Total energy ----------------------------------------------------------
 

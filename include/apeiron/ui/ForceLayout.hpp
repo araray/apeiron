@@ -22,6 +22,15 @@
 // (adequate for N ≤ ~5000). Setting ForceLayoutParams::barnes_hut_theta > 0
 // switches repulsion to a Barnes-Hut quadtree approximation, reducing the
 // per-iteration cost to O(N log N + E) at the price of a small force error.
+// The quadtree itself is the public apeiron::ui::QuadTree
+// (ForceLayoutBH.hpp): the machinery was extracted there verbatim, and
+// this engine delegates to it per Barnes-Hut iteration, so there is ONE
+// implementation (see the §2.5 notes in ForceLayoutBH.hpp for the
+// include-cycle layout that forces the split).
+//
+// Drag pinning (viz spec §4.1.5 "the layout engine pins the dragged
+// node"): pin() freezes a body — zero displacement across step() while
+// its neighbors still feel its forces and re-relax around it.
 //
 // References:
 //   Fruchterman, T.M.J. & Reingold, E.M. (1991). "Graph Drawing by
@@ -40,6 +49,8 @@
 
 #include <cstdint>
 #include <random>
+#include <set>
+#include <utility>
 #include <vector>
 
 namespace apeiron::ui {
@@ -156,6 +167,30 @@ public:
     [[nodiscard]] std::vector<std::pair<uint32_t, uint32_t>>
     to_pixels(uint32_t canvas_w, uint32_t canvas_h, float margin = 5.0f) const;
 
+    // -- Drag pinning (§4.1.5) -----------------------------------------------
+
+    /// Pin a node: it keeps its position and gets zero displacement across
+    /// step() while neighbors still feel its forces and re-relax around
+    /// it. Ids that cannot name a node of the currently bound graph are
+    /// ignored honestly (a no-op); with no graph bound yet the id is
+    /// remembered for the next init(). Pins survive set_params() and
+    /// init() — they are caller-owned interaction state, cleared only by
+    /// unpin()/clear_pins().
+    void pin(uint32_t id);
+
+    /// Release a pinned node (never-pinned ids are a no-op).
+    void unpin(uint32_t id);
+
+    /// Release every pin.
+    void clear_pins();
+
+    /// The pinned node ids — exactly what the caller pinned. Entries
+    /// beyond the bound graph's node count can never match a body and
+    /// are therefore inert.
+    [[nodiscard]] const std::set<uint32_t>& pinned() const noexcept {
+        return pins_;
+    }
+
 private:
     ForceLayoutParams params_;
     const core::Graph* graph_ = nullptr;
@@ -170,28 +205,13 @@ private:
     float cool_rate_  = 0.0f;         ///< Temperature decrement per iteration
 
     std::mt19937 rng_;
-
-    /// One quadtree cell: a region of the canvas, the center of mass and
-    /// total charge (body count) of the subtree it roots, and up to four
-    /// quadrant children. A leaf (all children -1) holds its bodies in a
-    /// singly-linked chain headed by first_body and linked through
-    /// body_next_; chains form only for bodies that share a cell too small
-    /// to subdivide further (e.g. coincident positions).
-    struct QuadNode {
-        float x0 = 0.0f, y0 = 0.0f;    ///< Corner of the cell
-        float size = 0.0f;             ///< Side length of the (square) cell
-        float cx = 0.0f, cy = 0.0f;    ///< Center of mass of the subtree
-        int32_t count = 0;             ///< Number of bodies in the subtree
-        int32_t first_body = -1;       ///< Head of the body chain (leaves)
-        int32_t child[4] = {-1, -1, -1, -1};  ///< Quadrant children
-    };
-
-    std::vector<QuadNode> qtree_;      ///< Quadtree nodes (scratch, reused)
-    std::vector<int32_t> body_next_;   ///< Body-chain links for leaf cells
-    float quad_min_cell_ = 0.0f;       ///< Cells at or below this size are not subdivided
+    std::set<uint32_t> pins_;          ///< Pinned node ids (§4.1.5)
 
     /// Compute repulsive forces: Barnes-Hut approximation when
-    /// params_.barnes_hut_theta > 0, exact all-pairs otherwise.
+    /// params_.barnes_hut_theta > 0, exact all-pairs otherwise. The
+    /// Barnes-Hut path delegates to the public QuadTree
+    /// (ForceLayoutBH.hpp) — one implementation, reached through the
+    /// .cpp to keep this header cycle-free.
     void apply_repulsion();
 
     /// Exact all-pairs repulsion: O(N²) per iteration.
@@ -199,22 +219,6 @@ private:
 
     /// Barnes-Hut repulsion: build the quadtree, then visit it once per body.
     void apply_repulsion_barnes_hut();
-
-    /// Rebuild the quadtree over the current node positions.
-    void build_quadtree();
-
-    /// Insert body `body` into the quadtree rooted at `node`, subdividing
-    /// leaf cells (or chaining the body) as needed.
-    void qinsert(uint32_t node, uint32_t body);
-
-    /// Split the leaf cell `node` into four quadrant children.
-    void qsubdivide(uint32_t node);
-
-    /// Accumulate the repulsive force exerted on the point (px, py) by all
-    /// bodies except `self`, approximating far cells by their center of mass
-    /// when their size/distance ratio is below `theta`.
-    void qvisit(uint32_t node, uint32_t self, float px, float py,
-                float theta, float &fx, float &fy) const;
 
     /// Compute attractive forces along edges.
     void apply_attraction();
