@@ -21,6 +21,12 @@
 //     pair — visually distinct from selection/hover and gated by the
 //     same §4.1.4 ladder (node_highlight_visible /
 //     edge_highlight_visible below).
+//   - §4.4 Physarum flow overlay (9b): a transient PATHFIND solve
+//     result painted over the scene and fading over 5 s — Viridis
+//     pressure discs on the nodes, conductivity-scaled Viridis river
+//     strokes on the edges, white flow particles riding each carrier
+//     edge down the pressure gradient, and the primary path as a
+//     bright yellow chain on top of everything.
 //
 // The header stays ImGui-free (ImDrawList is only forward-declared; all
 // viewport/cursor values are plain floats) so the viz-core seams compile
@@ -57,6 +63,16 @@
 struct ImDrawList;
 
 namespace apeiron::viz {
+
+/// One frame's §4.4 overlay inputs; null data (or empty overlay) = no
+/// draw. The app owns both clocks and simply reports them per frame:
+/// `age_s` drives the 5 s fade (overlay_alpha below) and `dt_s`
+/// advances the flow particles (particle_step below).
+struct PhysarumFrame {
+    const PhysarumOverlay* data = nullptr;
+    float age_s = 0.0f;   ///< seconds since the solve completed
+    float dt_s  = 0.0f;   ///< this frame's step for the particles
+};
 
 class GraphRenderer {
 public:
@@ -159,6 +175,28 @@ public:
                const Camera2D& camera, float origin_x, float origin_y,
                float viewport_w, float viewport_h, uint32_t selected,
                uint32_t hovered, const FeatureHighlight* highlight) const;
+
+    /// 9b Physarum flow overlay (§4.4): the base scene plus the 9a
+    /// highlight exactly as the overload above draws them (that call
+    /// owns this frame's single LOD blend step), then — when
+    /// `physarum.data` points at a non-empty PhysarumOverlay whose
+    /// 5 s fade has not expired — the transient flow layers on top,
+    /// in z-order: conductivity-scaled Viridis river strokes per edge,
+    /// translucent Viridis pressure discs per node, white flow
+    /// particles riding each carrier edge down the pressure gradient,
+    /// and the primary path as a bright kYellow chain above all.
+    /// Node pressures and edge conductivities are snapshot-index-
+    /// aligned and probed per element (a stale overlay draws only
+    /// what still aligns); path entries are node ids resolved per call
+    /// like the highlight's. Culled §7.1 geometry skips; the disc
+    /// layer follows the node-bearing bands (node_highlight_visible)
+    /// and the three edge-like layers wait for the full-graph band
+    /// (edge_highlight_visible). Fully explicit, no default arguments.
+    void render(ImDrawList* dl, const core::GraphSnapshot& snap,
+               const Camera2D& camera, float origin_x, float origin_y,
+               float viewport_w, float viewport_h, uint32_t selected,
+               uint32_t hovered, const FeatureHighlight* highlight,
+               const PhysarumFrame& physarum) const;
 
     /// Topmost node whose screen-space distance from (sx, sy) is within
     /// its drawn radius (+pick_slop); UINT32_MAX when none. Follows the
@@ -339,6 +377,91 @@ public:
         return lod_band(zoom, options) >= LodBand::FullGraph;
     }
 
+    // -- §4.4 9b Physarum overlay math (inline: exercised GUI-less) ---
+
+    /// §4.4 pressure colormap: the canonical Viridis ramp (chosen for
+    /// perceptual uniformity — cool low pressure, warm high), drawn as a
+    /// piecewise-linear walk over its six anchor stops:
+    ///     t = 0.0  #440154      t = 0.6  #22A884
+    ///     t = 0.2  #414487      t = 0.8  #7AD151
+    ///     t = 0.4  #2A788E      t = 1.0  #FDE725
+    /// t is clamped to [0,1] and the five segments are equal-width. A t
+    /// expressed as i/5 lands exactly on its anchor: t·5 can round a
+    /// hair past a segment boundary (float 0.6 × 5 = 3 + 2⁻²³), so a
+    /// fraction within kStopEps of either end snaps to it — the ramp
+    /// is flat to the eye there, and callers normalized like
+    /// pressure_t hit the anchor bytes cleanly.
+    [[nodiscard]] static apeiron::ui::Color viridis(float t) noexcept {
+        t = std::clamp(t, 0.0f, 1.0f);
+        constexpr std::array<apeiron::ui::Color, 6> kStops{
+            apeiron::ui::Color{0x44, 0x01, 0x54},
+            apeiron::ui::Color{0x41, 0x44, 0x87},
+            apeiron::ui::Color{0x2A, 0x78, 0x8E},
+            apeiron::ui::Color{0x22, 0xA8, 0x84},
+            apeiron::ui::Color{0x7A, 0xD1, 0x51},
+            apeiron::ui::Color{0xFD, 0xE7, 0x25},
+        };
+        // Covers several ULPs of boundary wobble at the top of [0,5].
+        constexpr float kStopEps = 1.0e-6f;
+        const float scaled = t * 5.0f;  // five segments span the anchors
+        const std::size_t segment = std::min<std::size_t>(
+            static_cast<std::size_t>(scaled), std::size_t{4});
+        float frac = scaled - static_cast<float>(segment);
+        if (frac < kStopEps) {
+            frac = 0.0f;
+        } else if (frac > 1.0f - kStopEps) {
+            frac = 1.0f;
+        }
+        return lerp_color(kStops[segment], kStops[segment + 1], frac);
+    }
+
+    /// §4.4 clamp-normalized pressure over [pmin, pmax] for the
+    /// Viridis fill: (pressure − pmin) / (pmax − pmin), clamped to
+    /// [0,1]. A degenerate range (pmax <= pmin — a flat or inverted
+    /// field) maps to 0, so every node reads the calm low anchor
+    /// instead of a NaN.
+    [[nodiscard]] static float pressure_t(float pressure, float pmin,
+                                         float pmax) noexcept {
+        if (pmax <= pmin) return 0.0f;
+        return std::clamp((pressure - pmin) / (pmax - pmin), 0.0f, 1.0f);
+    }
+
+    /// §4.4 transient: the overlay's opacity `age_s` seconds after the
+    /// solve — 1 at age 0, fading linearly to 0 at `duration_s`,
+    /// clamped past the end. A negative age (the solve clock has not
+    /// started) reads as full opacity. A non-positive duration is an
+    /// already-expired transient: 0 at any age >= 0.
+    [[nodiscard]] static float overlay_alpha(float age_s,
+                                           float duration_s) noexcept {
+        if (age_s < 0.0f) return 1.0f;
+        const float done =
+            duration_s > 0.0f ? age_s / duration_s : 1.0f;
+        return std::clamp(1.0f - done, 0.0f, 1.0f);
+    }
+
+    /// §4.4 particle-carrier predicate: an edge carries flow particles
+    /// once its overlay conductivity reaches `threshold` (>= — the
+    /// threshold is a floor to reach, not a wall to stop at). Default
+    /// 0.05: after convergence a Physarum network holds O(1)
+    /// conductivity along the flow corridor while decayed edges fall
+    /// toward 0, so 5% of unit conductivity separates the carriers
+    /// from the dead edges whatever parameter scale the solver ran at.
+    [[nodiscard]] static bool alive_edge(
+        float conductivity, float threshold = 0.05f) noexcept {
+        return conductivity >= threshold;
+    }
+
+    /// §4.4 particle advance: move an edge parameter t ∈ [0,1) by
+    /// speed·dt (edge-lengths per second × seconds), wrapping modulo 1
+    /// so a dot that reaches the downstream node re-enters at the
+    /// upstream one. A negative dt (a stalled or rewound frame
+    /// clock) freezes the particle instead of running it backwards.
+    [[nodiscard]] static float particle_step(float pos, float speed,
+                                            float dt) noexcept {
+        const float step = speed * (dt < 0.0f ? 0.0f : dt);
+        return std::fmod(pos + step, 1.0f);
+    }
+
     [[nodiscard]] const Options& options() const noexcept { return options_; }
     void set_options(const Options& o) noexcept { options_ = o; }
 
@@ -379,6 +502,16 @@ private:
     Options options_;
     mutable std::array<BlendTrack, kLodFeatureCount> lod_blend_{};
     mutable bool lod_blend_init_ = false;
+
+    /// §4.4 flow-particle phases, one per snapshot edge, lazily sized on
+    /// first overlay use and seeded with a golden-ratio stagger (frac
+    /// of φ·index) so the dots never march in lockstep. render() is
+    /// const, so — like the LOD blend tracks — the phase vector is
+    /// mutable renderer-owned state: it advances only while an
+    /// overlay is on screen and freezes across fade gaps, so a new
+    /// solve's flow resumes mid-river instead of snapping back to the
+    /// seed phases.
+    mutable std::vector<float> particle_pos_;
 };
 
 } // namespace apeiron::viz

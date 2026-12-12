@@ -20,6 +20,12 @@
 //     the scene — a translucent kYellow halo + crisp ring per node,
 //     a 3 px kYellow segment per edge pair — node ids resolved per
 //     call and gated by the same §4.1.4 ladder as the base scene.
+//   - §4.4 (9b): the transient Physarum flow overlay — Viridis
+//     pressure discs on the nodes, conductivity-scaled Viridis river
+//     strokes on the edges, kWhite flow particles riding the carrier
+//     edges down the pressure gradient, and the primary path as a
+//     bright kYellow chain on top of everything, all fading out over
+//     5 s after the PATHFIND solve.
 //
 // The pure band/ramp/radius decisions live inline in the header (shared
 // with the GUI-less test suite); this TU owns everything that touches
@@ -92,6 +98,39 @@ constexpr float kHighlightRingScale  = 1.3f;
 constexpr float kHighlightHaloAlpha = 0.35f;
 constexpr float kHighlightRingAlpha = 0.90f;
 constexpr float kHighlightEdgeWidth = 3.0f;
+
+// §4.4 9b overlay constants: the spec pins only the 5 s fade — the
+// rest are this renderer's documented picks.
+constexpr float kOverlayDurationS = 5.0f;  // spec: "fades over 5 seconds"
+constexpr float kPressureDiscScale = 1.1f;   // disc radius = drawn radius × 1.1
+constexpr float kPressureDiscAlpha = 0.55f;   // translucent fill over the node
+constexpr float kRiverAlpha      = 0.40f;    // translucent stroke over the edge
+constexpr float kParticleRadius  = 2.0f;     // §4.4 "small dots"
+constexpr float kParticleAlpha    = 0.85f;    // bright enough to read on rivers
+// Particle speed, in edge-lengths per second: a base drift even a
+// barely-alive edge keeps, plus a log2(1+conductivity) term from the
+// same scaling family the river widths use — a cond=1 edge is crossed
+// in ~2 s, a cond=15 corridor edge in ~0.6 s.
+constexpr float kParticleSpeedBase  = 0.15f;
+constexpr float kParticleSpeedScale = 0.35f;
+// Golden-ratio phase seed: frac(φ·i) staggers the per-edge phases with
+// no RNG and no storage, deterministically across runs.
+constexpr float kParticleSeedGolden = 0.6180339887f;
+constexpr float kPathWidth = 3.0f;  // §4.4 "thick" polyline
+
+// §4.4 path + particle colors: the path rides the terminal palette's
+// kYellow — the same bright marker family the §5.4 highlight
+// established — while the particles are kWhite so the moving dots
+// read against every Viridis hue (dark purple through bright yellow)
+// and against each §4.1.2 edge color.
+constexpr ImU32 kPathYellow =
+    IM_COL32(apeiron::ui::colors::kYellow.r,
+             apeiron::ui::colors::kYellow.g,
+             apeiron::ui::colors::kYellow.b, 0xFF);
+constexpr ImU32 kParticleWhite =
+    IM_COL32(apeiron::ui::colors::kWhite.r,
+             apeiron::ui::colors::kWhite.g,
+             apeiron::ui::colors::kWhite.b, 0xFF);
 
 /// 9a highlight id→index resolution — the InspectorPanel::node_index_of
 /// rule, batched for a whole overlay: snapshot writers keep id ==
@@ -640,6 +679,218 @@ void GraphRenderer::render(ImDrawList* dl, const core::GraphSnapshot& snap,
             dl->AddLine(ImVec2{origin_x + sa.x, origin_y + sa.y},
                         ImVec2{origin_x + sb.x, origin_y + sb.y},
                         kHighlightYellow, kHighlightEdgeWidth);
+        }
+    }
+}
+
+void GraphRenderer::render(ImDrawList* dl, const core::GraphSnapshot& snap,
+                          const Camera2D& camera, float origin_x,
+                          float origin_y, float viewport_w, float viewport_h,
+                          uint32_t selected, uint32_t hovered,
+                          const FeatureHighlight* highlight,
+                          const PhysarumFrame& physarum) const {
+    // Base scene + 9a highlight first — the §4.4 layers must sit on
+    // top of both — and the delegated call owns this frame's single
+    // LOD blend step; the overlay below only reads state.
+    render(dl, snap, camera, origin_x, origin_y, viewport_w, viewport_h,
+           selected, hovered, highlight);
+    if (physarum.data == nullptr || physarum.data->empty()) return;
+    const PhysarumOverlay& overlay = *physarum.data;
+
+    // §4.4 transient: linear fade over five seconds; once fully faded
+    // nothing draws (the particle phases simply freeze in place — see
+    // particle_pos_ — until the next solve's overlay arrives).
+    const float alpha = overlay_alpha(physarum.age_s, kOverlayDurationS);
+    if (alpha <= 0.0f) return;
+
+    // §4.1.4 hard-band gates, the 9a overlay precedent: discs only in
+    // node-bearing bands, the three edge-like layers only where the
+    // base render draws edges.
+    const bool draw_nodes =
+        node_highlight_visible(camera.zoom, options_);
+    const bool draw_edges =
+        edge_highlight_visible(camera.zoom, options_);
+    if (!draw_nodes && !draw_edges) return;
+
+    const Vec2 viewport{viewport_w, viewport_h};
+
+    // §7.1: recompute the same deterministic visibility marks the
+    // base render used this frame (the pick_node precedent) so an
+    // overlay element never floats where the base scene drew nothing.
+    std::vector<uint8_t> node_visible;
+    mark_visible_nodes(snap.nodes, options_.max_visible_nodes, node_visible);
+    NodeIdLookup lookup{snap};
+
+    // Pressure normalization range, over whatever entries the overlay
+    // carries (empty() above guarantees at least one).
+    const auto [pmin_it, pmax_it] =
+        std::minmax_element(overlay.pressures.begin(),
+                            overlay.pressures.end());
+    const float pmin = *pmin_it;
+    const float pmax = *pmax_it;
+
+    // River hue range: the overlay's own peak conductivity. The width
+    // law below reads the raw conductivity; the hue shares the same
+    // clamp-normalize law on [0, peak] (pressure_t) so a wide river
+    // is also a warm one — one encoding per edge.
+    float cond_peak = 0.0f;
+    for (const float cond : overlay.edge_conductivity) {
+        cond_peak = std::max(cond_peak, cond);
+    }
+
+    // -- §4.4 rivers: conductivity-scaled Viridis strokes over edges -
+    // Width follows the base Physarum edge family (log2(1+cond) on
+    // the same options), so app-configured widths and the base rivers
+    // keep one scale. Truly dead edges (cond <= 0) carry no river at
+    // all; anything above zero shades by its share of the peak.
+    if (draw_edges) {
+        for (std::size_t ei = 0; ei < snap.edges.size(); ++ei) {
+            if (ei >= overlay.edge_conductivity.size()) {
+                break;  // stale overlay: no later edge can align either
+            }
+            const auto& edge = snap.edges[ei];
+            if (edge.source >= snap.nodes.size() ||
+                edge.target >= snap.nodes.size()) {
+                continue;  // corrupt snapshot: skip rather than crash
+            }
+            if (node_visible[edge.source] == 0 ||
+                node_visible[edge.target] == 0) {
+                continue;  // §7.1: no river over a culled endpoint
+            }
+            const float cond = overlay.edge_conductivity[ei];
+            if (cond <= 0.0f) continue;
+            const auto& na = snap.nodes[edge.source];
+            const auto& nb = snap.nodes[edge.target];
+            const Vec2 sa = camera.world_to_screen(na.pos_x, na.pos_y,
+                                                   viewport);
+            const Vec2 sb = camera.world_to_screen(nb.pos_x, nb.pos_y,
+                                                   viewport);
+            const float width =
+                options_.edge_width_base +
+                std::log2(1.0f + cond) *
+                    options_.physarum_width_scale;
+            const apeiron::ui::Color tint =
+                viridis(pressure_t(cond, 0.0f, cond_peak));
+            dl->AddLine(ImVec2{origin_x + sa.x, origin_y + sa.y},
+                        ImVec2{origin_x + sb.x, origin_y + sb.y},
+                        with_alpha(IM_COL32(tint.r, tint.g, tint.b, 0xFF),
+                                  kRiverAlpha * alpha),
+                        width);
+        }
+    }
+
+    // -- §4.4 pressure field: translucent Viridis discs over nodes ----
+    // drawn_radius() picks the representation the current band draws
+    // (clamped dot vs degree-scaled circle), so the disc hugs the
+    // node the viewer actually sees.
+    if (draw_nodes) {
+        for (std::size_t i = 0; i < snap.nodes.size(); ++i) {
+            if (i >= overlay.pressures.size()) {
+                break;  // stale overlay: no later node can align either
+            }
+            if (node_visible[i] == 0) continue;  // §7.1 node cap
+            const auto& node = snap.nodes[i];
+            const apeiron::ui::Color c =
+                viridis(pressure_t(overlay.pressures[i], pmin, pmax));
+            const Vec2 sp = camera.world_to_screen(node.pos_x, node.pos_y,
+                                                   viewport);
+            const ImVec2 center{origin_x + sp.x, origin_y + sp.y};
+            dl->AddCircleFilled(
+                center, drawn_radius(node, camera.zoom, options_) *
+                           kPressureDiscScale,
+                with_alpha(IM_COL32(c.r, c.g, c.b, 0xFF),
+                          kPressureDiscAlpha * alpha),
+                24);
+        }
+    }
+
+    // -- §4.4 flow particles: kWhite dots riding the pressure gradient
+    if (draw_edges) {
+        // Renderer-owned phases, one per snapshot edge, sized lazily on
+        // first use (see particle_pos_ for the seed + freeze policy).
+        if (particle_pos_.size() != snap.edges.size()) {
+            particle_pos_.resize(snap.edges.size());
+            for (std::size_t i = 0; i < particle_pos_.size(); ++i) {
+                particle_pos_[i] = std::fmod(
+                    kParticleSeedGolden * static_cast<float>(i), 1.0f);
+            }
+        }
+        for (std::size_t ei = 0; ei < snap.edges.size(); ++ei) {
+            if (ei >= overlay.edge_conductivity.size()) {
+                break;  // stale overlay: no later edge can align either
+            }
+            const auto& edge = snap.edges[ei];
+            if (edge.source >= snap.nodes.size() ||
+                edge.target >= snap.nodes.size()) {
+                continue;  // corrupt snapshot: skip rather than crash
+            }
+            // Direction reads both endpoint pressures, so the overlay
+            // must cover them; a partial field has nothing to say.
+            if (edge.source >= overlay.pressures.size() ||
+                edge.target >= overlay.pressures.size()) {
+                continue;
+            }
+            if (node_visible[edge.source] == 0 ||
+                node_visible[edge.target] == 0) {
+                continue;  // §7.1: no particle over a culled endpoint
+            }
+            const float cond = overlay.edge_conductivity[ei];
+            if (!alive_edge(cond)) continue;
+            const float speed = kParticleSpeedBase +
+                                kParticleSpeedScale *
+                                    std::log2(1.0f + cond);
+            particle_pos_[ei] =
+                particle_step(particle_pos_[ei], speed, physarum.dt_s);
+            // Flow runs high pressure → low; equal endpoints would sit
+            // still, so ties fall to edge-index parity — the motion
+            // stays visible on flat stretches of the field.
+            const float pressure_a = overlay.pressures[edge.source];
+            const float pressure_b = overlay.pressures[edge.target];
+            const bool forward =
+                pressure_a > pressure_b ||
+                (pressure_a == pressure_b && (ei % 2u) == 0u);
+            const auto& upstream =
+                forward ? snap.nodes[edge.source]
+                        : snap.nodes[edge.target];
+            const auto& downstream =
+                forward ? snap.nodes[edge.target]
+                        : snap.nodes[edge.source];
+            const Vec2 su = camera.world_to_screen(upstream.pos_x,
+                                                    upstream.pos_y,
+                                                    viewport);
+            const Vec2 sd = camera.world_to_screen(downstream.pos_x,
+                                                    downstream.pos_y,
+                                                    viewport);
+            const float t = particle_pos_[ei];
+            dl->AddCircleFilled(
+                ImVec2{origin_x + su.x + (sd.x - su.x) * t,
+                       origin_y + su.y + (sd.y - su.y) * t},
+                kParticleRadius,
+                with_alpha(kParticleWhite, kParticleAlpha * alpha), 8);
+        }
+    }
+
+    // -- §4.4 path: the primary path as a bright chain on top of all -
+    // Path entries are node ids (source → sink) resolved like the
+    // highlight's node list; consecutive resolved pairs draw thick
+    // kYellow segments, skipping unknown or culled endpoints.
+    if (draw_edges && !overlay.path.empty()) {
+        for (std::size_t k = 1; k < overlay.path.size(); ++k) {
+            const std::size_t ia = lookup.index_of(overlay.path[k - 1]);
+            const std::size_t ib = lookup.index_of(overlay.path[k]);
+            if (ia >= snap.nodes.size() || ib >= snap.nodes.size() ||
+                node_visible[ia] == 0 || node_visible[ib] == 0) {
+                continue;  // unknown id, or culled by the §7.1 cap
+            }
+            const auto& na = snap.nodes[ia];
+            const auto& nb = snap.nodes[ib];
+            const Vec2 sa = camera.world_to_screen(na.pos_x, na.pos_y,
+                                                   viewport);
+            const Vec2 sb = camera.world_to_screen(nb.pos_x, nb.pos_y,
+                                                   viewport);
+            dl->AddLine(ImVec2{origin_x + sa.x, origin_y + sa.y},
+                        ImVec2{origin_x + sb.x, origin_y + sb.y},
+                        with_alpha(kPathYellow, alpha), kPathWidth);
         }
     }
 }

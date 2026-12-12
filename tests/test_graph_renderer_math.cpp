@@ -16,6 +16,11 @@
 //     node-bearing band, edge segments only where the base render draws
 //     edges (spec thresholds, configurability, mirror-of-ladder
 //     agreement)
+//   - §4.4 9b Physarum overlay math: the Viridis anchor table
+//     (exact stop hits, midpoint blend, out-of-range clamp), the
+//     pressure clamp-normalize (degenerate range), the 5 s fade
+//     (linear, clamped, negative age), the particle-carrier threshold
+//     boundary, and the particle advance (wrap, negative-dt guard)
 //
 // ============================================================================
 
@@ -457,4 +462,121 @@ TEST(GraphRendererMath, HighlightGatesMirrorTheBaseLadder) {
                      !GraphRenderer::node_highlight_visible(zoom, options))
             << "zoom " << zoom;
     }
+}
+
+// ---- §4.4: 9b Physarum overlay math ----------------------------------------
+
+TEST(GraphRendererMath, ViridisHitsCanonicalAnchorsExactly) {
+    // The six-anchor table from the header comment: each interior stop
+    // lands on a segment boundary, where the lerp runs at u = 0 and
+    // returns the anchor bytes exactly.
+    expect_color(GraphRenderer::viridis(0.0f), Color{0x44, 0x01, 0x54});
+    expect_color(GraphRenderer::viridis(0.2f), Color{0x41, 0x44, 0x87});
+    expect_color(GraphRenderer::viridis(0.4f), Color{0x2A, 0x78, 0x8E});
+    expect_color(GraphRenderer::viridis(0.6f), Color{0x22, 0xA8, 0x84});
+    expect_color(GraphRenderer::viridis(0.8f), Color{0x7A, 0xD1, 0x51});
+    expect_color(GraphRenderer::viridis(1.0f), Color{0xFD, 0xE7, 0x25});
+}
+
+TEST(GraphRendererMath, ViridisBlendsWithinSegments) {
+    // t = 0.5 sits midway between the 0.4/0x2A788E and
+    // 0.6/0x22A884 anchors; every channel difference is even, so the
+    // truncating channel lerp lands exactly on the midpoint.
+    expect_color(GraphRenderer::viridis(0.5f), Color{0x26, 0x90, 0x89});
+    // t = 0.1 pins the interior-lerp behavior in the first segment
+    // (channel lerp truncates: 0x44→0x41 gives 0x42, not 0x43).
+    expect_color(GraphRenderer::viridis(0.1f), Color{0x42, 0x22, 0x6D});
+}
+
+TEST(GraphRendererMath, ViridisClampsOutsideUnitRange) {
+    // Out-of-range t saturates to the end anchors rather than
+    // extrapolating past the ramp.
+    expect_color(GraphRenderer::viridis(-0.5f), Color{0x44, 0x01, 0x54});
+    expect_color(GraphRenderer::viridis(2.0f), Color{0xFD, 0xE7, 0x25});
+}
+
+TEST(GraphRendererMath, PressureTNormalizesAcrossRange) {
+    EXPECT_FLOAT_EQ(GraphRenderer::pressure_t(-1.0f, -1.0f, 3.0f), 0.0f);
+    EXPECT_FLOAT_EQ(GraphRenderer::pressure_t(0.0f, -1.0f, 3.0f), 0.25f);
+    EXPECT_FLOAT_EQ(GraphRenderer::pressure_t(3.0f, -1.0f, 3.0f), 1.0f);
+    // Values outside the field clamp, never extrapolate.
+    EXPECT_FLOAT_EQ(GraphRenderer::pressure_t(5.0f, -1.0f, 3.0f), 1.0f);
+    EXPECT_FLOAT_EQ(GraphRenderer::pressure_t(-9.0f, -1.0f, 3.0f), 0.0f);
+}
+
+TEST(GraphRendererMath, PressureTDegenerateRangeIsZero) {
+    // Flat field (pmax == pmin), single-point field and an inverted
+    // range all read 0: the calm low anchor, never a division by zero.
+    EXPECT_FLOAT_EQ(GraphRenderer::pressure_t(2.0f, 2.0f, 2.0f), 0.0f);
+    EXPECT_FLOAT_EQ(GraphRenderer::pressure_t(0.0f, 2.0f, 2.0f), 0.0f);
+    EXPECT_FLOAT_EQ(GraphRenderer::pressure_t(2.0f, 3.0f, 1.0f), 0.0f);
+}
+
+TEST(GraphRendererMath, OverlayAlphaFadesLinearlyOverDuration) {
+    // §4.4: full at the solve moment, linear to 0 at the 5 s mark,
+    // clamped (not negative) past the end.
+    EXPECT_FLOAT_EQ(GraphRenderer::overlay_alpha(0.0f, 5.0f), 1.0f);
+    EXPECT_FLOAT_EQ(GraphRenderer::overlay_alpha(2.5f, 5.0f), 0.5f);
+    EXPECT_FLOAT_EQ(GraphRenderer::overlay_alpha(5.0f, 5.0f), 0.0f);
+    EXPECT_FLOAT_EQ(GraphRenderer::overlay_alpha(9.0f, 5.0f), 0.0f);
+}
+
+TEST(GraphRendererMath, OverlayAlphaNegativeAgeIsFullyVisible) {
+    // A not-yet-started clock reads as full opacity — the overlay
+    // must be on screen the frame the solve lands.
+    EXPECT_FLOAT_EQ(GraphRenderer::overlay_alpha(-0.001f, 5.0f), 1.0f);
+    EXPECT_FLOAT_EQ(GraphRenderer::overlay_alpha(-30.0f, 5.0f), 1.0f);
+    // Documented degenerate pick: a non-positive duration is an
+    // already-expired transient, so only a negative age shows it.
+    EXPECT_FLOAT_EQ(GraphRenderer::overlay_alpha(0.0f, 0.0f), 0.0f);
+    EXPECT_FLOAT_EQ(GraphRenderer::overlay_alpha(3.0f, -2.0f), 0.0f);
+    EXPECT_FLOAT_EQ(GraphRenderer::overlay_alpha(-1.0f, 0.0f), 1.0f);
+}
+
+TEST(GraphRendererMath, AliveEdgeBoundaryAtThreshold) {
+    // The threshold is a floor to reach (>=): at it the edge carries,
+    // a hair below it does not, and corrupt negative data never does.
+    EXPECT_TRUE(GraphRenderer::alive_edge(1.0f, 0.05f));
+    EXPECT_TRUE(GraphRenderer::alive_edge(0.05f, 0.05f));
+    EXPECT_FALSE(GraphRenderer::alive_edge(0.0499f, 0.05f));
+    EXPECT_FALSE(GraphRenderer::alive_edge(0.0f, 0.05f));
+    EXPECT_FALSE(GraphRenderer::alive_edge(-1.0f, 0.05f));
+}
+
+TEST(GraphRendererMath, AliveEdgeDefaultThresholdIsFivePercent) {
+    // The documented default: 5% of unit conductivity separates the
+    // flow corridor from the decayed edges.
+    EXPECT_FALSE(GraphRenderer::alive_edge(0.04f));
+    EXPECT_TRUE(GraphRenderer::alive_edge(0.05f));
+    EXPECT_TRUE(GraphRenderer::alive_edge(3.0f));
+}
+
+TEST(GraphRendererMath, ParticleStepAdvancesWithoutWrapping) {
+    EXPECT_FLOAT_EQ(GraphRenderer::particle_step(0.0f, 0.5f, 0.1f),
+                     0.05f);
+    EXPECT_FLOAT_EQ(GraphRenderer::particle_step(0.3f, 2.0f, 0.25f),
+                     0.8f);
+    // A zero-speed edge (or a zero dt) holds the dot in place.
+    EXPECT_FLOAT_EQ(GraphRenderer::particle_step(0.4f, 0.0f, 1.0f),
+                     0.4f);
+}
+
+TEST(GraphRendererMath, ParticleStepWrapsModuloOne) {
+    // Crossing the downstream end re-enters at the upstream one.
+    EXPECT_FLOAT_EQ(GraphRenderer::particle_step(0.75f, 1.0f, 0.5f),
+                     0.25f);
+    EXPECT_FLOAT_EQ(GraphRenderer::particle_step(0.9f, 0.5f, 0.4f), 0.1f);
+    // A step of a whole edge-length (or more) lands on the same phase.
+    EXPECT_FLOAT_EQ(GraphRenderer::particle_step(0.25f, 2.0f, 0.5f),
+                     0.25f);
+    EXPECT_FLOAT_EQ(GraphRenderer::particle_step(0.25f, 5.0f, 1.0f),
+                     0.25f);
+}
+
+TEST(GraphRendererMath, ParticleStepIgnoresNegativeDt) {
+    // A stalled or rewound frame clock freezes the dot instead of
+    // running the flow backwards off the [0,1) parameter.
+    EXPECT_FLOAT_EQ(GraphRenderer::particle_step(0.3f, 0.5f, -1.0f),
+                     0.3f);
+    EXPECT_FLOAT_EQ(GraphRenderer::particle_step(0.3f, 0.5f, 0.0f), 0.3f);
 }
