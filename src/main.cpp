@@ -1983,6 +1983,39 @@ void wire_mutation_hooks(apeiron::query::ExecutorContext &ctx,
   };
 }
 
+/// Tier-3 (viz spec §2.2/§5.4): bind the EXPORT SNAPSHOT hook to the
+/// live session. Called for EVERY successfully opened session — read-only
+/// included — because the statement only reads the session and writes
+/// its target file (unlike the DML hooks, gated on --write). Bound
+/// post-open, not inside ArenaSession::open(), because the hook
+/// captures the ArenaSession& and open() returns the session by value
+/// (a move would dangle the capture; after open() the optional owns a
+/// stable object).
+void wire_snapshot_export(apeiron::query::ExecutorContext &ctx,
+                          apeiron::ArenaSession &session) {
+  using apeiron::query::ExecutorContext;
+  ctx.export_snapshot =
+      [&session](const std::string &path, const std::string &format,
+                  bool include_layout, bool include_persistence,
+                  bool include_mapper) -> ExecutorContext::MutationResult {
+    try {
+      auto snap = apeiron::core::GraphSnapshot::from_session(
+          session, include_persistence, include_mapper, include_layout);
+      snap.arena_path = session.arena_path();
+      if (format == "json")
+        snap.write_json(path);
+      else
+        snap.write_msgpack(path);
+      return "snapshot: " + std::to_string(snap.nodes.size()) +
+             " nodes, " + std::to_string(snap.edges.size()) +
+             " edges -> " + path;
+    } catch (const std::exception &e) {
+      return std::unexpected(std::string("snapshot write failed: ") +
+                             e.what());
+    }
+  };
+}
+
 int cmd_cql(int argc, char *argv[], const std::string &config_path) {
   // Parse -f <arena>, --embed-cmd <cmd>, --json flags; collect the rest
   // as query
@@ -2029,6 +2062,7 @@ int cmd_cql(int argc, char *argv[], const std::string &config_path) {
         if (write_mode) {
           wire_mutation_hooks(session->executor_context(), *session);
         }
+        wire_snapshot_export(session->executor_context(), *session);
         apeiron::query::Executor executor(session->executor_context());
         auto result = executor.run(query_str);
         // --json: the machine object is the ONLY thing on stdout.
@@ -2540,6 +2574,11 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
     wire_mutation_hooks(session_opt->executor_context(), *session_opt);
   }
 
+  // Tier-3: EXPORT SNAPSHOT works on every session (read-only included).
+  if (session_opt) {
+    wire_snapshot_export(session_opt->executor_context(), *session_opt);
+  }
+
   apeiron::core::Graph demo_graph(0);
   std::vector<uint32_t> demo_communities;
   if (session_opt) {
@@ -2844,6 +2883,11 @@ int cmd_shell(int argc, char *argv[], const std::string &config_path) {
   // read-only error.
   if (session_opt && write_mode) {
     wire_mutation_hooks(session_opt->executor_context(), *session_opt);
+  }
+
+  // Tier-3: EXPORT SNAPSHOT works on every session (read-only included).
+  if (session_opt) {
+    wire_snapshot_export(session_opt->executor_context(), *session_opt);
   }
 
   apeiron::core::Graph demo_graph(0);

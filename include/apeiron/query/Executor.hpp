@@ -23,6 +23,7 @@
 
 #include "apeiron/query/AST.hpp"
 #include "apeiron/core/ComponentRegistry.hpp"
+#include "apeiron/core/EventLog.hpp"
 #include "apeiron/core/Graph.hpp"
 #include "apeiron/core/GraphReranker.hpp"
 #include "apeiron/core/HNSWIndex.hpp"
@@ -375,6 +376,16 @@ struct ExecutorContext {
                          bool include_layout, bool include_persistence,
                          bool include_mapper)>;
     SnapshotExportHook export_snapshot = nullptr;
+
+    // -- Event log (viz spec §5.5) ------------------------------------------
+    //
+    // Graph-evolution events recorded by CH link prediction, Physarum
+    // pathfinding and sheaf consistency while they run. A live
+    // ArenaSession wires this to its log-owned EventLog; graph-only
+    // contexts leave it unset and the engines simply record nothing.
+
+    /// Optional viz-replay event sink; null = no recording.
+    core::EventLog* event_log = nullptr;
 };
 
 // ---- Executor --------------------------------------------------------------

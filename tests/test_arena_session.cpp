@@ -464,3 +464,137 @@ TEST_F(ArenaSessionTest, MovePreservesContextPointers) {
     auto& graph_ref = moved.graph();
     EXPECT_EQ(graph_ref.num_nodes(), original_node_count);
 }
+// ---------------------------------------------------------------------------
+// Tier-3 seams: the executor context's event_log pointer and the
+// EXPORT SNAPSHOT hook. open() wires the first (heap-stable log owned by
+// the session); main.cpp binds the second post-open. These tests mirror
+// that binding and run the full ingest → live session → export →
+// read-back path end-to-end.
+// ---------------------------------------------------------------------------
+
+TEST_F(ArenaSessionTest, ExecutorEventLogWiredThroughEngines) {
+    ingest_document(sample_document());
+
+    auto session = ArenaSession::open(arena_file_.string());
+    ASSERT_TRUE(session.has_value());
+
+    // open() must point the executor context at the session's own log
+    // (heap-indirected, so the pointer survives the move out of open()).
+    auto& ctx = session->executor_context();
+    ASSERT_EQ(ctx.event_log, &session->event_log());
+    EXPECT_TRUE(session->event_log().events().empty());
+
+    // PATHFIND runs PhysarumSolver with the context's log; the solve
+    // must append at least one PhysarumSolveCompleted event.
+    query::Executor executor(ctx);
+    auto res = executor.run("PATHFIND 0 TO 1");
+    ASSERT_TRUE(res.success) << res.message;
+    EXPECT_GE(session->event_log().events().size(), 1u);
+    for (const auto& ev : session->event_log().events()) {
+        EXPECT_LE(ev.source, session->node_count());
+        EXPECT_LE(ev.target, session->node_count());
+    }
+}
+
+TEST_F(ArenaSessionTest, ExportSnapshotEndToEnd) {
+    ingest_document(sample_document());
+    auto session = ArenaSession::open(arena_file_.string());
+    ASSERT_TRUE(session.has_value());
+    auto base_nodes = session->node_count();
+    auto base_edges = session->graph().num_edges();
+    ASSERT_GT(base_nodes, 1u);
+    ASSERT_GT(base_edges, 0u);
+
+    // Two extra nodes with explicit vectors, then one explicit curation
+    // edge — exercises the writable-session path beyond plain ingest.
+    std::vector<float> vec(kDim, 0.25f);
+    auto a = session->insert_node("alpha node", vec, true, "", false);
+    ASSERT_TRUE(a.has_value()) << a.error();
+    auto b = session->insert_node("beta node", vec, true, "", false);
+    ASSERT_TRUE(b.has_value()) << b.error();
+    auto linked = systems::link_typed(
+        *session, *a, *b, 1.0f,
+        static_cast<uint8_t>(core::EdgeType::Manual));
+    ASSERT_TRUE(linked) << linked.error();
+    ASSERT_EQ(session->node_count(), base_nodes + 2);
+
+    // Expected snapshot edge count: from_session stores each undirected
+    // edge once (half-edges pointing up only).
+    std::size_t expected_edges = 0;
+    for (uint32_t u = 0; u < session->graph().num_nodes(); ++u) {
+        for (const core::HalfEdge& e : session->graph().neighbors(u)) {
+            if (e.target > u) ++expected_edges;
+        }
+    }
+    ASSERT_GT(expected_edges, 0u);
+
+    // Bind the export hook exactly as main.cpp's wire_snapshot_export does
+    // (post-open capture of the session, which is stable in this scope).
+    auto& ctx = session->executor_context();
+    ctx.export_snapshot =
+        [&session](const std::string& path, const std::string& format,
+                   bool include_layout, bool include_persistence,
+                   bool include_mapper)
+            -> query::ExecutorContext::MutationResult {
+        try {
+            auto snap = core::GraphSnapshot::from_session(
+                *session, include_persistence, include_mapper,
+                include_layout);
+            snap.arena_path = session->arena_path();
+            if (format == "json") {
+                snap.write_json(path);
+            } else {
+                snap.write_msgpack(path);
+            }
+            return "snapshot: " + std::to_string(snap.nodes.size()) +
+                   " nodes, " + std::to_string(snap.edges.size()) +
+                   " edges -> " + path;
+        } catch (const std::exception& e) {
+            return std::unexpected(
+                std::string("snapshot write failed: ") + e.what());
+        }
+    };
+
+    // EXPORT SNAPSHOT (msgpack, default flags): file lands on disk and
+    // the executor reports the hook's summary.
+    TempFile snap_file(".aprn-snap");
+    const std::string stmt =
+        "EXPORT SNAPSHOT INTO \"" + snap_file.string() + "\"";
+    query::Executor executor(ctx);
+    auto res = executor.run(stmt);
+    ASSERT_TRUE(res.success) << res.message;
+    EXPECT_NE(res.message.find("snapshot:"), std::string::npos);
+
+    auto back = core::GraphSnapshot::read_msgpack(snap_file.string());
+    ASSERT_TRUE(back.has_value()) << back.error();
+    EXPECT_EQ(back->version, 1u);
+    EXPECT_EQ(back->nodes.size(), session->node_count());
+    EXPECT_EQ(back->edges.size(), expected_edges);
+    EXPECT_EQ(back->arena_path, arena_file_.string());
+    EXPECT_EQ(back->embed_dim, kDim);
+
+    // Default include_layout=true stamps in-canvas coordinates.
+    for (const auto& node : back->nodes) {
+        EXPECT_GE(node.pos_x, 0.0f);
+        EXPECT_GE(node.pos_y, 0.0f);
+    }
+
+    // The read-back node ids cover every graph node exactly once.
+    std::vector<bool> seen(back->nodes.size(), false);
+    for (const auto& node : back->nodes) {
+        ASSERT_LT(node.id, seen.size());
+        EXPECT_FALSE(seen[node.id]);
+        seen[node.id] = true;
+    }
+
+    // JSON variant round-trips the same counts.
+    TempFile json_file(".aprn-snap.json");
+    auto jres = executor.run("EXPORT SNAPSHOT INTO \"" + json_file.string() +
+                             "\" format=json");
+    ASSERT_TRUE(jres.success) << jres.message;
+    auto jback = core::GraphSnapshot::read_json(json_file.string());
+    ASSERT_TRUE(jback.has_value()) << jback.error();
+    EXPECT_EQ(jback->nodes.size(), session->node_count());
+    EXPECT_EQ(jback->edges.size(), expected_edges);
+    EXPECT_EQ(jback->arena_path, arena_file_.string());
+}

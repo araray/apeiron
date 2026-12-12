@@ -21,6 +21,7 @@
 
 #pragma once
 
+#include "apeiron/core/EventLog.hpp"
 #include "apeiron/core/Graph.hpp"
 #include "apeiron/core/GraphReranker.hpp"
 #include "apeiron/core/HNSWIndex.hpp"
@@ -155,6 +156,13 @@ public:
     [[nodiscard]] uint32_t embed_dim() const noexcept { return embed_dim_; }
     [[nodiscard]] std::size_t vec_bytes() const noexcept { return vec_bytes_; }
     [[nodiscard]] uint32_t node_count() const noexcept { return node_count_; }
+
+    /// Log-owned event timeline (viz spec §5.5): engines with a
+    /// ctx_.event_log pointer append graph-evolution events here.
+    [[nodiscard]] core::EventLog& event_log() noexcept { return *event_log_; }
+
+    /// Filesystem path the arena was opened from (snapshot provenance).
+    [[nodiscard]] const std::string& arena_path() const noexcept { return arena_path_; }
 
     /// Blob-heap byte offset where the canonical vector block begins
     /// (superblock.vector_base_offset; 0 for legacy base-0 arenas).
@@ -342,6 +350,11 @@ private:
     std::size_t            vec_bytes_  = 0;
     uint32_t               node_count_ = 0;
     uint64_t               vector_base_offset_ = 0;
+
+    // Heap-indirected like graph_ so the executor context's raw
+    // event_log pointer survives open()'s return-by-value move.
+    std::unique_ptr<core::EventLog> event_log_;
+    std::string           arena_path_;
 
     // Text offset table + node→entry map are heap-indirected like graph_/
     // communities_ above: the executor context's get_text lambda captures

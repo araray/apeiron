@@ -41,6 +41,8 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
 
     ArenaSession session;
     session.opts_ = options;
+    session.arena_path_ = path;
+    session.event_log_ = std::make_unique<core::EventLog>();
 
     try {
         auto file_size = std::filesystem::file_size(path);
@@ -308,6 +310,7 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
     session.exec_ctx_.graph       = session.graph_.get();
     session.exec_ctx_.communities = session.communities_.get();
     session.exec_ctx_.hnsw_index  = session.hnsw_.get();
+    session.exec_ctx_.event_log   = session.event_log_.get();
     session.exec_ctx_.embed_dim   = session.embed_dim_;
     session.exec_ctx_.snippet_max_len = options.snippet_max_len;
     session.exec_ctx_.homology_sample_cap = options.homology_sample_cap;

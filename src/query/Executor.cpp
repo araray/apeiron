@@ -1253,7 +1253,7 @@ QueryResult Executor::exec_predict(const PredictStmt& stmt) {
     cfg.max_proposals = static_cast<uint32_t>(
         get_arg(stmt.params, "max", static_cast<int64_t>(cfg.max_proposals)));
     systems::CannistraciHebbSystem ch(cfg);
-    auto result = ch.predict_and_insert(*ctx_.graph);
+    auto result = ch.predict_and_insert(*ctx_.graph, ctx_.event_log);
     PredictionResult pr;
     pr.candidates_evaluated = result.candidates_evaluated;
     pr.links_inserted = result.links_inserted;
@@ -1279,7 +1279,7 @@ QueryResult Executor::exec_pathfind(const PathfindStmt& stmt) {
     cfg.decay_rate = static_cast<float>(
         get_arg(stmt.params, "decay", static_cast<double>(cfg.decay_rate)));
     systems::PhysarumSolver solver(cfg);
-    auto result = solver.solve(g, stmt.source, stmt.target);
+    auto result = solver.solve(g, stmt.source, stmt.target, ctx_.event_log);
     return QueryResult{.success = true,
                        .message = "Physarum: " + std::to_string(stmt.source) +
                                   " -> " + std::to_string(stmt.target),
@@ -1676,7 +1676,7 @@ QueryResult Executor::exec_consistency(const ConsistencyStmt& stmt) {
     };
 
     auto result = systems::compute_consistency(
-        vec_fn, nbr_fn, n, ctx_.embed_dim, cfg, meta_fn);
+        vec_fn, nbr_fn, n, ctx_.embed_dim, cfg, meta_fn, ctx_.event_log);
 
     auto report = systems::format_consistency(result, /*verbose=*/true);
 
