@@ -11,6 +11,8 @@
 #include "apeiron/Apeiron.hpp"
 // T2-06: schema discovery for `aprn analyze`
 #include "apeiron/systems/SchemaDiscoverer.hpp"
+// T2-16: plugin autoload (spec v1r1 §Plug-in Mechanisms)
+#include "apeiron/systems/PluginManager.hpp"
 
 #include <confy/Config.hpp>
 
@@ -27,6 +29,7 @@
 #include <optional>
 #include <span>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -70,6 +73,8 @@ confy::Config load_config(const std::string& config_path = {}) {
                   {"embedding_provider", "stub"}, {"embedding_file", ""},
                   {"embedding_dim", 128}, {"graph_k", 10}, {"threads", 1}}},
       {"dbscan", {{"auto_epsilon_k", 5}, {"auto_epsilon_percentile", 0.9}}},
+      // T2-16: plugin autoload (both keys empty = no autoload)
+      {"plugins", {{"directory", ""}, {"libraries", confy::Value::array()}}},
   };
 
   // Wire the TOML file if it exists
@@ -141,6 +146,11 @@ void print_usage() {
       << "  aprn note <path> <id> [text...]         Append a note (no text: "
          "list them)\n"
       << "  aprn edit-meta <path> <id> <json>       Replace metadata JSON\n"
+      << "  aprn pipeline <steps.toml>             Run a programmable data "
+         "pipeline\n"
+      << "                                        (ingest/index/edges/info/"
+         "analyze/export\n"
+      << "                                        steps over one arena)\n"
       << "  aprn --version                        Show version\n"
       << "  aprn --help                           Show this help\n"
       << "\nGlobal options:\n"
@@ -151,10 +161,9 @@ void print_usage() {
       << "                    on stdout) — enables semantic SEARCH instead of "
          "the stub\n"
       << "                    embedder. Mirrors ingest's --embed-cmd.\n"
-      << "  --automata        (tui only) Run background Cannistraci-Hebb link "
-         "prediction\n"
-      << "                    scans on the loaded arena graph.\n"
-      << "  --write           (cql/shell only) Enable CQL DML statements "
+      << "  --automata        (tui only) Step Cannistraci-Hebb link prediction\n"
+      << "                    scans on the dashboard's refresh tick.\n"
+      << "  --write           (cql/shell/tui) Enable CQL DML statements "
          "(LINK, UNLINK,\n"
       << "                    DELETE, INSERT NODE, UPDATE, LOAD). The default "
          "session stays\n"
@@ -169,6 +178,12 @@ void print_usage() {
       << "                 .json, .pdf), directory (recursive), or - (stdin)\n"
       << "Embedding providers: stub (random), file (pre-computed), "
          "external (subprocess)\n"
+      << "Ingest flags:\n"
+      << "  --emodel <name>    Record the embedding model name in the arena's\n"
+      << "                     provenance log (<arena>.log, op=emodel)\n"
+      << "  --hnsw-params <k=v,...>\n"
+      << "                     Override HNSW build/search parameters (M, ef,\n"
+      << "                     ef_search, max_layers, seed; comma-separated)\n"
       << "Vector file format (binary, little-endian):\n"
       << "  uint32_t count          Number of vectors\n"
       << "  uint32_t dim            Embedding dimension\n"
@@ -818,11 +833,84 @@ int cmd_ingest(int argc, char *argv[]) {
   std::string text_col_override;
   std::vector<std::string> ext_filter;
 
+  // T2-18: --emodel records the model name in the arena's provenance
+  // log; --hnsw-params overrides the [hnsw] config (validated keys).
+  std::string emodel_name;
+  std::map<std::string, long long> hnsw_overrides;
+  auto flag_value = [&argv](int& i, int argc, const std::string& arg,
+                           const std::string& name) -> std::string {
+    // Accepts both "--name value" and "--name=value".
+    if (arg.rfind(name + "=", 0) == 0) {
+      return arg.substr(name.size() + 1);
+    }
+    if (arg == name && i + 1 < argc) {
+      return argv[++i];
+    }
+    return {};
+  };
+  auto parse_hnsw_params =
+      [&hnsw_overrides](const std::string& spec) -> std::string {
+    // Canonical keys (aliases in parentheses):
+    //   M, ef_construction (ef, efc), ef_search (efs),
+    //   max_layers (layers), seed
+    std::map<std::string, std::string> aliases = {
+        {"M", "M"},           {"ef", "ef_construction"},
+        {"efc", "ef_construction"}, {"ef_construction", "ef_construction"},
+        {"efs", "ef_search"},   {"ef_search", "ef_search"},
+        {"layers", "max_layers"}, {"max_layers", "max_layers"},
+        {"seed", "seed"},
+    };
+    std::istringstream ss(spec);
+    std::string kv;
+    std::map<std::string, long long> parsed;
+    while (std::getline(ss, kv, ',')) {
+      const auto eq = kv.find('=');
+      if (eq == std::string::npos) {
+        return "expected key=value, got '" + kv + "'";
+      }
+      std::string key = kv.substr(0, eq);
+      std::string value = kv.substr(eq + 1);
+      auto it = aliases.find(key);
+      if (it == aliases.end()) {
+        return "unknown key '" + key +
+               "' (valid: M, ef/ef_construction/efc, ef_search/efs, "
+               "max_layers/layers, seed)";
+      }
+      char* end = nullptr;
+      const long long parsed_value = std::strtoll(value.c_str(), &end, 10);
+      if (value.empty() || end == nullptr || *end != '\0' || parsed_value < 0) {
+        return "key '" + key + "' needs a non-negative integer, got '" +
+               value + "'";
+      }
+      parsed[it->second] = parsed_value;
+    }
+    if (parsed.empty()) {
+      return "no key=value pairs in '" + spec + "'";
+    }
+    hnsw_overrides = std::move(parsed);
+    return {};
+  };
+
   // Parse optional CLI flags (override config)
   for (int i = 3; i < argc; ++i) {
     std::string arg = argv[i];
     if ((arg == "-o" || arg == "--output") && i + 1 < argc) {
       output_path = argv[++i];
+    } else if (auto value = flag_value(i, argc, arg, "--emodel");
+               !value.empty()) {
+      emodel_name = std::move(value);
+    } else if (arg.rfind("--emodel=", 0) == 0) {
+      std::cerr << "Error: empty --emodel value\n";
+      return 1;
+    } else if (auto value = flag_value(i, argc, arg, "--hnsw-params");
+               !value.empty()) {
+      if (auto err = parse_hnsw_params(value); !err.empty()) {
+        std::cerr << "Error: --hnsw-params: " << err << "\n";
+        return 1;
+      }
+    } else if (arg.rfind("--hnsw-params=", 0) == 0) {
+      std::cerr << "Error: empty --hnsw-params value\n";
+      return 1;
     } else if (arg == "--dim" && i + 1 < argc) {
       embed_dim = static_cast<uint32_t>(std::atoi(argv[++i]));
       dim_explicit = true;
@@ -1059,6 +1147,19 @@ int cmd_ingest(int argc, char *argv[]) {
               << "  Chunk size:   " << chunk_size << "\n"
               << "  Graph k:      " << graph_k << "\n"
               << "  Threads:      " << threads << "\n";
+    if (!emodel_name.empty()) {
+      std::cout << "  Embed model:  " << emodel_name << "\n";
+    }
+    if (!hnsw_overrides.empty()) {
+      // Construction-time parameters (M, ef_construction, max_layers, seed)
+      // take effect when this run creates a FRESH index; ef_search is the
+      // runtime knob and applies either way.
+      std::cout << "  HNSW (set):  ";
+      for (const auto& [key, value] : hnsw_overrides) {
+        std::cout << key << "=" << value << " ";
+      }
+      std::cout << "\n";
+    }
 
     // Configure pipeline (propagate loaded config values)
     apeiron::systems::IngestConfig icfg;
@@ -1075,6 +1176,20 @@ int cmd_ingest(int argc, char *argv[]) {
     // Reproducible HNSW graphs (T2-04): seed 0 = random each run, nonzero
     // = deterministic layer assignment. Defaults to 42 in config.
     icfg.hnsw.seed = static_cast<uint64_t>(cfg.get<int64_t>("hnsw.seed", 42));
+    // T2-18: --hnsw-params wins over both config and defaults
+    for (const auto& [key, value] : hnsw_overrides) {
+      if (key == "M") {
+        icfg.hnsw.M = static_cast<uint16_t>(value);
+      } else if (key == "ef_construction") {
+        icfg.hnsw.ef_construction = static_cast<uint16_t>(value);
+      } else if (key == "ef_search") {
+        icfg.hnsw.ef_search = static_cast<uint16_t>(value);
+      } else if (key == "max_layers") {
+        icfg.hnsw.max_layers = static_cast<uint8_t>(value);
+      } else if (key == "seed") {
+        icfg.hnsw.seed = static_cast<uint64_t>(value);
+      }
+    }
     icfg.threads = threads;
 
     apeiron::systems::IngestPipeline pipeline(arena, std::move(embedder), icfg);
@@ -1117,8 +1232,645 @@ int cmd_ingest(int argc, char *argv[]) {
 
     arena.flush();
     std::cout << "Arena saved to: " << output_path << "\n";
+
+    // T2-18: --emodel records the model name in the arena's provenance
+    // log (entity 0 marks the arena-level record; the line shape mirrors
+    // systems::append_provenance_line's hand-rolled JSONL).
+    if (!emodel_name.empty()) {
+      std::string args = "{\"model\":\"" + emodel_name +
+                         "\",\"dim\":" + std::to_string(embed_dim) +
+                         ",\"provider\":\"" + embed_provider + "\"}";
+      if (!apeiron::systems::append_provenance_line(output_path, "emodel",
+                                                   0, args)) {
+        std::cerr << "Warning: --emodel not recorded (provenance log "
+                     "unwritable)\n";
+      } else {
+        std::cout << "Embed model recorded to: " << output_path << ".log\n";
+      }
+    }
     return 0;
 
+  } catch (const std::exception &e) {
+    std::cerr << "Error: " << e.what() << "\n";
+    return 1;
+  }
+}
+
+// ============================================================================
+// T2-18: programmable data pipelines — `aprn pipeline <steps.toml>`
+// ============================================================================
+//
+// A steps file describes a chain of steps executed in order over ONE arena
+// file. Top-level keys: `arena` (default "output.aprn"), `create`
+// (default true), `graph_k` (default 10); one [[step]] table per step
+// with `action` = ingest | index | edges | info | analyze | export. The
+// same schema is consumed by the Python layer
+// (apeiron.pipeline.Pipeline.from_toml), so one steps file runs in both
+// worlds; the C++ runner additionally honours `chunk_overlap`,
+// `threads` and a nested `hnsw` table on ingest steps. Unknown keys are
+// tolerated (mirroring the Python layer); wrong-typed values fail the
+// step.
+
+/// Read an optional string key from a step table; throws on a wrong type.
+std::optional<std::string> step_string(const confy::Value &t,
+                                      const std::string &key) {
+  auto it = t.find(key);
+  if (it == t.end() || it->is_null()) {
+    return std::nullopt;
+  }
+  if (!it->is_string()) {
+    throw std::runtime_error("step key '" + key + "' must be a string");
+  }
+  return it->get<std::string>();
+}
+
+/// Read an optional integer key from a step table; throws on a wrong type.
+std::optional<long long> step_int(const confy::Value &t,
+                                 const std::string &key) {
+  auto it = t.find(key);
+  if (it == t.end() || it->is_null()) {
+    return std::nullopt;
+  }
+  if (!it->is_number_integer()) {
+    throw std::runtime_error("step key '" + key + "' must be an integer");
+  }
+  return it->get<long long>();
+}
+
+/// Read-only inspection of the ingest target (mirrors cmd_ingest's
+/// existing-arena check). Returns:
+///   nullopt          — the arena does not exist yet (create applies)
+///   ""                — it exists and is safe to ingest into
+///   non-empty message — refuse: dimension mismatch, or the re-ingest
+///                       guard (a populated HNSW index cannot be extended
+///                       safely: IngestPipeline installs a run-scoped
+///                       vector accessor and HNSWIndex::connect feeds it
+///                       to compute_distance without a null check)
+/// An unreadable arena yields "" — the writable open below surfaces the
+/// real error there.
+std::optional<std::string> inspect_ingest_target(
+    const std::string &arena_path, uint32_t embed_dim) {
+  if (!std::filesystem::exists(arena_path)) {
+    return std::nullopt;
+  }
+  try {
+    auto file_size = std::filesystem::file_size(arena_path);
+    apeiron::core::ArenaOptions ro_opts{
+        .path = arena_path,
+        .size_mb = static_cast<std::size_t>(
+            (file_size + 1024 * 1024 - 1) / (1024 * 1024)),
+        .entity_capacity = 0,
+        .create_if_missing = false,
+        .read_only = true,
+    };
+    apeiron::core::HyperArena existing(ro_opts);
+    const uint32_t arena_dim = existing.superblock().embedding_dim;
+    if (arena_dim != 0 && embed_dim != arena_dim) {
+      return "embedding dimension " + std::to_string(embed_dim) +
+             " does not match arena embedding dimension " +
+             std::to_string(arena_dim) + " (" + arena_path + ")";
+    }
+    if (existing.graph_capacity() >= sizeof(apeiron::core::HNSWHeader)) {
+      const auto *hdr =
+          reinterpret_cast<const apeiron::core::HNSWHeader *>(
+              existing.graph_base());
+      if (hdr->magic == apeiron::core::kHNSWMagic &&
+          hdr->node_count > 0) {
+        return "re-ingest into " + arena_path +
+               " refused: the engine's ingest pipeline cannot safely "
+               "extend its existing HNSW index (run-scoped vector "
+               "accessor in IngestPipeline + unchecked null query in "
+               "HNSWIndex::connect). Ingest into a fresh arena instead.";
+      }
+    }
+    return std::string{};
+  } catch (const std::exception &) {
+    return std::string{};
+  }
+}
+
+/// One `ingest` step: the legacy provider pipeline over the arena
+/// (mirrors cmd_ingest's engine section).
+void pipeline_step_ingest(const confy::Value &t,
+                          const std::string &arena_path, bool create,
+                          uint32_t pipe_graph_k,
+                          const confy::Config &cfg) {
+  auto input_opt = step_string(t, "input");
+  if (!input_opt || input_opt->empty()) {
+    throw std::runtime_error("ingest step needs input=");
+  }
+  const std::string input_path = *input_opt;
+  const std::string provider = step_string(t, "provider").value_or("stub");
+  const std::string embeddings =
+      step_string(t, "embeddings").value_or("");
+  const std::string command = step_string(t, "command").value_or("");
+  const std::string emodel = step_string(t, "emodel").value_or("");
+  if (provider != "stub" && provider != "file" &&
+      provider != "external") {
+    throw std::runtime_error("unknown provider '" + provider + "'");
+  }
+  if (provider == "file" && embeddings.empty()) {
+    throw std::runtime_error("provider 'file' needs embeddings=");
+  }
+  if (provider == "external" && command.empty()) {
+    throw std::runtime_error("provider 'external' needs command=");
+  }
+
+  // Config defaults first, then the step table (mirrors cmd_ingest's order).
+  uint32_t embed_dim =
+      static_cast<uint32_t>(cfg.get<int>("ingest.embedding_dim", 128));
+  const uint32_t embed_dim_global =
+      static_cast<uint32_t>(cfg.get<int>("embedding.dimension", 128));
+  if (embed_dim == 128 && embed_dim_global != 128) {
+    embed_dim = embed_dim_global; // prefer the global setting
+  }
+  bool dim_explicit = false;
+  if (auto dim = step_int(t, "dim")) {
+    embed_dim = static_cast<uint32_t>(*dim);
+    dim_explicit = true;
+  }
+  uint32_t chunk_size =
+      static_cast<uint32_t>(cfg.get<int>("ingest.chunk_size", 512));
+  if (auto v = step_int(t, "chunk_size")) {
+    chunk_size = static_cast<uint32_t>(*v);
+  }
+  uint32_t chunk_overlap =
+      static_cast<uint32_t>(cfg.get<int>("ingest.chunk_overlap", 64));
+  if (auto v = step_int(t, "chunk_overlap")) {
+    chunk_overlap = static_cast<uint32_t>(*v);
+  }
+  const uint32_t min_chunk_len =
+      static_cast<uint32_t>(cfg.get<int>("ingest.min_chunk_len", 32));
+  uint32_t graph_k = pipe_graph_k;
+  if (auto v = step_int(t, "graph_k")) {
+    graph_k = static_cast<uint32_t>(*v);
+  }
+  uint32_t threads = static_cast<uint32_t>(cfg.get<int>("ingest.threads", 1));
+  if (auto v = step_int(t, "threads")) {
+    threads = static_cast<uint32_t>(*v);
+  }
+
+  // Collect and parse every document before touching the arena (T2-08).
+  apeiron::systems::FieldMapping mapping; // built-in "text" convention
+  std::vector<apeiron::systems::StructuredDocument> documents;
+  if (input_path == "-") {
+    auto docs = apeiron::systems::read_documents_stream(std::cin, mapping);
+    if (!docs) {
+      throw std::runtime_error(docs.error());
+    }
+    documents = std::move(*docs);
+  } else if (std::filesystem::is_directory(input_path)) {
+    auto files = apeiron::systems::collect_input_files(input_path, {});
+    if (!files) {
+      throw std::runtime_error(files.error());
+    }
+    for (const auto &file : *files) {
+      auto fmt = apeiron::systems::detect_format(file);
+      auto docs =
+          apeiron::systems::read_structured_documents(file, fmt, mapping);
+      if (!docs) {
+        throw std::runtime_error(docs.error());
+      }
+      for (auto &d : *docs) {
+        documents.push_back(std::move(d));
+      }
+    }
+  } else {
+    if (!std::filesystem::exists(input_path)) {
+      throw std::runtime_error("input file not found: " + input_path);
+    }
+    std::filesystem::path file(input_path);
+    auto fmt = apeiron::systems::detect_format(file);
+    auto docs =
+        apeiron::systems::read_structured_documents(file, fmt, mapping);
+    if (!docs) {
+      throw std::runtime_error(docs.error());
+    }
+    documents = std::move(*docs);
+  }
+  if (documents.empty()) {
+    throw std::runtime_error("no documents found in input: " + input_path);
+  }
+
+  // Structured vectors in the input win over the configured default.
+  uint32_t input_dim = 0;
+  for (const auto &d : documents) {
+    if (!d.embedding.empty()) {
+      input_dim = static_cast<uint32_t>(d.embedding.size());
+      break;
+    }
+  }
+  if (input_dim != 0) {
+    if (dim_explicit && embed_dim != input_dim) {
+      throw std::runtime_error(
+          "dim " + std::to_string(embed_dim) +
+          " conflicts with input embedding dimension " +
+          std::to_string(input_dim));
+    }
+    embed_dim = input_dim;
+  }
+
+  // Existing-arena dimension check + re-ingest guard, then create/append.
+  auto inspect = inspect_ingest_target(arena_path, embed_dim);
+  if (inspect && !inspect->empty()) {
+    throw std::runtime_error(*inspect);
+  }
+  if (!inspect && !create) {
+    throw std::runtime_error("arena does not exist: " + arena_path);
+  }
+
+  auto arena_size =
+      static_cast<std::size_t>(cfg.get<int>("arena.size_mb", 256));
+  auto arena_cap =
+      static_cast<uint64_t>(cfg.get<int>("arena.entity_capacity", 1048576));
+  apeiron::core::ArenaOptions arena_opts{
+      .path = arena_path,
+      .size_mb = arena_size,
+      .entity_capacity = arena_cap,
+  };
+  apeiron::core::HyperArena arena(arena_opts);
+
+  std::unique_ptr<apeiron::systems::EmbeddingProvider> embedder;
+  if (provider == "file") {
+    embedder = std::make_unique<apeiron::systems::FileEmbeddingProvider>(
+        embeddings);
+    embed_dim = embedder->dim();
+  } else if (provider == "external") {
+    embedder =
+        std::make_unique<apeiron::systems::ExternalEmbeddingProvider>(
+            command, embed_dim);
+  } else {
+    embedder =
+        std::make_unique<apeiron::systems::StubEmbeddingProvider>(embed_dim);
+  }
+
+  std::cout << "  Input:        " << input_path << "\n"
+            << "  Output arena: " << arena_path << "\n"
+            << "  Embedder:     " << embedder->name()
+            << " (dim=" << embedder->dim() << ")\n"
+            << "  Chunk size:   " << chunk_size << "\n"
+            << "  Graph k:      " << graph_k << "\n"
+            << "  Threads:      " << threads << "\n";
+  if (!emodel.empty()) {
+    std::cout << "  Embed model:  " << emodel << "\n";
+  }
+
+  apeiron::systems::IngestConfig icfg;
+  icfg.chunk.chunk_size = chunk_size;
+  icfg.chunk.chunk_overlap = chunk_overlap;
+  icfg.chunk.min_chunk_len = min_chunk_len;
+  icfg.build_graph = true;
+  icfg.graph_k = graph_k;
+  icfg.hnsw.M = static_cast<uint16_t>(cfg.get<int>("hnsw.M", 16));
+  icfg.hnsw.ef_construction =
+      static_cast<uint16_t>(cfg.get<int>("hnsw.ef_construction", 200));
+  icfg.hnsw.ef_search =
+      static_cast<uint16_t>(cfg.get<int>("hnsw.ef_search", 50));
+  icfg.hnsw.max_layers =
+      static_cast<uint8_t>(cfg.get<int>("hnsw.max_layers", 6));
+  icfg.hnsw.seed = static_cast<uint64_t>(cfg.get<int64_t>("hnsw.seed", 42));
+  // Nested [hnsw] step table overrides each present key (canonical names).
+  if (auto it = t.find("hnsw"); it != t.end() && !it->is_null()) {
+    if (!it->is_object()) {
+      throw std::runtime_error("step key 'hnsw' must be a table");
+    }
+    auto hnsw_int = [&it](const std::string &key) {
+      auto v = step_int(*it, key);
+      if (v && *v < 0) {
+        throw std::runtime_error("hnsw key '" + key +
+                               "' must be non-negative");
+      }
+      return v;
+    };
+    if (auto v = hnsw_int("M")) {
+      icfg.hnsw.M = static_cast<uint16_t>(*v);
+    }
+    if (auto v = hnsw_int("ef_construction")) {
+      icfg.hnsw.ef_construction = static_cast<uint16_t>(*v);
+    }
+    if (auto v = hnsw_int("ef_search")) {
+      icfg.hnsw.ef_search = static_cast<uint16_t>(*v);
+    }
+    if (auto v = hnsw_int("max_layers")) {
+      icfg.hnsw.max_layers = static_cast<uint8_t>(*v);
+    }
+    if (auto v = hnsw_int("seed")) {
+      icfg.hnsw.seed = static_cast<uint64_t>(*v);
+    }
+  }
+  icfg.threads = threads;
+
+  apeiron::systems::IngestPipeline pipeline(arena, std::move(embedder),
+                                             icfg);
+  pipeline.set_progress_callback([](uint32_t current, uint32_t total) {
+    std::cout << "\r  Progress: " << current << " / " << total
+              << " entities" << std::flush;
+  });
+
+  auto result = pipeline.ingest_structured(documents);
+  if (!result) {
+    std::cout << "\n";
+    throw std::runtime_error(result.error());
+  }
+
+  std::cout << "\n\nIngestion complete:\n"
+            << "  Documents read:  " << result->documents_read << "\n"
+            << "  Chunks created:  " << result->chunks_created << "\n"
+            << "  Entities stored: " << result->entities_stored << "\n"
+            << "  HNSW nodes:      " << result->hnsw_nodes << "\n"
+            << "  Graph edges:     " << result->graph_edges << "\n"
+            << "  Elapsed:         " << result->elapsed_ms << " ms\n";
+
+  // T2-01: persist the built graph's edges before flushing.
+  {
+    auto saved =
+        apeiron::core::EdgeStore::save_graph(arena, pipeline.graph());
+    if (!saved.ok) {
+      std::cerr << "Warning: graph edges not persisted: " << saved.error
+                << "\n";
+    } else {
+      std::cout << "  Edges persisted: " << saved.stored << " records ("
+                << saved.duplicates << " duplicates skipped)\n";
+    }
+  }
+
+  arena.flush();
+
+  // emodel: the same provenance record shape as `aprn ingest --emodel`.
+  if (!emodel.empty()) {
+    std::string args = "{\"model\":\"" + emodel +
+                       "\",\"dim\":" + std::to_string(embed_dim) +
+                       ",\"provider\":\"" + provider + "\"}";
+    if (!apeiron::systems::append_provenance_line(arena_path, "emodel", 0,
+                                                   args)) {
+      std::cerr << "Warning: emodel not recorded (provenance log "
+                   "unwritable)\n";
+    } else {
+      std::cout << "  Embed model recorded to: " << arena_path << ".log\n";
+    }
+  }
+}
+
+/// One `index` step: open a writable session and adjust the runtime HNSW
+/// knob. Construction-time parameters (M, ef_construction, max_layers,
+/// seed) only apply when the index is first created — on the ingest
+/// step's fresh arena; ef_search is the runtime-adjustable one.
+void pipeline_step_index(const confy::Value &t,
+                         const std::string &arena_path,
+                         const confy::Config &cfg) {
+  auto opts = session_options_from(cfg, /*embed_cmd=*/"",
+                                 /*writable=*/true);
+  auto session = apeiron::ArenaSession::open(arena_path, opts);
+  if (!session) {
+    throw std::runtime_error("cannot open a session for: " + arena_path +
+                             " (run ingest first)");
+  }
+  if (auto ef = step_int(t, "ef_search")) {
+    if (*ef < 0) {
+      throw std::runtime_error("ef_search must be non-negative");
+    }
+    session->hnsw().set_ef_search(static_cast<uint16_t>(*ef));
+    std::cout << "  ef_search set to " << *ef << "\n";
+  }
+  std::cout << "  HNSW nodes: " << session->hnsw().node_count() << "\n";
+}
+
+/// One `edges` step: rebuild the k-NN graph from HNSW search (the session
+/// open's rebuild path, ArenaSession.cpp) and persist the edge store.
+void pipeline_step_edges(const confy::Value &t,
+                         const std::string &arena_path,
+                         const confy::Config &cfg, uint32_t pipe_graph_k) {
+  const uint32_t k =
+      static_cast<uint32_t>(step_int(t, "k").value_or(pipe_graph_k));
+  auto opts = session_options_from(cfg, /*embed_cmd=*/"",
+                                 /*writable=*/true);
+  auto session = apeiron::ArenaSession::open(arena_path, opts);
+  if (!session) {
+    throw std::runtime_error("cannot open a session for: " + arena_path +
+                             " (run ingest first)");
+  }
+  auto &graph = session->graph();
+  auto &hnsw = session->hnsw();
+  const auto &live = session->live_entities();
+  const uint32_t n = static_cast<uint32_t>(live.size());
+  graph.clear_edges();
+  uint32_t added = 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    const float *vec = session->get_vector(live[i]);
+    if (!vec) {
+      continue; // live entity without a vector in the block
+    }
+    auto results = hnsw.search(vec, k);
+    for (const auto &r : results) {
+      auto node = session->node_of(r.entity_id);
+      if (!node || *node == i || *node >= n) {
+        continue;
+      }
+      if (graph.add_edge(i, *node, 1.0f / (1.0f + r.distance), r.distance,
+                        apeiron::core::EdgeType::HNSW)) {
+        ++added;
+      }
+    }
+  }
+  if (!session->persist_edges()) {
+    throw std::runtime_error(
+        "edge persistence failed (edge store unavailable)");
+  }
+  session->arena().flush();
+  std::cout << "  Rebuilt " << added << " directed edges (k=" << k << ", "
+            << n << " nodes)\n";
+}
+
+/// One `info` step: the read-only arena summary (same output as
+/// `aprn info <arena>`).
+void pipeline_step_info(const std::string &arena_path) {
+  if (cmd_info(arena_path) != 0) {
+    throw std::runtime_error("info failed for: " + arena_path);
+  }
+}
+
+/// One `analyze` step: run CQL statements against the arena through the
+/// Executor (the same execution path as `aprn cql -f <arena>`).
+void pipeline_step_analyze(const confy::Value &t,
+                          const std::string &arena_path,
+                          const confy::Config &cfg) {
+  std::vector<std::string> queries;
+  if (auto it = t.find("queries"); it != t.end() && !it->is_null()) {
+    if (!it->is_array()) {
+      throw std::runtime_error(
+          "step key 'queries' must be an array of strings");
+    }
+    for (const auto &q : *it) {
+      if (!q.is_string()) {
+        throw std::runtime_error(
+            "step key 'queries' entries must be strings");
+      }
+      queries.push_back(q.get<std::string>());
+    }
+  }
+  if (queries.empty()) {
+    if (auto q = step_string(t, "query")) {
+      queries.push_back(*q);
+    }
+  }
+  if (queries.empty()) {
+    throw std::runtime_error("analyze step needs query= or queries=[...]");
+  }
+
+  auto opts = session_options_from(cfg, /*embed_cmd=*/"",
+                                 /*writable=*/true);
+  auto session = apeiron::ArenaSession::open(arena_path, opts);
+  if (!session) {
+    throw std::runtime_error("cannot open a session for: " + arena_path +
+                             " (run ingest first)");
+  }
+  apeiron::query::Executor executor(session->executor_context());
+  for (const auto &q : queries) {
+    auto result = executor.run(q);
+    std::cout << result.format() << "\n";
+    if (!result.success) {
+      throw std::runtime_error("CQL failed: '" + q +
+                              "': " + result.message);
+    }
+  }
+  session->arena().flush();
+}
+
+/// One `export` step: dump the session graph as JSON/CSV via
+/// session_graph_export as-is (no 2-D coordinate column — the Python
+/// layer's export adds the stored Embed2D coordinates on top).
+void pipeline_step_export(const confy::Value &t,
+                          const std::string &arena_path,
+                          const confy::Config &cfg) {
+  const std::string dest = step_string(t, "path").value_or("-");
+  const std::string format_str =
+      step_string(t, "format").value_or("json");
+  apeiron::ExportFormat format;
+  if (format_str == "csv" || format_str == "CSV") {
+    format = apeiron::ExportFormat::CSV;
+  } else if (format_str == "json" || format_str == "JSON") {
+    format = apeiron::ExportFormat::JSON;
+  } else {
+    throw std::runtime_error("unknown export format '" + format_str +
+                            "' (expected csv or json)");
+  }
+  auto opts = session_options_from(cfg, /*embed_cmd=*/"",
+                                 /*writable=*/true);
+  auto session = apeiron::ArenaSession::open(arena_path, opts);
+  if (!session) {
+    throw std::runtime_error("cannot open a session for: " + arena_path +
+                             " (run ingest first)");
+  }
+  const std::string payload =
+      apeiron::session_graph_export(*session, format,
+                                    opts.snippet_max_len);
+  // CSV text already ends with its final row newline; JSON gets one here.
+  const char *tail = (format == apeiron::ExportFormat::JSON) ? "\n" : "";
+  if (dest == "-") {
+    std::cout << payload << tail;
+    return;
+  }
+  std::ofstream out(dest);
+  if (!out) {
+    throw std::runtime_error("cannot write to: " + dest);
+  }
+  out << payload << tail;
+  std::cout << "  Wrote " << session->graph().num_nodes() << " nodes and "
+            << session->graph().num_edges() << " directed edges to: "
+            << dest << "\n";
+}
+
+/// `aprn pipeline <steps.toml> [--config path]` — parse the steps file,
+/// print per-step progress, and execute the chain in order. Any failing
+/// step stops the run with exit 1.
+int cmd_pipeline(int argc, char *argv[]) {
+  if (argc < 3) {
+    std::cerr << "Error: usage: aprn pipeline <steps.toml> "
+                 "[--config path]\n";
+    return 1;
+  }
+  const std::string steps_path = argv[2];
+  std::string config_path;
+  for (int i = 3; i < argc; ++i) {
+    std::string arg = argv[i];
+    if (arg == "--config" && i + 1 < argc) {
+      config_path = argv[++i];
+    } else {
+      std::cerr << "Error: unknown option: " << arg << "\n";
+      std::cerr << "Error: usage: aprn pipeline <steps.toml> "
+                   "[--config path]\n";
+      return 1;
+    }
+  }
+  if (!std::filesystem::exists(steps_path)) {
+    std::cerr << "Error: steps file not found: " << steps_path << "\n";
+    return 1;
+  }
+
+  try {
+    confy::LoadOptions spec_opts;
+    spec_opts.file_path = steps_path;
+    spec_opts.prefix = std::nullopt; // no environment loading
+    spec_opts.load_dotenv_file = false;
+    confy::Config spec = confy::Config::load(spec_opts);
+
+    const std::string arena_path =
+        spec.get<std::string>("arena", "output.aprn");
+    const bool create = spec.get<bool>("create", true);
+    const uint32_t pipe_graph_k =
+        static_cast<uint32_t>(spec.get<int>("graph_k", 10));
+
+    auto steps_opt = spec.get_optional("step");
+    if (!steps_opt || !steps_opt->is_array() || steps_opt->empty()) {
+      std::cerr << "Error: no [[step]] entries in " << steps_path << "\n";
+      return 1;
+    }
+    const auto &steps = *steps_opt;
+    const auto cfg = load_config(config_path);
+
+    for (std::size_t si = 0; si < steps.size(); ++si) {
+      const auto &t = steps[si];
+      if (!t.is_object()) {
+        std::cerr << "Error: step " << (si + 1)
+                  << " must be a [[step]] table\n";
+        return 1;
+      }
+      auto action_it = t.find("action");
+      if (action_it == t.end() || !action_it->is_string()) {
+        std::cerr << "Error: step " << (si + 1)
+                  << " needs action = ingest|index|edges|info|analyze|"
+                     "export\n";
+        return 1;
+      }
+      const std::string action = action_it->get<std::string>();
+      std::cout << "[pipeline] step " << (si + 1) << "/" << steps.size()
+                << ": " << action << "\n";
+      try {
+        if (action == "ingest") {
+          pipeline_step_ingest(t, arena_path, create, pipe_graph_k, cfg);
+        } else if (action == "index") {
+          pipeline_step_index(t, arena_path, cfg);
+        } else if (action == "edges") {
+          pipeline_step_edges(t, arena_path, cfg, pipe_graph_k);
+        } else if (action == "info") {
+          pipeline_step_info(arena_path);
+        } else if (action == "analyze") {
+          pipeline_step_analyze(t, arena_path, cfg);
+        } else if (action == "export") {
+          pipeline_step_export(t, arena_path, cfg);
+        } else {
+          throw std::runtime_error(
+              "unknown pipeline action '" + action +
+              "' (expected one of ingest, index, edges, info, analyze, "
+              "export)");
+        }
+      } catch (const std::exception &e) {
+        std::cerr << "Error: step " << (si + 1) << " (" << action
+                  << "): " << e.what() << "\n";
+        return 1;
+      }
+    }
+    return 0;
   } catch (const std::exception &e) {
     std::cerr << "Error: " << e.what() << "\n";
     return 1;
@@ -1312,13 +2064,24 @@ int cmd_cql(int argc, char *argv[], const std::string &config_path) {
 /// Build the FTXUI dashboard over the given graph/communities/executor
 /// binding and run it until quit. Shared by `aprn tui` and the shell's
 /// :tui escape (T2-09) so both launch exactly the same dashboard;
-/// `session_opt` is std::nullopt for the demo fallback. Returns 0 on a
-/// clean exit, 1 on a TUI error.
-int run_tui_dashboard(std::optional<apeiron::ArenaSession> &session_opt,
-                     apeiron::core::Graph &graph,
-                     std::vector<uint32_t> &communities,
-                     apeiron::query::Executor &executor,
-                     std::size_t command_history_lines) {
+/// `session_opt` is std::nullopt for the demo fallback.
+///
+/// T2-17: the dashboard wires inspector write-through editing (Curation),
+/// the bottom-pane Shell routing with the :export/:import menu, the
+/// built-in vector-stats pane, and — when `automata` is given — the
+/// live-refresh tick driving AutomataRunner::run_once() (the runner's own
+/// background thread stays stopped while the dashboard is up). Returns why
+/// the loop stopped: Quit (process/enclosing shell exits next) or ToRepl
+/// (drop to the plain REPL, session kept alive).
+apeiron::ui::ExitMode run_tui_dashboard(
+    std::optional<apeiron::ArenaSession> &session_opt,
+    apeiron::core::Graph &graph,
+    std::vector<uint32_t> &communities,
+    apeiron::query::Executor &executor,
+    std::size_t command_history_lines,
+    apeiron::systems::AutomataRunner *automata = nullptr,
+    uint32_t refresh_rate_ms = 16,
+    uint32_t automata_interval_ms = 0) {
   // Sheaf consistency scores for visual flagging (IP-AUDIT-0006).
   // Declared before the TuiApp so the node-info resolver's captured
   // reference always outlives it.
@@ -1356,11 +2119,14 @@ int run_tui_dashboard(std::optional<apeiron::ArenaSession> &session_opt,
   app.set_graph(graph);
   app.set_communities(communities);
   app.set_command_history_lines(command_history_lines);
+  app.set_refresh_rate_ms(refresh_rate_ms);
   if (!sheaf_scores.empty()) {
     app.set_sheaf_scores(sheaf_scores, sheaf_threshold);
   }
 
-  // Inspector pane: real label + content snippet (rendered/capped by TuiApp)
+  // Inspector pane: label + tags + content snippet + edge list
+  // (rendered/capped by TuiApp). The label prefers the first curation
+  // tag, falling back to the first line of the chunk text.
   app.set_node_info_resolver(
       [session_ptr, &graph, &communities, &sheaf_scores](
           uint32_t node_id) -> apeiron::ui::NodeInfo {
@@ -1374,6 +2140,8 @@ int run_tui_dashboard(std::optional<apeiron::ArenaSession> &session_opt,
           if (node_id < sheaf_scores.size())
             info.sheaf_score = sheaf_scores[node_id];
           for (const auto &e : graph.neighbors(node_id)) {
+            info.edges.push_back(
+                {e.target, e.weight, static_cast<uint8_t>(e.type)});
             if (e.type == apeiron::core::EdgeType::Hallucinated)
               info.hallucinated_links.push_back(e.target);
           }
@@ -1381,10 +2149,14 @@ int run_tui_dashboard(std::optional<apeiron::ArenaSession> &session_opt,
         std::string text =
             session_ptr ? session_ptr->get_text(node_id) : std::string{};
         info.content_snippet = text;
+        if (session_ptr && info.entity_id != apeiron::kInvalidEntity) {
+          info.tags = apeiron::systems::get_tags(*session_ptr, info.entity_id);
+        }
 
-        // Label: first line of the chunk text, else a generic node label
         std::string label;
-        if (!text.empty()) {
+        if (!info.tags.empty()) {
+          label = info.tags.front();
+        } else if (!text.empty()) {
           const auto nl = text.find_first_of("\r\n");
           label = text.substr(0, nl);
           const auto first_ns = label.find_first_not_of(" \t");
@@ -1400,12 +2172,291 @@ int run_tui_dashboard(std::optional<apeiron::ArenaSession> &session_opt,
         return info;
       });
 
-  app.set_command_handler([&executor](const std::string &cmd) -> std::string {
+  // Inspector write-through editing (T2-17): every edit lands through the
+  // Curation free functions / session persistence; read-only and
+  // no-session refusals surface inline in the Inspector.
+  app.set_property_editor(
+      [session_ptr, &graph, &communities](
+          const apeiron::ui::PropertyEdit &edit)
+          -> apeiron::ui::PropertyEditResult {
+        using apeiron::ui::PropertyEdit;
+        if (!session_ptr) {
+          return std::unexpected(std::string(
+              "no arena session — open one with aprn tui -f <arena>"));
+        }
+        apeiron::ArenaSession &session = *session_ptr;
+        if (session.arena().read_only()) {
+          return std::unexpected(std::string(
+              "arena opened read-only; restart tui with a writable session"));
+        }
+        const auto entity = session.entity_of(edit.node_id);
+        if (entity == apeiron::kInvalidEntity) {
+          return std::unexpected(std::string("node " +
+                                            std::to_string(edit.node_id) +
+                                            " has no arena entity"));
+        }
+
+        switch (edit.field) {
+        case PropertyEdit::Field::LabelTag: {
+          if (edit.value.empty()) {
+            return std::unexpected(
+                std::string("empty tag — type something first"));
+          }
+          const std::vector<std::string> tags{edit.value};
+          auto result = apeiron::systems::set_tags(session, entity, tags);
+          if (!result) return std::unexpected(result.error());
+          return "tag set: \"" + edit.value + "\" (entity " +
+                 std::to_string(entity) + ")";
+        }
+        case PropertyEdit::Field::Weight: {
+          if (edit.edge_target == UINT32_MAX ||
+              edit.edge_target >= graph.num_nodes()) {
+            return std::unexpected(
+                std::string("no edge selected — reopen the editor"));
+          }
+          const auto other = session.entity_of(edit.edge_target);
+          if (other == apeiron::kInvalidEntity) {
+            return std::unexpected(
+                std::string("node " + std::to_string(edit.edge_target) +
+                             " has no arena entity"));
+          }
+          // unlink() severs every half-edge between the two endpoints,
+          // so an asymmetric or type-mixed pair would not round-trip
+          // through link_typed() — refuse those.
+          auto half_type = [&graph](uint32_t u, uint32_t v) -> int {
+            for (const auto &e : graph.neighbors(u)) {
+              if (e.target == v) return static_cast<int>(e.type);
+            }
+            return -1;
+          };
+          const int ab = half_type(edit.node_id, edit.edge_target);
+          const int ba = half_type(edit.edge_target, edit.node_id);
+          if (ab < 0 || ab != ba) {
+            return std::unexpected(std::string(
+                "edge pair is asymmetric — re-link it with CQL LINK "
+                "instead"));
+          }
+          char *end = nullptr;
+          const float weight = std::strtof(edit.value.c_str(), &end);
+          if (end == edit.value.c_str() || *end != '\0' ||
+              !(weight >= 0.0f)) {
+            return std::unexpected(std::string(
+                "weight must be a number >= 0, got \"" + edit.value +
+                "\""));
+          }
+          auto cut = apeiron::systems::unlink(session, entity, other);
+          if (!cut) return std::unexpected(cut.error());
+          auto relink = apeiron::systems::link_typed(
+              session, entity, other, weight, static_cast<uint8_t>(ab));
+          if (!relink) {
+            return std::unexpected("edge severed but re-link failed: " +
+                                   relink.error());
+          }
+          return "weight set: " + std::to_string(edit.node_id) + " → " +
+                 std::to_string(edit.edge_target) + " = " + edit.value;
+        }
+        case PropertyEdit::Field::Community: {
+          char *end = nullptr;
+          const unsigned long long value =
+              std::strtoull(edit.value.c_str(), &end, 10);
+          if (end == edit.value.c_str() || *end != '\0' ||
+              value > 0xFFFFFFFFULL) {
+            return std::unexpected(std::string(
+                "community must be a number, got \"" + edit.value + "\""));
+          }
+          const uint32_t community = static_cast<uint32_t>(value);
+          // Persist first (failure leaves everything untouched), then adopt
+          // the label in memory so SELECT/WHERE see it immediately.
+          apeiron::systems::NodeEntityFn node_entity =
+              [entity](uint32_t) { return entity; };
+          const bool persisted = apeiron::systems::persist_communities(
+              session.arena(),
+              std::span<const uint32_t>{&community, 1}, node_entity);
+          if (!persisted) {
+            return std::unexpected(std::string(
+                "community not persisted (TopologyComponent column "
+                "unavailable)"));
+          }
+          if (edit.node_id < communities.size()) {
+            communities[edit.node_id] = community;
+          }
+          session.arena().flush();
+          (void)apeiron::systems::append_provenance_line(
+              session.arena().path(), "community", entity,
+              "{\"community\":" + std::to_string(community) + "}");
+          return "community set: " + std::to_string(edit.node_id) + " → " +
+                 std::to_string(community) + " (persisted)";
+        }
+        }
+        return std::unexpected(std::string("unknown edit field"));
+      });
+
+  // Built-in example pane (T2-17): per-dimension mean/std of the node
+  // embedding vectors — the reference implementation for plugin panes.
+  if (session_opt && session_opt->embed_dim() > 0) {
+    app.enable_vector_stats_pane(
+        [session_ptr](uint32_t node_id) -> const float * {
+          return session_ptr->get_node_vector(node_id);
+        },
+        session_opt->node_count(), session_opt->embed_dim());
+  }
+
+  // Bottom pane (T2-17): every line runs through an in-process Shell —
+  // the same routing `aprn shell` uses (:help/:stats/:render/:history/
+  // :mode, CQL statements, the NL hook) — with the TUI-only
+  // :export/:import menu intercepted in front of it. The pane Shell
+  // keeps history in memory only (no file beside the dashboard).
+  apeiron::ui::Shell pane_shell(executor);
+  auto iequals = [](const std::string &a, const std::string &b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); i++) {
+      if (std::tolower(static_cast<unsigned char>(a[i])) !=
+          std::tolower(static_cast<unsigned char>(b[i]))) {
+        return false;
+      }
+    }
+    return true;
+  };
+  app.set_command_handler(
+      [&pane_shell, &app, session_ptr, &graph, &communities, &iequals,
+       &executor](const std::string &cmd) -> std::string {
     if (cmd.empty()) return "";
-    if (cmd == "quit" || cmd == "exit" || cmd == "q") return "quit";
-    // Dispatch all input through the CQL executor
-    auto result = executor.run(cmd);
-    return result.format();
+    // The old dashboard accepted a bare "q" in the command pane; keep it
+    // (the Shell only knows "quit"/"exit").
+    if (iequals(cmd, "q")) return "quit";
+
+    // ":name ..." — the TUI export/import menu. (:quit/:repl/:map never
+    // arrive here; TuiApp consumes them first.)
+    if (cmd[0] == ':') {
+      const auto space = cmd.find_first_of(" \t");
+      const std::string name =
+          cmd.substr(1, space == std::string::npos ? std::string::npos
+                                                   : space - 1);
+      const std::string path = [&]() {
+        if (space == std::string::npos) return std::string{};
+        const auto first = cmd.find_first_not_of(" \t", space + 1);
+        if (first == std::string::npos) return std::string{};
+        const auto last = cmd.find_last_not_of(" \t\r\n");
+        return cmd.substr(first, last - first + 1);
+      }();
+
+      if (iequals(name, "export")) {
+        if (!session_ptr) {
+          return "Error: :export needs an arena session "
+                 "(aprn tui -f <arena>)";
+        }
+        std::string out_path = path;
+        if (out_path.empty()) {
+          out_path = session_ptr->arena().path().string() + ".export.csv";
+        }
+        const uint32_t picked = app.selected_node();
+        const bool induced =
+            picked != UINT32_MAX && picked < graph.num_nodes();
+        std::string payload;
+        if (!induced) {
+          const bool as_json =
+              out_path.size() >= 5 &&
+              iequals(out_path.substr(out_path.size() - 5), ".json");
+          payload = apeiron::session_graph_export(
+              *session_ptr,
+              as_json ? apeiron::ExportFormat::JSON
+                      : apeiron::ExportFormat::CSV,
+              session_ptr->executor_context().snippet_max_len);
+        } else {
+          // Induced subgraph (the node + its neighbors): the full JSON
+          // payload with rows filtered to the kept node ids.
+          payload = apeiron::session_graph_export(
+              *session_ptr, apeiron::ExportFormat::JSON,
+              session_ptr->executor_context().snippet_max_len);
+          try {
+            auto root = confy::Value::parse(payload);
+            std::vector<uint32_t> keep{picked};
+            for (const auto &e : graph.neighbors(picked)) {
+              keep.push_back(e.target);
+            }
+            auto kept = [&keep](uint32_t id) {
+              for (uint32_t k : keep) {
+                if (k == id) return true;
+              }
+              return false;
+            };
+            confy::Value out = confy::Value::object();
+            confy::Value tables = confy::Value::object();
+            for (const char *table : {"nodes", "edges"}) {
+              const bool node_table = table[0] == 'n';
+              confy::Value block = confy::Value::object();
+              block["columns"] = root[table]["columns"];
+              confy::Value rows = confy::Value::array();
+              for (const auto &row : root[table]["rows"]) {
+                // Node rows filter on row[0] (the node id); edge rows on
+                // row[0]/row[1] (both endpoints). Rows we cannot
+                // interpret are kept as-is rather than dropped.
+                const bool drop = [&]() {
+                  if (!row.is_array() || row.empty() ||
+                      !row[0].is_number()) {
+                    return false;
+                  }
+                  if (!kept(row[0].get<uint32_t>())) return true;
+                  if (!node_table && row.size() >= 2 && row[1].is_number() &&
+                      !kept(row[1].get<uint32_t>())) {
+                    return true;
+                  }
+                  return false;
+                }();
+                if (drop) continue;
+                rows.push_back(row);
+              }
+              block["rows"] = rows;
+              tables[table] = block;
+            }
+            out["nodes"] = tables["nodes"];
+            out["edges"] = tables["edges"];
+            payload = out.dump();
+          } catch (const std::exception &) {
+            // Filtering failed: fall back to the full payload below.
+            payload = apeiron::session_graph_export(
+                *session_ptr, apeiron::ExportFormat::JSON,
+                session_ptr->executor_context().snippet_max_len);
+          }
+        }
+        std::ofstream out_file(out_path);
+        if (!out_file) {
+          return "Error: cannot write " + out_path;
+        }
+        out_file << payload;
+        return "exported " +
+               std::string(induced ? "subgraph" : "graph") + " to " +
+               out_path;
+      }
+
+      if (iequals(name, "import")) {
+        if (path.empty() || path.find('"') != std::string::npos) {
+          return "Error: usage: :import <path>  (no quotes; CQL LOAD "
+                 "runs under the hood)";
+        }
+        if (!session_ptr) {
+          return "Error: :import needs an arena session "
+                 "(aprn tui -f <arena>)";
+        }
+        // The LOAD machinery: ctx.load hook -> ArenaSession::load_file
+        // (read-only sessions get the executor's pinned DML refusal).
+        const auto result = executor.run("LOAD \"" + path + "\"");
+        if (result.success) {
+          // load_file re-indexed the session in place: rebind and
+          // relayout so the dashboard shows the added nodes.
+          app.set_graph(graph);
+          app.set_communities(communities);
+          app.relayout();
+        }
+        return result.format();
+      }
+    }
+
+    auto response = pane_shell.handle_line(cmd);
+    if (response.action == apeiron::ui::ShellResponse::Action::Exit) {
+      return "quit";
+    }
+    return response.output;
   });
 
   // TAB completion in the command pane (T2-09): the shared shell wordlist
@@ -1414,13 +2465,29 @@ int run_tui_dashboard(std::optional<apeiron::ArenaSession> &session_opt,
     return apeiron::ui::complete_input(line);
   });
 
+  // Live refresh (T2-17): the tick (no background runner thread) steps the
+  // automata runner at the coarser interval; proposed links pulse as
+  // highlighted edges on the map.
+  if (automata) {
+    app.set_automata_step_interval_ms(automata_interval_ms);
+    app.set_automata_stepper([automata, &app]() {
+      automata->run_once();
+      std::vector<std::pair<uint32_t, uint32_t>> pulses;
+      for (const auto &proposal :
+           automata->last_result().result.proposals) {
+        pulses.emplace_back(proposal.source, proposal.target);
+      }
+      app.set_pulse_edges(std::move(pulses));
+    });
+  }
+
   try {
     app.run();
   } catch (const std::exception &e) {
     std::cerr << "TUI error: " << e.what() << "\n";
-    return 1;
+    return apeiron::ui::ExitMode::Quit;
   }
-  return 0;
+  return app.exit_mode();
 }
 
 int cmd_tui(int argc, char *argv[], const std::string &config_path) {
@@ -1428,6 +2495,7 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
   std::string arena_path;
   std::string embed_cmd;
   bool use_automata = false;
+  bool write_mode = false;  // T2-17: --write enables inspector editing
   for (int i = 2; i < argc; ++i) {
     std::string arg = argv[i];
     if ((arg == "-f" || arg == "--file") && i + 1 < argc) {
@@ -1436,6 +2504,8 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
       embed_cmd = argv[++i];
     } else if (arg == "--automata") {
       use_automata = true;
+    } else if (arg == "--write") {
+      write_mode = true;
     } else if (arg == "--config") {
       ++i; // Handled globally in main()
     }
@@ -1451,17 +2521,24 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
   if (!arena_path.empty() && std::filesystem::exists(arena_path)) {
     try {
       session_opt = apeiron::ArenaSession::open(
-          arena_path, session_options_from(cfg, embed_cmd));
+          arena_path, session_options_from(cfg, embed_cmd, write_mode));
     } catch (const std::exception &e) {
       std::cerr << "Warning: " << e.what() << " — falling back to demo.\n";
     }
+  }
+
+  // T2-17: DML hooks only for --write sessions that actually opened an
+  // arena, so :import (CQL LOAD) works inside the dashboard; read-only
+  // sessions keep them unset and the executor reports the pinned error.
+  if (session_opt && write_mode) {
+    wire_mutation_hooks(session_opt->executor_context(), *session_opt);
   }
 
   apeiron::core::Graph demo_graph(0);
   std::vector<uint32_t> demo_communities;
   if (session_opt) {
     std::cout << "Loaded " << session_opt->node_count() << " nodes from "
-              << arena_path << "\n";
+              << arena_path << (write_mode ? " (writable)\n" : "\n");
   } else {
     demo_graph = build_demo_graph(30);
     demo_communities.reserve(demo_graph.num_nodes());
@@ -1474,8 +2551,10 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
   std::vector<uint32_t> &communities =
       session_opt ? session_opt->communities() : demo_communities;
 
-  // Background CH link prediction (arena sessions only — it mutates the
-  // live graph; hallucinated edges show up as the user navigates).
+  // CH link prediction (arena sessions only — it mutates the live
+  // graph). T2-17: the runner is created but NOT started — the
+  // dashboard's tick drives run_once() at the coarser interval, so
+  // evolution lands as redraws instead of a separate thread.
   std::unique_ptr<apeiron::systems::AutomataRunner> automata;
   if (use_automata) {
     if (session_opt) {
@@ -1486,7 +2565,6 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
           cfg.get<double>("automata.ch_threshold", 0.3));
       rcfg.auto_insert = cfg.get<bool>("automata.auto_insert", true);
       automata = std::make_unique<apeiron::systems::AutomataRunner>(graph, rcfg);
-      automata->start();
     } else {
       std::cerr << "Warning: --automata requires an arena; ignored.\n";
     }
@@ -1501,13 +2579,48 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
       session_opt ? session_opt->executor_context() : demo_ctx;
   apeiron::query::Executor executor(exec_ctx);
 
-  // Shared dashboard (also the shell's :tui escape, T2-09).
-  const int rc = run_tui_dashboard(
-      session_opt, graph, communities, executor,
-      static_cast<std::size_t>(
-          cfg.get<int>("tui.command_history_lines", 4)));
+  // Shared dashboard (also the shell's :tui escape). Live refresh runs at
+  // [tui].refresh_rate_ms; automata steps at [automata].scan_interval_ms.
+  const auto history_lines = static_cast<std::size_t>(
+      cfg.get<int>("tui.command_history_lines", 4));
+  const auto refresh_ms = static_cast<uint32_t>(
+      cfg.get<int>("tui.refresh_rate_ms", 16));
+  const auto automata_ms = static_cast<uint32_t>(
+      cfg.get<int>("automata.scan_interval_ms", 1000));
+  const auto mode = run_tui_dashboard(
+      session_opt, graph, communities, executor, history_lines,
+      automata.get(), refresh_ms, automata_ms);
   if (automata) automata->stop();
-  return rc;
+
+  if (mode == apeiron::ui::ExitMode::ToRepl) {
+    // ":repl" inside the dashboard: drop to the plain REPL over the same
+    // session/executor; ":tui" (or ":mode tui") relaunches the dashboard
+    // in-process, quit/EOF exits.
+    apeiron::ui::Shell::Options repl_opts;
+    if (!arena_path.empty()) {
+      repl_opts.history_path = arena_path + ".history";
+    }
+    apeiron::ui::Shell repl_shell(executor, repl_opts);
+    repl_shell.set_tui_launcher([&]() -> std::string {
+      const auto again = run_tui_dashboard(
+          session_opt, graph, communities, executor, history_lines,
+          automata.get(), refresh_ms, automata_ms);
+      return again == apeiron::ui::ExitMode::ToRepl
+                 ? "Dashboard switched to the REPL — back to the shell."
+                 : "TUI closed — back to the shell.";
+    });
+    std::cout << "TUI dropped to the REPL — :tui reopens the dashboard, "
+                 "quit exits.\n";
+    std::string line;
+    while (true) {
+      std::cout << apeiron::ui::kShellPrompt << std::flush;
+      if (!std::getline(std::cin, line)) break;
+      auto response = repl_shell.handle_line(line);
+      if (!response.output.empty()) std::cout << response.output << "\n";
+      if (response.action == apeiron::ui::ShellResponse::Action::Exit) break;
+    }
+  }
+  return 0;
 }
 
 /// Repo `bindings/python` directory that owns this executable, found by
@@ -1755,13 +2868,19 @@ int cmd_shell(int argc, char *argv[], const std::string &config_path) {
   apeiron::ui::Shell shell(executor, shell_opts);
 
   // :tui — exactly the dashboard cmd_tui runs, over the same session
-  // and executor; the shell resumes when it exits.
+  // and executor; the shell resumes when it exits (T2-17: ":repl" in
+  // the dashboard also lands back here).
   const auto history_lines = static_cast<std::size_t>(
       cfg.get<int>("tui.command_history_lines", 4));
+  const auto refresh_ms = static_cast<uint32_t>(
+      cfg.get<int>("tui.refresh_rate_ms", 16));
   shell.set_tui_launcher([&]() -> std::string {
-    run_tui_dashboard(session_opt, graph, communities, executor,
-                      history_lines);
-    return "TUI closed — back to the shell.";
+    const auto mode = run_tui_dashboard(
+        session_opt, graph, communities, executor, history_lines, nullptr,
+        refresh_ms, 0);
+    return mode == apeiron::ui::ExitMode::ToRepl
+               ? "Dashboard switched to the REPL — back to the shell."
+               : "TUI closed — back to the shell.";
   });
 
   // T2-10: natural-language lines that fail CQL parsing fall through
@@ -2216,6 +3335,21 @@ int main(int argc, char *argv[]) {  if (argc < 2) {
     print_usage();
     return 0;
   }
+
+  // T2-16: plugin autoload (drop-in .so discovery, spec v1r1 §Plug-in
+  // Mechanisms). The manager lives for the whole process and dlcloses at
+  // exit; autoload runs before command dispatch so every command sees
+  // the registered plugins. Both [plugins] keys default to empty (off).
+  auto& plugin_manager = apeiron::systems::PluginManager::process();
+  try {
+    const confy::Config cfg = load_config(global_config_path);
+    plugin_manager.autoload_from_config(cfg);
+  } catch (const std::exception &e) {
+    // Plugins are optional machinery: a malformed config must not take
+    // down commands that never read it.
+    std::cerr << "Warning: plugin autoload skipped: " << e.what() << "\n";
+  }
+
   if (cmd == "init") {
     if (argc < 3) {
       std::cerr << "Error: missing <path> argument\n";
@@ -2310,6 +3444,14 @@ int main(int argc, char *argv[]) {  if (argc < 2) {
   // T2-12: session-graph dump
   if (cmd == "export") {
     return cmd_export(argc, argv, global_config_path);
+  }
+  // T2-18: programmable data pipeline
+  if (cmd == "pipeline") {
+    if (argc < 3) {
+      std::cerr << "Error: missing <steps.toml> argument\n";
+      return 1;
+    }
+    return cmd_pipeline(argc, argv);
   }
 
   std::cerr << "Unknown command: " << cmd << "\n";

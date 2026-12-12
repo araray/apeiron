@@ -8,23 +8,30 @@ arena and answers in plain language::
 
     python3 -m apeiron.agent ask --arena my.aprn "how many nodes?"
 
-Importing ``apeiron`` stays cheap and side-effect free: the agent
-submodule is loaded on first attribute access (and directly by
-``python3 -m apeiron.agent``).
+— and ``apeiron.pipeline`` (T2-18), the programmable data pipeline
+that chains ingest → index → edges → analyze → export steps against
+one arena::
+
+    from apeiron.pipeline import Pipeline
+    Pipeline.from_toml("steps.toml").run()
+
+Importing ``apeiron`` stays cheap and side-effect free: the agent and
+pipeline submodules are loaded on first attribute access (and directly
+by ``python3 -m apeiron.agent``).
 """
 
 import importlib
 import sys
 
-__all__ = ["agent"]
+__all__ = ["agent", "pipeline"]
 
 
 def __getattr__(name):
     # Lazy dunder, mirroring apeiron_native's: `import apeiron` never
     # touches the agent (or llmcore) until something asks for it.
-    if name == "agent":
-        module = sys.modules.get("apeiron.agent")
+    if name in ("agent", "pipeline"):
+        module = sys.modules.get(f"apeiron.{name}")
         if module is None:
-            module = importlib.import_module("apeiron.agent")
+            module = importlib.import_module(f"apeiron.{name}")
         return module
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

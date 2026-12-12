@@ -20,9 +20,23 @@
 //   - BrailleCanvas for sub-character resolution graph drawing
 //   - ForceLayout for automatic node positioning
 //
+// T2-17 additions:
+//   - Inspector write-through editing (label/tag, weight, community ID)
+//     through a PropertyEditor callback the CLI wires to Curation.
+//   - Live refresh: a background tick posts FTXUI events at the
+//     [tui].refresh_rate_ms cap; the tick drives AutomataRunner steps
+//     (coarser interval) and decays highlighted "pulse" edges so
+//     evolution is visible.
+//   - Custom panes: a registry of named render callables occupying the
+//     lens slot (the plugin-pane hook); one built-in vector-stats pane.
+//   - Bottom-pane escapes: ":quit", ":repl" (drop to the REPL without
+//     quitting) and ":map" (return pane focus to the map).
+//
 // Thread safety:
 //   NOT thread-safe. All methods must be called from a single thread.
-//   FTXUI's ScreenInteractive handles its own event loop.
+//   FTXUI's ScreenInteractive handles its own event loop; the live
+//   refresh thread only posts events (thread-safe) and never touches
+//   app state.
 //
 // ============================================================================
 
@@ -34,14 +48,26 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace apeiron::ui {
 
 // ---- Selected node info ----------------------------------------------------
+
+/// One edge of the selected node, shown in the Inspector's edge list
+/// (and the target of a weight edit).
+struct EdgeSummary {
+    uint32_t target = 0;
+    float    weight = 0.0f;
+    uint8_t  type   = 0;   ///< Raw core::EdgeType value
+};
 
 /// Information displayed in the Inspector pane when a node is selected.
 struct NodeInfo {
@@ -52,6 +78,8 @@ struct NodeInfo {
     float    sheaf_score   = 0.0f;
     std::string label;                       ///< Human-readable label/title
     std::string content_snippet;             ///< Truncated content preview
+    std::vector<std::string> tags;          ///< Curation tags (first is the label fallback)
+    std::vector<EdgeSummary> edges;           ///< Incident edges (capped by the resolver)
     std::vector<uint32_t> hallucinated_links; ///< CH-proposed neighbor IDs
 };
 
@@ -74,6 +102,43 @@ using NodeInfoResolver = std::function<NodeInfo(uint32_t node_id)>;
 /// default focus-cycling behaviour.
 using CompletionProvider =
     std::function<std::string(const std::string& line)>;
+
+// ---- Inspector write-through editing (T2-17) --------------------------------
+
+/// One inspector property edit request. `node_id` is the graph node index;
+/// weight edits also name the other endpoint in `edge_target`.
+struct PropertyEdit {
+    enum class Field : uint8_t { LabelTag, Weight, Community };
+
+    Field       field       = Field::LabelTag;
+    uint32_t    node_id     = 0;
+    uint32_t    edge_target = UINT32_MAX;  ///< Weight edits: the other endpoint
+    std::string value;                    ///< Raw text typed by the user
+};
+
+/// Outcome of one property edit: a human-readable summary on success, or
+/// an error message to show inline in the Inspector (errors leave the
+/// arena untouched and the editor open).
+using PropertyEditResult = std::expected<std::string, std::string>;
+
+/// Write-through callback: applies one edit to the underlying arena. The
+/// CLI wires this to the Curation free functions / ArenaSession entry
+/// points; read-only sessions answer with the pinned error here (the
+/// dashboard never mutates the arena itself).
+using PropertyEditor = std::function<PropertyEditResult(const PropertyEdit&)>;
+
+// ---- Custom panes (T2-17) ---------------------------------------------------
+
+/// Render callable for a registered custom pane: returns styled lines for
+/// the lens slot given the available content width. This is the slot that
+/// plugin panes (UMAP, flow sim, ...) will plug into later.
+using PaneRenderer =
+    std::function<std::vector<struct InspectorLine>(uint32_t content_width)>;
+
+/// Source of one node's dense embedding vector (nullptr when the node has
+/// no vector). Backs the built-in vector-stats pane.
+using NodeVectorSource = std::function<const float*(uint32_t node_id)>;
+
 // ---- Inspector content ------------------------------------------------------
 
 /// Styling hint for one line of Inspector pane content.
@@ -84,6 +149,7 @@ enum class InspectorLineKind {
     SheafBad,     ///< Sheaf score above threshold (rendered red, bold)
     Warning,      ///< Inconsistency warning marker (rendered red)
     Accent,       ///< Section accent header (rendered blue, after a separator)
+    StatusOk,     ///< Edit/status success line (rendered green) — T2-17
 };
 
 /// One line of Inspector pane content: text plus a styling hint.
@@ -91,6 +157,13 @@ struct InspectorLine {
     std::string text;
     InspectorLineKind kind = InspectorLineKind::Normal;
 };
+
+// ---- Exit modes (T2-17) ------------------------------------------------------
+
+/// Why the interactive loop ended. `Quit` leaves everything (the process
+/// or the enclosing shell exits next); `ToRepl` drops to the plain
+/// REPL with the session and executor kept alive.
+enum class ExitMode { Quit, ToRepl };
 
 // ---- TUI Application -------------------------------------------------------
 
@@ -153,10 +226,138 @@ public:
     /// Trigger a layout recomputation (e.g., after graph topology changes).
     void relayout();
 
+    // -- Inspector write-through editing (T2-17) ------------------------------
+
+    /// Wire the write-through editor (label/tag, weight, community ID).
+    /// Without it, begin_edit() refuses with an honest status message.
+    void set_property_editor(PropertyEditor editor);
+
+    /// Enter edit mode for one field on the selected node. Weight needs an
+    /// incident edge (the first is picked); false when editing is
+    /// unavailable (no editor, no selection, weight without edges).
+    [[nodiscard]] bool begin_edit(PropertyEdit::Field field);
+
+    /// Cycle the edit field ('e' outside the command input):
+    /// off → label → weight → community → off. Weight is skipped when
+    /// the selected node has no edges (status message says so).
+    void cycle_edit_field();
+
+    /// Cycle the edited edge among the selected node's incident edges
+    /// (TAB while a weight edit is open). False when there is nothing
+    /// to cycle (no open weight edit or no alternative edge).
+    [[nodiscard]] bool cycle_edit_edge();
+
+    /// Append typed text to the edit buffer (open editor only).
+    void feed_edit_text(std::string_view text);
+
+    /// Remove the last typed codepoint from the edit buffer.
+    void backspace_edit_text();
+
+    /// Close the open editor, discarding its buffer.
+    void cancel_edit();
+
+    /// Apply the open editor through the property editor callback. On
+    /// success the editor closes and the summary becomes the status
+    /// line; on error the editor stays open with the error inline.
+    [[nodiscard]] PropertyEditResult apply_edit();
+
+    /// The open edit field (nullopt when no editor is open).
+    [[nodiscard]] std::optional<PropertyEdit::Field>
+    edit_field() const noexcept;
+
+    /// Current edit buffer text.
+    [[nodiscard]] const std::string& edit_buffer() const noexcept;
+
+    /// The other endpoint of the edge a weight edit applies to.
+    [[nodiscard]] uint32_t edit_edge_target() const noexcept;
+
+    /// Last inline edit/status message ("" when none).
+    [[nodiscard]] const std::string& edit_status() const noexcept;
+
+    /// True when the last status message was an error.
+    [[nodiscard]] bool edit_status_is_error() const noexcept;
+
+    // -- Custom panes (T2-17) ------------------------------------------------
+
+    /// Register a named custom pane rendering into the lens slot. The pane
+    /// becomes selectable with cycle_pane()/select_pane().
+    void register_pane(std::string name, PaneRenderer renderer);
+
+    /// Total panes in the lens slot (the built-in "lens" pane plus every
+    /// registered custom pane).
+    [[nodiscard]] size_t pane_count() const noexcept;
+
+    /// Select the pane shown in the lens slot by index (0 = built-in
+    /// lens). False when the index is out of range.
+    [[nodiscard]] bool select_pane(size_t index);
+
+    /// Cycle to the next lens-slot pane ('p' outside the command input).
+    void cycle_pane();
+
+    /// Name of the pane currently shown in the lens slot.
+    [[nodiscard]] const std::string& current_pane_name() const noexcept;
+
+    /// Lines of the current lens-slot pane (headless; the built-in pane
+    /// contributes its stats block, a custom pane its renderer output).
+    [[nodiscard]] std::vector<InspectorLine>
+    lens_pane_lines(uint32_t content_width) const;
+
+    /// Register the built-in vector-stats pane (per-dimension mean/std of
+    /// the node embedding vectors) under the name "vector-stats".
+    void enable_vector_stats_pane(NodeVectorSource source, uint32_t node_count,
+                                 uint32_t dim);
+
+    // -- Live refresh (T2-17) ---------------------------------------------------
+
+    /// Render cap for the live-refresh thread: one redraw-driving event
+    /// posted per this many milliseconds (clamped to at least 1).
+    void set_refresh_rate_ms(uint32_t ms);
+
+    /// Interval for AutomataRunner steps driven by the tick (0 = stepping
+    /// disabled; must be >= the refresh rate to mean anything).
+    void set_automata_step_interval_ms(uint32_t ms);
+
+    /// One automata step: called by tick() when the step interval elapses.
+    /// The CLI wires this to AutomataRunner::run_once() (the runner's own
+    /// background thread stays stopped while the dashboard drives it).
+    void set_automata_stepper(std::function<void()> stepper);
+
+    /// One live-refresh tick at monotonic time `now_ms`. Fires the
+    /// automata stepper when its (coarser) interval elapsed and decays
+    /// pulse-edge highlights one step. Returns whether the stepper ran.
+    /// Headless-testable with synthetic timestamps.
+    [[nodiscard]] bool tick(uint64_t now_ms);
+
+    /// Highlight these edges for a few ticks (AutomataRunner proposals).
+    void set_pulse_edges(std::vector<std::pair<uint32_t, uint32_t>> edges);
+
+    /// Pulse edges currently alive (for tests).
+    [[nodiscard]] size_t pulse_edge_count() const noexcept;
+
+    // -- Bottom pane / mode switch (T2-17) --------------------------------------
+
+    /// Handle one bottom-pane input line exactly as Enter does in run():
+    /// TUI-local escapes (":quit", ":repl", ":map") are consumed here,
+    /// everything else goes to the command handler. Returns the response
+    /// text for the history; may set the exit request read via
+    /// exit_requested()/exit_mode(). Headless-testable.
+    [[nodiscard]] std::string handle_command_pane_line(const std::string& line);
+
+    /// True when the last handled line asked the loop to stop.
+    [[nodiscard]] bool exit_requested() const noexcept;
+
+    /// Why the loop should stop (meaningful only while exit_requested()).
+    [[nodiscard]] ExitMode exit_mode() const noexcept;
+
+    /// True once when ":map" asked for pane focus to return to the map
+    /// (the interactive loop calls TakeFocus() on a lens control).
+    [[nodiscard]] bool consume_map_focus_request();
+
     // -- Run ------------------------------------------------------------------
 
     /// Launch the interactive TUI. Blocks until the user quits ('q' outside
-    /// the command input, the "quit" command, or Ctrl-C).
+    /// the command input, the "quit" command, Ctrl-C) or asks to drop to
+    /// the REPL (":repl" — see exit_mode()).
     void run();
 
     /// Render a single frame to a string (for testing without FTXUI event loop).
@@ -187,6 +388,17 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// ---- Built-in vector-stats pane (T2-17) ---------------------------------------
+
+/// Lines for the built-in vector-stats pane: per-dimension mean and
+/// standard deviation of the node embedding vectors (the VectorComponent
+/// payload, delivered through `source`). Rows are capped at `max_rows`
+/// with an overflow line; an absent source or zero dimension produces one
+/// honest line instead.
+[[nodiscard]] std::vector<InspectorLine>
+vector_stats_pane_lines(NodeVectorSource source, uint32_t node_count,
+                       uint32_t dim, uint32_t max_rows = 12);
+
 // ---- Standalone rendering (no FTXUI) ----------------------------------------
 
 /// Render a graph to a Braille canvas string without launching the TUI.
@@ -194,7 +406,7 @@ private:
 ///
 /// @param graph      The graph to render.
 /// @param canvas_w   Canvas width in pixels (Braille cells = w/2).
-/// @param canvas_h   Canvas height in pixels (Braille cells = h/4).
+/// @param canvas_h    Canvas height in pixels (Braille cells = h/4).
 /// @param communities Optional community IDs for node coloring.
 /// @param ansi_color  Include ANSI 24-bit color escapes.
 /// @param params      Layout parameters (pass default for auto).

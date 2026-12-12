@@ -11,6 +11,7 @@
 #include "apeiron/ArenaSession.hpp"
 #include "apeiron/core/EdgeStore.hpp"
 #include "apeiron/systems/Curation.hpp"
+#include "apeiron/systems/PluginManager.hpp"
 #include "apeiron/util/Json.hpp"
 
 #include <confy/Value.hpp>
@@ -436,6 +437,17 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
             };
     }
 
+    // T2-16: bind the process-lifetime plugin manager so autoloaded
+    // plugins' deferred component registrations replay into this arena.
+    // Writable sessions only — replay writes into the registry region.
+    // The pending list is one-shot, so the first writable arena opened
+    // in a process receives the components (the CLI opens one arena per
+    // run; see PluginManager::bind_registry).
+    if (!options.read_only) {
+        systems::PluginManager::process().bind_registry(
+            &session.arena_->components());
+    }
+
     return session;
 }
 
@@ -584,6 +596,49 @@ bool ArenaSession::forget_entity(EntityId eid) {
     }
 
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Embed2D coordinates (T2-18)
+// ---------------------------------------------------------------------------
+
+std::optional<ComponentTypeId>
+ensure_embed2d_component(core::HyperArena& arena)
+{
+    if (auto found = arena.components().find(kEmbed2DComponentName)) {
+        return found;
+    }
+    if (arena.read_only()) {
+        return std::nullopt;
+    }
+    return arena.components().register_component<components::Embed2DComponent>(
+        kEmbed2DComponentName);
+}
+
+bool ArenaSession::set_embed2d(EntityId eid, float x, float y)
+{
+    if (!arena_) return false;
+    const auto comp = ensure_embed2d_component(*arena_);
+    if (!comp) return false;
+    if (eid >= arena_->entities().capacity()) return false;
+    auto* coords = arena_->components().get<components::Embed2DComponent>(
+        *comp, eid);
+    if (!coords) return false;
+    coords->x = x;
+    coords->y = y;
+    return true;
+}
+
+std::optional<std::pair<float, float>>
+ArenaSession::get_embed2d(EntityId eid) const
+{
+    if (!arena_) return std::nullopt;
+    const auto found = arena_->components().find(kEmbed2DComponentName);
+    if (!found) return std::nullopt;
+    const auto* coords =
+        arena_->components().get<components::Embed2DComponent>(*found, eid);
+    if (!coords) return std::nullopt;
+    return std::make_pair(coords->x, coords->y);
 }
 
 // ---------------------------------------------------------------------------

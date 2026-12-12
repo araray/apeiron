@@ -217,3 +217,39 @@ M::Value hits = au::parallel_reduce<M>(8, units, scan_chunk);
 ```
 
 See the [test sources](../../tests/test_monoids.cpp) for the law proofs (identity, associativity, commutativity of the filter monoid) and the parallel-equals-sequential evidence.
+
+## Plugin architecture
+
+[systems/PluginManager.hpp](../../include/apeiron/systems/PluginManager.hpp) implements the plug-in mechanism (spec v1r1 §Plug-in Mechanisms): a registry of loaded plugins (name, version, kind) plus the capabilities they registered. A plugin is a shared library exporting one `extern "C"` entry, `aprn_plugin_register`. The host hands it a C-ABI table of function pointers and it returns a borrowed descriptor:
+
+```cpp
+// my_plugin.cpp — build: c++ -std=c++23 -fPIC -shared my_plugin.cpp -o my_plugin.so
+#include "apeiron/systems/PluginManager.hpp"
+
+namespace {
+const aprn_plugin_descriptor_t kDescriptor{"my_plugin", "0.1.0",
+                                          APRN_PLUGIN_KIND_COMPONENT};
+}
+
+extern "C" const aprn_plugin_descriptor_t*
+aprn_plugin_register(const aprn_plugin_api_t* api) {
+    if (api == nullptr || api->abi_version != APRN_PLUGIN_ABI_VERSION)
+        return nullptr;                    // refuse on an ABI mismatch
+    api->register_component(api->host, "MyComponent", 4, 4);
+    api->log(api->host, "my_plugin ready");
+    return &kDescriptor;                  // borrowed; must outlive the module
+}
+```
+
+The host side loads modules with dlopen (`load_shared_library`, `scan_directory` for the drop-in folder, `autoload_from_config` for the `[plugins]` keys) or invokes the same entry in-process (`register_in_process` — no dlopen, used by tests and embedders):
+
+```cpp
+apeiron::systems::PluginManager pm(&arena.components());
+pm.scan_directory("plugins/");            // every *.so, sorted by name
+for (const auto& p : pm.plugins())
+    std::cout << p.name << " v" << p.version << '\n';
+```
+
+Component registration is deferred when no arena registry is bound yet (the CLI autoloads before any arena opens): the request is recorded and replayed on `bind_registry`, so a plugin-registered column behaves exactly like `ensure_topology_component` self-registration. `IGraphAlgorithm`, `IImporter` and `IVisualLens` are the isolation seams for the other three plugin kinds — minimal abstract bases whose instances cross the boundary as borrowed pointers (write nothing through them after the manager is destroyed). The graph seam passes a plain CSR `GraphSnapshot` rather than `core::Graph`, so the plugin ABI does not depend on heap types. Interface instances are borrowed from the plugin module, so host and plugins must share one compiler ABI — in-tree builds always do.
+
+The in-tree examples live in [plugins/](../../plugins/): a sentiment component plugin (deterministic length-based scorer, `aprn_sentiment_score`) and a common-neighbor link predictor. `APEIRON_BUILD_PLUGINS=ON` (the default) builds them into `build/plugins/`. Loading Python modules as plugins, and deep integration of the registered algorithms, importers and lenses into CQL, ingestion and the TUI, are planned follow-ups; see the [configuration reference](configuration.md#plugins) for the `[plugins]` keys.

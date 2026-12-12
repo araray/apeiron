@@ -135,3 +135,58 @@ printf '%s\n' '{"text":"East"}' '{"text":"North"}' '{"text":"West"}' > "$work/di
 ```
 
 The file provider consumes one row per **chunk** in sequence. It fails if it runs out and can leave extra rows unused. Check the count yourself. Avoid running `index` on top of an ingested file to replace embeddings. Rebuild from the documents plus the new matrix instead.
+
+## Programmable pipelines
+
+Chain the stages over one arena instead of driving each command by hand. [`aprn pipeline STEPS.toml`](../reference/cli.md#pipeline) runs the steps in file order; the same schema drives the Python layer, `apeiron.pipeline.Pipeline.from_toml`. A failing step stops the chain with exit status 1.
+
+```sh
+work=$(mktemp -d)
+printf '%s\n' '{"text":"ice on the ocean traps salt"}' '{"text":"salt sinks from melting ice"}' > "$work/docs.jsonl"
+cat > "$work/steps.toml" <<EOF
+arena = "$work/notes.aprn"
+graph_k = 6
+
+[[step]]
+action = "ingest"
+input = "$work/docs.jsonl"
+provider = "stub"
+dim = 8
+chunk_size = 64
+emodel = "bge-small"
+
+[[step]]
+action = "index"
+ef_search = 32
+
+[[step]]
+action = "edges"
+k = 5
+
+[[step]]
+action = "analyze"
+queries = ["STATS"]
+
+[[step]]
+action = "export"
+path = "$work/notes.export.json"
+format = "json"
+EOF
+./build/bin/aprn pipeline "$work/steps.toml"
+```
+
+Paths inside the steps file resolve against the working directory of the `aprn` process, which is why the example bakes `$work` in through the unquoted heredoc. See the [command reference](../reference/cli.md#pipeline) for every step key and the semantics notes.
+
+The Python front adds the notebook hook the CLI lacks: grab the zero-copy vector block, project it yourself — UMAP, t-SNE, anything — store the 2-D result through `Pipeline.set_embed2d(coords)` (the registered `Embed2D` component column), and `export` then emits `x`/`y` columns alongside the node rows:
+
+```python
+from apeiron.pipeline import Pipeline
+
+pipe = Pipeline.from_toml("notes.aprn", "steps.toml")
+pipe.run()
+coords = my_umap.fit_transform(pipe.vectors)   # zero-copy (N, dim) float32 view
+pipe.set_embed2d(coords)
+pipe.export("layout.json", format="json")
+```
+
+One engine limitation shapes every pipeline run: the `ingest` step refuses an arena that already holds an HNSW index. Extending a populated index is not yet safe in the engine — its ingest pipeline installs a vector accessor scoped to the current run, and the index can dereference a null pointer for previously indexed entities — so point each run at a **fresh** arena path. Plain `aprn ingest` over an occupied arena hits the same limitation; the pipeline guard turns it into a clean refusal instead.

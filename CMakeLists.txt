@@ -217,6 +217,8 @@ add_library(apeiron_core_obj OBJECT
     src/systems/SchemaDiscoverer.cpp
     # T2-11: curation commands
     src/systems/Curation.cpp
+    # T2-16: plugin architecture (registry + C-ABI loader)
+    src/systems/PluginManager.cpp
 
     # Phase 6: Cross-Language Bindings (C API)
     src/bindings/apeiron_c.cpp
@@ -286,14 +288,18 @@ target_link_libraries(apeiron PUBLIC apeiron_core_obj)
 if(WIN32)
     # Nothing extra — Win32 APIs are always available
 elseif(APPLE)
-    # mmap is in libc on macOS
+    # mmap is in libc on macOS; dlopen is in libSystem
+    target_link_libraries(apeiron_core PRIVATE ${CMAKE_DL_LIBS})
+    target_link_libraries(apeiron PRIVATE ${CMAKE_DL_LIBS})
 else()
     # Linux: may need -lrt for shm_open (we use file-backed mmap, but just in case)
     target_link_libraries(apeiron_core PRIVATE
         $<$<PLATFORM_ID:Linux>:rt>
+        ${CMAKE_DL_LIBS}
     )
     target_link_libraries(apeiron PRIVATE
         $<$<PLATFORM_ID:Linux>:rt>
+        ${CMAKE_DL_LIBS}
     )
 endif()
 
@@ -377,16 +383,58 @@ if(BUILD_TESTING)
         tests/test_json_output.cpp
         # T2-19: monoidal aggregation primitives (laws + ordered parallel reduce)
         tests/test_monoids.cpp
+        # T2-16: plugin architecture (C-ABI registry, dlopen roundtrip,
+        # component persistence through plugin-registered columns)
+        tests/test_plugins.cpp
+        # T2-18: programmable data pipelines (steps schema + CLI chain + guards)
+        tests/test_pipeline.cpp
     )
 
     target_link_libraries(apeiron_tests PRIVATE
         apeiron_core
         GTest::gtest_main
+        # T2-16: raw dlopen/dlsym probes in test_plugins.cpp
+        ${CMAKE_DL_LIBS}
+    )
+    # T2-16: where the example plugin .so files are built (see the
+    # Plugins section below). Tests guard on the directory existing, so an
+    # APEIRON_BUILD_PLUGINS=OFF build skips the dlopen cases cleanly.
+    target_compile_definitions(apeiron_tests PRIVATE
+        APEIRON_PLUGIN_BUILD_DIR="${CMAKE_BINARY_DIR}/plugins"
     )
 
     include(GoogleTest)
     gtest_discover_tests(apeiron_tests)
 endif()
+
+# ==== Begin Plugins (T2-16) ================================================
+#
+# Example plugins for the drop-in loader (spec v1r1 §Plug-in Mechanisms).
+# Each is a tiny MODULE library exporting aprn_plugin_register (the C ABI
+# declared in include/apeiron/systems/PluginManager.hpp) and is built
+# into build/plugins/ so hosts, tests and drop-in folders can dlopen it:
+#
+#   cmake -B build -DAPEIRON_BUILD_PLUGINS=ON   (the default)
+#   ctest --test-dir build -R Plugin
+#
+# The plugin sources reference the host only through the C-ABI function
+# table, so nothing from the statically linked core is pulled into the
+# .so files; ${CMAKE_DL_LIBS} covers platforms where dlopen needs -ldl.
+
+option(APEIRON_BUILD_PLUGINS "Build the example plugins into build/plugins/" ON)
+
+if(APEIRON_BUILD_PLUGINS)
+    foreach(_plugin sentiment_component link_predictor)
+        add_library(${_plugin} MODULE plugins/${_plugin}.cpp)
+        target_link_libraries(${_plugin} PRIVATE apeiron_core ${CMAKE_DL_LIBS})
+        set_target_properties(${_plugin} PROPERTIES
+            LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/plugins"
+        )
+    endforeach()
+endif()
+
+# ==== End Plugins (T2-16) ==================================================
+
 
 # ============================================================================
 # Benchmarks (T1E-07: scale benchmarks & parallel hot loops)

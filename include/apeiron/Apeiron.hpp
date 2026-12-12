@@ -37,6 +37,7 @@
 #include "apeiron/systems/TopologyPersistence.hpp"
 #include "apeiron/systems/SheafConsistency.hpp"
 #include "apeiron/systems/Ingest.hpp"
+#include "apeiron/systems/PluginManager.hpp"
 #include "apeiron/systems/Curation.hpp"
 
 // UI (Phase 3: Experience)

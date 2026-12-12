@@ -8,7 +8,8 @@
 // Exported classes:
 //
 //   HyperArena      arena open (read-only/writable), entity allocate/destroy,
-//                   blob append/read, superblock metadata, zero-copy views
+//                   blob append/read, superblock metadata, zero-copy views,
+//                   Embed2D coordinate write/read + zero-copy views (T2-18)
 //   EntityManager  allocate / destroy / is_alive / count / capacity
 //   ComponentRegistry  register / find / meta / names
 //   HNSWIndex       insert / search / node metadata (attach or standalone)
@@ -122,6 +123,8 @@ using FloatsView = nb::ndarray<float, nb::numpy, nb::ndim<1>, nb::c_contig>;
 using FloatsViewRO = nb::ndarray<const float, nb::numpy, nb::ndim<1>, nb::c_contig>;
 using BlockView = nb::ndarray<float, nb::numpy, nb::ndim<2>, nb::c_contig>;
 using BlockViewRO = nb::ndarray<const float, nb::numpy, nb::ndim<2>, nb::c_contig>;
+using Embed2DBlock = nb::ndarray<float, nb::numpy, nb::ndim<2>, nb::c_contig>;
+using Embed2DBlockRO = nb::ndarray<const float, nb::numpy, nb::ndim<2>, nb::c_contig>;
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -393,6 +396,31 @@ struct PySession {
         .cast();
 }
 
+// Embed2D views (T2-18): the component column lives in the dense-arrays
+// region (not the blob heap), so these take pointers straight from the
+// registry. Same owner discipline as the blob views above: the ndarray
+// names the bound wrapper in its DLPack capsule, keeping the mapping
+// alive; writable iff the arena mapping is writable.
+[[nodiscard]] nb::object embed2d_point_view(
+    ac::HyperArena& a, apeiron::components::Embed2DComponent* coords,
+    nb::object owner) {
+    auto* raw = reinterpret_cast<float*>(coords);
+    if (a.read_only()) {
+        return FloatsViewRO(raw, {std::size_t{2}}, owner).cast();
+    }
+    return FloatsView(raw, {std::size_t{2}}, owner).cast();
+}
+
+[[nodiscard]] nb::object embed2d_array_view(
+    ac::HyperArena& a, apeiron::components::Embed2DComponent* base,
+    std::size_t rows, nb::object owner) {
+    auto* raw = reinterpret_cast<float*>(base);
+    if (a.read_only()) {
+        return Embed2DBlockRO(raw, {rows, std::size_t{2}}, owner).cast();
+    }
+    return Embed2DBlock(raw, {rows, std::size_t{2}}, owner).cast();
+}
+
 // ---------------------------------------------------------------------------
 // ExecutorContext helpers (graph-only mode: node id == entity id)
 // ---------------------------------------------------------------------------
@@ -544,6 +572,106 @@ NB_MODULE(_native, m) {
         }, "count"_a = std::size_t{0}, "dim"_a = 0,
             "Zero-copy 2-D float32 view of the vector block at "
             "superblock.vector_base_offset",
+            nb::keep_alive<0, 1>())
+        // -- Embed2D coordinates (T2-18) --------------------------------
+        .def("set_embed2d",
+            [](PyArena& s, EntityId eid, float x, float y) {
+                auto& a = s.get();
+                auto comp = apeiron::ensure_embed2d_component(a);
+                if (!comp) {
+                    throw std::runtime_error(
+                        "cannot resolve the Embed2D column (read-only "
+                        "arena with no registered column, or registry/"
+                        "dense-region overflow)");
+                }
+                if (eid >= a.entities().capacity()) {
+                    throw std::out_of_range(
+                        "entity " + std::to_string(eid) +
+                        " exceeds the arena capacity " +
+                        std::to_string(a.entities().capacity()));
+                }
+                auto* coords = a.components()
+                    .get<apeiron::components::Embed2DComponent>(*comp, eid);
+                if (!coords) {
+                    throw std::runtime_error("Embed2D column unreadable");
+                }
+                coords->x = x;
+                coords->y = y;
+            },
+            "eid"_a, "x"_a, "y"_a,
+            "Write one entity's 2-D coordinates (registers the Embed2D "
+            "column on demand)")
+        .def("embed2d",
+            [](PyArena& s, EntityId eid) -> nb::object {
+                auto& a = s.get();
+                auto found =
+                    a.components().find(apeiron::kEmbed2DComponentName);
+                if (!found) return nb::none();
+                const auto* coords = a.components()
+                    .get<apeiron::components::Embed2DComponent>(*found,
+                                                                  eid);
+                if (!coords) return nb::none();
+                return nb::make_tuple(coords->x, coords->y);
+            },
+            "eid"_a,
+            "The entity's (x, y) tuple, or None when the column is absent")
+        .def("embed2d_view",
+            [](PyArena& s, EntityId eid) {
+                auto& a = s.get();
+                auto found =
+                    a.components().find(apeiron::kEmbed2DComponentName);
+                if (!found) {
+                    throw std::runtime_error(
+                        "arena has no Embed2D column — write one first "
+                        "via set_embed2d");
+                }
+                if (eid >= a.entities().capacity()) {
+                    throw std::out_of_range(
+                        "entity " + std::to_string(eid) +
+                        " exceeds the arena capacity " +
+                        std::to_string(a.entities().capacity()));
+                }
+                auto* coords = a.components()
+                    .get<apeiron::components::Embed2DComponent>(*found,
+                                                                  eid);
+                if (!coords) {
+                    throw std::runtime_error("Embed2D column unreadable");
+                }
+                return embed2d_point_view(a, coords, nb::find(s));
+            },
+            "eid"_a,
+            "Zero-copy float32 (2,) view of one entity's coordinates "
+            "(writable iff the arena is writable)",
+            nb::keep_alive<0, 1>())
+        .def("embed2d_block",
+            [](PyArena& s, std::size_t count) {
+                auto& a = s.get();
+                auto found =
+                    a.components().find(apeiron::kEmbed2DComponentName);
+                if (!found) {
+                    throw std::runtime_error(
+                        "arena has no Embed2D column — write one first "
+                        "via set_embed2d");
+                }
+                const uint64_t cap = a.entities().capacity();
+                std::size_t rows = count;
+                if (rows == 0) rows = static_cast<std::size_t>(cap);
+                if (rows > cap) {
+                    throw std::out_of_range(
+                        "requested " + std::to_string(rows) +
+                        " rows, arena capacity is " + std::to_string(cap));
+                }
+                auto* base =
+                    static_cast<apeiron::components::Embed2DComponent*>(
+                        a.components().array_ptr(*found));
+                if (!base) {
+                    throw std::runtime_error("Embed2D array unreadable");
+                }
+                return embed2d_array_view(a, base, rows, nb::find(s));
+            },
+            "count"_a = std::size_t{0},
+            "Zero-copy (count, 2) float32 view of the Embed2D array "
+            "(entity-id indexed; count=0 → the whole capacity array)",
             nb::keep_alive<0, 1>())
         .def("flush",
              [](PyArena& s, bool async_flush) { s.get().flush(async_flush); },
@@ -842,6 +970,22 @@ NB_MODULE(_native, m) {
             }
             return out;
         }, "node"_a, "Half-edges as dicts {target,weight,conductivity,length,type}")
+        .def("edges", [](const ac::Graph& g) {
+            nb::list out;
+            g.for_each_edge([&out](uint32_t src, const ac::HalfEdge& e) {
+                nb::dict d;
+                d["source"] = src;
+                d["target"] = e.target;
+                d["weight"] = e.weight;
+                d["conductivity"] = e.conductivity;
+                d["length"] = e.length;
+                d["type"] = edge_type_name(e.type);
+                out.append(d);
+            });
+            return out;
+        }, "Every directed half-edge as "
+            "{source,target,weight,conductivity,length,type} (mirrors "
+            "the `aprn export` edge rows)")
         .def("degree", [](const ac::Graph& g, uint32_t node) {
             return g.degree(node);
         }, "node"_a)

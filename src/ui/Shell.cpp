@@ -41,7 +41,8 @@ bool iequals(std::string_view a, std::string_view b) {
 /// Case-insensitive prefix test: does `candidate` start with `word`?
 bool istarts_with(const std::string& candidate, std::string_view word) {
     if (candidate.size() < word.size()) return false;
-    return iequals(std::string_view(candidate).substr(0, word.size()), word);
+    const std::string_view prefix(candidate.data(), word.size());
+    return iequals(prefix, word);
 }
 
 /// Trim leading/trailing whitespace (incl. CR from CRLF-piped input).
@@ -114,8 +115,11 @@ const std::vector<std::string>& completion_candidates() {
             // ...plus COMMUNITY, which the parser recognizes case-insensitively
             // at statement position (it doubles as a WHERE field name).
             "COMMUNITY",
-            // Shell escapes (see handle_escape) and exit words.
+            // Shell escapes (see handle_escape), the TUI dashboard's
+            // bottom-pane escapes (:repl/:map run there — listed so the
+            // shared TAB completer offers them), and exit words.
             ":tui", ":render", ":stats", ":history", ":help",
+            ":mode", ":repl", ":map",
             ":quit", ":q", ":exit", "quit", "exit",
         };
         return words;
@@ -157,6 +161,12 @@ std::string shell_help_text() {
     return "Shell escapes (':'-prefixed lines):\n"
            "  :tui                    Launch the TUI dashboard in-process; the\n"
            "                          shell resumes when it exits\n"
+           "  :mode [repl|tui]        Mode toggle: report the current mode, or\n"
+           "                          switch between this REPL and the dashboard\n"
+           "  :repl                   (dashboard bottom pane) drop to the REPL\n"
+           "                          without quitting; here it just reports\n"
+           "  :map                    (dashboard bottom pane) return pane focus\n"
+           "                          to the map; no panes in the plain shell\n"
            "  :render [-w N] [-h N]   Braille render of the session graph\n"
            "                          (dot sizes, default 160 x 80)\n"
            "  :stats                  Graph statistics + session counters\n"
@@ -196,6 +206,8 @@ const std::vector<std::string>& Shell::history() const noexcept {
 std::size_t Shell::statements_executed() const noexcept {
     return statements_executed_;
 }
+
+const std::string& Shell::mode() const noexcept { return mode_; }
 
 void Shell::set_nl_dispatch(NlDispatch dispatch) {
     nl_dispatch_ = std::move(dispatch);
@@ -261,6 +273,17 @@ ShellResponse Shell::handle_escape(const std::string& line) {
         return reply(oss.str());
     }
     if (iequals(name, "render")) return render_escape(args);
+    if (iequals(name, "mode")) return mode_escape(args);
+    // TUI bottom-pane escapes (T2-17): they act inside the dashboard;
+    // in the plain shell they answer honestly instead of erroring.
+    if (iequals(name, "repl")) {
+        return reply("already in the REPL — ':tui' opens the dashboard, "
+                   "':quit' exits");
+    }
+    if (iequals(name, "map")) {
+        return reply("no dashboard panes in the plain shell — ':tui' opens "
+                   "the dashboard (':map' works there)");
+    }
     if (iequals(name, "history")) {
         if (args.empty()) {
             if (history_.empty()) {
@@ -287,12 +310,39 @@ ShellResponse Shell::handle_escape(const std::string& line) {
         return handle_statement(history_[*index - 1]);
     }
     if (iequals(name, "tui")) {
-        if (!tui_launcher_) {
-            return reply("Error: :tui is unavailable in this context");
-        }
-        return reply(tui_launcher_());
+        return launch_tui();
     }
     return reply("Error: unknown escape ':" + name + "' — try :help");
+}
+
+/// :tui / :mode tui — one dashboard launch through the attached launcher,
+/// with the mode member reflecting where control sits before/after.
+ShellResponse Shell::launch_tui() {
+    if (!tui_launcher_) {
+        return reply("Error: :tui is unavailable in this context");
+    }
+    mode_ = "tui";
+    std::string output = tui_launcher_();
+    mode_ = "repl";
+    return reply(std::move(output));
+}
+
+/// :mode — the T2-17 mode toggle: report, or switch repl <-> tui.
+ShellResponse Shell::mode_escape(const std::string& args) {
+    const std::string arg = trim(args);
+    if (arg.empty()) {
+        return reply("mode: " + mode_ +
+                    " — ':mode tui' opens the dashboard, ':mode repl' "
+                    "stays in the shell");
+    }
+    if (iequals(arg, "repl")) {
+        mode_ = "repl";
+        return reply("mode: repl — shell input (CQL statements + escapes)");
+    }
+    if (iequals(arg, "tui")) {
+        return launch_tui();
+    }
+    return reply("Error: :mode expects 'tui' or 'repl'");
 }
 
 ShellResponse Shell::render_escape(const std::string& args) {

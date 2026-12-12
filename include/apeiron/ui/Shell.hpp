@@ -24,6 +24,13 @@
 // the one in-repo input that does see TAB — reached from the shell via
 // the :tui escape.
 //
+// Mode toggle (T2-17): `:mode` reports where input currently goes ("repl"
+// here, "tui" while the dashboard is up), `:mode tui` launches the
+// dashboard and `:mode repl` stays in the shell. The dashboard's own
+// bottom pane additionally understands ":repl" (drop back here without
+// quitting) and ":map" (return its pane focus to the map) — the shell
+// answers both honestly when they are typed here.
+//
 // Thread safety: NOT thread-safe. One shell per thread, like the executor
 // it dispatches to.
 //
@@ -47,7 +54,6 @@ namespace apeiron::ui {
 
 /// Prompt printed before each shell input line (by the caller's loop).
 inline constexpr std::string_view kShellPrompt = "aprn> ";
-
 /// What the shell's input loop should do after one handled line.
 struct ShellResponse {
     enum class Action { Continue, Exit };
@@ -126,6 +132,12 @@ public:
     /// Statements dispatched so far, `:history N` replays included.
     [[nodiscard]] std::size_t statements_executed() const noexcept;
 
+    /// Current input mode: "repl" (this shell loop) or "tui" (the
+    /// dashboard launched through the :tui/:mode hook is running).
+    /// T2-17 mode toggle — `:mode` reports it, `:mode tui` enters the
+    /// dashboard, `:mode repl` stays in the shell.
+    [[nodiscard]] const std::string& mode() const noexcept;
+
     /// Replace the NL hook (T2-10 lands here).
     void set_nl_dispatch(NlDispatch dispatch);
 
@@ -136,12 +148,15 @@ private:
     [[nodiscard]] ShellResponse handle_statement(const std::string& line);
     [[nodiscard]] ShellResponse handle_escape(const std::string& line);
     [[nodiscard]] ShellResponse render_escape(const std::string& args);
+    [[nodiscard]] ShellResponse mode_escape(const std::string& args);
+    [[nodiscard]] ShellResponse launch_tui();
     void record_history(const std::string& line);
 
     query::Executor* executor_ = nullptr;
     Options options_;
     std::vector<std::string> history_;
     std::size_t statements_executed_ = 0;
+    std::string mode_ = "repl";
     NlDispatch nl_dispatch_;
     TuiLauncher tui_launcher_;
     std::ofstream history_file_;

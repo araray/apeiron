@@ -25,6 +25,7 @@ Use `./build/bin/aprn` from the project root or put `build/bin` on `PATH`. Run `
 | `tag PATH ID [TAG...]` | Write (set) / Read (list) | The entity's whole tag list replaced, or listed |
 | `note PATH ID [TEXT...]` | Write (append) / Read (list) | A note appended, or all notes listed |
 | `edit-meta PATH ID JSON` | Write | The entity's metadata JSON replaced |
+| `pipeline STEPS.toml` | Write | A declarative ingest → index → edges → analyze → export chain over one arena |
 
 Use a fresh path for a new build. Writers can open existing files. Re-ingestion or indexing an occupied arena can change the vector base and break earlier row associations. Read [rebuild and recovery](../guides/operations.md#rebuild-and-recovery) first.
 
@@ -43,6 +44,7 @@ aprn ingest FILE|DIR|- [-o PATH] [--dim N] [--mapping FILE] [--text-col NAME]
                        [--ext LIST] [--dry-run] [--chunk-size N]
                        [--chunk-overlap N] [--graph-k N]
                        [--embeddings MATRIX | --embed-cmd COMMAND]
+                       [--emodel NAME] [--hnsw-params K=V,...]
                        [--threads N] [--config FILE]
 ```
 
@@ -60,10 +62,14 @@ aprn ingest FILE|DIR|- [-o PATH] [--dim N] [--mapping FILE] [--text-col NAME]
 | `--embeddings` | unset | Consume one float32 matrix row per chunk, using the file's width |
 | `--embed-cmd` | unset | Run a shell command to embed each chunk, optionally in server mode |
 | `--threads` | 1 | Worker threads for the parallel ingest stages (see below) |
+| `--emodel` | unset | Record the embedding model name in the arena's provenance log |
+| `--hnsw-params` | unset | Comma-separated HNSW overrides: `M`, `ef`/`efc`/`ef_construction`, `efs`/`ef_search`, `layers`/`max_layers`, `seed` |
 
 The input is a file, a directory, or `-` for standard input. A file is read by its extension through the [readers](../guides/ingestion.md#choose-an-input-reader). A directory is walked recursively, skipping hidden entries; every file with a known ingest extension is taken, or only those matching `--ext`. Standard input is read as JSONL records when the first non-blank line starts with `{`, otherwise as one plain-text document.
 
 `ingest.min_chunk_len` is a TOML setting. This version has no working `--min-chunk-len` switch. Choose one provider. The last provider flag wins. See [readers and protocols](../guides/ingestion.md) for formats, ordering and model selection.
+
+`--emodel NAME` and `--hnsw-params K=V,...` accept both the `--flag value` and `--flag=value` forms. `--emodel` appends one JSONL record to the [provenance log](../guides/operations.md#curation-and-the-provenance-log) beside the arena — `{"op":"emodel","entity":0,"args":{"model":...,"dim":N,"provider":...},"timestamp":...}` — marking the arena-level model choice. `--hnsw-params` overrides the `[hnsw]` configuration with validated keys; an unknown key or a negative value aborts before anything is written. Construction-time parameters (`M`, `ef_construction`, `max_layers`, `seed`) take effect when this run creates a fresh index; `ef_search` adjusts the persisted runtime knob either way.
 
 A successful run writes the built graph's edges to the persisted [edge store](../design/storage.md#edge-store) and reports the record count under `Edges persisted`. Reopening such an arena loads the edges directly instead of rebuilding the graph from HNSW.
 
@@ -190,10 +196,10 @@ There is no demo fallback: without an arena path the command fails, unlike [`she
 ## tui
 
 ```text
-aprn tui [-f PATH | --file PATH] [--embed-cmd COMMAND] [--automata] [--config FILE]
+aprn tui [-f PATH | --file PATH] [--embed-cmd COMMAND] [--automata] [--write] [--config FILE]
 ```
 
-Reuses an executor until exit. `--automata` starts a background link predictor only for a loaded arena. See the [dashboard guide](../guides/exploration.md) before combining it with graph operations. Use `quit` in the input or `q` outside it.
+Reuses an executor until exit. `--automata` steps link-prediction scans on the dashboard's refresh tick (no background thread); `--write` opens a writable session so the inspector can edit nodes in place. See the [dashboard guide](../guides/exploration.md) before combining it with graph operations. Use `quit` in the input or `q` outside it.
 
 ## render
 
@@ -266,6 +272,63 @@ aprn edit-meta PATH ID JSON
 ```
 
 Replaces the entity's metadata with the JSON object given (must parse and be an object). Stored compact; read it back with `cql`. Logged with the compact dump in the [provenance log](../guides/operations.md#curation-and-the-provenance-log).
+
+## pipeline
+
+```text
+aprn pipeline STEPS.toml [--config FILE]
+```
+
+A steps file describes a chain over ONE arena. Top-level keys: `arena` (default `output.aprn`), `create` (default true) and `graph_k` (default 10); then one `[[step]]` table per step with a required `action`. Steps run in order, each prints a `[pipeline] step i/N` progress line, and a failing step stops the chain with exit status 1.
+
+```toml
+arena = "notes.aprn"
+create = true
+graph_k = 6
+
+[[step]]
+action = "ingest"          # required: input = FILE|DIR|-
+input = "docs.jsonl"
+provider = "stub"         # stub | file | external
+dim = 8
+chunk_size = 64
+chunk_overlap = 64
+graph_k = 6
+threads = 1
+emodel = "bge-small"      # provenance record, as `ingest --emodel`
+embeddings = "vectors.bin" # file provider
+command = "enc --server"  # external provider
+hnsw = { M = 8, ef_construction = 64, ef_search = 24, max_layers = 4, seed = 7 }
+
+[[step]]
+action = "index"          # ef_search = N — the runtime knob
+ef_search = 32
+
+[[step]]
+action = "edges"          # k = N (default: top-level graph_k) — kNN rebuild
+k = 5
+
+[[step]]
+action = "info"           # the `info` output, read-only
+
+[[step]]
+action = "analyze"        # query = "STATS" or queries = ["STATS", ...]
+queries = ["STATS", "NEAREST 0 k=3"]
+
+[[step]]
+action = "export"         # path = "-" (stdout) or a file; format = json | csv
+path = "notes.export.json"
+format = "json"
+```
+
+Semantics worth knowing:
+
+- The `ingest` step mirrors [`ingest`](#ingest): configuration defaults first (`ingest.*`, `[hnsw]`), then the step table. A nested `hnsw` table overrides each present key, canonical names only (`M`, `ef_construction`, `ef_search`, `max_layers`, `seed`). Construction-time parameters apply when this run creates a **fresh** index; `ef_search` is the runtime knob the `index` step can adjust later.
+- The `ingest` step refuses an arena that already holds a populated HNSW index — extending one is not yet safe in the engine (its ingest pipeline installs a vector accessor scoped to the current run, and the index can dereference a null pointer for previously indexed entities). Point each run at a fresh arena path. Plain [`ingest`](#ingest) over an occupied arena hits the same engine limitation; the guard here turns it into a clean refusal instead.
+- `create = false` turns a missing arena into an error instead of creating it.
+- `index`, `edges`, `analyze` and `export` open the arena through a session and need a populated index — run `ingest` first in the chain, otherwise the step errors.
+- The `export` step is [`export`](#export) as-is: `node_id`, `entity`, `degree`, `text` node rows, no 2-D coordinates. The Python layer (`apeiron.pipeline.Pipeline`, the same steps schema through `from_toml`) adds the stored `Embed2D` `x`/`y` columns to its export; see [ingestion](../guides/ingestion.md#programmable-pipelines).
+- Unknown step keys are tolerated; a wrong-typed value — including inside the `hnsw` table — fails the step. The only command-line option is `--config`.
 
 ## Exit status and demo fallback
 

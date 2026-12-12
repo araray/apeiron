@@ -43,6 +43,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace apeiron {
@@ -252,6 +253,22 @@ public:
         const std::string& text, const std::vector<float>& vector,
         bool has_vector, const std::string& metadata, bool has_metadata);
 
+    // -----------------------------------------------------------------------
+    // Embed2D coordinates (T2-18: stored 2-D projections)
+    // -----------------------------------------------------------------------
+
+    /// Write the 2-D projection point (e.g. a UMAP coordinate) for one
+    /// entity. Registers the Embed2D column on demand through
+    /// ensure_embed2d_component(). Returns false when the column cannot
+    /// be resolved (read-only unregistered arena, registry overflow) or the
+    /// entity exceeds the arena's entity capacity.
+    bool set_embed2d(EntityId eid, float x, float y);
+
+    /// Read back one entity's 2-D point; std::nullopt when the Embed2D
+    /// column is not registered.
+    [[nodiscard]] std::optional<std::pair<float, float>>
+    get_embed2d(EntityId eid) const;
+
 private:
     ArenaSession() = default;
 
@@ -346,6 +363,22 @@ private:
 
     query::ExecutorContext exec_ctx_;
 };
+
+// ---------------------------------------------------------------------------
+// T2-18: Embed2D — persisted 2-D projection coordinates
+// ---------------------------------------------------------------------------
+
+/// Registered name of the persisted 2-D coordinate column.
+inline constexpr std::string_view kEmbed2DComponentName = "Embed2D";
+
+/// Find the persisted Embed2D column, registering it when the arena is
+/// writable and the column is absent — the same pattern as
+/// systems::ensure_topology_component / systems::ensure_metadata_component.
+/// Returns std::nullopt on read-only unregistered arenas (or when
+/// registration fails), in which case callers skip 2-D persistence
+/// gracefully.
+[[nodiscard]] std::optional<ComponentTypeId>
+ensure_embed2d_component(core::HyperArena& arena);
 
 // ---------------------------------------------------------------------------
 // T2-12: machine-readable output helpers (`aprn export` / `aprn info`)

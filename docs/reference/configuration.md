@@ -70,6 +70,25 @@ An attached HNSW index uses the persisted header. Rebuild into a fresh arena to 
 
 `community.algorithm` defaults to `"louvain"`. Louvain is the only implementation. The CLI reserves `tui.braille_enabled` (true), `tui.color_mode` (`"truecolor"`), `tui.refresh_rate_ms` (16), `dbscan.auto_epsilon_k` (5) and `dbscan.auto_epsilon_percentile` (0.9). Changing these keys currently has no effect on the CLI. Point-mode DBSCAN exposes its own C++ options.
 
+## Plugins
+
+`aprn` loads plug-in modules before command dispatch (spec v1r1 §Plug-in Mechanisms). Both keys default to empty, so nothing loads unless configured. Loaded plugins are announced on stderr with their name, version and kind.
+
+| TOML key | Default | Consumer and behavior |
+| --- | --- | --- |
+| `plugins.directory` | `""` | Drop-in folder: every `*.so` inside is loaded at startup, sorted by file name for determinism. Drop a new library in and the next run picks it up. |
+| `plugins.libraries` | `[]` | Explicit `.so` paths loaded at startup, before the directory scan. Files the scan already loaded, and repeated paths, are skipped. |
+
+```toml
+[plugins]
+directory = "/opt/apeiron/plugins"      # drop-in folder
+libraries = ["/opt/apeiron/special.so"]
+```
+
+`APRN_PLUGINS_DIRECTORY` overrides the folder key through the environment; the array key is TOML-only, since the environment layer has no list syntax. A malformed `[plugins]` value is reported and skipped — it does not abort the command.
+
+Plugins register component columns through the runtime `ComponentRegistry`. When no arena is open yet at autoload time, the registration is deferred and replayed once a registry is bound. Loading Python modules as plugins is planned follow-up work; the C++ contract and in-tree examples are documented in the [C++ reference](cpp.md#plugin-architecture).
+
 ## Compare graph density without rewriting the arena
 
 With the [walkthrough variables](../../USAGE.md) still set, run the two commands against the same file.

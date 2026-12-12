@@ -18,10 +18,10 @@ Check that the program reports 12 loaded nodes. If you see 30, check the path an
 | --- | --- | --- |
 | Lens | Adjust iterations and gravity, then use **Re-layout** | Layout changes the picture. Node IDs and vectors stay fixed. |
 | Map | Use the arrow keys to change the selected node | The selection follows node order. Screen distance reflects a force layout. |
-| Inspector | Read the selected node's label and passage | Compare degree, community, sheaf score and any predicted links. |
-| Command | Focus the input, type CQL and press Enter | Keep this dashboard open for multi-step analysis. Use `quit` or `exit` to leave. |
+| Inspector | Read the selected node's label and passage; `e` opens the editor | Compare degree, community, sheaf score and any predicted links. |
+| Command | Focus the input, type CQL and press Enter | Keep this dashboard open for multi-step analysis. `:repl` drops to the plain REPL; `quit`, `exit` or a bare `q` leave. |
 
-**Keyboard shortcut from startup** — press Tab twice to reach **Re-layout**, then lowercase `l` (ell) to move right into the command input. Tab alone can cycle within the Lens controls. Arrow keys always navigate nodes. With a slider focused, use `h` and `l` to adjust it. Outside the input, `q` exits. The map draws gray ordinary edges, dim blue predicted links and amber Physarum-tagged links. Node color uses the community palette with red emphasis for high disagreement. The map receives a copy of the startup labels and the initial consistency scores. Use fresh CQL results to check later changes. Long replies can be clipped in the narrow history area. Use `aprn cql` for a full standalone report or the C++ example for a sequence.
+**Keyboard shortcut from startup** — press Tab twice to reach **Re-layout**, then lowercase `l` (ell) to move right into the command input. Tab alone can cycle within the Lens controls. Arrow keys always navigate nodes. With a slider focused, use `h` and `l` to adjust it. Outside the input, `q` exits, `e` cycles an inspector editor for the selected node and `p` swaps the left pane between the lens controls and the vector-stats pane, which lists the per-dimension mean and spread of the node vectors. In the editor, `Enter` applies, `Backspace` deletes, `Esc` cancels and `Tab` moves a weight edit to the next edge. The map draws gray ordinary edges, dim blue predicted links and amber Physarum-tagged links. Node color uses the community palette with red emphasis for high disagreement. The map receives a copy of the startup labels and the initial consistency scores. Use fresh CQL results to check later changes. After a command, `:map` hands focus back to the dashboard keys. Long replies can be clipped in the narrow history area. Use `aprn cql` for a full standalone report or the C++ example for a sequence.
 
 ## 1. Explain a result
 
@@ -75,9 +75,27 @@ PATHFIND 0 TO 7 iterations=40 decay=0.05
 
 On the sample run, two nodes exceeded the consistency threshold. Inspect their passages and ask whether the vocabulary misses a synonym, merges unrelated senses or captures a genuine shift of topic. Homology describes components and loops across distances. The route describes a walk on the weighted graph. Neither output establishes factual agreement between the documents.
 
+## Edit a node in place
+
+Editing writes through to the arena, so start the dashboard with `--write`:
+
+```sh
+"$aprn" tui -f "$arena" --config "$cfg" --embed-cmd "$embed" --write
+```
+
+Press `e` on a selected node to cycle the editor through label, edge weight and community; a fourth press closes it. The label replaces the node's tags, the weight re-links the edge with the number you type (an asymmetric edge pair is refused with a pointer to CQL `LINK`), and the community persists with a provenance line and shows up in `SELECT` at once. On a read-only session the editor pins "arena opened read-only; restart tui with a writable session" instead. Reopen the arena without `--write` to repeat the exercises above on clean data.
+
+## Exchange graph files
+
+From the command pane, `:export [path]` writes the session graph — CSV to `<arena>.export.csv` by default, JSON when the path ends in `.json`, and just the selected node plus its neighbors when a node is picked. `:import <path>` reads a file back through CQL `LOAD` and re-lays out the map; it needs the same `--write` session. Both need an arena session, so pass `-f <arena>`.
+
+## Step out to the REPL
+
+`:repl` leaves the dashboard for the plain shell on the same session, with statement history kept in `<arena>.history`. From there `:tui` or `:mode tui` reopens the dashboard in place, `:mode` reports which side you are on, and `quit` or EOF ends the session.
+
 ## Background prediction
 
-`aprn tui -f FILE --automata` starts periodic scans using the [automata settings](../reference/configuration.md#analysis-and-display). With `auto_insert=true` the worker writes to the live graph. Its scan lock does not coordinate arbitrary UI reads or other writers. Keep this experimental mode separate from manual mutation, including `PREDICT` and `PATHFIND`. For reproducible analysis, omit `--automata` and submit one bounded prediction at a time.
+`aprn tui -f FILE --automata` runs periodic scans using the [automata settings](../reference/configuration.md#analysis-and-display). While the dashboard is up, no worker thread runs: the redraw tick at `[tui].refresh_rate_ms` also fires the runner at `[automata].scan_interval_ms`, so scans and typed commands take turns on one thread. Fresh proposals flash on the map and fade over the next few ticks. With `auto_insert=true` a scan writes to the live graph. Keep this experimental mode separate from manual mutation, including `PREDICT` and `PATHFIND`. For reproducible analysis, omit `--automata` and submit one bounded prediction at a time.
 
 ## Export a view
 

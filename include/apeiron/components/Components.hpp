@@ -76,6 +76,21 @@ struct alignas(16) TopologyComponent {
 static_assert(sizeof(TopologyComponent) == 16);
 static_assert(std::is_trivially_copyable_v<TopologyComponent>);
 
+// ---- Embed2DComponent (T2-18) --------------------------------------------
+
+/// 2-D projection coordinates for an entity — the storage target for
+/// externally computed layouts (UMAP/PCA in a notebook), so consumers
+/// (TUI, exports, plots) can reuse a precomputed layout instead of
+/// rerunning a projection. Two floats per entity, alignment following
+/// TopologyComponent's lead (alignas to the struct's own size).
+struct alignas(8) Embed2DComponent {
+    float x = 0.0f;   ///< Horizontal projection coordinate
+    float y = 0.0f;   ///< Vertical projection coordinate
+};
+
+static_assert(sizeof(Embed2DComponent) == 8);
+static_assert(std::is_trivially_copyable_v<Embed2DComponent>);
+
 // ---- AutomataState --------------------------------------------------------
 
 /// Cannistraci-Hebb automata state for an entity's node.
