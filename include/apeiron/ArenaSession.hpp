@@ -431,10 +431,13 @@ enum class ExportFormat {
 /// Serialize a session's graph as a machine-readable dump (T2-12:
 /// `aprn export`).
 ///
-/// Node rows: one per graph node — `node_id`, `entity` (arena id, not the node
-/// index), `degree`, `community` (only when labels exist, i.e. any label is
-/// non-zero), `text` (the first `snippet_max_len` characters of the node's
-/// text, UTF-8-boundary safe, empty when none).
+/// Node rows: one per graph node — `node_id`, `entity` (arena id, not the
+/// node index), `degree`, `community` (only when labels exist, i.e. any
+/// label is non-zero), `x`,`y` (the stored Embed2D point; the columns
+/// exist only when any live entity carries one — the Python layer's
+/// presence rule; a registered column reads (0,0) for never-written
+/// entities), `text` (the first `snippet_max_len` characters of the
+/// node's text, UTF-8-boundary safe, empty when none).
 ///
 /// Edge rows: one per directed half-edge — `source`, `target`, `weight`,
 /// `conductivity`, `length`, `type` (name; undirected links appear as two

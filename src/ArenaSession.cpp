@@ -1237,18 +1237,41 @@ std::string session_graph_export(const ArenaSession& session,
     const auto& labels = session.communities();
     const bool with_communities = communities_present(labels);
 
+    // Stored Embed2D points, per node — the presence rule mirrors the
+    // Python layer's export: the x/y columns exist when ANY live entity
+    // carries a point (a registered column reads (0,0) for
+    // never-written entities; a live entity outside the column's range
+    // exports empty CSV cells / JSON nulls so the row arity stays
+    // pinned to the columns).
+    const uint32_t n_nodes = g.num_nodes();
+    std::vector<std::optional<std::pair<float, float>>> coords(n_nodes);
+    bool with_coords = false;
+    for (uint32_t i = 0; i < n_nodes; ++i) {
+        coords[i] = session.get_embed2d(session.entity_of(i));
+        with_coords = with_coords || coords[i].has_value();
+    }
+
     if (format == ExportFormat::CSV) {
         std::string out;
         out += "node_id,entity,degree";
         if (with_communities) out += ",community";
+        if (with_coords) out += ",x,y";
         out += ",text\n";
-        for (uint32_t i = 0; i < g.num_nodes(); ++i) {
+        for (uint32_t i = 0; i < n_nodes; ++i) {
             out += std::to_string(i) + ',' +
                    std::to_string(session.entity_of(i)) + ',' +
                    std::to_string(g.degree(i));
             if (with_communities) {
                 out += ',' + std::to_string(
                             i < labels.size() ? labels[i] : 0u);
+            }
+            if (with_coords) {
+                if (coords[i]) {
+                    out += ',' + util::json_number(coords[i]->first) +
+                           ',' + util::json_number(coords[i]->second);
+                } else {
+                    out += ",,";
+                }
             }
             out += ',' + util::csv_field(clip_snippet(session.get_text(i),
                                                 snippet_max_len));
@@ -1278,11 +1301,15 @@ std::string session_graph_export(const ArenaSession& session,
     w.value("entity");
     w.value("degree");
     if (with_communities) w.value("community");
+    if (with_coords) {
+        w.value("x");
+        w.value("y");
+    }
     w.value("text");
     w.end_array();
     w.key("rows");
     w.begin_array();
-    for (uint32_t i = 0; i < g.num_nodes(); ++i) {
+    for (uint32_t i = 0; i < n_nodes; ++i) {
         util::JsonWriter row;
         row.begin_array();
         row.value(i);
@@ -1290,6 +1317,15 @@ std::string session_graph_export(const ArenaSession& session,
         row.value(g.degree(i));
         if (with_communities) {
             row.value(i < labels.size() ? labels[i] : 0u);
+        }
+        if (with_coords) {
+            if (coords[i]) {
+                row.value(coords[i]->first);
+                row.value(coords[i]->second);
+            } else {
+                row.null_value();
+                row.null_value();
+            }
         }
         row.value(clip_snippet(session.get_text(i), snippet_max_len));
         row.end_array();

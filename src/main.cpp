@@ -1928,8 +1928,8 @@ void pipeline_step_analyze(const confy::Value &t,
 }
 
 /// One `export` step: dump the session graph as JSON/CSV via
-/// session_graph_export as-is (no 2-D coordinate column — the Python
-/// layer's export adds the stored Embed2D coordinates on top).
+/// session_graph_export as-is (x/y columns for stored Embed2D points
+/// appear under the same presence rule as the Python layer's export).
 void pipeline_step_export(const confy::Value &t,
                           const std::string &arena_path,
                           const confy::Config &cfg) {
