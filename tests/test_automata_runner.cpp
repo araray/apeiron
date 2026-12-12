@@ -7,12 +7,14 @@
 // v0.9.0 — New file.
 // ============================================================================
 
+#include "apeiron/core/EventLog.hpp"
 #include "apeiron/systems/AutomataRunner.hpp"
 
 #include <gtest/gtest.h>
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <thread>
 
 using namespace apeiron;
@@ -305,4 +307,111 @@ TEST(AutomataRunner, SingleNodeGraph) {
     EXPECT_EQ(runner.scan_count(), 1u);
     auto snap = runner.last_result();
     EXPECT_TRUE(snap.result.proposals.empty());
+}
+
+// ---------------------------------------------------------------------------
+// Event log recording (viz spec §5.5)
+// ---------------------------------------------------------------------------
+
+TEST(AutomataRunner, RunOnceRecordsEdgeAddedEvents) {
+    auto g = make_chain(5);
+    AutomataRunnerConfig cfg;
+    cfg.ch.threshold = 0.0f;  // Accept every 2-hop candidate.
+    cfg.auto_insert = true;
+
+    core::EventLog log;
+    AutomataRunner runner(g, cfg);
+    runner.set_event_log(&log);
+    runner.run_once();
+
+    auto snap = runner.last_result();
+    ASSERT_GT(snap.result.links_inserted, 0u);
+
+    // Exactly one EdgeAdded per inserted link, nothing more.
+    auto events = log.events();
+    ASSERT_EQ(events.size(), snap.result.links_inserted);
+
+    uint64_t prev_ts = 0;
+    for (const auto& ev : events) {
+        EXPECT_EQ(ev.type, core::EventType::EdgeAdded);
+        EXPECT_EQ(ev.edge_type,
+                  static_cast<uint8_t>(core::EdgeType::Hallucinated));
+        EXPECT_FLOAT_EQ(ev.value, cfg.ch.initial_weight);
+        // Stamped from the log's own monotonic clock.
+        EXPECT_GE(ev.timestamp, prev_ts);
+        prev_ts = ev.timestamp;
+    }
+}
+
+TEST(AutomataRunner, RunOnceWithoutLogRecordsNothing) {
+    auto g = make_chain(5);
+    AutomataRunnerConfig cfg;
+    cfg.ch.threshold = 0.0f;
+    cfg.auto_insert = true;
+
+    // A log exists but is never attached: the scan must not touch it.
+    core::EventLog log;
+    AutomataRunner runner(g, cfg);
+    runner.run_once();
+
+    auto snap = runner.last_result();
+    EXPECT_GT(snap.result.links_inserted, 0u);  // Inserts still happened.
+    EXPECT_TRUE(log.events().empty());
+}
+
+TEST(AutomataRunner, PredictOnlyScanRecordsNothing) {
+    auto g = make_chain(5);
+    AutomataRunnerConfig cfg;
+    cfg.ch.threshold = 0.0f;
+    cfg.auto_insert = false;  // predict() mutates nothing.
+
+    core::EventLog log;
+    AutomataRunner runner(g, cfg);
+    runner.set_event_log(&log);
+    runner.run_once();
+
+    // The scan found proposals, but a non-inserting scan has nothing to
+    // record — parity with the executor's PREDICT path.
+    auto snap = runner.last_result();
+    EXPECT_GT(snap.result.proposals.size(), 0u);
+    EXPECT_TRUE(log.events().empty());
+}
+
+TEST(AutomataRunner, BackgroundScanRecordsWithAttachedLog) {
+    // Long enough that a handful of scans never saturate the graph.
+    auto g = make_chain(20);
+    AutomataRunnerConfig cfg;
+    cfg.scan_interval_ms = 80;  // Short: 1-2 scans, then stop.
+    cfg.ch.threshold = 0.0f;
+    cfg.auto_insert = true;
+
+    core::EventLog log;
+    AutomataRunner runner(g, cfg);
+
+    // Recommended order: attach before start().
+    runner.set_event_log(&log);
+    runner.start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    runner.stop();
+
+    EXPECT_FALSE(runner.running());
+    EXPECT_GE(runner.scan_count(), 1u);
+    ASSERT_FALSE(log.events().empty());
+    for (const auto& ev : log.events()) {
+        EXPECT_EQ(ev.type, core::EventType::EdgeAdded);
+        EXPECT_EQ(ev.edge_type,
+                  static_cast<uint8_t>(core::EdgeType::Hallucinated));
+    }
+
+    // After stop() a swap is a plain locked store: redirect to a second
+    // log, run one manual scan, and confirm only the new log grows.
+    core::EventLog log2;
+    runner.set_event_log(&log2);
+    const auto first_size = log.events().size();
+    runner.run_once();
+
+    auto snap = runner.last_result();
+    ASSERT_GT(snap.result.links_inserted, 0u);
+    EXPECT_EQ(log2.events().size(), snap.result.links_inserted);
+    EXPECT_EQ(log.events().size(), first_size);
 }
