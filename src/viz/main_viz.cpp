@@ -19,7 +19,10 @@
 // theme (§4.7), L re-runs the layout, F fits all nodes. The 8d panels —
 // Inspector (§4.2, right), Lens controls (§4.1.5, left), Command bar
 // (§4.6, bottom) — float over the canvas; their CQL runs against the
-// loaded snapshot and the results land in the bar. ESC / window close
+// loaded snapshot and the results land in the bar. The 9a persistence
+// panel (§4.3, left beside the lens dock) computes PH on demand and
+// links diagram clicks back to the canvas (§5.4: the picked feature's
+// nodes/edges draw as a highlight overlay). ESC / window close
 // exits.
 //
 // Configuration comes from the [viz] section of the TOML config (§7.1),
@@ -41,6 +44,7 @@
 #include "apeiron/viz/GraphRenderer.hpp"
 #include "apeiron/viz/InspectorPanel.hpp"
 #include "apeiron/viz/LensControls.hpp"
+#include "apeiron/viz/PersistencePanel.hpp"
 #include "apeiron/viz/panels.hpp"
 #include "apeiron/viz/SnapshotQuery.hpp"
 #include "apeiron/viz/Theme.hpp"
@@ -476,6 +480,8 @@ int theme_index_of(std::string_view name) {
 constexpr float kInspectorWidth = 320.0f;  // §4.2 right pane
 constexpr float kLensWidth = 280.0f;         // §4.1.5 left dock
 constexpr float kCommandBarHeight = 180.0f;   // §4.6 bottom bar
+constexpr float kPersistenceWidth = 340.0f;   // §4.3 diagram pane
+constexpr float kPersistenceHeight = 420.0f;
 
 struct AppState {
     GraphSnapshot snap;
@@ -492,6 +498,7 @@ struct AppState {
     apeiron::viz::InspectorPanel inspector;
     apeiron::viz::CommandBarState command_bar;
     apeiron::viz::LensState lens_state;
+    apeiron::viz::PersistencePanel persistence_panel;  // 9a (§4.3)
     // §4.1.5 right-click context menu (menu_node picked on canvas).
     uint32_t menu_node = apeiron::core::kInvalidNode;
     bool menu_open = false;
@@ -594,11 +601,15 @@ void update_camera(AppState& app, int pw, int ph) {
 }
 
 /// §3.2 step 4a: the graph canvas on the background draw list (overlay
-/// windows render on top of it).
+/// windows render on top of it). The §5.4 feature highlight from the
+/// persistence panel rides along: empty → nullptr → zero overlay work.
 void draw_graph_canvas(AppState& app, int pw, int ph) {
+    const apeiron::viz::FeatureHighlight& hl =
+        app.persistence_panel.current_highlight();
     app.renderer.render(ImGui::GetBackgroundDrawList(), app.snap,
                        app.camera, 0.0f, 0.0f, static_cast<float>(pw),
-                       static_cast<float>(ph), app.selected, app.hovered);
+                       static_cast<float>(ph), app.selected, app.hovered,
+                       hl.empty() ? nullptr : &hl);
 }
 
 /// Status overlay: live layout/theme/pacing state (8c item 5). It sits
@@ -774,10 +785,19 @@ bool frame(AppState& app, apeiron::viz::VizEngine& engine,
     // §3.2 step 3: camera input.
     update_camera(app, pw, ph);
 
+    // §4.3 persistence panel (9a; left, beside the lens dock): on-demand
+    // PH compute from the snapshot; a clicked point/bar fills the §5.4
+    // feature highlight. Drawn BEFORE the canvas so the highlight this
+    // click produces lands on the canvas the same frame (the canvas
+    // itself rides the background draw list, so the window still floats
+    // above it visually).
+    app.persistence_panel.render(app.snap, kLensWidth + 10.0f, 10.0f,
+                                kPersistenceWidth, kPersistenceHeight);
+
     // §3.2 step 4a: the graph canvas on the background draw list; the
-    // 8d panels below are ImGui windows floating over it (4b inspector,
-    // 4c lens, 4f command bar; the persistence diagram and the Mapper
-    // view are later waves).
+    // panels above/below are ImGui windows floating over it (4b
+    // inspector, 4c lens, 4f command bar, §4.3 persistence; the Mapper
+    // view is a later wave).
     draw_graph_canvas(app, pw, ph);
 
     // 8d sinks (the panels.hpp contract): CQL runs against the loaded
