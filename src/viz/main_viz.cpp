@@ -14,7 +14,13 @@
 // ForceLayout that steps ≤ layout_steps_per_frame iterations per frame
 // under a ≤2 ms budget (§3.2), so the graph visibly settles while the
 // loop stays responsive. Camera: drag pans, wheel zooms on the cursor,
-// click selects; T cycles the theme (§4.7). ESC / window close exits.
+// click selects; double-click fits the clicked node's 2-hop neighborhood
+// and right-click opens the node context menu (§4.1.5); T cycles the
+// theme (§4.7), L re-runs the layout, F fits all nodes. The 8d panels —
+// Inspector (§4.2, right), Lens controls (§4.1.5, left), Command bar
+// (§4.6, bottom) — float over the canvas; their CQL runs against the
+// loaded snapshot and the results land in the bar. ESC / window close
+// exits.
 //
 // Configuration comes from the [viz] section of the TOML config (§7.1),
 // located like the aprn CLI does it: explicit --config path, else
@@ -31,7 +37,12 @@
 
 #include "apeiron/Apeiron.hpp"
 
+#include "apeiron/viz/CommandBar.hpp"
 #include "apeiron/viz/GraphRenderer.hpp"
+#include "apeiron/viz/InspectorPanel.hpp"
+#include "apeiron/viz/LensControls.hpp"
+#include "apeiron/viz/panels.hpp"
+#include "apeiron/viz/SnapshotQuery.hpp"
 #include "apeiron/viz/Theme.hpp"
 #include "apeiron/viz/VizEngine.hpp"
 
@@ -51,11 +62,13 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <expected>
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -457,6 +470,13 @@ int theme_index_of(std::string_view name) {
 
 // ---- app state + per-frame UI regions (§3.2 step 2–5) ----------------------
 
+// 8d pane geometry: the panels are ImGui windows floating over the
+// full-window canvas (§3.2 step 4b–f), stacked out of each other's
+// way — inspector right, lens left, command bar bottom.
+constexpr float kInspectorWidth = 320.0f;  // §4.2 right pane
+constexpr float kLensWidth = 280.0f;         // §4.1.5 left dock
+constexpr float kCommandBarHeight = 180.0f;   // §4.6 bottom bar
+
 struct AppState {
     GraphSnapshot snap;
     apeiron::viz::Camera2D camera;
@@ -467,6 +487,16 @@ struct AppState {
     int theme_index = 0;
     bool fitted = false;
     bool single_frame = false;  // --check: render exactly one frame
+    // 8d panel state (the app owns it; the panels.hpp sinks carry
+    // every cross-panel effect).
+    apeiron::viz::InspectorPanel inspector;
+    apeiron::viz::CommandBarState command_bar;
+    apeiron::viz::LensState lens_state;
+    // §4.1.5 right-click context menu (menu_node picked on canvas).
+    uint32_t menu_node = apeiron::core::kInvalidNode;
+    bool menu_open = false;
+    float menu_pos_x = 0.0f;
+    float menu_pos_y = 0.0f;
 };
 
 /// §4.7 runtime selection: T cycles dark → light → solarized.
@@ -477,6 +507,33 @@ void cycle_theme(AppState& app, apeiron::viz::VizEngine& engine) {
     apeiron::viz::apply_theme(t);
     engine.set_clear_color(t.background.x, t.background.y, t.background.z,
                           t.background.w);
+}
+
+/// §4.1.5 "Re-layout" (the lens button and the L key): re-seed the
+/// layout run from the snapshot and the layout's CURRENT params — the
+/// lens sliders bind params() every frame and init() applies them —
+/// restarting progressive stepping even when the snapshot carried
+/// stored positions.
+void relayout(AppState& app) {
+    if (app.snap.nodes.size() < 2) return;
+
+    app.layout.graph = apeiron::core::Graph(
+        static_cast<uint32_t>(app.snap.nodes.size()));
+    for (const auto& e : app.snap.edges) {
+        if (e.source < app.snap.nodes.size() &&
+            e.target < app.snap.nodes.size()) {
+            app.layout.graph.add_edge(e.source, e.target, e.weight, e.length,
+                                      static_cast<apeiron::core::EdgeType>(e.type));
+        }
+    }
+    app.layout.layout.init(app.layout.graph);
+    app.layout.active = true;
+    app.layout.ran = true;
+    app.layout.iteration = 0;
+    const apeiron::ui::ForceLayoutParams params = app.layout.layout.params();
+    app.layout.max_iterations = params.iterations;
+    app.layout.min_temp = params.min_temp;
+    write_layout_positions(app.snap, app.layout.layout);
 }
 
 /// §3.2 step 3 + §4.1.5: camera input — wheel zooms on the cursor, drag
@@ -504,6 +561,32 @@ void update_camera(AppState& app, int pw, int ph) {
                 app.snap, app.camera, 0.0f, 0.0f, w, h, mx, my,
                 app.renderer.options());
         }
+        // §4.1.5: double-click flies to the clicked node's 2-hop
+        // neighborhood (the fitted copy is the flight target).
+        if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+            const uint32_t picked = apeiron::viz::GraphRenderer::pick_node(
+                app.snap, app.camera, 0.0f, 0.0f, w, h, mx, my,
+                app.renderer.options());
+            if (picked != apeiron::core::kInvalidNode) {
+                const std::vector<uint32_t> hood =
+                    apeiron::viz::neighborhood_2hop(app.snap, picked);
+                const apeiron::viz::Camera2D fitted =
+                    app.camera.fit_nodes(app.snap, hood, w, h);
+                app.camera.animate_to(fitted.center_x, fitted.center_y,
+                                     fitted.zoom);
+            }
+        }
+        // §4.1.5: right-click opens the node context menu (empty canvas
+        // closes it); draw_node_context_menu() renders it.
+        if (ImGui::IsMouseReleased(ImGuiMouseButton_Right)) {
+            const uint32_t picked = apeiron::viz::GraphRenderer::pick_node(
+                app.snap, app.camera, 0.0f, 0.0f, w, h, mx, my,
+                app.renderer.options());
+            app.menu_node = picked;
+            app.menu_open = picked != apeiron::core::kInvalidNode;
+            app.menu_pos_x = mx;
+            app.menu_pos_y = my;
+        }
     }
     app.hovered = apeiron::viz::GraphRenderer::pick_node(
         app.snap, app.camera, 0.0f, 0.0f, w, h, mx, my, app.renderer.options());
@@ -518,9 +601,14 @@ void draw_graph_canvas(AppState& app, int pw, int ph) {
                        static_cast<float>(ph), app.selected, app.hovered);
 }
 
-/// Status overlay: live layout/theme/pacing state (8c item 5).
-void draw_status_overlay(const AppState& app, const VizConfig& cfg) {
-    ImGui::SetNextWindowPos(ImVec2(10, 10), ImGuiCond_FirstUseEver);
+/// Status overlay: live layout/theme/pacing state (8c item 5). It sits
+/// top-center — clear of the 8d docks (lens left, inspector right).
+void draw_status_overlay(const AppState& app, const VizConfig& cfg,
+                         int pw) {
+    const float cx = kLensWidth +
+                    (static_cast<float>(pw) - kLensWidth -
+                     kInspectorWidth) * 0.5f;
+    ImGui::SetNextWindowPos(ImVec2(cx, 10.0f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowBgAlpha(0.85f);
     if (ImGui::Begin("Apeiron-Viz", nullptr,
                     ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize)) {
@@ -551,22 +639,96 @@ void draw_status_overlay(const AppState& app, const VizConfig& cfg) {
         ImGui::Text("zoom %.2fx  —  drag pans, wheel zooms, click selects",
                     app.camera.zoom);
         if (app.selected != apeiron::core::kInvalidNode) {
-            const auto& n = app.snap.nodes[app.selected];
-            ImGui::Text("selected node %u (community %u): %s",
-                         n.id, n.community, n.label.c_str());
+            const std::size_t idx =
+                apeiron::viz::InspectorPanel::node_index_of(app.snap,
+                                                            app.selected);
+            if (idx < app.snap.nodes.size()) {
+                const auto& n = app.snap.nodes[idx];
+                ImGui::Text("selected node %u (community %u): %s",
+                             n.id, n.community, n.label.c_str());
+            }
         }
         ImGui::TextUnformatted("ESC quits");
     }
     ImGui::End();
 }
 
-/// Per-frame hook (viz spec §3.2): layout stepping, camera, canvas, overlay.
+/// §4.1.5 right-click context menu. "Run Physarum from here" and
+/// "Copy CQL query" need a destination — the current selection — so
+/// they disable without one; "Copy CQL query" puts the same PATHFIND
+/// statement on the clipboard for editing in the command bar.
+void draw_node_context_menu(AppState& app,
+                            const apeiron::viz::CqlSink& cql_sink,
+                            float vw, float vh) {
+    if (!app.menu_open) return;
+
+    // A click landing on the canvas (not on any ImGui window) closes
+    // the menu; a click on a menu item closes it below.
+    ImGuiIO& io = ImGui::GetIO();
+    if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
+        !io.WantCaptureMouse) {
+        app.menu_open = false;
+        return;
+    }
+
+    ImGui::SetNextWindowPos(ImVec2(app.menu_pos_x, app.menu_pos_y),
+                           ImGuiCond_Appearing);
+    ImGui::SetNextWindowBgAlpha(0.95f);
+    if (ImGui::Begin("##node-context", &app.menu_open,
+                    ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                        ImGuiWindowFlags_NoMove |
+                        ImGuiWindowFlags_AlwaysAutoResize |
+                        ImGuiWindowFlags_NoSavedSettings)) {
+        const std::size_t idx =
+            apeiron::viz::InspectorPanel::node_index_of(app.snap,
+                                                         app.menu_node);
+        if (idx < app.snap.nodes.size()) {
+            ImGui::Text("Node %u — %s", app.menu_node,
+                        app.snap.nodes[idx].label.c_str());
+        } else {
+            ImGui::Text("Node %u", app.menu_node);
+        }
+
+        if (ImGui::MenuItem("Show neighborhood")) {
+            const std::vector<uint32_t> hood =
+                apeiron::viz::neighborhood_2hop(app.snap, app.menu_node);
+            const apeiron::viz::Camera2D fitted =
+                app.camera.fit_nodes(app.snap, hood, vw, vh);
+            app.camera.animate_to(fitted.center_x, fitted.center_y,
+                                 fitted.zoom);
+            app.menu_open = false;
+        }
+        const bool have_pair = app.selected != apeiron::core::kInvalidNode &&
+                              app.selected != app.menu_node;
+        const std::string pathfind_cql =
+            "PATHFIND " + std::to_string(app.menu_node) + " TO " +
+            std::to_string(app.selected);
+        if (ImGui::MenuItem("Run Physarum from here", nullptr, false,
+                            have_pair)) {
+            cql_sink(pathfind_cql);
+            app.menu_open = false;
+        }
+        if (ImGui::MenuItem("Check consistency")) {
+            cql_sink("CONSISTENCY threshold=1.0");
+            app.menu_open = false;
+        }
+        if (ImGui::MenuItem("Copy CQL query", nullptr, false, have_pair)) {
+            ImGui::SetClipboardText(pathfind_cql.c_str());
+            app.menu_open = false;
+        }
+    }
+    ImGui::End();
+}
+
+/// Per-frame hook (viz spec §3.2): layout stepping, camera, canvas, panels.
 bool frame(AppState& app, apeiron::viz::VizEngine& engine,
           const VizConfig& cfg) {
     int pw = 0;
     int ph = 0;
     engine.drawable_size(pw, ph);
     if (pw <= 0 || ph <= 0) return true;
+    const float fw = static_cast<float>(pw);
+    const float fh = static_cast<float>(ph);
 
     // §3.2 step 2: layout stepping (progressive, ≤2 ms budget).
     step_layout(app.snap, app.layout, cfg, app.single_frame);
@@ -594,19 +756,74 @@ bool frame(AppState& app, apeiron::viz::VizEngine& engine,
     if (!io.WantCaptureKeyboard && ImGui::IsKeyPressed(ImGuiKey_T, false)) {
         cycle_theme(app, engine);
     }
+    // §4.1.5: L re-runs the layout; F fits all nodes in view (a hard
+    // cut, like the startup fit — the double-click fit is the animated
+    // one).
+    if (!io.WantCaptureKeyboard && ImGui::IsKeyPressed(ImGuiKey_L, false)) {
+        relayout(app);
+    }
+    if (!io.WantCaptureKeyboard && ImGui::IsKeyPressed(ImGuiKey_F, false)) {
+        std::vector<uint32_t> ids;
+        ids.reserve(app.snap.nodes.size());
+        for (std::size_t i = 0; i < app.snap.nodes.size(); ++i) {
+            ids.push_back(static_cast<uint32_t>(i));
+        }
+        app.camera = app.camera.fit_nodes(app.snap, ids, fw, fh);
+    }
 
     // §3.2 step 3: camera input.
     update_camera(app, pw, ph);
 
-    // §3.2 step 4a: graph canvas. The 4b–f regions — Inspector panel,
-    // Persistence diagram, Lens controls, Command bar, Mapper view — are
-    // the 8d wave; each slots in here as its own draw_* function.
+    // §3.2 step 4a: the graph canvas on the background draw list; the
+    // 8d panels below are ImGui windows floating over it (4b inspector,
+    // 4c lens, 4f command bar; the persistence diagram and the Mapper
+    // view are later waves).
     draw_graph_canvas(app, pw, ph);
 
-    // §3.2 step 5: selection/hover — picked in update_camera; the
-    // inspector panel consumes the selection when it lands (8d).
+    // 8d sinks (the panels.hpp contract): CQL runs against the loaded
+    // snapshot through the real executor and the results land in the
+    // command bar; selection changes highlight on the canvas.
+    const apeiron::viz::CqlSink cql_sink = [&app](std::string_view cql) {
+        apeiron::viz::append_result_lines(
+            app.command_bar,
+            apeiron::viz::run_snapshot_query(app.snap, cql));
+    };
+    const apeiron::viz::SelectionSink selection_sink =
+        [&app](uint32_t node_id) {
+            // core::kInvalidNode clears; an integer from a result
+            // line that is no real node id is ignored, never selected.
+            if (node_id == apeiron::core::kInvalidNode ||
+                apeiron::viz::InspectorPanel::node_index_of(app.snap,
+                                                             node_id) <
+                    app.snap.nodes.size()) {
+                app.selected = node_id;
+            }
+        };
 
-    draw_status_overlay(app, cfg);
+    // §4.1.5 lens dock (left): the sliders bind the live layout params
+    // (init() applies them — "Re-layout" here or the L key above).
+    apeiron::ui::ForceLayoutParams lens_params = app.layout.layout.params();
+    const bool relayout_requested = apeiron::viz::draw_lens_controls(
+        app.lens_state, lens_params, 0.0f, 0.0f, kLensWidth,
+        fh - kCommandBarHeight);
+    app.layout.layout.set_params(lens_params);
+    if (relayout_requested) relayout(app);
+
+    // §4.2 inspector (right pane) — consumes the canvas selection.
+    app.inspector.render(app.snap, app.selected, fw - kInspectorWidth, 0.0f,
+                         kInspectorWidth, fh - kCommandBarHeight, cql_sink,
+                         selection_sink);
+
+    // §4.6 command bar (bottom, full width).
+    apeiron::viz::draw_command_bar(app.command_bar, fw, kCommandBarHeight,
+                                   cql_sink, selection_sink);
+
+    // §4.1.5 right-click context menu.
+    draw_node_context_menu(app, cql_sink, fw, fh);
+
+    // §3.2 step 5: selection/hover — picked in update_camera; the
+    // inspector consumes the selection, the overlay reports it.
+    draw_status_overlay(app, cfg, pw);
     return true;
 }
 
@@ -657,6 +874,17 @@ int main(int argc, char* argv[]) {
         app.snap = make_demo_snapshot();
     }
     init_layout(app.snap, app.layout, cfg);
+    // The lens dock's FR/BH radio mirrors [viz] default_layout even when
+    // the snapshot carries stored positions and no layout run seeded
+    // the params (§4.1.5).
+    if (cfg.default_layout == "barnes_hut") {
+        apeiron::ui::ForceLayoutParams params = app.layout.layout.params();
+        params.barnes_hut_theta =
+            cfg.layout_theta > 0.0 ? cfg.layout_theta : 0.8;
+        app.layout.layout.set_params(params);
+    }
+    // §4.6: command history persists at ~/.aprn-viz/history.
+    apeiron::viz::load_history(app.command_bar);
     app.renderer.set_options(build_renderer_options(cfg));
     app.single_frame = check_only;
 
