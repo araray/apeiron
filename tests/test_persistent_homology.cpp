@@ -25,6 +25,7 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <set>
 #include <vector>
 
 using namespace apeiron::systems;
@@ -287,6 +288,150 @@ TEST(PersistentHomologyDim1, TwoDisconnectedTriangles) {
 }
 
 // ============================================================================
+// TEST GROUP: Simplex tracking (viz spec §5.4)
+// ============================================================================
+
+TEST(PersistentHomologySimplex, SinglePointBirthNode) {
+    // The lone vertex is both the component and its birth simplex.
+    auto result = compute_persistence(
+        [](uint32_t, uint32_t) -> float { return 0.0f; }, 1);
+    ASSERT_EQ(result.size(), 1u);
+    ASSERT_EQ(result[0].death, kInfiniteBar);
+    EXPECT_EQ(result[0].birth_simplex, (std::vector<uint32_t>{0}));
+    EXPECT_TRUE(result[0].death_simplex.empty());
+}
+
+TEST(PersistentHomologySimplex, Dim0ThreeCollinearExact) {
+    // Same fixture as ThreeCollinearPoints (points 0, 1, 3 on a line;
+    // d(0,1)=1, d(1,2)=2, d(0,2)=3). Union by rank absorbs root 1 at the
+    // ε=1 merge (edge {0,1}) and root 2 at the ε=2 merge (edge {1,2});
+    // vertex 0's component survives forever.
+    auto dist_fn = [](uint32_t i, uint32_t j) -> float {
+        float pts[] = {0.0f, 1.0f, 3.0f};
+        return std::abs(pts[i] - pts[j]);
+    };
+
+    auto result = compute_persistence(dist_fn, 3, {.max_dimension = 0});
+    ASSERT_EQ(count_finite(result, 0), 2u);
+    ASSERT_EQ(count_infinite(result, 0), 1u);
+
+    const auto find_finite =
+        [&result](float death) -> const PersistenceInterval* {
+        for (auto& iv : result)
+            if (iv.dimension == 0 && iv.death == death) return &iv;
+        return nullptr;
+    };
+
+    auto* bar1 = find_finite(1.0f);
+    ASSERT_NE(bar1, nullptr) << "no dim-0 bar dying at ε=1";
+    EXPECT_EQ(bar1->death_simplex, (std::vector<uint32_t>{0, 1}));
+    EXPECT_EQ(bar1->birth_simplex, (std::vector<uint32_t>{1}));
+
+    auto* bar2 = find_finite(2.0f);
+    ASSERT_NE(bar2, nullptr) << "no dim-0 bar dying at ε=2";
+    EXPECT_EQ(bar2->death_simplex, (std::vector<uint32_t>{1, 2}));
+    EXPECT_EQ(bar2->birth_simplex, (std::vector<uint32_t>{2}));
+
+    bool found_survivor = false;
+    for (auto& iv : result) {
+        if (iv.dimension == 0 && iv.death == kInfiniteBar) {
+            EXPECT_EQ(iv.birth_simplex, (std::vector<uint32_t>{0}));
+            EXPECT_TRUE(iv.death_simplex.empty());
+            found_survivor = true;
+        }
+    }
+    EXPECT_TRUE(found_survivor);
+}
+
+TEST(PersistentHomologySimplex, Dim0ChainNearestNeighborMerges) {
+    // ChainTopology fixture (0..4 uniform spacing): every finite dim-0
+    // bar dies on a nearest-neighbor edge {i, i+1} and carries exactly
+    // one birth vertex; the surviving component carries one birth
+    // vertex and no death simplex.
+    auto dist_fn = [](uint32_t i, uint32_t j) -> float {
+        return std::abs(static_cast<float>(i) - static_cast<float>(j));
+    };
+
+    auto result = compute_persistence(dist_fn, 5, {.max_dimension = 0});
+    ASSERT_EQ(count_finite(result, 0), 4u);
+
+    for (auto& iv : result) {
+        if (iv.dimension != 0) continue;
+        if (iv.death == kInfiniteBar) {
+            EXPECT_EQ(iv.birth_simplex.size(), 1u);
+            EXPECT_TRUE(iv.death_simplex.empty());
+        } else {
+            ASSERT_EQ(iv.birth_simplex.size(), 1u);
+            ASSERT_EQ(iv.death_simplex.size(), 2u);
+            EXPECT_EQ(iv.death_simplex[0] + 1u, iv.death_simplex[1])
+                << "merge edges of the chain are nearest-neighbor pairs";
+        }
+    }
+}
+
+TEST(PersistentHomologySimplex, Dim1SquareHoleSimplexes) {
+    // SquareWithHole fixture: the loop is born when edge {2,3} — the
+    // last square side — closes the cycle at ε=1, and dies at ε=√2 when
+    // one of the four diagonal-borne triangles fills it. Which triangle
+    // kills depends on the (unstable) tie order of the triangle sort,
+    // so the death simplex is asserted as membership in that set;
+    // the birth edge {2,3} is tie-independent.
+    float sq2 = std::sqrt(2.0f);
+    auto dist_fn = [sq2](uint32_t i, uint32_t j) -> float {
+        float pts[][2] = {{0,0},{1,0},{1,1},{0,1}};
+        float dx = pts[i][0] - pts[j][0];
+        float dy = pts[i][1] - pts[j][1];
+        return std::sqrt(dx*dx + dy*dy);
+    };
+
+    auto result = compute_persistence(dist_fn, 4);
+
+    const PersistenceInterval* loop = nullptr;
+    for (auto& iv : result) {
+        if (iv.dimension == 1 && iv.death != kInfiniteBar &&
+            iv.birth >= 0.9f && iv.birth <= 1.1f &&
+            iv.death >= 1.3f && iv.death <= 1.5f) {
+            loop = &iv;
+        }
+    }
+    ASSERT_NE(loop, nullptr) << "expected the square's (1.0, √2) loop bar";
+
+    EXPECT_EQ(loop->birth_simplex, (std::vector<uint32_t>{2, 3}));
+    ASSERT_EQ(loop->death_simplex.size(), 3u);
+    std::set<std::vector<uint32_t>> triangles = {
+        {0, 1, 2}, {0, 1, 3}, {0, 2, 3}, {1, 2, 3},
+    };
+    EXPECT_NE(triangles.count(loop->death_simplex), std::size_t{0})
+        << "death simplex must be one of the four √2 triangles";
+}
+
+TEST(PersistentHomologySimplex, Dim1InfiniteLoopSimplex) {
+    // Square fixture with max_threshold=1.1: the diagonals (√2) never
+    // enter the filtration, no triangle is ever born, and the square's
+    // loop persists forever. The cycle-creating edge {2,3} is the
+    // birth simplex; an infinite bar carries no death simplex.
+    auto dist_fn = [](uint32_t i, uint32_t j) -> float {
+        float pts[][2] = {{0,0},{1,0},{1,1},{0,1}};
+        float dx = pts[i][0] - pts[j][0];
+        float dy = pts[i][1] - pts[j][1];
+        return std::sqrt(dx*dx + dy*dy);
+    };
+
+    auto result = compute_persistence(dist_fn, 4, {.max_threshold = 1.1f});
+    ASSERT_EQ(count_infinite(result, 1), 1u);
+
+    bool checked = false;
+    for (auto& iv : result) {
+        if (iv.dimension == 1 && iv.death == kInfiniteBar) {
+            EXPECT_EQ(iv.birth_simplex, (std::vector<uint32_t>{2, 3}));
+            EXPECT_TRUE(iv.death_simplex.empty());
+            checked = true;
+        }
+    }
+    EXPECT_TRUE(checked);
+}
+
+// ============================================================================
 // TEST GROUP: Condensed Distance Matrix API
 // ============================================================================
 
@@ -417,11 +562,16 @@ TEST(PersistentHomologyConfig, MaxTrianglesLimit) {
 
 TEST(PersistentHomology, StatsComputation) {
     std::vector<PersistenceInterval> ivs = {
-        {.dimension = 0, .birth = 0.0f, .death = 1.0f},
-        {.dimension = 0, .birth = 0.0f, .death = 2.0f},
-        {.dimension = 0, .birth = 0.0f, .death = kInfiniteBar},
-        {.dimension = 1, .birth = 1.0f, .death = 3.0f},
-        {.dimension = 1, .birth = 1.5f, .death = kInfiniteBar},
+        {.dimension = 0, .birth = 0.0f, .death = 1.0f,
+         .birth_simplex = {}, .death_simplex = {}},
+        {.dimension = 0, .birth = 0.0f, .death = 2.0f,
+         .birth_simplex = {}, .death_simplex = {}},
+        {.dimension = 0, .birth = 0.0f, .death = kInfiniteBar,
+         .birth_simplex = {}, .death_simplex = {}},
+        {.dimension = 1, .birth = 1.0f, .death = 3.0f,
+         .birth_simplex = {}, .death_simplex = {}},
+        {.dimension = 1, .birth = 1.5f, .death = kInfiniteBar,
+         .birth_simplex = {}, .death_simplex = {}},
     };
 
     auto stats = persistence_stats(ivs);
@@ -444,9 +594,12 @@ TEST(PersistentHomology, StatsEmpty) {
 
 TEST(PersistentHomology, FormatBarcodesNotEmpty) {
     std::vector<PersistenceInterval> ivs = {
-        {.dimension = 0, .birth = 0.0f, .death = 1.0f},
-        {.dimension = 0, .birth = 0.0f, .death = kInfiniteBar},
-        {.dimension = 1, .birth = 0.5f, .death = 2.0f},
+        {.dimension = 0, .birth = 0.0f, .death = 1.0f,
+         .birth_simplex = {}, .death_simplex = {}},
+        {.dimension = 0, .birth = 0.0f, .death = kInfiniteBar,
+         .birth_simplex = {}, .death_simplex = {}},
+        {.dimension = 1, .birth = 0.5f, .death = 2.0f,
+         .birth_simplex = {}, .death_simplex = {}},
     };
     auto text = format_barcodes(ivs);
     EXPECT_FALSE(text.empty());
@@ -463,19 +616,32 @@ TEST(PersistentHomology, FormatBarcodesEmpty) {
 TEST(PersistentHomology, FormatBarcodesMaxBars) {
     std::vector<PersistenceInterval> ivs;
     for (int i = 0; i < 50; ++i) {
-        ivs.push_back({.dimension = 0, .birth = 0.0f,
-                        .death = static_cast<float>(i) + 1.0f});
+        ivs.push_back({.dimension = 0,
+                        .birth = 0.0f,
+                        .death = static_cast<float>(i) + 1.0f,
+                        .birth_simplex = {},
+                        .death_simplex = {}});
     }
     auto text = format_barcodes(ivs, 5);
     EXPECT_NE(text.find("truncated"), std::string::npos);
 }
 
 TEST(PersistentHomology, PersistenceIntervalPersistence) {
-    PersistenceInterval iv{.dimension = 0, .birth = 1.5f, .death = 3.7f};
+    PersistenceInterval iv{.dimension = 0,
+                           .birth = 1.5f,
+                           .death = 3.7f,
+                           .birth_simplex = {},
+                           .death_simplex = {}};
     EXPECT_NEAR(iv.persistence(), 2.2f, 1e-5f);
 
-    PersistenceInterval inf_iv{.dimension = 1, .birth = 1.0f, .death = kInfiniteBar};
+    PersistenceInterval inf_iv{.dimension = 1,
+                            .birth = 1.0f,
+                            .death = kInfiniteBar,
+                            .birth_simplex = {7u, 9u},
+                            .death_simplex = {}};
     EXPECT_EQ(inf_iv.persistence(), kInfiniteBar);
+    // Populated simplex vectors do not affect the bar arithmetic.
+    EXPECT_EQ(inf_iv.birth_simplex, (std::vector<uint32_t>{7u, 9u}));
 }
 
 // ============================================================================

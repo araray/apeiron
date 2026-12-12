@@ -582,7 +582,8 @@ ConsistencyResult compute_consistency(
     uint32_t num_nodes,
     uint32_t embed_dim,
     const SheafConfig& config,
-    const MetadataAccessor& get_metadata)
+    const MetadataAccessor& get_metadata,
+    core::EventLog* event_log)
 {
     ConsistencyResult result;
     result.threshold_used = config.threshold;
@@ -1092,6 +1093,16 @@ ConsistencyResult compute_consistency(
     auto top_k = std::min(all_edges.size(), std::size_t{10});
     result.worst_edges.assign(all_edges.begin(), all_edges.begin() +
                               static_cast<std::ptrdiff_t>(top_k));
+
+    // Tier-3 viz (spec §5.5): record the computation. source = flagged
+    // node count, target = inconsistent edge count, value = worst edge δ.
+    if (event_log) {
+        event_log->record(
+            core::EventType::ConsistencyComputed,
+            result.num_flagged(),
+            result.inconsistent_edges,
+            result.max_delta);
+    }
 
     return result;
 }

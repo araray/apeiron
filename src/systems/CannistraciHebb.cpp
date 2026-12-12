@@ -348,7 +348,8 @@ CannistraciHebbResult CannistraciHebbSystem::predict_parallel(
 // ---- Predict and insert -----------------------------------------------------
 
 CannistraciHebbResult
-CannistraciHebbSystem::predict_and_insert(core::Graph &graph) const {
+CannistraciHebbSystem::predict_and_insert(core::Graph &graph,
+                                         core::EventLog *event_log) const {
   // Run prediction on the current graph state (internally parallel;
   // the insert phase below stays sequential — single-writer).
   auto result = predict(graph);
@@ -368,6 +369,15 @@ CannistraciHebbSystem::predict_and_insert(core::Graph &graph) const {
                               config_.initial_conductivity);
     }
     ++result.links_inserted;
+
+    // Tier-3 viz (spec §5.5): one EdgeAdded per inserted link — value
+    // carries the inserted weight, edge_type the Hallucinated tag.
+    if (event_log) {
+      event_log->record(
+          core::EventType::EdgeAdded, link.source, link.target,
+          config_.initial_weight,
+          static_cast<uint8_t>(core::EdgeType::Hallucinated));
+    }
   }
 
   return result;

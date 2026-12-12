@@ -3,6 +3,7 @@
 // Apeiron — Physarum Solver Tests
 // ============================================================================
 
+#include "apeiron/core/EventLog.hpp"
 #include "apeiron/core/Graph.hpp"
 #include "apeiron/systems/PhysarumSolver.hpp"
 
@@ -428,4 +429,41 @@ TEST(PhysarumTest, ConductivityModifiedInPlace) {
     // Conductivities should have changed
     float new_01 = g.neighbors(0)[0].conductivity;
     EXPECT_NE(new_01, orig_01);
+}
+
+// ---- Event log recording (viz spec §5.5) ------------------------------------
+
+TEST(PhysarumTest, Solve_RecordsCompletionEvent) {
+    auto g = make_chain(5);
+    PhysarumConfig cfg; cfg.iterations = 50; cfg.relaxation_sweeps = 10;
+    EventLog log;
+    PhysarumSolver solver(cfg);
+    auto result = solver.solve(g, 0, 4, &log);
+    ASSERT_EQ(log.events().size(), 1u);
+    const auto& ev = log.events()[0];
+    EXPECT_EQ(ev.type, EventType::PhysarumSolveCompleted);
+    EXPECT_EQ(ev.source, 0u); EXPECT_EQ(ev.target, 4u);
+    EXPECT_FLOAT_EQ(ev.value, result.path_conductivity);
+    EXPECT_EQ(ev.edge_type, 0u);
+    EXPECT_GT(ev.timestamp, std::uint64_t{0});
+}
+
+TEST(PhysarumTest, Solve_TrivialRejectionRecordsNothing) {
+    Graph g;  // empty graph → early return, no event
+    EventLog log;
+    PhysarumSolver solver;
+    [[maybe_unused]] auto result = solver.solve(g, 0, 1, &log);
+    EXPECT_TRUE(log.events().empty());
+}
+
+TEST(PhysarumTest, Solve_NoPathStillRecords) {
+    Graph g(4);  // 0-1 connected; 2,3 isolated → solve runs, finds no path
+    g.add_edge(0, 1, 1.0f, 1.0f, EdgeType::Original, 1.0f);
+    PhysarumConfig cfg; cfg.iterations = 10;
+    EventLog log;
+    PhysarumSolver solver(cfg);
+    auto result = solver.solve(g, 0, 3, &log);
+    EXPECT_TRUE(result.primary_path.empty());
+    ASSERT_EQ(log.events().size(), 1u);
+    EXPECT_FLOAT_EQ(log.events()[0].value, 0.0f);
 }

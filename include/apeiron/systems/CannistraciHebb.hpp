@@ -33,6 +33,7 @@
 
 #pragma once
 
+#include "apeiron/core/EventLog.hpp"
 #include "apeiron/core/Graph.hpp"
 
 #include <cstddef>
@@ -118,9 +119,19 @@ public:
     /// Predict missing links AND insert them into the graph.
     /// Proposed edges are added as EdgeType::Hallucinated.
     ///
-    /// @param graph The graph to analyze and modify.
+    /// When @p event_log is non-null, one EdgeAdded event is recorded
+    /// per inserted link (viz spec §5.5): source/target = the link's
+    /// endpoints, edge_type = EdgeType::Hallucinated, value = the
+    /// inserted weight (config.initial_weight), timestamp stamped from
+    /// the log's own timeline. With no log attached the call is
+    /// bit-identical to the unwired behavior.
+    ///
+    /// @param graph     The graph to analyze and modify.
+    /// @param event_log Optional EventLog for viz replay.
     /// @returns Result with proposals and insertion count.
-    [[nodiscard]] CannistraciHebbResult predict_and_insert(core::Graph& graph) const;
+    [[nodiscard]] CannistraciHebbResult predict_and_insert(
+        core::Graph& graph,
+        core::EventLog* event_log = nullptr) const;
 
     /// Compute the CH3-L3 score for a specific node pair.
     /// Returns 0.0 if the pair has no common neighbors.

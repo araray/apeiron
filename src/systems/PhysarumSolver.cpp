@@ -184,7 +184,8 @@ std::size_t PhysarumSolver::count_alive_edges(const core::Graph &graph) const {
 // ---- Main solver ------------------------------------------------------------
 
 PhysarumResult PhysarumSolver::solve(core::Graph &graph, uint32_t source,
-                                     uint32_t sink) const {
+                                     uint32_t sink,
+                                     core::EventLog *event_log) const {
   const uint32_t n = graph.num_nodes();
   PhysarumResult result;
 
@@ -237,6 +238,14 @@ PhysarumResult PhysarumSolver::solve(core::Graph &graph, uint32_t source,
   }
 
   result.alive_edges = count_alive_edges(graph);
+
+  // Tier-3 viz (spec §5.5): record the solve completion. source/target
+  // are the solve endpoints; value carries the primary path's bottleneck
+  // conductivity (0 when no path was found).
+  if (event_log) {
+    event_log->record(core::EventType::PhysarumSolveCompleted, source, sink,
+                      result.path_conductivity);
+  }
 
   return result;
 }

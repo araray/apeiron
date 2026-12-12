@@ -72,6 +72,8 @@
 
 #pragma once
 
+#include "apeiron/core/EventLog.hpp"
+
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -271,6 +273,11 @@ using MetadataAccessor = std::function<std::string(uint32_t node_id)>;
 /// @param config          Computation parameters (mode, restriction, fields).
 /// @param get_metadata    Callback to access per-node metadata JSON blobs
 ///                        (metadata mode; optional otherwise).
+/// @param event_log       Optional EventLog for viz replay. When non-null,
+///                        one ConsistencyComputed event is recorded after the
+///                        computation: source = flagged-node count, target =
+///                        inconsistent-edge count, value = worst single-edge
+///                        coboundary δ. Trivial early exits record nothing.
 /// @returns               Full consistency result with per-node scores,
 ///                        H⁰ approximation and true H¹ measures.
 [[nodiscard]] ConsistencyResult compute_consistency(
@@ -279,7 +286,8 @@ using MetadataAccessor = std::function<std::string(uint32_t node_id)>;
     uint32_t num_nodes,
     uint32_t embed_dim,
     const SheafConfig& config = {},
-    const MetadataAccessor& get_metadata = {});
+    const MetadataAccessor& get_metadata = {},
+    core::EventLog* event_log = nullptr);
 
 /// Compute per-node consistency score for a single node.
 /// Useful for local/incremental updates. Always uses the identity

@@ -19,6 +19,7 @@
 // ============================================================================
 
 #include "apeiron/systems/SheafConsistency.hpp"
+#include "apeiron/core/EventLog.hpp"
 #include "apeiron/core/Graph.hpp"
 #include "apeiron/core/SimdVec.hpp"
 #include "apeiron/query/AST.hpp"
@@ -1538,4 +1539,34 @@ TEST(SheafFormat, ReportIncludesNewSections) {
     EXPECT_NE(meta_report.find("Fields compared:"), std::string::npos);
     EXPECT_NE(meta_report.find("date"), std::string::npos);
     EXPECT_NE(meta_report.find("zero-disagreement rule"), std::string::npos);
+}
+
+// ---- Event log recording (viz spec §5.5) ------------------------------------
+
+TEST(SheafConsistency, RecordsCompletionEvent) {
+    TestGraph tg;
+    SheafConfig cfg; cfg.threshold = 2.0f;
+    EventLog log;
+    auto result = compute_consistency(
+        tg.make_vec_accessor(), tg.make_nbr_accessor(), 4, tg.dim, cfg, {}, &log);
+    ASSERT_EQ(log.events().size(), 1u);
+    const auto& ev = log.events()[0];
+    EXPECT_EQ(ev.type, EventType::ConsistencyComputed);
+    EXPECT_EQ(ev.source, result.num_flagged());
+    EXPECT_EQ(ev.target, result.inconsistent_edges);
+    EXPECT_FLOAT_EQ(ev.value, result.max_delta);
+    EXPECT_EQ(ev.edge_type, 0u);
+}
+
+TEST(SheafConsistency, TrivialInputsRecordNothing) {
+    TestGraph tg;
+    SheafConfig cfg;
+    EventLog log;
+    auto r0 = compute_consistency(
+        tg.make_vec_accessor(), tg.make_nbr_accessor(), 0, tg.dim, cfg, {}, &log);
+    EXPECT_TRUE(log.events().empty());
+    EXPECT_EQ(r0.num_nodes(), 0u);
+    auto rd = compute_consistency(
+        tg.make_vec_accessor(), tg.make_nbr_accessor(), 4, 0, cfg, {}, &log);
+    EXPECT_TRUE(log.events().empty());
 }
