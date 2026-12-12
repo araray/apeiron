@@ -15,6 +15,12 @@
 //     refusals (NEAREST out of range, INSERT/SEARCH without hooks,
 //     EXPORT SNAPSHOT without the session hook) — plus the documented
 //     NEAREST graph-neighbor fallback (no HNSW ≠ refusal)
+//   - run_snapshot_query_full (9b §4.4 overlay seam): PATHFIND
+//     publishes the structured overlay (pressure field, post-solve edge
+//     conductivities, id-mapped primary path), SELECT leaves it absent,
+//     a disconnected pair pins the present-but-empty-path behavior,
+//     ids ≠ indices prove the path's id mapping, and corrupt edges
+//     keep edge_conductivity aligned on the snapshot's stored values
 //   - CommandBar state helpers: the 1000-line history cap on push, save
 //     and load, and append_result_lines' newline split
 //
@@ -26,6 +32,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <fstream>
 #include <string>
@@ -91,6 +98,79 @@ GraphSnapshot make_snapshot() {
     snap.edges.push_back(GraphSnapshot::Edge{
         1000, 1, 1.0f, 0.0f, 1.0f,
         static_cast<uint8_t>(EdgeType::Original)});
+    return snap;
+}
+
+/// Overlay-seam fixture (§4.4): six nodes — the 0-1-2-3-4 chain, the
+/// 0-4 shortcut and the dangling 2-5 branch — every edge Original with
+/// the solver-friendly base conductivity 1.0 (writer-built snapshots ship
+/// 0.0 and the solver floors them at min_conductivity; a clean 1.0
+/// keeps the adaptation deltas unambiguous). The dangling branch is the
+/// guaranteed "conductivity moved" witness: its tip's pressure
+/// converges to its parent's, so the tube's flux hits zero and the
+/// decay term shrinks it strictly every iteration. `ids` (when given)
+/// overrides the node ids — writer-built snapshots use id == index, a
+/// hand-loaded file need not.
+GraphSnapshot make_pathfind_snapshot(
+    const std::vector<uint32_t>* ids = nullptr) {
+    const std::vector<uint32_t> index_ids{0, 1, 2, 3, 4, 5};
+    const std::vector<uint32_t>& node_ids = ids ? *ids : index_ids;
+
+    GraphSnapshot snap;
+    snap.arena_path = "<snapshot-overlay-test>";
+    snap.embed_dim = 4;
+    for (uint32_t i = 0; i < 6; ++i) {
+        GraphSnapshot::Node node{};
+        node.id = node_ids[i];
+        node.community = 0;
+        node.degree = 0;
+        node.label = "node " + std::to_string(i);
+        node.snippet = "text " + std::to_string(i);
+        snap.nodes.push_back(node);
+    }
+    const auto add_edge = [&snap](uint32_t a, uint32_t b) {
+        snap.edges.push_back(GraphSnapshot::Edge{
+            a, b, 1.0f, 1.0f, 1.0f,
+            static_cast<uint8_t>(EdgeType::Original)});
+        snap.nodes[a].degree += 1;
+        snap.nodes[b].degree += 1;
+    };
+    add_edge(0, 1);
+    add_edge(1, 2);
+    add_edge(2, 3);
+    add_edge(3, 4);
+    add_edge(0, 4);  // shortcut: the flow highway
+    add_edge(2, 5);  // dangling branch: zero steady flux, strictly decays
+    return snap;
+}
+
+/// Two disjoint chains — {0,1,2} and {3,4,5} — for the failed-solve
+/// pin: PATHFIND 0 TO 3 clears every trivial rejection and runs a full
+/// solve (pressure field published) but no route exists.
+GraphSnapshot make_split_snapshot() {
+    GraphSnapshot snap;
+    snap.arena_path = "<snapshot-overlay-split-test>";
+    snap.embed_dim = 4;
+    for (uint32_t i = 0; i < 6; ++i) {
+        GraphSnapshot::Node node{};
+        node.id = i;
+        node.community = i / 3;
+        node.degree = 0;
+        node.label = "node " + std::to_string(i);
+        node.snippet = "text " + std::to_string(i);
+        snap.nodes.push_back(node);
+    }
+    const auto add_edge = [&snap](uint32_t a, uint32_t b) {
+        snap.edges.push_back(GraphSnapshot::Edge{
+            a, b, 1.0f, 1.0f, 1.0f,
+            static_cast<uint8_t>(EdgeType::Original)});
+        snap.nodes[a].degree += 1;
+        snap.nodes[b].degree += 1;
+    };
+    add_edge(0, 1);
+    add_edge(1, 2);
+    add_edge(3, 4);
+    add_edge(4, 5);
     return snap;
 }
 
@@ -244,6 +324,156 @@ TEST(SnapshotQuery, RunExportSnapshotHonestRefusal) {
         make_snapshot(), "EXPORT SNAPSHOT INTO \"out.aprn-snap\"");
     EXPECT_FALSE(result.success);
     EXPECT_NE(result.message.find("unavailable"), std::string::npos);
+}
+
+// ---- run_snapshot_query_full: the §4.4 Physarum overlay seam --------------
+
+TEST(SnapshotQuery, FullPathfindPublishesOverlay) {
+    const GraphSnapshot snap = make_pathfind_snapshot();
+    const apeiron::viz::SnapshotRun run =
+        apeiron::viz::run_snapshot_query_full(snap, "PATHFIND 0 TO 4");
+    ASSERT_TRUE(run.qr.success);
+
+    ASSERT_TRUE(run.overlay.has_value());
+    const apeiron::viz::PhysarumOverlay& overlay = *run.overlay;
+    EXPECT_FALSE(overlay.empty());
+
+    // Pressure field: one entry per snapshot node, boundaries pinned.
+    ASSERT_EQ(overlay.pressures.size(), snap.nodes.size());
+    EXPECT_FLOAT_EQ(overlay.pressures[0], 1.0f);  // source, fixed
+    EXPECT_FLOAT_EQ(overlay.pressures[4], 0.0f);   // sink, fixed
+
+    // Primary path: a real route with the endpoint ids honored, every hop
+    // an actual snapshot edge.
+    ASSERT_FALSE(overlay.path.empty());
+    EXPECT_EQ(overlay.path.front(), snap.nodes[0].id);
+    EXPECT_EQ(overlay.path.back(), snap.nodes[4].id);
+    for (std::size_t i = 0; i + 1 < overlay.path.size(); ++i) {
+        const uint32_t a = overlay.path[i];
+        const uint32_t b = overlay.path[i + 1];
+        bool adjacent = false;
+        for (const auto& edge : snap.edges) {
+            if ((edge.source == a && edge.target == b) ||
+                (edge.source == b && edge.target == a)) {
+                adjacent = true;
+                break;
+            }
+        }
+        EXPECT_TRUE(adjacent) << "path hop " << a << " -> " << b;
+    }
+    EXPECT_GT(overlay.path_conductivity, 0.0f);
+
+    // Post-solve conductivities: one per snapshot edge, and the solve
+    // moved at least one off its stored 1.0 — the dangling 2-5 edge
+    // (snapshot edge index 5) decays strictly, flux zero in the steady
+    // state.
+    ASSERT_EQ(overlay.edge_conductivity.size(), snap.edges.size());
+    EXPECT_LT(overlay.edge_conductivity[5], 1.0f);
+}
+
+TEST(SnapshotQuery, FullSelectHasNoOverlay) {
+    const GraphSnapshot snap = make_pathfind_snapshot();
+    const apeiron::viz::SnapshotRun run =
+        apeiron::viz::run_snapshot_query_full(
+            snap, "SELECT * FROM nodes WHERE degree >= 2");
+    ASSERT_TRUE(run.qr.success);
+    const auto* rows =
+        std::get_if<std::vector<query::NodeRow>>(&run.qr.data);
+    ASSERT_NE(rows, nullptr);
+    EXPECT_EQ(rows->size(), 5u);  // everyone but the dangling tip
+
+    // Only PATHFIND fills the out-hook; a SELECT leaves it untouched,
+    // so the structured overlay stays absent.
+    EXPECT_FALSE(run.overlay.has_value());
+}
+
+TEST(SnapshotQuery, FullPathfindNoRouteOverlayPresentEmptyPath) {
+    // Pinned behavior (documented on SnapshotRun): a disconnected
+    // pair still runs a full solve — the executor reports success and
+    // the solver still publishes its pressure field — so the overlay
+    // is PRESENT with an empty path and bottleneck 0; the empty path
+    // is the honest "no route".
+    const GraphSnapshot snap = make_split_snapshot();
+    const apeiron::viz::SnapshotRun run =
+        apeiron::viz::run_snapshot_query_full(snap, "PATHFIND 0 TO 3");
+
+    ASSERT_TRUE(run.qr.success);
+    const auto* path = std::get_if<query::PathResult>(&run.qr.data);
+    ASSERT_NE(path, nullptr);
+    EXPECT_TRUE(path->path.empty());  // the executor's honest no-route
+
+    ASSERT_TRUE(run.overlay.has_value());
+    EXPECT_FALSE(run.overlay->empty());      // pressures published
+    EXPECT_TRUE(run.overlay->path.empty());  // no route in the seam
+    EXPECT_EQ(run.overlay->path_conductivity, 0.0f);
+    ASSERT_EQ(run.overlay->pressures.size(), snap.nodes.size());
+    ASSERT_EQ(run.overlay->edge_conductivity.size(), snap.edges.size());
+}
+
+TEST(SnapshotQuery, FullPathfindMapsIndicesToSnapshotIds) {
+    // Hand-loaded snapshots need not have id == index. CQL speaks
+    // rebuilt-graph indices; the overlay contract speaks snapshot ids.
+    const std::vector<uint32_t> ids{100u, 42u, 7u, 255u, 3000u, 99999u};
+    const GraphSnapshot snap = make_pathfind_snapshot(&ids);
+    const apeiron::viz::SnapshotRun run =
+        apeiron::viz::run_snapshot_query_full(snap, "PATHFIND 0 TO 4");
+    ASSERT_TRUE(run.qr.success);
+
+    // The text result carries the solver's graph indices...
+    const auto* pr = std::get_if<query::PathResult>(&run.qr.data);
+    ASSERT_NE(pr, nullptr);
+    ASSERT_FALSE(pr->path.empty());
+    EXPECT_EQ(pr->path.front(), 0u);
+    EXPECT_EQ(pr->path.back(), 4u);
+
+    // ...while the overlay carries the snapshot's node ids.
+    ASSERT_TRUE(run.overlay.has_value());
+    ASSERT_FALSE(run.overlay->path.empty());
+    EXPECT_EQ(run.overlay->path.front(), 100u);
+    EXPECT_EQ(run.overlay->path.back(), 3000u);
+    for (uint32_t id : run.overlay->path) {
+        EXPECT_NE(std::find(ids.begin(), ids.end(), id), ids.end())
+            << "overlay path id " << id << " is not a snapshot id";
+    }
+}
+
+TEST(SnapshotQuery, FullPathfindCorruptEdgesKeepAlignment) {
+    // Corrupt-endpoint edges never reach the rebuilt graph; the overlay
+    // still carries one entry per snapshot edge (parallel alignment),
+    // with the snapshot's stored conductivity marking the untouched
+    // gap. 0.75 is distinct from the valid edges' base 1.0 and from
+    // anything the solver produces.
+    GraphSnapshot snap = make_pathfind_snapshot();
+    constexpr float kMarker = 0.75f;
+    snap.edges.insert(
+        snap.edges.begin() + 2,
+        GraphSnapshot::Edge{0, 999, 1.0f, kMarker, 1.0f,
+                           static_cast<uint8_t>(EdgeType::Original)});
+    snap.edges.insert(
+        snap.edges.begin() + 5,
+        GraphSnapshot::Edge{1000, 3, 1.0f, kMarker, 1.0f,
+                           static_cast<uint8_t>(EdgeType::Original)});
+    // snap.edges now: 0-1, 1-2, [0-999], 2-3, 3-4, [1000-3], 0-4, 2-5.
+
+    const apeiron::viz::SnapshotRun run =
+        apeiron::viz::run_snapshot_query_full(snap, "PATHFIND 0 TO 4");
+    ASSERT_TRUE(run.qr.success);
+    ASSERT_TRUE(run.overlay.has_value());
+    const auto& ec = run.overlay->edge_conductivity;
+
+    // Alignment survives: 8 entries for 8 snapshot edges.
+    ASSERT_EQ(ec.size(), snap.edges.size());
+    ASSERT_EQ(ec.size(), 8u);
+    // The corrupt entries keep the snapshot's stored marker value.
+    EXPECT_FLOAT_EQ(ec[2], kMarker);
+    EXPECT_FLOAT_EQ(ec[5], kMarker);
+    // The valid entries carry post-solve values: the dangling branch
+    // (now edge index 7) strictly decayed below its stored 1.0.
+    EXPECT_LT(ec[7], 1.0f);
+    // And the solve still found its route through the valid edges.
+    ASSERT_FALSE(run.overlay->path.empty());
+    EXPECT_EQ(run.overlay->path.front(), snap.nodes[0].id);
+    EXPECT_EQ(run.overlay->path.back(), snap.nodes[4].id);
 }
 
 // ---- CommandBar state helpers ---------------------------------------------------
