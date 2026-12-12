@@ -6,8 +6,9 @@
 // The ImGui-facing TU: owns the pane window and every widget, converting
 // between the ImGui-free header's plain floats and ImVec2/ImU32 at this
 // boundary. The pure model decisions (neighbors rows, badge, preview clip,
-// Mapper membership) live inline in the header, shared with the GUI-less
-// test suite; this TU only consumes them.
+// Mapper membership, the §4.2 item 4 embedding normalization and wrap
+// math) live inline in the header, shared with the GUI-less test suite;
+// this TU only consumes them.
 //
 // CQL emissions (docs/CQL_USAGE.md, verified against src/query/Parser.cpp):
 //   - "PATHFIND <selected> TO <target>"   — the grammar's literal TO is
@@ -28,6 +29,10 @@
 // GUI pane and the TUI/§4.1 encodings agree. BrailleCanvas is
 // ImGui-free and lives in apeiron_core.
 #include "apeiron/ui/BrailleCanvas.hpp"
+// GraphRenderer::viridis — the perceptually-uniform colormap the §4.2
+// item 4 heatmap cells share with the §4.4 pressure field (the header
+// is ImGui-free; ImDrawList only enters below).
+#include "apeiron/viz/GraphRenderer.hpp"
 
 // imgui.h under the project's -Wconversion/-Wsign-conversion/-Wpedantic
 // regime: wrap the include only (the GraphRenderer.cpp precedent).
@@ -68,6 +73,12 @@ ImVec4 to_vec4(const apeiron::ui::Color& c) {
     return ImVec4(static_cast<float>(c.r) / 255.0f,
                  static_cast<float>(c.g) / 255.0f,
                  static_cast<float>(c.b) / 255.0f, 1.0f);
+}
+
+/// ui::Color → packed ImGui color at the given alpha (the MapperPanel
+/// converter, verbatim: the heatmap cells want the ImU32 form).
+ImU32 to_col32(const apeiron::ui::Color& c, int alpha) {
+    return IM_COL32(c.r, c.g, c.b, alpha);
 }
 
 /// §4.1.2 edge-type name; an out-of-enum byte is shown as its number.
@@ -121,6 +132,77 @@ void draw_member_list(const core::GraphSnapshot::MapperNode& reeb,
             }
             ImGui::PopID();
         }
+    }
+}
+
+/// §4.2 item 4: one node's embedding as a Viridis heatmap strip —
+/// square cells in reading order, wrapped to the pane width when the
+/// vector is long. Hover reports the hovered cell's raw value plus the
+/// vector's own min/max; clicks do nothing (the strip is a read-only
+/// lens, like the content preview).
+void draw_embedding_strip(const std::vector<float>& v) {
+    // Legibility constants: 10 px cells with a 1 px gap (an 11 px
+    // stride) keep individual cells distinguishable at the pane's width —
+    // an 8-dim walkthrough vector is one row, a 768-dim one wraps to
+    // a few dozen rows the pane then scrolls.
+    constexpr float kCellPx = 10.0f;
+    constexpr float kGapPx = 1.0f;
+    constexpr float kStride = kCellPx + kGapPx;
+    const std::size_t n = v.size();
+    const float avail_w = ImGui::GetContentRegionAvail().x;
+    // A pane too narrow for even one cell (collapsed docks) draws nothing
+    // this frame; the caption above still says what is there.
+    if (avail_w < kCellPx) return;
+
+    const std::size_t per_row =
+        InspectorPanel::heatmap_cells_per_row(avail_w, kCellPx, kGapPx);
+    const std::size_t rows = (n + per_row - 1) / per_row;
+    const float strip_h =
+        static_cast<float>(rows) * kStride - kGapPx;
+
+    // The invisible button is the strip's hover surface — the ImGui
+    // idiom for custom-drawn regions: it reserves the rect, drives
+    // IsItemHovered below, and its click return is ignored.
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    ImGui::InvisibleButton("##embedding_strip",
+                           ImVec2(avail_w, strip_h));
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    const auto [vmin, vmax] = InspectorPanel::embedding_range(v);
+    for (std::size_t i = 0; i < n; ++i) {
+        const float x =
+            origin.x + static_cast<float>(i % per_row) * kStride;
+        const float y =
+            origin.y + static_cast<float>(i / per_row) * kStride;
+        const apeiron::ui::Color cell = GraphRenderer::viridis(
+            InspectorPanel::embedding_t(v, i, vmin, vmax));
+        draw->AddRectFilled(ImVec2(x, y), ImVec2(x + kCellPx, y + kCellPx),
+                            to_col32(cell, 0xFF));
+    }
+
+    // Hover → per-cell tooltip: the cell under the cursor resolves from
+    // the mouse position (the MapperPanel canvas pick idiom), clamped
+    // to the drawn grid so float wobble at the edges never indexes
+    // past it.
+    if (!ImGui::IsItemHovered()) return;
+    const ImVec2 mouse = ImGui::GetMousePos();
+    const std::size_t row = static_cast<std::size_t>(std::clamp(
+        (mouse.y - origin.y) / kStride, 0.0f,
+        static_cast<float>(rows - 1)));
+    const std::size_t col = static_cast<std::size_t>(std::clamp(
+        (mouse.x - origin.x) / kStride, 0.0f,
+        static_cast<float>(per_row - 1)));
+    const std::size_t index = row * per_row + col;
+    if (index < n) {
+        ImGui::SetTooltip("dim %zu: %.4f\nmin %.4f  max %.4f",
+                         index, static_cast<double>(v[index]),
+                         static_cast<double>(vmin),
+                         static_cast<double>(vmax));
+    } else {
+        // Trailing space of a partial row: no cell is drawn here, so no
+        // value is claimed — the vector's range alone.
+        ImGui::SetTooltip("min %.4f  max %.4f",
+                          static_cast<double>(vmin),
+                          static_cast<double>(vmax));
     }
 }
 
@@ -192,14 +274,19 @@ void InspectorPanel::render(const core::GraphSnapshot& snap,
         ImGui::TextColored(to_vec4(apeiron::ui::colors::kRed), "FLAGGED");
     }
 
-    // -- embedding: honest scope note ---------------------------------------
-    // The file snapshot carries no per-node vectors (only the header's
-    // embed_dim); the heatmap lands with phase 9c's live IPC sessions.
+    // -- embedding (§4.2 item 4: heatmap when the node carries one) -----
+    // Old snapshots and file-less nodes carry no per-node vector; a live
+    // IPC snapshot — or a fresh export from a session with vectors —
+    // fills node.embedding, and only then does the strip draw. An empty
+    // vector gets the honest line, never a fake strip.
     ImGui::SeparatorText("Embedding");
-    ImGui::Text("snapshot embed_dim: %u", snap.embed_dim);
-    ImGui::TextUnformatted(
-        "(no embedding data in this snapshot — live sessions via IPC, "
-        "phase 9c)");
+    if (node.embedding.empty()) {
+        ImGui::Text("snapshot embed_dim: %u", snap.embed_dim);
+        ImGui::TextUnformatted("(no embedding data for this node)");
+    } else {
+        ImGui::Text("embedding (dim %zu)", node.embedding.size());
+        draw_embedding_strip(node.embedding);
+    }
 
     // -- neighbors table (§4.2: sortable, row click selects) -----------------
     std::vector<NeighborView> views;

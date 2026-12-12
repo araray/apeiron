@@ -12,9 +12,12 @@
 //     and the renderer's degenerate-threshold guard
 //   - §4.2 content preview: the UTF-8-safe byte-budget clip
 //   - §4.2 Mapper membership: the containing Reeb node ids
+//   - §4.2 item 4 embedding heatmap: the vector's own min/max range,
+//     the clamped normalization t (with the flat/NaN/out-of-range
+//     mid-pin), and the cells-per-row wrap math
 //   - the plan's pinned case: a node with missing data (empty label,
-//     degree 0, empty snippet, no neighbors) composes a renderable
-//     model — empty rows, sane badge, no crashes
+//     degree 0, empty snippet, no neighbors, no embedding) composes a
+//     renderable model — empty rows, sane badge, no crashes
 //
 // ============================================================================
 
@@ -27,6 +30,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -244,6 +248,98 @@ TEST(InspectorModel, MapperMembersContaining) {
     EXPECT_TRUE(InspectorPanel::mapper_members_containing(snap, 2).empty());
 }
 
+// ---- §4.2 item 4: embedding heatmap -----------------------------------------
+
+TEST(InspectorModel, EmbeddingRangeIsTheVectorsOwn) {
+    // The normalization range is what THIS vector holds — never the
+    // snapshot's embed_dim metadata, which can disagree freely.
+    const std::vector<float> mixed{0.3f, -1.0f, 0.9f, 0.3f};
+    const auto [mixed_lo, mixed_hi] =
+        InspectorPanel::embedding_range(mixed);
+    EXPECT_FLOAT_EQ(mixed_lo, -1.0f);
+    EXPECT_FLOAT_EQ(mixed_hi, 0.9f);
+
+    // A single cell and an all-equal vector: degenerate ranges.
+    const std::vector<float> solo{2.5f};
+    const auto [solo_lo, solo_hi] = InspectorPanel::embedding_range(solo);
+    EXPECT_FLOAT_EQ(solo_lo, 2.5f);
+    EXPECT_FLOAT_EQ(solo_hi, 2.5f);
+    const std::vector<float> flat(6, 0.25f);
+    const auto [flat_lo, flat_hi] = InspectorPanel::embedding_range(flat);
+    EXPECT_FLOAT_EQ(flat_lo, 0.25f);
+    EXPECT_FLOAT_EQ(flat_hi, 0.25f);
+
+    // Empty vector: {0, 0}; the panel never draws a strip then.
+    const auto [none_lo, none_hi] =
+        InspectorPanel::embedding_range(std::vector<float>{});
+    EXPECT_FLOAT_EQ(none_lo, 0.0f);
+    EXPECT_FLOAT_EQ(none_hi, 0.0f);
+}
+
+TEST(InspectorModel, EmbeddingTNormalizesAndClamps) {
+    const std::vector<float> ramp{0.0f, 0.5f, 1.0f};
+    const auto [lo, hi] = InspectorPanel::embedding_range(ramp);
+    EXPECT_FLOAT_EQ(InspectorPanel::embedding_t(ramp, 0, lo, hi), 0.0f);
+    EXPECT_FLOAT_EQ(InspectorPanel::embedding_t(ramp, 1, lo, hi), 0.5f);
+    EXPECT_FLOAT_EQ(InspectorPanel::embedding_t(ramp, 2, lo, hi), 1.0f);
+
+    // The plain ratio against an explicit, wider range.
+    EXPECT_FLOAT_EQ(InspectorPanel::embedding_t(ramp, 1, 0.0f, 2.0f),
+                     0.25f);
+    // Values outside the given range clamp to the ramp's anchors.
+    const std::vector<float> wide{-1.0f, 0.0f, 2.0f};
+    EXPECT_FLOAT_EQ(InspectorPanel::embedding_t(wide, 0, 0.0f, 1.0f),
+                  0.0f);
+    EXPECT_FLOAT_EQ(InspectorPanel::embedding_t(wide, 2, 0.0f, 1.0f),
+                  1.0f);
+}
+
+TEST(InspectorModel, EmbeddingTNoInformationPinsMidRamp) {
+    // A flat vector has no spread: every cell pins to the ramp's exact
+    // middle, one calm color instead of a divide-by-zero.
+    const std::vector<float> flat(5, 0.4f);
+    const auto [lo, hi] = InspectorPanel::embedding_range(flat);
+    for (std::size_t i = 0; i < flat.size(); ++i) {
+        EXPECT_FLOAT_EQ(InspectorPanel::embedding_t(flat, i, lo, hi),
+                        0.5f);
+    }
+    // An inverted range carries no ordering either: the same pin.
+    EXPECT_FLOAT_EQ(InspectorPanel::embedding_t(flat, 2, 1.0f, 0.0f),
+                     0.5f);
+    // A non-finite cell must never reach viridis's segment cast: it pins.
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const std::vector<float> with_nan{0.0f, nan, 1.0f};
+    EXPECT_FLOAT_EQ(InspectorPanel::embedding_t(with_nan, 1, 0.0f, 1.0f),
+                   0.5f);
+    // An index past the vector: the same no-information pin, never a read
+    // out of range.
+    EXPECT_FLOAT_EQ(InspectorPanel::embedding_t(flat, 99, lo, hi), 0.5f);
+}
+
+TEST(InspectorModel, HeatmapCellsPerRowWrapsToWidth) {
+    // 10 px cells with a 1 px gap (an 11 px stride): k cells need
+    // k*11 − 1 px, so the floor never overflows the width.
+    EXPECT_EQ(InspectorPanel::heatmap_cells_per_row(21.0f, 10.0f, 1.0f),
+              std::size_t{2});
+    EXPECT_EQ(InspectorPanel::heatmap_cells_per_row(31.9f, 10.0f, 1.0f),
+              std::size_t{2});  // three cells would need 32 px
+    EXPECT_EQ(InspectorPanel::heatmap_cells_per_row(32.0f, 10.0f, 1.0f),
+              std::size_t{3});
+    // Widths under one full stride still draw one (clipped) cell.
+    EXPECT_EQ(InspectorPanel::heatmap_cells_per_row(10.0f, 10.0f, 1.0f),
+              std::size_t{1});
+    EXPECT_EQ(InspectorPanel::heatmap_cells_per_row(1.0f, 8.0f, 1.0f),
+              std::size_t{1});
+    // Degenerate widths and NaN: one cell, never a zero row count.
+    EXPECT_EQ(InspectorPanel::heatmap_cells_per_row(0.0f, 10.0f, 1.0f),
+              std::size_t{1});
+    EXPECT_EQ(InspectorPanel::heatmap_cells_per_row(-5.0f, 10.0f, 1.0f),
+              std::size_t{1});
+    EXPECT_EQ(InspectorPanel::heatmap_cells_per_row(
+                  std::numeric_limits<float>::quiet_NaN(), 10.0f, 1.0f),
+              std::size_t{1});
+}
+
 // ---- the plan's pinned case: missing data must still render ---------------------
 
 TEST(InspectorModel, MissingDataNodeProducesRenderableModel) {
@@ -270,6 +366,13 @@ TEST(InspectorModel, MissingDataNodeProducesRenderableModel) {
     EXPECT_EQ(InspectorPanel::preview_clip(snap.nodes[si].snippet),
              std::string{});
     EXPECT_TRUE(InspectorPanel::mapper_members_containing(snap, 1).empty());
+    // §4.2 item 4: no vector on this node either — the honest-line
+    // branch, never a fake strip.
+    EXPECT_TRUE(snap.nodes[si].embedding.empty());
+    const auto [lo, hi] =
+        InspectorPanel::embedding_range(snap.nodes[si].embedding);
+    EXPECT_FLOAT_EQ(lo, 0.0f);
+    EXPECT_FLOAT_EQ(hi, 0.0f);
 
     // kInvalidNode composes the same way (renders "(nothing selected)").
     EXPECT_EQ(InspectorPanel::node_index_of(snap, apeiron::core::kInvalidNode),

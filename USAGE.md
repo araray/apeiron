@@ -131,6 +131,18 @@ The 9a wave adds the **Persistence** panel: **Compute from graph** runs persiste
 
 The 9b wave adds the **Mapper** skeleton panel and the `PATHFIND` flow overlay. The Mapper panel draws the snapshot's Reeb skeleton as draggable, color-graded boxes — interval index, member count and center value on each box, size scaled to the member count, plain ImGui rather than ImNodes — where clicking a box highlights its member nodes on the canvas, clicking an edge highlights the members the two clusters share, and a snapshot without a skeleton says so honestly. Running `PATHFIND` (from the command bar or the inspector's action) paints the canvas with the Viridis pressure field (warm = high pressure), conductivity-width rivers, animated flow particles and the bright, thick primary path; the overlay fades over about five seconds.
 
+The 9c wave adds the live view. With `[ipc] enabled = true` in the config, a running engine listens on a Unix-domain socket. `aprn-viz --connect <path>` attaches to that socket: the visualizer receives a full snapshot once on connect, then only deltas as the graph changes, and either side can disconnect and reconnect cleanly. Results of CQL statements that travel over IPC are text-only for now. The `[ipc]` settings are shared by both binaries — the engine reads whether and where to listen, the visualizer where to connect:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `false` | The engine listens only when this is on |
+| `socket_path` | `"/tmp/aprn-{pid}.sock"` | Socket path; `{pid}` expands to the engine's process id |
+| `max_clients` | `4` | Visualizers the engine serves at once |
+| `buffer_size_kb` | `1024` | Per-frame payload ceiling, in KiB |
+| `heartbeat_interval_ms` | `5000` | Keep-alive cadence, in milliseconds |
+
+The **Inspector** gains one feature from live data at the same time: a selected node that carries an embedding vector renders it as a Viridis heatmap strip — one colored cell per dimension, wrapped to the panel width, with the cell's raw value and the vector's min/max on hover. Nodes without a vector keep an honest "no embedding data" line.
+
 ## Where to go next
 
 - [Explore the dashboard](docs/guides/exploration.md) and compare a network before and after prediction.
