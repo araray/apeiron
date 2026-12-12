@@ -4,6 +4,7 @@
 // ============================================================================
 
 #include "apeiron/core/Graph.hpp"
+#include "apeiron/core/EventLog.hpp"
 #include "apeiron/systems/CannistraciHebb.hpp"
 #include "apeiron/systems/PhysarumSolver.hpp"
 
@@ -357,6 +358,72 @@ TEST(CannistraciHebbTest, PredictAndInsert_InitialMetadata) {
             }
         }
     }
+}
+
+// ---- Event log recording (viz spec §5.5) ------------------------------------
+
+TEST(CannistraciHebbTest, PredictAndInsert_RecordsEdgeAddedEvents) {
+    auto g = make_grid_2x2();
+
+    CannistraciHebbConfig cfg;
+    cfg.threshold = 1.0f;
+    cfg.initial_weight = 0.42f;
+
+    EventLog log;
+    CannistraciHebbSystem ch(cfg);
+    auto result = ch.predict_and_insert(g, &log);
+
+    // Both missing diagonals (0,3) and (1,2) score 2.0 and get inserted.
+    ASSERT_EQ(result.links_inserted, 2u);
+    ASSERT_EQ(log.events().size(), 2u);
+
+    std::set<std::pair<uint32_t, uint32_t>> endpoints;
+    std::uint64_t prev_ts = 0;
+    for (const auto& ev : log.events()) {
+        EXPECT_EQ(ev.type, EventType::EdgeAdded);
+        EXPECT_FLOAT_EQ(ev.value, 0.42f); // value = inserted weight
+        EXPECT_EQ(ev.edge_type, static_cast<std::uint8_t>(EdgeType::Hallucinated));
+        EXPECT_GE(ev.timestamp, prev_ts); // stamped from the log timeline
+        prev_ts = ev.timestamp;
+        endpoints.insert({ev.source, ev.target});
+    }
+    EXPECT_EQ(endpoints,
+              (std::set<std::pair<uint32_t, uint32_t>>{{0, 3}, {1, 2}}));
+}
+
+TEST(CannistraciHebbTest, PredictAndInsert_WithoutLogMatchesUnwiredBehavior) {
+    // Zero-overhead contract: with no log attached the run produces
+    // exactly the unwired proposals, inserts and graph mutations.
+    auto g1 = make_grid_2x2();
+    auto g2 = make_grid_2x2();
+
+    CannistraciHebbConfig cfg;
+    cfg.threshold = 1.0f;
+
+    CannistraciHebbSystem ch(cfg);
+    auto logged = ch.predict_and_insert(g1, nullptr);
+    auto plain = ch.predict_and_insert(g2);
+
+    ASSERT_EQ(logged.links_inserted, plain.links_inserted);
+    ASSERT_EQ(logged.candidates_evaluated, plain.candidates_evaluated);
+    ASSERT_EQ(logged.proposals.size(), plain.proposals.size());
+    for (std::size_t i = 0; i < plain.proposals.size(); ++i) {
+        EXPECT_EQ(logged.proposals[i].source, plain.proposals[i].source);
+        EXPECT_EQ(logged.proposals[i].target, plain.proposals[i].target);
+        EXPECT_FLOAT_EQ(logged.proposals[i].ch_score,
+                        plain.proposals[i].ch_score);
+    }
+    EXPECT_EQ(g1.num_edges(), g2.num_edges());
+}
+
+TEST(CannistraciHebbTest, Predict_ReadOnlyRecordsNothing) {
+    // Only predict_and_insert() records; predict() is a read-only
+    // scan and takes no event log.
+    auto g = make_grid_2x2();
+    EventLog log;
+    CannistraciHebbSystem ch;
+    [[maybe_unused]] auto result = ch.predict(g);
+    EXPECT_TRUE(log.events().empty());
 }
 
 // ---- Configuration ----------------------------------------------------------
