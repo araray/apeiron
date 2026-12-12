@@ -392,6 +392,7 @@ target_link_libraries(apeiron_viz_core PUBLIC apeiron_core)
 if(APEIRON_BUILD_VIZ)
     add_library(apeiron_viz STATIC
         src/viz/GraphRenderer.cpp
+        src/viz/InspectorPanel.cpp
         src/viz/VizEngine.cpp
         src/viz/Theme.cpp
     )
@@ -519,6 +520,8 @@ if(BUILD_TESTING)
         tests/test_camera2d.cpp
         # Tier-3: GraphRenderer §4.1 decision math (header-inline — every tree)
         tests/test_graph_renderer_math.cpp
+        # Tier-3: InspectorPanel §4.2 model helpers (header-inline)
+        tests/test_inspector_model.cpp
     )
 
     target_link_libraries(apeiron_tests PRIVATE

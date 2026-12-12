@@ -1,0 +1,189 @@
+// include/apeiron/viz/InspectorPanel.hpp
+// ============================================================================
+// Apeiron — InspectorPanel (viz spec §4.2)
+// ============================================================================
+//
+// The right-hand detail pane for the selected graph node:
+//   - header line "Node <id> — <label> — community <c> (<n> members)"
+//     with the community color swatch,
+//   - wrapped content preview (UTF-8-safe 500-byte clip),
+//   - metrics: degree + sheaf score with a CONSISTENT/FLAGGED badge
+//     (the §4.1.1 border ramp collapsed to its two anchor colors),
+//   - the honest embedding note (file snapshots carry no vectors),
+//   - the sortable neighbors table; a row click selects that neighbor,
+//   - actions — "Run Physarum to...", "Predict links", "Check
+//     consistency" emit CQL through the CqlSink; "Show in Mapper"
+//     reveals the containing Reeb node's members in the footer, each
+//     member clickable through the SelectionSink.
+//
+// The header stays ImGui-free (the draw declaration takes plain floats and
+// the two sink types from the shared 8d contract, apeiron/viz/panels.hpp)
+// so the always-built test suite can exercise the model helpers without
+// linking apeiron_viz; InspectorPanel.cpp is the only TU that includes
+// <imgui.h> here. The pure model decisions are defined inline below.
+//
+// CQL syntax note (docs/CQL_USAGE.md grammar, verified against the
+// parser): PREDICT and CONSISTENCY accept named arguments only — a bare
+// node id after either keyword is a trailing-token parse error — so the
+// actions emit the documented forms ("PREDICT", "CONSISTENCY
+// threshold=1.0"); PATHFIND requires the literal TO between its two node
+// ids ("PATHFIND <src> TO <dst>").
+//
+// ============================================================================
+
+#pragma once
+
+#include "apeiron/core/GraphSnapshot.hpp"
+// The 8d panel contract: CqlSink + SelectionSink (shared, coordinator-
+// owned — panels include it, never edit it).
+#include "apeiron/viz/panels.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace apeiron::viz {
+
+class InspectorPanel {
+public:
+    /// §4.2 consistency badge: the §4.1.1 sheaf border-ramp decision
+    /// collapsed to the two terminal-palette colors the panel labels it
+    /// with (apeiron::ui::colors::kGreen / kRed).
+    enum class SheafBadge : uint8_t {
+        Consistent,  ///< score under the threshold (ramp not yet red)
+        Flagged,     ///< at/over the threshold (ramp fully red)
+    };
+
+    /// One neighbors-table row. Snapshot edges carry node *indices* (the
+    /// renderer's snap.nodes[edge.source] convention) while the panel and
+    /// the SelectionSink speak node *ids* (pick_node's currency), so rows
+    /// carry the endpoint node's id field.
+    struct NeighborRow {
+        uint32_t neighbor_id;
+        uint8_t  edge_type;
+        float    weight;
+        float    conductivity;
+    };
+
+    /// Draw the pane. `origin_x/y` + `width/height` are the right-side
+    /// pane rect in screen coordinates (the app computes it; the pane is
+    /// placed there every frame). `selected` is a graph node id
+    /// (core::kInvalidNode or an unknown id → "(nothing selected)").
+    /// All cross-panel effects travel through the two sinks; an unwired
+    /// (empty) sink is skipped, never called.
+    void render(const core::GraphSnapshot& snap, uint32_t selected,
+               float origin_x, float origin_y, float width, float height,
+               const CqlSink& cql, const SelectionSink& selection) const;
+
+    // -- pure model helpers (inline: exercised by the GUI-less suite) ------
+
+    /// Index of the node whose id == `node_id`; snap.nodes.size() when no
+    /// such node (kInvalidNode and unknown ids land there). Snapshot
+    /// writers keep id == index, but a hand-loaded file need not, so the
+    /// panel resolves ids through this rather than trusting node.id == i.
+    [[nodiscard]] static std::size_t node_index_of(
+        const core::GraphSnapshot& snap, uint32_t node_id) {
+        for (std::size_t i = 0; i < snap.nodes.size(); ++i) {
+            if (snap.nodes[i].id == node_id) return i;
+        }
+        return snap.nodes.size();
+    }
+
+    /// The selected node's incident edges as table rows, one row per
+    /// matching edge side (a self-loop counts once; parallel edges keep
+    /// their own rows), sorted by neighbor id. Corrupt edge ids (an
+    /// endpoint >= nodes.size()) are skipped by the snapshot-wide
+    /// convention — they never contribute a row.
+    [[nodiscard]] static std::vector<NeighborRow> neighbors_of(
+        const core::GraphSnapshot& snap, uint32_t node_id) {
+        std::vector<NeighborRow> rows;
+        const std::size_t self = node_index_of(snap, node_id);
+        if (self >= snap.nodes.size()) return rows;
+        for (const auto& edge : snap.edges) {
+            if (edge.source >= snap.nodes.size() ||
+                edge.target >= snap.nodes.size()) {
+                continue;  // corrupt snapshot: skip rather than crash
+            }
+            if (edge.source == self) {
+                rows.push_back({snap.nodes[edge.target].id, edge.type,
+                                edge.weight, edge.conductivity});
+            } else if (edge.target == self) {
+                rows.push_back({snap.nodes[edge.source].id, edge.type,
+                                edge.weight, edge.conductivity});
+            }
+        }
+        // Ties (parallel edges to one neighbor) keep edge order.
+        std::stable_sort(rows.begin(), rows.end(),
+                          [](const NeighborRow& a, const NeighborRow& b) {
+                              return a.neighbor_id < b.neighbor_id;
+                          });
+        return rows;
+    }
+
+    /// §4.2 badge decision, matching the renderer's sheaf_threshold
+    /// semantics: at/over the threshold the §4.1.1 ramp is fully red,
+    /// so >= threshold flags. A degenerate threshold (<= 0) degrades to
+    /// the renderer's sheaf_ramp_t guard — any positive score flags,
+    /// zero-or-below does not (no divide-by-zero, no universal flagging).
+    [[nodiscard]] static SheafBadge badge_for(
+        float sheaf_score, float threshold = 1.0f) noexcept {
+        if (threshold <= 0.0f) {
+            return sheaf_score > 0.0f ? SheafBadge::Flagged
+                                     : SheafBadge::Consistent;
+        }
+        return sheaf_score >= threshold ? SheafBadge::Flagged
+                                      : SheafBadge::Consistent;
+    }
+
+    /// First `max_chars` bytes of `text`, cut back to a UTF-8 character
+    /// boundary — the GraphRenderer.cpp clip_utf8 rule (the byte budget
+    /// walks back over continuation bytes to the containing character's
+    /// lead byte; a malformed leading byte clips to empty, never out of
+    /// range).
+    [[nodiscard]] static std::string preview_clip(
+        std::string_view text, std::size_t max_chars = 500) {
+        if (text.size() <= max_chars) return std::string(text);
+        std::size_t cut = max_chars;
+        while (cut > 0 &&
+               (static_cast<unsigned char>(text[cut]) & 0xC0u) == 0x80u) {
+            --cut;
+        }
+        return std::string(text.substr(0, cut));
+    }
+
+    /// The Reeb node ids whose members vector contains `node_id`, in
+    /// mapper_nodes order; empty when the snapshot carries no Mapper
+    /// skeleton or the node sits in no cluster.
+    [[nodiscard]] static std::vector<uint32_t> mapper_members_containing(
+        const core::GraphSnapshot& snap, uint32_t node_id) {
+        std::vector<uint32_t> reeb_ids;
+        for (const auto& reeb : snap.mapper_nodes) {
+            if (std::find(reeb.members.begin(), reeb.members.end(),
+                          node_id) != reeb.members.end()) {
+                reeb_ids.push_back(reeb.id);
+            }
+        }
+        return reeb_ids;
+    }
+
+private:
+    /// Neighbors-table sort key (§4.2: clickable headers) — the table
+    /// columns in order.
+    enum class SortColumn : uint8_t {
+        Id, Label, Type, Weight, Conductivity,
+    };
+
+    /// Per-frame interactive state. render() stays const (the renderer's
+    /// const-render-with-mutable-blend-tracks precedent): the widgets'
+    /// own values — the Physarum target, the table sort, the Mapper
+    /// footer reveal — are UI state, not model state.
+    mutable int pathfind_target_ = 0;
+    mutable SortColumn sort_column_ = SortColumn::Id;
+    mutable bool sort_ascending_ = true;
+    mutable bool show_mapper_members_ = false;
+};
+
+} // namespace apeiron::viz
