@@ -543,6 +543,9 @@ if(BUILD_TESTING)
         tests/test_event_log.cpp
         # Tier-3: IPC framing + codecs loopback (viz spec §6.2/§6.3)
         tests/test_ipc_framing.cpp
+        # 9c: IPC transport hardening (split-prefix stitching, timeout
+        # deadlines, oversized guard, 10k-frame stress; viz spec §6.5)
+        tests/test_ipc_transport.cpp
         # T2-02/T2-03: durability (CoW superblock + resize)
         tests/test_durability.cpp
         # T2-07/T2-08: structured-field ingestion + ingest ergonomics tests

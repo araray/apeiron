@@ -38,16 +38,36 @@ namespace {
 constexpr std::size_t kReceiveChunk = 64 * 1024;
 
 /// True when the descriptor is readable (or hangup/error) within the
-/// timeout, false on timeout or bad descriptor.
+/// timeout, false on timeout or bad descriptor. A signal landing mid-
+/// poll re-arms with the time still owed instead of surfacing as a
+/// bogus timeout (the engine's console handlers do raise signals).
 [[nodiscard]] bool wait_readable(int fd, uint32_t timeout_ms)
 {
     if (fd < 0) return false;
-    ::pollfd pfd{};
-    pfd.fd = fd;
-    pfd.events = POLLIN;
-    const int ready = ::poll(&pfd, 1, static_cast<int>(timeout_ms));
-    if (ready <= 0) return false;  // timeout or poll failure
-    return (pfd.revents & (POLLIN | POLLERR | POLLHUP)) != 0;
+    const auto deadline = std::chrono::steady_clock::now() +
+                         std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        const auto remaining_ms = std::chrono::duration_cast<
+            std::chrono::milliseconds>(deadline -
+            std::chrono::steady_clock::now())
+            .count();
+        int wait_ms = 0;
+        if (remaining_ms > 0) {
+            // poll() takes an int; clamp the u32 budget to the largest
+            // wait it can express.
+            wait_ms = remaining_ms > 0x7FFF'FFFF
+                          ? 0x7FFF'FFFF
+                          : static_cast<int>(remaining_ms);
+        }
+        ::pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        const int ready = ::poll(&pfd, 1, wait_ms);
+        if (ready > 0) {
+            return (pfd.revents & (POLLIN | POLLERR | POLLHUP)) != 0;
+        }
+        if (ready == 0 || errno != EINTR) return false;  // timed out / hard error
+    }
 }
 
 /// Suppresses SIGPIPE-as-signal on platforms where the socket option
@@ -97,13 +117,23 @@ void quiet_pipe_signals(int fd)
     if (fd < 0) return {};
     if (!wait_readable(fd, timeout_ms)) return {};
 
-    std::vector<std::byte> chunk(kReceiveChunk);
-    const ssize_t n = ::recv(fd, chunk.data(), kReceiveChunk, 0);
-    if (n > 0) {
-        chunk.resize(static_cast<std::size_t>(n));
-        return chunk;
+    // A landing zone reused across calls: recv() needs its full chunk
+    // size every time, and re-zeroing 64 KiB per poll would dominate the
+    // small-frame hot path (§6.5 throughput budget), so the scratch
+    // keeps its storage for the thread instead.
+    thread_local std::vector<std::byte> scratch(kReceiveChunk);
+    ssize_t n = ::recv(fd, scratch.data(), kReceiveChunk, 0);
+    while (n < 0 && errno == EINTR) {
+        // poll() already vouched for readability; a signal merely
+        // interrupted the attempt, so take the bytes that are there.
+        n = ::recv(fd, scratch.data(), kReceiveChunk, 0);
     }
-    if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) {
+    if (n > 0) {
+        const auto* first = scratch.data();
+        return std::vector<std::byte>(first,
+                                     first + static_cast<std::size_t>(n));
+    }
+    if (n == 0 || (n < 0 && errno != EAGAIN)) {
         // Peer closed (graceful EOF or reset): drop our side too.
         ::close(fd);
         fd = -1;

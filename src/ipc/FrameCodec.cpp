@@ -10,12 +10,15 @@
 // extract_frame is a pure buffer operation (partial frames accumulate,
 // oversized declarations are refused), while send_frame/receive_frame
 // pump a Connection: receive_frame preserves partial reads across calls
-// so a frame split over several packets is stitched transparently.
+// so a frame split over several packets is stitched transparently, and
+// bounds the total wait to the caller's budget so a peer trickling
+// bytes just inside every window cannot stall a poll forever.
 //
 // ============================================================================
 
 #include "apeiron/ipc/Protocol.hpp"
 
+#include <chrono>
 #include <stdexcept>
 
 namespace apeiron::ipc {
@@ -80,6 +83,11 @@ bool receive_frame(Connection& connection, std::vector<std::byte>& buffered,
                   uint32_t timeout_ms, IncomingFrame& out,
                   std::size_t max_payload_bytes)
 {
+    // The budget bounds the WHOLE call (Protocol.hpp: "bounded by
+    // timeout_ms overall polling"), not each poll: partial arrivals
+    // shrink the time still owed instead of restarting the window.
+    const auto deadline = std::chrono::steady_clock::now() +
+                         std::chrono::milliseconds(timeout_ms);
     for (;;) {
         std::vector<std::byte> payload;
         const FrameStatus status =
@@ -94,8 +102,18 @@ bool receive_frame(Connection& connection, std::vector<std::byte>& buffered,
             return true;
         }
 
-        // Incomplete: pull whatever the peer sent in the meantime.
-        std::vector<std::byte> chunk = connection.receive(timeout_ms);
+        // Incomplete: pull whatever the peer sent in the meantime,
+        // within the time still owed — never past the deadline.
+        const auto remaining_ms = std::chrono::duration_cast<
+            std::chrono::milliseconds>(deadline -
+            std::chrono::steady_clock::now())
+            .count();
+        if (remaining_ms <= 0) return false;  // out of budget; partials stay
+        const auto wait_ms =
+            static_cast<uint32_t>(remaining_ms > 0xFFFF'FFFFLL
+                                       ? 0xFFFF'FFFFLL
+                                       : remaining_ms);
+        std::vector<std::byte> chunk = connection.receive(wait_ms);
         if (chunk.empty()) {
             if (!connection.is_connected()) {
                 buffered.clear();  // peer gone: partials are void
