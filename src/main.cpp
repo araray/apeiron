@@ -151,7 +151,9 @@ int cmd_init(const std::string &path_str, const std::string &config_path = {}) {
     // Register the persisted TopologyComponent column up front so query
     // sessions (opened read-only) can read cluster/community/persistence
     // values without needing write access to self-register.
-    apeiron::systems::ensure_topology_component(arena);
+    if (!apeiron::systems::ensure_topology_component(arena)) {
+      std::cerr << "Warning: TopologyComponent registration failed.\n";
+    }
     arena.flush();
 
     std::cout << "Arena created successfully.\n";
