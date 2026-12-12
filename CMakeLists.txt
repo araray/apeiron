@@ -418,6 +418,8 @@ add_library(apeiron_ipc STATIC
     src/ipc/UnixConnection.cpp
     src/ipc/Protocol.cpp
     src/ipc/IpcConfig.cpp
+    # 9c: engine-side server — listener, event fan-out, CQL bridge (§6.4)
+    src/ipc/IpcServer.cpp
 )
 target_link_libraries(apeiron_ipc PUBLIC apeiron_core)
 
@@ -545,6 +547,8 @@ if(BUILD_TESTING)
         tests/test_ipc_framing.cpp
         # T2-02/T2-03: durability (CoW superblock + resize)
         tests/test_durability.cpp
+        # 9c: engine-side IPC server over a real arena (viz spec §6.4)
+        tests/test_ipc_engine.cpp
         # T2-07/T2-08: structured-field ingestion + ingest ergonomics tests
         tests/test_structured_ingest.cpp
         # T2-11: curation commands (link/unlink/delete/tag/note/edit-meta)

@@ -14,6 +14,9 @@
 // T2-16: plugin autoload (spec v1r1 §Plug-in Mechanisms)
 #include "apeiron/systems/PluginManager.hpp"
 
+// 9c: engine-side viz IPC server + [ipc] config (viz spec §6.4/§6.5).
+#include "apeiron/ipc/IpcServer.hpp"
+
 #include <confy/Config.hpp>
 
 #include <cctype>
@@ -2627,6 +2630,54 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
       session_opt ? session_opt->executor_context() : demo_ctx;
   apeiron::query::Executor executor(exec_ctx);
 
+  // 9c (viz spec §6.4): the engine-side IPC server. [ipc].enabled opens
+  // the Unix-socket listener over this session — every event recorded in
+  // the session log fans out to connected visualizers, and CQL arriving
+  // from the viz runs through the same executor. The server stays up
+  // across the dashboard ↔ REPL switches below and is unwired once, at
+  // the scope's single exit; a disabled or unbindable config leaves the
+  // engine exactly as before.
+  const apeiron::ipc::IpcConfig ipc_cfg =
+      apeiron::ipc::IpcConfig::load(config_path);
+  std::unique_ptr<apeiron::ipc::IpcServer> ipc_server;
+  if (!ipc_cfg.enabled) {
+    // Listener off unless asked: silent by design (a per-run line would
+    // be noise for every non-viz invocation).
+  } else if (!session_opt) {
+    std::cerr << "aprn: IPC enabled but no arena is open — continuing "
+                 "without IPC\n";
+  } else {
+    ipc_server = apeiron::ipc::IpcServer::start(
+        ipc_cfg, apeiron::ipc::IpcServer::Delegates{
+            [&session = *session_opt]() {
+              return apeiron::core::GraphSnapshot::from_session(
+                  session, /*include_persistence=*/true,
+                  /*include_mapper=*/true, /*include_layout=*/true);
+            },
+            [&executor](uint32_t id,
+                         const std::string &cql)
+                -> std::pair<bool, std::string> {
+              // The server serializes this against other IPC-side
+              // executions only — an interactive-thread CQL run may
+              // still overlap (IpcServer.hpp's honest-limitation note).
+              (void)id;
+              const apeiron::query::QueryResult result = executor.run(cql);
+              return {result.success, result.message};
+            }});
+    if (ipc_server) {
+      std::cerr << "aprn: IPC listening on "
+                << ipc_cfg.resolved_socket_path() << "\n";
+      // The single event source (§5.5/§6): every record() — REPL
+      // executor activity and dashboard-driven automata ticks alike —
+      // funnels through the log's hook into the server's queue.
+      session_opt->event_log().set_event_hook(
+          [&ipc_server](const apeiron::core::GraphEvent &ev) {
+            ipc_server->enqueue(ev);
+          });
+    }
+    // A bind failure already said why on stderr (IpcServer::start).
+  }
+
   // Shared dashboard (also the shell's :tui escape). Live refresh runs at
   // [tui].refresh_rate_ms; automata steps at [automata].scan_interval_ms.
   const auto history_lines = static_cast<std::size_t>(
@@ -2667,6 +2718,16 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
       if (!response.output.empty()) std::cout << response.output << "\n";
       if (response.action == apeiron::ui::ShellResponse::Action::Exit) break;
     }
+  }
+
+  // 9c: unwire the IPC fan-out before the scope ends — the hook must not
+  // fire into a server that is going away (clearing it under the log's
+  // lock also proves no hook call is still in flight), and the server
+  // must stop before the session it observes dies. Same discipline as
+  // the automata->stop() above; covers the dashboard and REPL phases.
+  if (ipc_server) {
+    session_opt->event_log().set_event_hook(nullptr);
+    ipc_server->stop();
   }
   return 0;
 #else
