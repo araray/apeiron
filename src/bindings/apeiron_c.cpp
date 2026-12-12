@@ -101,6 +101,10 @@ aprn_arena_t* aprn_arena_open(const char* path,
                               int create,
                               int read_only) {
     clear_error();
+    if (path == nullptr) {
+        set_error("NULL path");
+        return nullptr;
+    }
     try {
         apeiron::core::ArenaOptions opts{
             .path = path,
@@ -109,6 +113,22 @@ aprn_arena_t* aprn_arena_open(const char* path,
             .create_if_missing = (create != 0),
             .read_only = (read_only != 0),
         };
+
+        // Header contract: when the file already exists, size_mb is ignored —
+        // the size is derived from the file. Passing a stale size_mb would
+        // remap a wrong-sized window (or silently extend the file) and
+        // serve garbage blob/vector data while the superblock still looks
+        // sane. (Rust-bindings audit, README item 3.)
+        std::error_code ec;
+        if (std::filesystem::exists(opts.path, ec)) {
+            const auto file_size = std::filesystem::file_size(opts.path, ec);
+            if (!ec && file_size > 0) {
+                constexpr std::size_t kMiB = 1024ULL * 1024ULL;
+                opts.size_mb = static_cast<std::size_t>(
+                    (file_size + kMiB - 1) / kMiB);
+            }
+        }
+
         auto handle = std::make_unique<aprn_arena_t>();
         handle->arena = std::make_unique<apeiron::core::HyperArena>(opts);
         return handle.release();

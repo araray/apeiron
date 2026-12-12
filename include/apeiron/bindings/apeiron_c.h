@@ -75,8 +75,11 @@ typedef struct aprn_pipeline_t aprn_pipeline_t;
 /// Create or open an arena file.
 ///
 /// @param path          Path to the arena file (UTF-8).
-/// @param size_mb       Size in MiB (ignored if file exists and read_only).
-/// @param entity_cap    Entity capacity (ignored if file exists).
+/// @param size_mb       Size in MiB. Ignored when the file already exists —
+///                     the actual file size is used instead (reopening with
+///                     a stale size_mb would remap a wrong-sized window
+///                     and serve garbage data).
+/// @param entity_cap    Entity capacity (used only when creating).
 /// @param create        If true, create the file if it doesn't exist.
 /// @param read_only     If true, open in read-only mode.
 /// @returns             Arena handle, or NULL on error (check aprn_last_error).

@@ -18,6 +18,8 @@
 //   [HNSWHeader: 256 bytes]
 //   [Node entries: max_nodes * node_entry_size bytes]
 //   [Upper-layer pool: remaining space]
+//   [Edge store (T2-01): reservation at the tail, growing downward
+//    from the region end — HNSW growth is capped below it]
 //
 // References:
 //   Malkov & Yashunin, "Efficient and robust approximate nearest neighbor
@@ -168,7 +170,9 @@ public:
     /// must return a valid pointer for it).
     ///
     /// @param eid The entity to insert.
-    /// @returns The internal node ID, or std::nullopt if the index is full.
+    /// @returns The internal node ID, or std::nullopt if the index is
+    ///          full or the next entry would cross the graph-region
+    ///          ceiling (the edge-store reservation carved at the tail).
     [[nodiscard]] std::optional<uint32_t> insert(EntityId eid);
 
     // -- Search -------------------------------------------------------------
@@ -236,7 +240,6 @@ private:
     HNSWHeader*   header_     = nullptr;  ///< Start of graph region
     std::byte*    nodes_base_ = nullptr;  ///< Start of node entries
     std::byte*    upper_base_ = nullptr;  ///< Start of upper-layer pool
-    std::size_t   upper_capacity_ = 0;    ///< Total bytes for upper pool
     HyperArena*   arena_      = nullptr;  ///< Owning arena (graph_used sync)
 
     std::size_t   node_entry_size_ = 0;   ///< Bytes per node entry (meta + M0 neighbors)
@@ -269,8 +272,16 @@ private:
     upper_neighbors_mut(uint32_t node_id, uint8_t layer);
 
     /// Allocate upper layer storage for a node being inserted at the given level.
+    /// Fails cleanly (std::nullopt) when the block would cross the
+    /// graph-region ceiling — the edge-store reservation stays untouched.
     /// @returns Byte offset into the upper pool.
-    [[nodiscard]] uint32_t alloc_upper(uint8_t level);
+    [[nodiscard]] std::optional<uint32_t> alloc_upper(uint8_t level);
+
+    /// Bytes of the graph region usable by the HNSW index: the full
+    /// region minus the edge-store reservation carved at its tail (T2-01).
+    /// Read from the superblock live, so a store carved mid-session (legacy
+    /// migration) is respected by subsequent inserts.
+    [[nodiscard]] std::size_t graph_region_ceiling() const noexcept;
 
     /// Publish actual graph-region consumption (header + node entries +
     /// upper pool) to the superblock's graph_used field.

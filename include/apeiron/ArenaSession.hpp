@@ -180,6 +180,15 @@ public:
     /// Accessor for reading text by node ID.
     [[nodiscard]] std::string get_text(uint32_t node_id) const;
 
+    /// Persist the session's current graph edges into the arena's edge
+    /// store (EdgeStore::save_graph). Intended for writable sessions that
+    /// mutate the graph after open (e.g., automata-inserted links):
+    /// read-only sessions keep their arenas untouched and report failure.
+    /// Writable legacy arenas are migrated (store carved) by open()
+    /// itself, so this call always faces an existing store.
+    /// @returns true when the edges were persisted.
+    bool persist_edges();
+
 private:
     ArenaSession() = default;
 

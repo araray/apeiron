@@ -67,7 +67,18 @@ void MemoryMap::open_and_map(const MapOptions &opts) {
 
   auto existing_size = static_cast<std::size_t>(file_size.QuadPart);
 
-  if (opts.size > 0 && existing_size < opts.size) {
+  if (opts.access != MapAccess::ReadWrite) {
+    // Read-only opens never mutate the file: a requested size larger than
+    // the file cannot be honored (extending needs write access), so map
+    // exactly what exists.
+    if (existing_size == 0) {
+      ::CloseHandle(file_handle_);
+      file_handle_ = INVALID_HANDLE_VALUE;
+      throw std::invalid_argument("MemoryMap: file is empty: " +
+                                 opts.path.string());
+    }
+    size_ = existing_size;
+  } else if (opts.size > 0 && existing_size < opts.size) {
     // Extend the file
     LARGE_INTEGER new_size{};
     new_size.QuadPart = static_cast<LONGLONG>(opts.size);
@@ -127,6 +138,65 @@ void MemoryMap::flush(bool async) {
       ::FlushFileBuffers(file_handle_);
     }
   }
+}
+
+void MemoryMap::flush(std::size_t byte_offset, std::size_t length,
+                     bool async) {
+  if (data_ == nullptr || length == 0 || byte_offset >= size_) {
+    return;
+  }
+  if (length > size_ - byte_offset) {
+    length = size_ - byte_offset;
+  }
+  auto *view = static_cast<BYTE *>(data_) + byte_offset;
+  ::FlushViewOfFile(view, length);
+  if (!async) {
+    ::FlushFileBuffers(file_handle_);
+  }
+}
+
+void MemoryMap::resize(std::size_t new_size) {
+  if (data_ == nullptr) {
+    throw std::invalid_argument("MemoryMap::resize: not mapped");
+  }
+  if (new_size == 0) {
+    throw std::invalid_argument("MemoryMap::resize: size must be > 0");
+  }
+  if (access_ != MapAccess::ReadWrite) {
+    throw std::invalid_argument("MemoryMap::resize: mapping is read-only");
+  }
+
+  ::FlushViewOfFile(data_, size_);
+  ::FlushFileBuffers(file_handle_);
+  ::UnmapViewOfFile(data_);
+  data_ = nullptr;
+  ::CloseHandle(mapping_handle_);
+  mapping_handle_ = nullptr;
+
+  LARGE_INTEGER end_pos{};
+  end_pos.QuadPart = static_cast<LONGLONG>(new_size);
+  if (!::SetFilePointerEx(file_handle_, end_pos, nullptr, FILE_BEGIN) ||
+      !::SetEndOfFile(file_handle_)) {
+    throw_win_error("SetEndOfFile");
+  }
+
+  DWORD size_hi = static_cast<DWORD>(new_size >> 32);
+  DWORD size_lo = static_cast<DWORD>(new_size & 0xFFFFFFFF);
+  mapping_handle_ = ::CreateFileMappingW(file_handle_, nullptr,
+                                         PAGE_READWRITE, size_hi, size_lo,
+                                         nullptr);
+  if (mapping_handle_ == nullptr) {
+    throw_win_error("CreateFileMappingW");
+  }
+
+  data_ = ::MapViewOfFile(mapping_handle_, FILE_MAP_ALL_ACCESS, 0, 0,
+                         new_size);
+  if (data_ == nullptr) {
+    ::CloseHandle(mapping_handle_);
+    mapping_handle_ = nullptr;
+    throw_win_error("MapViewOfFile");
+  }
+  size_ = new_size;
 }
 
 void MemoryMap::close() {
@@ -214,7 +284,18 @@ void MemoryMap::open_and_map(const MapOptions &opts) {
 
   auto existing_size = static_cast<std::size_t>(st.st_size);
 
-  if (opts.size > 0 && existing_size < opts.size) {
+  if (opts.access != MapAccess::ReadWrite) {
+    // Read-only opens never mutate the file: a requested size larger than
+    // the file cannot be honored (extending needs write access — ftruncate
+    // on an O_RDONLY fd fails outright), so map exactly what exists.
+    if (existing_size == 0) {
+      ::close(fd_);
+      fd_ = -1;
+      throw std::invalid_argument(
+          "MemoryMap: file is empty: " + opts.path.string());
+    }
+    size_ = existing_size;
+  } else if (opts.size > 0 && existing_size < opts.size) {
     // Extend the file to the requested size
     if (::ftruncate(fd_, static_cast<off_t>(opts.size)) < 0) {
       ::close(fd_);
@@ -255,6 +336,70 @@ void MemoryMap::flush(bool async) {
     int flags = async ? MS_ASYNC : MS_SYNC;
     ::msync(data_, size_, flags);
   }
+}
+
+void MemoryMap::flush(std::size_t byte_offset, std::size_t length,
+                     bool async) {
+  if (data_ == nullptr || length == 0 || byte_offset >= size_) {
+    return;
+  }
+  if (length > size_ - byte_offset) {
+    length = size_ - byte_offset;
+  }
+
+  // msync requires page-aligned addresses; round the range outward to the
+  // system page size.
+  long page_size = ::sysconf(_SC_PAGESIZE);
+  const std::size_t page =
+      page_size > 0 ? static_cast<std::size_t>(page_size) : 4096;
+  const std::size_t start =
+      byte_offset - (byte_offset % page);
+  std::size_t end = byte_offset + length;
+  end += (page - (end % page)) % page;
+  const std::size_t flush_len = end - start;
+
+  auto *addr = static_cast<char *>(data_) + start;
+  int flags = async ? MS_ASYNC : MS_SYNC;
+  ::msync(addr, flush_len, flags);
+}
+
+void MemoryMap::resize(std::size_t new_size) {
+  if (data_ == nullptr) {
+    throw std::invalid_argument("MemoryMap::resize: not mapped");
+  }
+  if (new_size == 0) {
+    throw std::invalid_argument("MemoryMap::resize: size must be > 0");
+  }
+  if (access_ != MapAccess::ReadWrite) {
+    throw std::invalid_argument("MemoryMap::resize: mapping is read-only");
+  }
+
+  const int prot = PROT_READ | PROT_WRITE; // ReadWrite-only past the guard
+
+  if (::msync(data_, size_, MS_SYNC) != 0) {
+    throw_errno("msync");
+  }
+  ::munmap(data_, size_);
+  data_ = nullptr;
+
+  if (::ftruncate(fd_, static_cast<off_t>(new_size)) < 0) {
+    const int truncate_errno = errno;
+    // Best effort: re-establish the old mapping so the object stays
+    // usable after the failed resize.
+    void *old = ::mmap(nullptr, size_, prot, MAP_SHARED, fd_, 0);
+    if (old != MAP_FAILED) {
+      data_ = old;
+    }
+    errno = truncate_errno;
+    throw_errno("ftruncate");
+  }
+
+  data_ = ::mmap(nullptr, new_size, prot, MAP_SHARED, fd_, 0);
+  if (data_ == MAP_FAILED) {
+    data_ = nullptr;
+    throw_errno("mmap");
+  }
+  size_ = new_size;
 }
 
 void MemoryMap::close() {

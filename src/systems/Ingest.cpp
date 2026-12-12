@@ -5,12 +5,17 @@
 
 #include "apeiron/systems/Ingest.hpp"
 
+#include <confy/Config.hpp>
+
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -997,7 +1002,265 @@ void extract_json_strings(std::string_view json,
     }
 }
 
+/// Legacy JSONL text extraction (T2-07: factored out of read_documents so the
+/// structured reader can fall back to exactly the old behavior). Searches the
+/// `"text_col"` substring anywhere in the line and hand-decodes the string
+/// value that follows. Returns std::nullopt when nothing usable is found
+/// (mirroring the historical skip semantics, including empty values).
+std::optional<std::string>
+extract_jsonl_text_field(std::string_view line, const std::string& text_col) {
+    std::string search_key = "\"" + text_col + "\"";
+    auto key_pos = line.find(search_key);
+    if (key_pos == std::string::npos) return std::nullopt;
+
+    auto colon_pos = line.find(':', key_pos + search_key.size());
+    if (colon_pos == std::string::npos) return std::nullopt;
+
+    // Find the value start (skip whitespace)
+    auto val_start = colon_pos + 1;
+    while (val_start < line.size() &&
+           std::isspace(static_cast<unsigned char>(line[val_start]))) {
+        ++val_start;
+    }
+
+    if (val_start >= line.size() || line[val_start] != '"') {
+        return std::nullopt;
+    }
+
+    // Extract the string value
+    ++val_start;
+    std::string value;
+    while (val_start < line.size() && line[val_start] != '"') {
+        if (line[val_start] == '\\' && val_start + 1 < line.size()) {
+            ++val_start;
+            switch (line[val_start]) {
+                case 'n':  value += '\n'; break;
+                case 't':  value += '\t'; break;
+                case '\\': value += '\\'; break;
+                case '"':  value += '"';  break;
+                default:   value += line[val_start]; break;
+            }
+        } else {
+            value += line[val_start];
+        }
+        ++val_start;
+    }
+
+    if (value.empty()) return std::nullopt;
+    return value;
+}
+
+/// True for JSON values usable as auto-detected metadata (T2-07): strings,
+/// numbers and booleans. Containers and nulls are left out of auto mode
+/// (an explicit mapping may still name them).
+bool is_json_scalar(const confy::Value& v) {
+    return v.is_string() || v.is_number() || v.is_boolean();
+}
+
+/// Parse a JSON value as a float array (T2-07). Returns an empty vector
+/// when the value is not an array of finite numbers.
+std::vector<float> parse_json_float_array(const confy::Value& v) {
+    std::vector<float> out;
+    if (!v.is_array()) return out;
+    out.reserve(v.size());
+    for (const auto& e : v) {
+        if (!e.is_number()) {
+            out.clear();
+            return out;
+        }
+        const double d = e.get<double>();
+        if (!std::isfinite(d)) {
+            out.clear();
+            return out;
+        }
+        out.push_back(static_cast<float>(d));
+    }
+    return out;
+}
+
+/// Parse a CSV cell as a float array (T2-07 vector-column detection).
+/// Accepted forms: bracketed `[a, b, c]`, or at least two bare numbers
+/// separated by `;`/`,`/whitespace. A bare single number is a scalar, not a
+/// vector, so plain numeric columns ("year") are never misdetected.
+std::optional<std::vector<float>>
+parse_float_array_cell(std::string_view cell) {
+    auto t = trim(cell);
+    if (t.empty()) return std::nullopt;
+
+    bool bracketed = false;
+    if (t.front() == '[' && t.back() == ']' && t.size() >= 2) {
+        bracketed = true;
+        t = trim(t.substr(1, t.size() - 2));
+        if (t.empty()) return std::nullopt;
+    }
+
+    auto is_sep = [](char c) {
+        return c == ',' || c == ';' ||
+               std::isspace(static_cast<unsigned char>(c)) != 0;
+    };
+
+    std::vector<float> values;
+    std::size_t i = 0;
+    while (i < t.size()) {
+        while (i < t.size() && is_sep(t[i])) ++i;
+        if (i >= t.size()) break;
+        std::size_t j = i;
+        while (j < t.size() && !is_sep(t[j])) ++j;
+
+        const std::string token(t.substr(i, j - i));
+        char* end = nullptr;
+        errno = 0;
+        const double d = std::strtod(token.c_str(), &end);
+        if (end == nullptr || end != token.c_str() + token.size() ||
+            !std::isfinite(d)) {
+            return std::nullopt;
+        }
+        values.push_back(static_cast<float>(d));
+        i = j;
+    }
+
+    if (values.empty()) return std::nullopt;
+    if (!bracketed && values.size() < 2) return std::nullopt;
+    return values;
+}
+
+/// Convert a CSV metadata cell to a JSON value (T2-07): integer-looking
+/// cells become integers, other fully-parsed numerics become floats, and
+/// everything else stays a string. Empty cells yield std::nullopt (the
+/// field is skipped for that row, mirroring absent JSONL keys).
+std::optional<confy::Value> csv_cell_value(std::string_view cell) {
+    auto t = trim(cell);
+    if (t.empty()) return std::nullopt;
+
+    std::size_t digits_start = (t.front() == '-' || t.front() == '+') ? 1 : 0;
+    bool int_like = digits_start < t.size();
+    for (std::size_t i = digits_start; int_like && i < t.size(); ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(t[i]))) int_like = false;
+    }
+    if (int_like) {
+        try {
+            return confy::Value(std::stoll(std::string(t)));
+        } catch (const std::exception&) {
+            // out of int64 range — fall through to the float parse
+        }
+    }
+
+    const std::string s(t);
+    char* end = nullptr;
+    errno = 0;
+    const double d = std::strtod(s.c_str(), &end);
+    if (end != nullptr && end == s.c_str() + s.size() && std::isfinite(d)) {
+        return confy::Value(d);
+    }
+    return confy::Value(s);
+}
+
+/// The embedding column name that applies for a given mapping: an explicit
+/// mapping is honored verbatim; the auto convention looks for the field
+/// literally named "embedding".
+std::string effective_embedding_column(const FieldMapping& mapping) {
+    return mapping.from_mapping_file ? mapping.embedding_column
+                                    : std::string("embedding");
+}
+
+/// Append one record-shaped JSON object as a StructuredDocument (T2-07).
+/// Returns false when the object has no usable top-level text string under
+/// the mapping's text column — the caller then falls back to the legacy
+/// text-only extraction for this record.
+bool append_record_from_json_object(const confy::Value& obj,
+                                   const FieldMapping& mapping,
+                                   std::vector<StructuredDocument>& out) {
+    if (!obj.is_object() || !obj.contains(mapping.text_column)) {
+        return false;
+    }
+    const auto& text_value = obj.at(mapping.text_column);
+    if (!text_value.is_string()) return false;
+    auto text = text_value.get<std::string>();
+    if (text.empty()) return false;
+
+    StructuredDocument doc;
+    doc.text = std::move(text);
+
+    const std::string embed_col = effective_embedding_column(mapping);
+    if (!embed_col.empty() && obj.contains(embed_col)) {
+        doc.embedding = parse_json_float_array(obj.at(embed_col));
+    }
+
+    confy::Value meta = confy::Value::object();
+    if (mapping.from_mapping_file) {
+        for (const auto& name : mapping.metadata_columns) {
+            if (obj.contains(name)) {
+                meta[name] = obj.at(name);
+            }
+        }
+    } else {
+        for (auto it = obj.begin(); it != obj.end(); ++it) {
+            if (it.key() == mapping.text_column || it.key() == embed_col) {
+                continue;
+            }
+            if (is_json_scalar(it.value())) {
+                meta[it.key()] = it.value();
+            }
+        }
+    }
+    if (!meta.empty()) {
+        doc.metadata_json = meta.dump();
+    }
+
+    out.push_back(std::move(doc));
+    return true;
+}
+
+/// Process one JSONL line: the structured record path when the line is an
+/// object with a top-level text column, else the legacy per-line text
+/// extraction (text only, any depth).
+void append_jsonl_line(std::string_view line,
+                       const FieldMapping& mapping,
+                       std::vector<StructuredDocument>& out) {
+    confy::Value obj;
+    try {
+        obj = confy::Value::parse(line);
+    } catch (const std::exception&) {
+        obj = confy::Value();
+    }
+    if (append_record_from_json_object(obj, mapping, out)) {
+        return;
+    }
+    if (auto text = extract_jsonl_text_field(line, mapping.text_column)) {
+        StructuredDocument doc;
+        doc.text = std::move(*text);
+        out.push_back(std::move(doc));
+    }
+}
+
+/// Extensions recognized as ingestable inputs by directory scanning (T2-08).
+bool is_known_input_extension(std::string_view ext) {
+    static constexpr std::array<std::string_view, 11> kKnown = {
+        ".txt", ".csv", ".tsv", ".jsonl", ".ndjson", ".md", ".markdown",
+        ".html", ".htm", ".json", ".pdf",
+    };
+    for (const auto& k : kKnown) {
+        if (ext == k) return true;
+    }
+    return false;
+}
+
+/// Normalize an --ext-style extension token: lowercase, with a leading dot.
+std::string normalize_extension(std::string ext) {
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (!ext.empty() && ext.front() != '.') ext.insert(ext.begin(), '.');
+    return ext;
+}
+
 } // anonymous namespace
+
+// T2-06: narrow public wrapper exposing the file-local CSV parser
+// above to the schema discoverer (and anyone else needing row-level
+// CSV access without the full read_documents pipeline).
+std::vector<std::string> parse_csv_row(std::string_view line) {
+    return parse_csv_line(line);
+}
 
 std::expected<std::vector<std::string>, std::string>
 read_documents(const std::filesystem::path& path,
@@ -1062,45 +1325,10 @@ read_documents(const std::filesystem::path& path,
         while (std::getline(in, line)) {
             if (line.empty()) continue;
 
-            // Simple JSON "text" field extraction (avoids full JSON parser dep)
-            // Look for "text": "..." or "text": '...'
-            std::string search_key = "\"" + text_col + "\"";
-            auto key_pos = line.find(search_key);
-            if (key_pos == std::string::npos) continue;
-
-            auto colon_pos = line.find(':', key_pos + search_key.size());
-            if (colon_pos == std::string::npos) continue;
-
-            // Find the value start (skip whitespace)
-            auto val_start = colon_pos + 1;
-            while (val_start < line.size() &&
-                   std::isspace(static_cast<unsigned char>(line[val_start]))) {
-                ++val_start;
-            }
-
-            if (val_start >= line.size() || line[val_start] != '"') continue;
-
-            // Extract the string value
-            ++val_start;
-            std::string value;
-            while (val_start < line.size() && line[val_start] != '"') {
-                if (line[val_start] == '\\' && val_start + 1 < line.size()) {
-                    ++val_start;
-                    switch (line[val_start]) {
-                        case 'n':  value += '\n'; break;
-                        case 't':  value += '\t'; break;
-                        case '\\': value += '\\'; break;
-                        case '"':  value += '"';  break;
-                        default:   value += line[val_start]; break;
-                    }
-                } else {
-                    value += line[val_start];
-                }
-                ++val_start;
-            }
-
-            if (!value.empty()) {
-                docs.push_back(std::move(value));
+            // Simple JSON "text" field extraction (avoids full JSON parser
+            // dependency); same semantics as extract_jsonl_text_field.
+            if (auto text = extract_jsonl_text_field(line, text_col)) {
+                docs.push_back(std::move(*text));
             }
         }
         return docs;
@@ -1170,6 +1398,394 @@ read_documents(const std::filesystem::path& path,
 }
 
 // ============================================================================
+// Structured Field Mapping (T2-07)
+// ============================================================================
+
+std::expected<FieldMapping, std::string>
+load_field_mapping(const std::filesystem::path& path) {
+    FieldMapping mapping;
+    mapping.from_mapping_file = true;
+
+    try {
+        confy::LoadOptions opts;
+        opts.file_path = path.string();
+        opts.prefix = std::nullopt;      // no environment loading
+        opts.load_dotenv_file = false;
+        confy::Config cfg = confy::Config::load(opts);
+
+        // Absent keys/sections keep the defaults (tolerant contract);
+        // wrong-typed values surface as errors.
+        mapping.text_column =
+            cfg.get<std::string>("mapping.text_column", "text");
+        mapping.embedding_column =
+            cfg.get<std::string>("mapping.embedding_column", "");
+        mapping.primary_key =
+            cfg.get<std::string>("mapping.primary_key", "");
+
+        if (auto cols = cfg.get_optional("mapping.metadata_columns")) {
+            if (!cols->is_array()) {
+                return std::unexpected(
+                    "mapping.metadata_columns must be an array of strings");
+            }
+            for (const auto& c : *cols) {
+                if (!c.is_string()) {
+                    return std::unexpected(
+                        "mapping.metadata_columns entries must be strings");
+                }
+                mapping.metadata_columns.push_back(c.get<std::string>());
+            }
+        }
+
+        if (auto cats = cfg.get_optional("mapping.categorical_columns")) {
+            if (!cats->is_array()) {
+                return std::unexpected(
+                    "mapping.categorical_columns must be an array of strings");
+            }
+            for (const auto& c : *cats) {
+                if (!c.is_string()) {
+                    return std::unexpected(
+                        "mapping.categorical_columns entries must be strings");
+                }
+                mapping.categorical_columns.push_back(c.get<std::string>());
+            }
+        }
+
+        return mapping;
+    } catch (const std::exception& e) {
+        return std::unexpected("Cannot load mapping file " + path.string() +
+                               ": " + e.what());
+    }
+}
+
+// ============================================================================
+// Structured Readers (T2-07)
+// ============================================================================
+
+std::expected<std::vector<StructuredDocument>, std::string>
+read_structured_documents(const std::filesystem::path& path,
+                         InputFormat format,
+                         const FieldMapping& mapping) {
+    std::vector<StructuredDocument> docs;
+
+    // Legacy fallback for a JSON record with no usable text column: run the
+    // historical any-depth string scan over the record's JSON text (text only).
+    auto append_legacy_json = [&docs, &mapping](const std::string& json_text) {
+        std::vector<std::string> plain;
+        extract_json_strings(json_text, plain, mapping.text_column);
+        for (auto& t : plain) {
+            docs.push_back({std::move(t), {}, {}});
+        }
+    };
+
+    if (format == InputFormat::JSONL) {
+        std::ifstream in(path);
+        if (!in) {
+            return std::unexpected("Cannot open file: " + path.string());
+        }
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.empty()) continue;
+            append_jsonl_line(line, mapping, docs);
+        }
+        return docs;
+    }
+
+    if (format == InputFormat::JSON) {
+        std::ifstream in(path);
+        if (!in) {
+            return std::unexpected("Cannot open file: " + path.string());
+        }
+        std::string content{std::istreambuf_iterator<char>(in),
+                            std::istreambuf_iterator<char>()};
+        if (content.empty()) {
+            return docs;
+        }
+
+        confy::Value root;
+        bool parsed = true;
+        try {
+            root = confy::Value::parse(content);
+        } catch (const std::exception&) {
+            parsed = false;
+        }
+
+        if (parsed && root.is_array()) {
+            for (const auto& elem : root) {
+                if (!append_record_from_json_object(elem, mapping, docs)) {
+                    append_legacy_json(elem.dump());
+                }
+            }
+        } else if (parsed && root.is_object()) {
+            if (!append_record_from_json_object(root, mapping, docs)) {
+                append_legacy_json(content);
+            }
+        } else {
+            append_legacy_json(content);
+        }
+        return docs;
+    }
+
+    if (format == InputFormat::CSV) {
+        std::ifstream in(path);
+        if (!in) {
+            return std::unexpected("Cannot open file: " + path.string());
+        }
+        std::string line;
+        if (!std::getline(in, line)) {
+            return std::unexpected("Empty CSV file");
+        }
+        auto headers = parse_csv_line(line);
+
+        auto find_col = [&headers](const std::string& name) -> int {
+            for (int i = 0; i < static_cast<int>(headers.size()); ++i) {
+                if (trim(headers[static_cast<std::size_t>(i)]) == name) {
+                    return i;
+                }
+            }
+            return -1;
+        };
+
+        // Text column: an explicit mapping must name an existing column;
+        // the auto convention falls back to the first column.
+        int text_idx = find_col(mapping.text_column);
+        if (text_idx < 0) {
+            if (mapping.from_mapping_file) {
+                return std::unexpected(
+                    "CSV has no column named '" + mapping.text_column + "'");
+            }
+            text_idx = 0;
+        }
+
+        // Embedding column: an explicit mapping must name an existing column
+        // ("" disables vectors); auto detection probes the first data row.
+        int embed_idx = -1;
+        if (mapping.from_mapping_file) {
+            if (!mapping.embedding_column.empty()) {
+                embed_idx = find_col(mapping.embedding_column);
+                if (embed_idx < 0) {
+                    return std::unexpected(
+                        "CSV has no column named '" +
+                        mapping.embedding_column + "'");
+                }
+            }
+        }
+
+        // Metadata columns only appear with an explicit mapping.
+        std::vector<int> meta_idx;
+        for (const auto& name : mapping.metadata_columns) {
+            int idx = find_col(name);
+            if (idx < 0) {
+                return std::unexpected(
+                    "CSV has no column named '" + name + "'");
+            }
+            meta_idx.push_back(idx);
+        }
+
+        // First non-empty data row (also used by auto vector detection).
+        std::string first_row;
+        bool have_row = false;
+        while (std::getline(in, first_row)) {
+            if (!first_row.empty()) {
+                have_row = true;
+                break;
+            }
+        }
+        if (have_row && !mapping.from_mapping_file) {
+            auto fields0 = parse_csv_line(first_row);
+            for (int i = 0; i < static_cast<int>(headers.size()); ++i) {
+                if (i == text_idx || i >= static_cast<int>(fields0.size())) {
+                    continue;
+                }
+                if (parse_float_array_cell(
+                        fields0[static_cast<std::size_t>(i)])) {
+                    embed_idx = i;
+                    break;
+                }
+            }
+        }
+
+        auto append_row = [&](std::string_view row) {
+            auto fields = parse_csv_line(row);
+            if (text_idx < 0 || text_idx >= static_cast<int>(fields.size())) {
+                return;
+            }
+            auto& text = fields[static_cast<std::size_t>(text_idx)];
+            if (text.empty()) return;
+
+            StructuredDocument doc;
+            doc.text = text;
+
+            if (embed_idx >= 0 &&
+                embed_idx < static_cast<int>(fields.size())) {
+                // A non-parsing cell means no vector for this row; the
+                // provider fills it.
+                if (auto v = parse_float_array_cell(
+                        fields[static_cast<std::size_t>(embed_idx)])) {
+                    doc.embedding = std::move(*v);
+                }
+            }
+
+            confy::Value meta = confy::Value::object();
+            for (std::size_t k = 0; k < meta_idx.size(); ++k) {
+                const int idx = meta_idx[k];
+                if (idx < 0 || idx >= static_cast<int>(fields.size())) {
+                    continue;
+                }
+                if (auto v = csv_cell_value(
+                        fields[static_cast<std::size_t>(idx)])) {
+                    meta[mapping.metadata_columns[k]] = *v;
+                }
+            }
+            if (!meta.empty()) {
+                doc.metadata_json = meta.dump();
+            }
+
+            docs.push_back(std::move(doc));
+        };
+
+        if (have_row) {
+            append_row(first_row);
+            std::string line;
+            while (std::getline(in, line)) {
+                if (line.empty()) continue;
+                append_row(line);
+            }
+        }
+        return docs;
+    }
+
+    // Text-only formats (PlainText, Markdown, HTML, PDF) delegate to the
+    // legacy reader.
+    auto plain = read_documents(path, format, mapping.text_column);
+    if (!plain) {
+        return std::unexpected(plain.error());
+    }
+    docs.reserve(plain->size());
+    for (auto& t : *plain) {
+        docs.push_back({std::move(t), {}, {}});
+    }
+    return docs;
+}
+
+std::expected<std::vector<StructuredDocument>, std::string>
+read_documents_stream(std::istream& in, const FieldMapping& mapping) {
+    std::string content{std::istreambuf_iterator<char>(in),
+                        std::istreambuf_iterator<char>()};
+
+    std::size_t start = 0;
+    while (start < content.size() &&
+           std::isspace(static_cast<unsigned char>(content[start]))) {
+        ++start;
+    }
+    if (start == content.size()) {
+        return std::unexpected("Empty input stream");
+    }
+
+    std::vector<StructuredDocument> docs;
+
+    // Sniff: a first non-blank line starting with '{' means JSONL records;
+    // anything else is one PlainText document (the whole stream).
+    if (content[start] == '{') {
+        std::size_t pos = 0;
+        while (pos < content.size()) {
+            const std::size_t nl = content.find('\n', pos);
+            const std::size_t end =
+                nl == std::string::npos ? content.size() : nl;
+            std::string_view line(content.data() + pos, end - pos);
+            if (!line.empty()) {
+                append_jsonl_line(line, mapping, docs);
+            }
+            pos = nl == std::string::npos ? content.size() : nl + 1;
+        }
+    } else {
+        docs.push_back({std::move(content), {}, {}});
+    }
+    return docs;
+}
+
+// ============================================================================
+// Input Collection (T2-08 directory ingestion)
+// ============================================================================
+
+std::expected<std::vector<std::filesystem::path>, std::string>
+collect_input_files(const std::filesystem::path& dir,
+                    const std::vector<std::string>& extensions) {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec)) {
+        return std::unexpected("Not a directory: " + dir.string());
+    }
+
+    std::vector<std::string> wanted;
+    wanted.reserve(extensions.size());
+    for (const auto& e : extensions) {
+        auto norm = normalize_extension(e);
+        if (!norm.empty()) {
+            wanted.push_back(std::move(norm));
+        }
+    }
+
+    std::vector<std::filesystem::path> files;
+    std::filesystem::recursive_directory_iterator it(dir, ec);
+    if (ec) {
+        return std::unexpected("Cannot scan directory: " + dir.string() +
+                               ": " + ec.message());
+    }
+    const std::filesystem::recursive_directory_iterator end;
+    for (; it != end; it.increment(ec)) {
+        if (ec) {
+            break;
+        }
+        const std::filesystem::path p = it->path();
+        const std::string name = p.filename().string();
+        if (!name.empty() && name.front() == '.') {
+            // Hidden entry: never ingest, do not descend.
+            it.disable_recursion_pending();
+            continue;
+        }
+        if (!it->is_regular_file(ec)) {
+            continue;
+        }
+        std::string ext = p.extension().string();
+        std::transform(ext.begin(), ext.end(), ext.begin(),
+                        [](unsigned char c) {
+                            return static_cast<char>(std::tolower(c));
+                        });
+        const bool match =
+            wanted.empty()
+                ? is_known_input_extension(ext)
+                : std::find(wanted.begin(), wanted.end(), ext) !=
+                      wanted.end();
+        if (match) {
+            files.push_back(p);
+        }
+    }
+
+    std::sort(files.begin(), files.end());
+    if (files.empty()) {
+        return std::unexpected("No ingestable files found under: " +
+                               dir.string());
+    }
+    return files;
+}
+
+// ============================================================================
+// MetadataRef persistence (T2-07)
+// ============================================================================
+
+std::optional<ComponentTypeId>
+ensure_metadata_component(core::HyperArena& arena)
+{
+    if (auto found = arena.components().find(kMetadataComponentName)) {
+        return found;
+    }
+    if (arena.read_only()) {
+        return std::nullopt;
+    }
+    return arena.components().register_component<components::MetadataRef>(
+        kMetadataComponentName);
+}
+
+// ============================================================================
 // IngestPipeline
 // ============================================================================
 
@@ -1187,19 +1803,66 @@ IngestPipeline::IngestPipeline(core::HyperArena& arena,
 }
 
 std::expected<IngestResult, std::string>
-IngestPipeline::ingest_file(const std::filesystem::path& path) {
+IngestPipeline::ingest_file(const std::filesystem::path& path,
+                            const FieldMapping& mapping) {
     auto format = detect_format(path);
-    auto docs_result = read_documents(path, format);
+    auto docs_result = read_structured_documents(path, format, mapping);
     if (!docs_result) {
         return std::unexpected(docs_result.error());
     }
-    return ingest_documents(*docs_result);
+    return ingest_structured(*docs_result);
 }
 
 std::expected<IngestResult, std::string>
 IngestPipeline::ingest_documents(const std::vector<std::string>& documents) {
+    std::vector<StructuredDocument> docs;
+    docs.reserve(documents.size());
+    for (const auto& text : documents) {
+        docs.push_back({text, {}, {}});
+    }
+    return ingest_structured(docs);
+}
+
+std::expected<IngestResult, std::string>
+IngestPipeline::ingest_structured(
+    const std::vector<StructuredDocument>& documents) {
     if (!embedder_) {
         return std::unexpected("No embedding provider configured");
+    }
+
+    // Dimension validation (T2-07): reject the whole input BEFORE any
+    // arena writes when structured vectors are inconsistent among
+    // themselves, disagree with the embedding provider, or disagree with
+    // a dimension already recorded in the arena superblock. Provider
+    // vectors are covered by the arena check too.
+    const uint32_t dim = embedder_->dim();
+    uint32_t input_dim = 0;
+    for (std::size_t d = 0; d < documents.size(); ++d) {
+        const auto& v = documents[d].embedding;
+        if (v.empty()) continue;
+        if (input_dim == 0) {
+            input_dim = static_cast<uint32_t>(v.size());
+        } else if (v.size() != static_cast<std::size_t>(input_dim)) {
+            return std::unexpected(
+                "Inconsistent embedding dimensions in input: found " +
+                std::to_string(v.size()) + " and " +
+                std::to_string(input_dim));
+        }
+    }
+    if (input_dim != 0 && input_dim != dim) {
+        return std::unexpected(
+            "Input embedding dimension (" + std::to_string(input_dim) +
+            ") does not match embedding provider dimension (" +
+            std::to_string(dim) + ")");
+    }
+    {
+        const uint32_t arena_dim = arena_.superblock().embedding_dim;
+        if (arena_dim != 0 && dim != arena_dim) {
+            return std::unexpected(
+                "Embedding dimension " + std::to_string(dim) +
+                " does not match arena embedding dimension " +
+                std::to_string(arena_dim));
+        }
     }
 
     auto t0 = std::chrono::steady_clock::now();
@@ -1211,7 +1874,7 @@ IngestPipeline::ingest_documents(const std::vector<std::string>& documents) {
     DocumentChunker chunker(config_.chunk);
     std::vector<TextChunk> all_chunks;
     for (uint32_t i = 0; i < documents.size(); ++i) {
-        auto chunks = chunker.chunk(documents[i], i);
+        auto chunks = chunker.chunk(documents[i].text, i);
         all_chunks.insert(all_chunks.end(),
                           std::make_move_iterator(chunks.begin()),
                           std::make_move_iterator(chunks.end()));
@@ -1222,8 +1885,9 @@ IngestPipeline::ingest_documents(const std::vector<std::string>& documents) {
         return std::unexpected("No text chunks produced from input");
     }
 
-    uint32_t dim = embedder_->dim();
     std::vector<float> vec_buf(dim);
+    const std::size_t vec_bytes =
+        static_cast<std::size_t>(dim) * sizeof(float);
     auto total_chunks = static_cast<uint32_t>(all_chunks.size());
 
     // Step 2: Embed all chunks and store vectors CONTIGUOUSLY in the blob heap.
@@ -1231,8 +1895,13 @@ IngestPipeline::ingest_documents(const std::vector<std::string>& documents) {
     vec_blob_base_ = arena_.superblock().blob_heap_used;
 
     for (uint32_t i = 0; i < total_chunks; ++i) {
-        // Embed the text
-        if (!embedder_->embed(all_chunks[i].text, vec_buf)) {
+        const StructuredDocument& doc = documents[all_chunks[i].source_index];
+        if (!doc.embedding.empty()) {
+            // Structured vector from the input (T2-07): all chunks of a
+            // document share the document-level vector.
+            std::memcpy(vec_buf.data(), doc.embedding.data(), vec_bytes);
+            ++result.structured_vectors;
+        } else if (!embedder_->embed(all_chunks[i].text, vec_buf)) {
             return std::unexpected("Embedding failed at chunk " +
                                    std::to_string(i));
         }
@@ -1288,6 +1957,23 @@ IngestPipeline::ingest_documents(const std::vector<std::string>& documents) {
         sb.vector_base_offset = vec_blob_base_;
     }
 
+    // Step 3c: Append metadata blobs (T2-07). One blob per document that
+    // carries metadata; all chunks of that document share the reference.
+    std::vector<uint64_t> meta_offsets(documents.size(), 0);
+    std::vector<uint32_t> meta_lengths(documents.size(), 0);
+    bool any_metadata = false;
+    for (std::size_t d = 0; d < documents.size(); ++d) {
+        const std::string& mj = documents[d].metadata_json;
+        if (mj.empty()) continue;
+        auto off = arena_.blob_append(mj);
+        if (!off) {
+            return std::unexpected("Blob heap full (metadata)");
+        }
+        meta_offsets[d] = *off;
+        meta_lengths[d] = static_cast<uint32_t>(mj.size());
+        any_metadata = true;
+    }
+
     // Step 4: Allocate entities (one per chunk). Record the actual entity
     //         ids: after allocate+destroy recycling they are not necessarily
     //         contiguous, so every id→slot translation goes through these
@@ -1308,6 +1994,28 @@ IngestPipeline::ingest_documents(const std::vector<std::string>& documents) {
         // Report progress
         if (progress_cb_ && ((i + 1) % 100 == 0 || i + 1 == total_chunks)) {
             progress_cb_(i + 1, total_chunks);
+        }
+    }
+
+    // Step 4b: Write a MetadataRef component per entity (T2-07). Chunks of a
+    // document share one metadata blob. Registration follows the ensure_*
+    // pattern; read-only arenas (or failed registration) skip silently.
+    if (any_metadata) {
+        if (auto comp_id = ensure_metadata_component(arena_)) {
+            auto& reg = arena_.components();
+            for (uint32_t i = 0; i < total_chunks; ++i) {
+                const auto src = all_chunks[i].source_index;
+                if (meta_lengths[static_cast<std::size_t>(src)] == 0) {
+                    continue;
+                }
+                if (auto* ref = reg.get<components::MetadataRef>(
+                        *comp_id, entity_ids_[i])) {
+                    ref->offset = meta_offsets[static_cast<std::size_t>(src)];
+                    ref->length = meta_lengths[static_cast<std::size_t>(src)];
+                    ref->_pad = 0;
+                    ++result.metadata_refs;
+                }
+            }
         }
     }
 

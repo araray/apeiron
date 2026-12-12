@@ -43,8 +43,12 @@ struct MapOptions {
     std::filesystem::path path;       ///< File path
     std::size_t           size = 0;   ///< Desired mapping size in bytes.
                                        ///  If 0, maps the existing file size.
-                                       ///  If file doesn't exist or is smaller,
-                                       ///  it is extended to this size.
+                                       ///  If the file doesn't exist or is smaller
+                                       ///  and access is ReadWrite, it is extended
+                                       ///  to this size. ReadOnly opens never
+                                       ///  modify the file: a larger requested
+                                       ///  size is ignored and the existing
+                                       ///  file is mapped as-is.
     MapAccess access = MapAccess::ReadWrite;
     bool create_if_missing = true;    ///< Create the file if it doesn't exist
 };
@@ -114,6 +118,30 @@ public:
     /// Flush dirty pages to the underlying file.
     /// @param async If true, the flush is asynchronous (MS_ASYNC / no wait).
     void flush(bool async = false);
+
+    /// Flush a byte range of the mapping to the underlying file.
+    ///
+    /// POSIX msync requires page-aligned addresses; the range is rounded
+    /// out to the system page size internally. No-op when unmapped or the
+    /// range is empty / out of bounds.
+    ///
+    /// @param byte_offset  Start offset (need not be page-aligned).
+    /// @param length       Number of bytes.
+    /// @param async        If true, the flush is asynchronous.
+    void flush(std::size_t byte_offset, std::size_t length,
+             bool async = false);
+
+    /// Resize the underlying file and remap at the new size.
+    ///
+    /// Flushes the current mapping, unmaps, truncates or extends the file
+    /// (ftruncate / SetEndOfFile), and remaps. The mapping base may
+    /// move — callers must re-derive any pointers into the mapping.
+    ///
+    /// On failure the mapping is re-established at the old size where
+    /// possible, and a std::system_error is thrown.
+    ///
+    /// @pre is_mapped() && access() == ReadWrite && new_size > 0
+    void resize(std::size_t new_size);
 
     /// Unmap and close explicitly (also called by destructor).
     void close();

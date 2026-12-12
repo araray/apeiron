@@ -44,38 +44,55 @@ auto Graph::find_edge(uint32_t u, uint32_t v) const
 
 // ---- Edge management --------------------------------------------------------
 
-void Graph::add_directed_edge(uint32_t u, uint32_t v, float weight,
+bool Graph::add_directed_edge(uint32_t u, uint32_t v, float weight,
                               float length, EdgeType type, float conductivity) {
   if (u >= adj_.size() || v >= adj_.size()) {
     throw std::out_of_range("Graph::add_directed_edge: node ID out of range");
   }
 
-  auto it = find_edge(u, v);
-  if (it != adj_[u].end()) {
-    // Update existing edge
-    it->weight = weight;
-    it->conductivity = conductivity;
-    it->length = length;
-    it->type = type;
-  } else {
-    // Insert new half-edge
-    adj_[u].push_back(HalfEdge{
-        .target = v,
-        .weight = weight,
-        .conductivity = conductivity,
-        .length = length,
-        .type = type,
-    });
-    ++edge_count_;
+  // Duplicate guard (T2-11 precondition): an exact (u, v, type) match is
+  // skipped outright. A same-target half-edge with a different type keeps
+  // the historical update-in-place behaviour (first match wins).
+  auto match = adj_[u].end();
+  for (auto it = adj_[u].begin(); it != adj_[u].end(); ++it) {
+    if (it->target != v) {
+      continue;
+    }
+    if (it->type == type) {
+      return false; // Exact (src, dst, type) duplicate
+    }
+    if (match == adj_[u].end()) {
+      match = it;
+    }
   }
+
+  if (match != adj_[u].end()) {
+    // Update existing edge
+    match->weight = weight;
+    match->conductivity = conductivity;
+    match->length = length;
+    match->type = type;
+    return true;
+  }
+  // Insert new half-edge
+  adj_[u].push_back(HalfEdge{
+      .target = v,
+      .weight = weight,
+      .conductivity = conductivity,
+      .length = length,
+      .type = type,
+  });
+  ++edge_count_;
+  return true;
 }
 
-void Graph::add_edge(uint32_t u, uint32_t v, float weight, float length,
+bool Graph::add_edge(uint32_t u, uint32_t v, float weight, float length,
                      EdgeType type, float conductivity) {
-  add_directed_edge(u, v, weight, length, type, conductivity);
-  if (u != v) { // Avoid double-counting self-loops
-    add_directed_edge(v, u, weight, length, type, conductivity);
-  }
+  bool a = add_directed_edge(u, v, weight, length, type, conductivity);
+  bool b = (u != v) ? add_directed_edge(v, u, weight, length, type,
+                                       conductivity)
+                    : false; // Avoid double-counting self-loops
+  return a || b;
 }
 
 bool Graph::has_edge(uint32_t u, uint32_t v) const {

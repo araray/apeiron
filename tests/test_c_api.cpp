@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <span>
 #include <string>
@@ -523,4 +524,69 @@ TEST(CApi, CQLWithHnswEndToEnd) {
     aprn_graph_destroy(g);
     aprn_hnsw_destroy(idx);
     aprn_arena_destroy(arena);
+}
+
+// ============================================================================
+// Arena open — size_mb is derived from the file when it exists
+// ============================================================================
+
+TEST(CApi, ArenaOpenIgnoresMismatchedSizeMb) {
+    TempFile tf(".aprn");
+    constexpr uint32_t dim = 8;
+    std::vector<float> v0;
+    uint64_t count = 0;
+    {
+        auto* arena = aprn_arena_open(tf.path().c_str(), 8, 1024, 1, 0);
+        ASSERT_NE(arena, nullptr);
+
+        auto* pipeline = aprn_pipeline_create_stub(arena, dim, 256, 5);
+        ASSERT_NE(pipeline, nullptr);
+
+        TempFile txt(".txt");
+        {
+            std::ofstream out(txt.path());
+            out << make_prose_text(4000);
+        }
+        uint32_t chunks = 0, nodes = 0;
+        ASSERT_EQ(aprn_pipeline_ingest_file(pipeline, txt.path().c_str(),
+                                          &chunks, &nodes),
+                  0);
+        EXPECT_GT(chunks, 0u);
+
+        count = aprn_arena_entity_count(arena);
+        EXPECT_EQ(count, static_cast<uint64_t>(chunks));
+        EXPECT_EQ(aprn_arena_embedding_dim(arena), dim);
+
+        const float* vec = nullptr;
+        ASSERT_EQ(aprn_get_vector(arena, 0, dim, &vec), 1);
+        v0.assign(vec, vec + dim);
+
+        aprn_pipeline_destroy(pipeline);
+        aprn_arena_flush(arena);
+        aprn_arena_destroy(arena);
+    }
+
+    // Reopen with a wildly wrong SMALL size: the file must not be truncated
+    // to 1 MiB — the real file size is used instead.
+    {
+        auto* arena = aprn_arena_open(tf.path().c_str(), 1, 0, 0, 0);
+        ASSERT_NE(arena, nullptr);
+        EXPECT_EQ(aprn_arena_entity_count(arena), count);
+        EXPECT_EQ(aprn_arena_embedding_dim(arena), dim);
+        const float* vec = nullptr;
+        ASSERT_EQ(aprn_get_vector(arena, 0, dim, &vec), 1);
+        EXPECT_EQ(std::memcmp(vec, v0.data(), v0.size() * sizeof(float)), 0);
+        aprn_arena_destroy(arena);
+    }
+
+    // Reopen with a wildly wrong LARGE size: the file must not be extended
+    // to 4096 MiB either.
+    {
+        auto* arena = aprn_arena_open(tf.path().c_str(), 4096, 0, 0, 0);
+        ASSERT_NE(arena, nullptr);
+        EXPECT_EQ(aprn_arena_entity_count(arena), count);
+        aprn_arena_destroy(arena);
+    }
+
+    EXPECT_EQ(std::filesystem::file_size(tf.path()), 8ull * 1024 * 1024);
 }

@@ -74,13 +74,16 @@ double percentile(std::vector<double> sample, double q) {
 }
 
 /// Arena size (MiB) that guarantees HNSW capacity for `n` nodes with the
-/// given M. Layout: graph region is 20% of the file, node entries get 80%
-/// of the graph region, entry size = 16 + 8*M bytes.
+/// given M. Layout: the graph region is 20% of the file; the edge store
+/// (T2-01) carves max(1 MiB, 25% of the region) off its tail, leaving
+/// 15% of the file HNSW-usable; node entries get 80% of that, entry size
+/// = 16 + 8*M bytes.
 std::size_t arena_mb_for_hnsw(uint32_t n, uint16_t M) {
     const double entry = 16.0 + 8.0 * static_cast<double>(M);
-    // total >= n * entry / 0.8 / 0.2, plus fixed regions and 15% headroom.
+    // total >= n * entry / 0.8 / 0.15, plus fixed regions and 15% headroom
+    // (the additive slack also covers the 1 MiB edge-store floor).
     const double need =
-        static_cast<double>(n) * entry * 6.25 * 1.15 + (4 << 20);
+        static_cast<double>(n) * entry * 8.3333 * 1.15 + (4 << 20);
     const auto mb = static_cast<std::size_t>(std::ceil(need / (1 << 20)));
     return std::max<std::size_t>(mb, 16);
 }

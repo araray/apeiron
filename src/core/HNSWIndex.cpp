@@ -37,7 +37,11 @@ HNSWIndex::HNSWIndex(HyperArena &arena, const HNSWConfig &config,
     : get_vector_(std::move(get_vector)), rng_(std::random_device{}()) {
   arena_ = &arena;
   std::byte *base = arena.graph_base();
-  std::size_t capacity = arena.graph_capacity();
+  // T2-01: the edge store is carved from the graph-region tail; HNSW must
+  // size itself against the space below it. The ceiling is read live from
+  // the superblock, so a store carved after this index was constructed
+  // (legacy migration) is respected too.
+  std::size_t capacity = graph_region_ceiling();
 
   if (capacity < sizeof(HNSWHeader) + 64) {
     throw std::runtime_error("Graph region too small for HNSW index");
@@ -85,7 +89,6 @@ HNSWIndex::HNSWIndex(HyperArena &arena, const HNSWConfig &config,
     nodes_base_ = base + sizeof(HNSWHeader);
     upper_base_ =
         nodes_base_ + static_cast<std::size_t>(max_n) * node_entry_size_;
-    upper_capacity_ = capacity - static_cast<std::size_t>(upper_base_ - base);
 
     // Zero the node entries
     std::memset(nodes_base_, 0,
@@ -105,12 +108,20 @@ HNSWIndex::HNSWIndex(HyperArena &arena, const HNSWConfig &config,
     nodes_base_ = base + sizeof(HNSWHeader);
     upper_base_ = nodes_base_ + static_cast<std::size_t>(header_->max_nodes) *
                                     node_entry_size_;
-    upper_capacity_ = capacity - static_cast<std::size_t>(upper_base_ - base);
 
     // Recompute used graph space from the persisted header (also repairs
     // arenas written by older builds that recorded full capacity).
     sync_graph_used();
   }
+}
+
+std::size_t HNSWIndex::graph_region_ceiling() const noexcept {
+  std::size_t capacity = arena_->graph_capacity();
+  const Superblock &sb = arena_->superblock();
+  if (sb.edge_store_offset != 0 && sb.edge_store_capacity != 0) {
+    capacity -= static_cast<std::size_t>(sb.edge_store_capacity);
+  }
+  return capacity;
 }
 
 void HNSWIndex::sync_graph_used() noexcept {
@@ -197,12 +208,18 @@ static std::size_t upper_block_size(uint8_t level, uint16_t M) {
   return counts_size + neighbors_size;
 }
 
-uint32_t HNSWIndex::alloc_upper(uint8_t level) {
+std::optional<uint32_t> HNSWIndex::alloc_upper(uint8_t level) {
   std::size_t block_size = upper_block_size(level, header_->M);
   uint32_t offset = header_->upper_pool_used;
 
-  if (static_cast<std::size_t>(offset) + block_size > upper_capacity_) {
-    throw std::runtime_error("HNSW upper layer pool exhausted");
+  // T2-01: the upper pool must stay below the edge-store reservation.
+  // Checked before any write, so a full pool fails cleanly.
+  const std::size_t ceiling = graph_region_ceiling();
+  const std::size_t upper_start =
+      static_cast<std::size_t>(upper_base_ -
+                                reinterpret_cast<std::byte *>(header_));
+  if (upper_start + offset + block_size > ceiling) {
+    return std::nullopt; // Upper-layer pool exhausted
   }
 
   // Zero the new block
@@ -472,6 +489,17 @@ std::optional<uint32_t> HNSWIndex::insert(EntityId eid) {
     return std::nullopt; // Index full
   }
 
+  // T2-01: cap growth below the edge store carved at the graph-region
+  // tail. The check is dynamic (not the persisted max_nodes), so legacy
+  // arenas that get their store carved mid-session are protected too.
+  // Fails cleanly before any state is touched.
+  const std::size_t entry_end =
+      sizeof(HNSWHeader) +
+      (static_cast<std::size_t>(header_->node_count) + 1) * node_entry_size_;
+  if (entry_end > graph_region_ceiling()) {
+    return std::nullopt; // Would collide with the edge store
+  }
+
   // Verify we can get the vector
   const float *vec = get_vector_(eid);
   if (!vec) {
@@ -493,7 +521,11 @@ std::optional<uint32_t> HNSWIndex::insert(EntityId eid) {
 
   // Allocate upper layer storage if needed
   if (new_level > 0) {
-    meta->upper_offset = alloc_upper(new_level);
+    auto upper = alloc_upper(new_level);
+    if (!upper) {
+      return std::nullopt; // Upper-layer pool exhausted / edge-store ceiling
+    }
+    meta->upper_offset = *upper;
   }
 
   // Increment count now (so the node is "live" for distance computations)

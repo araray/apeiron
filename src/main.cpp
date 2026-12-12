@@ -9,6 +9,8 @@
 // ============================================================================
 
 #include "apeiron/Apeiron.hpp"
+// T2-06: schema discovery for `aprn analyze`
+#include "apeiron/systems/SchemaDiscoverer.hpp"
 
 #include <confy/Config.hpp>
 
@@ -87,7 +89,9 @@ void print_usage() {
       << "\nUsage:\n"
       << "  aprn init   <path>                    Create a new arena file\n"
       << "  aprn info   <path>                    Show arena metadata (+ HNSW stats)\n"
-      << "  aprn ingest <file> [-o arena.aprn]    Ingest documents into arena\n"
+      << "  aprn resize <path> <size-mib>          Grow/shrink an arena "
+         "(blob heap only)\n"
+      << "  aprn ingest <file|dir|-> [flags]      Ingest documents into arena\n"
       << "  aprn index  <path> <vectors.bin>      Index vectors from binary "
          "file\n"
       << "  aprn query  <path> <vector.bin> [-k N] Search for nearest "
@@ -100,6 +104,8 @@ void print_usage() {
          "(stdout);\n"
       << "                                        with <path>, renders the "
          "arena graph\n"
+      << "  aprn analyze <file> [-o mapping.toml]  Infer schema; emit mapping "
+         "TOML\n"
       << "  aprn --version                        Show version\n"
       << "  aprn --help                           Show this help\n"
       << "\nGlobal options:\n"
@@ -119,7 +125,8 @@ void print_usage() {
       << "  ingested arena supersedes the ingest-time vectors (superblock "
          "vector_base_offset,\n"
       << "  last writer wins).\n"
-      << "\nIngest file formats: .txt, .csv, .jsonl/.ndjson, .md, .html, .json\n"
+      << "\nIngest inputs: file (.txt, .csv/.tsv, .jsonl/.ndjson, .md, .html,\n"
+      << "                 .json, .pdf), directory (recursive), or - (stdin)\n"
       << "Embedding providers: stub (random), file (pre-computed), "
          "external (subprocess)\n"
       << "Vector file format (binary, little-endian):\n"
@@ -242,6 +249,57 @@ int cmd_info(const std::string &path_str) {
       std::cout << "  HNSW index:      none\n";
     }
 
+    return 0;
+  } catch (const std::exception &e) {
+    std::cerr << "Error: " << e.what() << "\n";
+    return 1;
+  }
+}
+
+/// Resize an arena file (T2-03): `aprn resize <path> <size-mib>`.
+/// Only the blob heap grows/shrinks; the superblock flip to the new layout
+/// goes through the crash-safe copy-on-write path.
+int cmd_resize(const std::string &path_str, const std::string &size_str) {
+  std::filesystem::path path(path_str);
+
+  if (!std::filesystem::exists(path)) {
+    std::cerr << "Error: file not found: " << path << "\n";
+    return 1;
+  }
+
+  // Parse the requested size (MiB).
+  char *end = nullptr;
+  const long long mib = std::strtoll(size_str.c_str(), &end, 10);
+  if (size_str.empty() || end == nullptr || *end != '\0' || mib <= 0) {
+    std::cerr << "Error: invalid size (expected a positive number of MiB): "
+              << size_str << "\n";
+    return 1;
+  }
+  const std::size_t new_bytes =
+      static_cast<std::size_t>(mib) * 1024ULL * 1024ULL;
+
+  try {
+    auto file_size = std::filesystem::file_size(path);
+    apeiron::core::ArenaOptions opts{
+        .path = path,
+        .size_mb = static_cast<std::size_t>(
+            (file_size + 1024 * 1024 - 1) / (1024 * 1024)),
+        .entity_capacity = 0, // Existing file: capacity comes from the file
+        .create_if_missing = false,
+    };
+    apeiron::core::HyperArena arena(opts);
+
+    const auto &sb = arena.superblock();
+    const uint64_t old_heap = sb.blob_heap_size;
+    arena.resize(new_bytes);
+
+    std::cout << "Arena resized: " << path << "\n"
+              << "  File size:    " << file_size << " -> "
+              << std::filesystem::file_size(path) << " bytes\n"
+              << "  Blob heap:    " << old_heap << " -> "
+              << arena.superblock().blob_heap_size << " bytes\n"
+              << "  Backup page:  " << arena.superblock().backup_sb_offset
+              << " (epoch " << arena.superblock().sb_epoch << ")\n";
     return 0;
   } catch (const std::exception &e) {
     std::cerr << "Error: " << e.what() << "\n";
@@ -548,8 +606,10 @@ apeiron::core::Graph build_demo_graph(uint32_t n = 30) {
 
 int cmd_ingest(int argc, char *argv[]) {
   if (argc < 3) {
-    std::cerr << "Error: usage: aprn ingest <file> [-o arena.aprn] "
-                 "[--dim N] [--chunk-size N] [--config path]\n";
+    std::cerr << "Error: usage: aprn ingest <file|dir|-> [-o arena.aprn] "
+                 "[--dim N] [--mapping map.toml] [--text-col NAME] "
+                 "[--ext .json,.csv] [--dry-run] [--chunk-size N] "
+                 "[--config path]\n";
     return 1;
   }
 
@@ -582,6 +642,13 @@ int cmd_ingest(int argc, char *argv[]) {
     embed_dim = embed_dim_global;  // Prefer global setting if ingest default wasn't overridden
   }
 
+  // T2-07/T2-08 flags
+  bool dim_explicit = false;
+  bool dry_run = false;
+  std::string mapping_path;
+  std::string text_col_override;
+  std::vector<std::string> ext_filter;
+
   // Parse optional CLI flags (override config)
   for (int i = 3; i < argc; ++i) {
     std::string arg = argv[i];
@@ -589,6 +656,7 @@ int cmd_ingest(int argc, char *argv[]) {
       output_path = argv[++i];
     } else if (arg == "--dim" && i + 1 < argc) {
       embed_dim = static_cast<uint32_t>(std::atoi(argv[++i]));
+      dim_explicit = true;
     } else if (arg == "--chunk-size" && i + 1 < argc) {
       chunk_size = static_cast<uint32_t>(std::atoi(argv[++i]));
     } else if (arg == "--chunk-overlap" && i + 1 < argc) {
@@ -601,14 +669,185 @@ int cmd_ingest(int argc, char *argv[]) {
     } else if (arg == "--embed-cmd" && i + 1 < argc) {
       embed_provider = "external";
       embed_file = argv[++i]; // Reuse embed_file for the command string
+    } else if (arg == "--mapping" && i + 1 < argc) {
+      mapping_path = argv[++i];
+    } else if (arg == "--text-col" && i + 1 < argc) {
+      text_col_override = argv[++i];
+    } else if (arg == "--ext" && i + 1 < argc) {
+      std::istringstream exts(argv[++i]);
+      std::string token;
+      while (std::getline(exts, token, ',')) {
+        ext_filter.push_back(token);
+      }
+    } else if (arg == "--dry-run") {
+      dry_run = true;
     } else if (arg == "--config") {
       ++i; // Already consumed in first pass
     }
   }
 
-  if (!std::filesystem::exists(input_path)) {
-    std::cerr << "Error: input file not found: " << input_path << "\n";
+  // Field mapping (T2-07): --text-col wins over the mapping file, which wins
+  // over the built-in "text" convention.
+  apeiron::systems::FieldMapping mapping;
+  if (!mapping_path.empty()) {
+    auto loaded = apeiron::systems::load_field_mapping(mapping_path);
+    if (!loaded) {
+      std::cerr << "Error: " << loaded.error() << "\n";
+      return 1;
+    }
+    mapping = *loaded;
+  }
+  if (!text_col_override.empty()) {
+    mapping.text_column = text_col_override;
+  }
+
+  // Collect and parse ALL input documents before touching the arena (T2-08).
+  std::vector<apeiron::systems::StructuredDocument> documents;
+  std::vector<std::filesystem::path> input_files;
+  bool from_directory = false;
+
+  if (input_path == "-") {
+    auto docs = apeiron::systems::read_documents_stream(std::cin, mapping);
+    if (!docs) {
+      std::cerr << "Error: " << docs.error() << "\n";
+      return 1;
+    }
+    documents = std::move(*docs);
+  } else if (std::filesystem::is_directory(input_path)) {
+    from_directory = true;
+    auto files = apeiron::systems::collect_input_files(input_path, ext_filter);
+    if (!files) {
+      std::cerr << "Error: " << files.error() << "\n";
+      return 1;
+    }
+    input_files = std::move(*files);
+    for (const auto &file : input_files) {
+      auto fmt = apeiron::systems::detect_format(file);
+      auto docs =
+          apeiron::systems::read_structured_documents(file, fmt, mapping);
+      if (!docs) {
+        std::cerr << "Error: " << docs.error() << "\n";
+        return 1;
+      }
+      for (auto &d : *docs) {
+        documents.push_back(std::move(d));
+      }
+    }
+  } else {
+    if (!std::filesystem::exists(input_path)) {
+      std::cerr << "Error: input file not found: " << input_path << "\n";
+      return 1;
+    }
+    std::filesystem::path file(input_path);
+    input_files.push_back(file);
+    auto fmt = apeiron::systems::detect_format(file);
+    auto docs =
+        apeiron::systems::read_structured_documents(file, fmt, mapping);
+    if (!docs) {
+      std::cerr << "Error: " << docs.error() << "\n";
+      return 1;
+    }
+    documents = std::move(*docs);
+  }
+
+  if (documents.empty()) {
+    std::cerr << "Error: no documents found in input: " << input_path << "\n";
     return 1;
+  }
+
+  // Dimension resolution (T2-07): structured vectors in the input win over
+  // the configured default unless --dim was given explicitly, in which
+  // case a mismatch is rejected up front.
+  uint32_t input_dim = 0;
+  for (const auto &d : documents) {
+    if (!d.embedding.empty()) {
+      input_dim = static_cast<uint32_t>(d.embedding.size());
+      break;
+    }
+  }
+  if (input_dim != 0) {
+    if (dim_explicit && embed_dim != input_dim) {
+      std::cerr << "Error: --dim " << embed_dim
+                << " conflicts with input embedding dimension " << input_dim
+                << "\n";
+      return 1;
+    }
+    embed_dim = input_dim;
+  }
+
+  // Dimension check against an EXISTING output arena, before any writes:
+  // open read-only (size derived from the file) and compare the recorded
+  // embedding dimension.
+  const bool arena_exists = std::filesystem::exists(output_path);
+  if (arena_exists) {
+    try {
+      auto file_size = std::filesystem::file_size(output_path);
+      apeiron::core::ArenaOptions ro_opts{
+          .path = output_path,
+          .size_mb = static_cast<std::size_t>(
+              (file_size + 1024 * 1024 - 1) / (1024 * 1024)),
+          .entity_capacity = 0,
+          .create_if_missing = false,
+          .read_only = true,
+      };
+      apeiron::core::HyperArena existing(ro_opts);
+      const uint32_t arena_dim = existing.superblock().embedding_dim;
+      if (arena_dim != 0 && embed_dim != arena_dim) {
+        std::cerr << "Error: embedding dimension " << embed_dim
+                  << " does not match arena embedding dimension " << arena_dim
+                  << " (" << output_path << ")\n";
+        return 1;
+      }
+    } catch (const std::exception &e) {
+      // An unreadable/corrupt target arena fails on the real open below;
+      // a dry run has no real open, so surface the error here.
+      if (dry_run) {
+        std::cerr << "Error: cannot inspect existing arena " << output_path
+                  << ": " << e.what() << "\n";
+        return 1;
+      }
+    }
+  }
+
+  // Dry run (T2-08): summarize what would be ingested, write nothing.
+  if (dry_run) {
+    apeiron::systems::DocumentChunker chunker(
+        apeiron::systems::ChunkConfig{chunk_size, chunk_overlap,
+                                      min_chunk_len});
+    uint32_t chunk_count = 0;
+    uint32_t vector_chunks = 0;
+    uint32_t metadata_docs = 0;
+    for (uint32_t i = 0; i < documents.size(); ++i) {
+      auto chunks = chunker.chunk(documents[i].text, i);
+      chunk_count += static_cast<uint32_t>(chunks.size());
+      if (!documents[i].embedding.empty()) {
+        vector_chunks += static_cast<uint32_t>(chunks.size());
+      }
+      if (!documents[i].metadata_json.empty()) {
+        ++metadata_docs;
+      }
+    }
+
+    std::cout << "Dry run — nothing written.\n"
+              << "  Input:        " << input_path
+              << (from_directory ? " (directory, recursive)" : "") << "\n"
+              << "  Files:        " << input_files.size() << "\n"
+              << "  Documents:    " << documents.size() << "\n"
+              << "  Chunks:       " << chunk_count << "\n"
+              << "  Text column:  " << mapping.text_column << "\n"
+              << "  Vectors:      " << vector_chunks
+              << (input_dim != 0
+                      ? " from input (dim " + std::to_string(input_dim) + ")"
+                      : " from embedder (dim " + std::to_string(embed_dim) +
+                            ")")
+              << "\n"
+              << "  Metadata:     " << metadata_docs << " document(s)\n"
+              << "  Output arena: "
+              << (arena_exists
+                      ? "existing " + output_path + " (dim-compatible)"
+                      : "would create " + output_path)
+              << "\n";
+    return 0;
   }
 
   try {
@@ -622,7 +861,7 @@ int cmd_ingest(int argc, char *argv[]) {
     };
     apeiron::core::HyperArena arena(arena_opts);
 
-    // Create embedding provider
+    // Create embedding provider (embed_dim was resolved against the input)
     std::unique_ptr<apeiron::systems::EmbeddingProvider> embedder;
     if (embed_provider == "file" && !embed_file.empty()) {
       embedder =
@@ -637,7 +876,12 @@ int cmd_ingest(int argc, char *argv[]) {
           std::make_unique<apeiron::systems::StubEmbeddingProvider>(embed_dim);
     }
 
-    std::cout << "Ingesting: " << input_path << "\n"
+    std::cout << "Ingesting: " << input_path
+              << (from_directory
+                      ? " (" + std::to_string(input_files.size()) +
+                            " files, recursive)"
+                      : "")
+              << "\n"
               << "  Output arena: " << output_path << "\n"
               << "  Embedder:     " << embedder->name()
               << " (dim=" << embedder->dim() << ")\n"
@@ -663,7 +907,7 @@ int cmd_ingest(int argc, char *argv[]) {
                 << " entities" << std::flush;
     });
 
-    auto result = pipeline.ingest_file(input_path);
+    auto result = pipeline.ingest_structured(documents);
     if (!result) {
       std::cerr << "\nError: " << result.error() << "\n";
       return 1;
@@ -676,7 +920,24 @@ int cmd_ingest(int argc, char *argv[]) {
               << "  HNSW nodes:      " << result->hnsw_nodes << "\n"
               << "  Graph nodes:     " << result->graph_nodes << "\n"
               << "  Graph edges:     " << result->graph_edges << "\n"
+              << "  Input vectors:   " << result->structured_vectors << "\n"
+              << "  Metadata refs:   " << result->metadata_refs << "\n"
               << "  Elapsed:         " << result->elapsed_ms << " ms\n";
+
+    // T2-01: persist the built graph's edges into the arena's edge store
+    // before flushing. save_graph also performs the one-time legacy
+    // migration when the target arena predates the edge store.
+    {
+      auto saved = apeiron::core::EdgeStore::save_graph(arena,
+                                                         pipeline.graph());
+      if (!saved.ok) {
+        std::cerr << "Warning: graph edges not persisted: " << saved.error
+                  << "\n";
+      } else {
+        std::cout << "  Edges persisted: " << saved.stored << " records ("
+                  << saved.duplicates << " duplicates skipped)\n";
+      }
+    }
 
     arena.flush();
     std::cout << "Arena saved to: " << output_path << "\n";
@@ -1048,10 +1309,112 @@ int cmd_render(int argc, char *argv[]) {
   return 0;
 }
 
+// ==== T2-06: `aprn analyze` — sampling schema discovery ========================
+
+namespace schema_disco {
+
+/// Pad `s` with trailing spaces to `width` (never truncates).
+std::string pad_field(const std::string& s, std::size_t width) {
+  std::string out = s;
+  while (out.size() < width) out += ' ';
+  return out;
+}
+
+/// One-decimal fixed text of a double (summary table cell).
+std::string one_decimal(double v) {
+  std::ostringstream oss;
+  oss.precision(1);
+  oss << std::fixed << v;
+  return oss.str();
+}
+
+/// Classification label of one column for the summary table.
+std::string_view column_role(const apeiron::systems::SchemaMapping& m,
+                              const apeiron::systems::ColumnStats& st) {
+  if (st.name == m.primary_key) return "primary key";
+  if (st.name == m.text_column) return "text";
+  if (st.name == m.embedding_column) return "embedding";
+  for (const auto& c : m.categorical_columns) {
+    if (c == st.name) return "categorical";
+  }
+  return "metadata";
+}
+
+int cmd_analyze(int argc, char* argv[]) {
+  if (argc < 3) {
+    std::cerr << "Error: usage: aprn analyze <file> [-o mapping.toml]\n";
+    return 1;
+  }
+
+  std::string file_path;
+  std::string output_path;
+  for (int i = 2; i < argc; ++i) {
+    std::string arg = argv[i];
+    if ((arg == "-o" || arg == "--output") && i + 1 < argc) {
+      output_path = argv[++i];
+    } else if (arg == "--config") {
+      ++i; // Handled globally in main()
+    } else if (!arg.empty() && arg[0] == '-') {
+      std::cerr << "Warning: ignoring unknown option: " << arg << "\n";
+    } else if (file_path.empty()) {
+      file_path = arg;
+    }
+  }
+
+  if (file_path.empty()) {
+    std::cerr << "Error: missing <file> argument\n";
+    return 1;
+  }
+
+  apeiron::systems::SchemaDiscoverer discoverer;
+  auto result = discoverer.analyze(file_path);
+  if (!result) {
+    std::cerr << "Error: " << result.error() << "\n";
+    return 1;
+  }
+  const auto& m = *result;
+
+  // Human-readable summary.
+  std::cout << "Schema analysis: " << file_path << "\n";
+  std::cout << "  Format:       " << m.format << "\n";
+  std::cout << "  Rows sampled: " << m.rows_sampled << "\n";
+  std::cout << "  Columns:      " << m.columns.size() << "\n";
+  std::cout << "  " << pad_field("column", 16) << pad_field("kind", 10)
+            << pad_field("distinct", 9) << pad_field("nulls", 7)
+            << pad_field("avg len", 8) << "classification\n";
+  for (const auto& st : m.columns) {
+    const bool is_array = st.kind == apeiron::systems::ColumnKind::FloatArray;
+    const std::string distinct = is_array ? std::string("-")
+                                         : std::to_string(st.distinct);
+    std::cout << "  " << pad_field(st.name, 16)
+              << pad_field(apeiron::systems::column_kind_name(st.kind), 10)
+              << pad_field(distinct, 9)
+              << pad_field(std::to_string(st.null_count), 7)
+              << pad_field(one_decimal(st.mean_len()), 8)
+              << column_role(m, st) << "\n";
+  }
+
+  // Mapping TOML: stdout, or the -o file.
+  const std::string toml = m.emit_toml();
+  if (output_path.empty()) {
+    std::cout << "\n" << toml;
+    return 0;
+  }
+  std::ofstream out(output_path);
+  if (!out) {
+    std::cerr << "Error: cannot write to: " << output_path << "\n";
+    return 1;
+  }
+  out << toml;
+  std::cout << "\nWrote schema mapping to: " << output_path << "\n";
+  return 0;
+}
+
+} // namespace schema_disco
+
 } // anonymous namespace
 
-int main(int argc, char *argv[]) {
-  if (argc < 2) {
+int main(int argc, char *argv[]) {  if (argc < 2) {
     print_usage();
     return 1;
   }
@@ -1089,6 +1452,13 @@ int main(int argc, char *argv[]) {
     }
     return cmd_info(argv[2]);
   }
+  if (cmd == "resize") {
+    if (argc < 4) {
+      std::cerr << "Error: usage: aprn resize <path> <size-mib>\n";
+      return 1;
+    }
+    return cmd_resize(argv[2], argv[3]);
+  }
   if (cmd == "index") {
     return cmd_index(argc, argv);
   }
@@ -1124,6 +1494,10 @@ int main(int argc, char *argv[]) {
   }
   if (cmd == "render") {
     return cmd_render(argc, argv);
+  }
+  // T2-06: schema discovery
+  if (cmd == "analyze") {
+    return schema_disco::cmd_analyze(argc, argv);
   }
 
   std::cerr << "Unknown command: " << cmd << "\n";

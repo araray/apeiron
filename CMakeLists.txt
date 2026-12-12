@@ -165,6 +165,8 @@ add_library(apeiron_core_obj OBJECT
     src/core/SimdVec.cpp
     src/core/HNSWIndex.cpp
     src/core/Graph.cpp
+    # T2-01: persisted graph-edge store
+    src/core/EdgeStore.cpp
 
     # Phase 2: Dynamics (systems)
     src/systems/PhysarumSolver.cpp
@@ -180,6 +182,8 @@ add_library(apeiron_core_obj OBJECT
 
     # Phase 5: Data Pipeline (Ingestion)
     src/systems/Ingest.cpp
+    # T2-06: schema discovery
+    src/systems/SchemaDiscoverer.cpp
 
     # Phase 6: Cross-Language Bindings (C API)
     src/bindings/apeiron_c.cpp
@@ -313,6 +317,8 @@ if(BUILD_TESTING)
         tests/test_cql_parser.cpp
         tests/test_cql_executor.cpp
         tests/test_ingest.cpp
+        # T2-06: schema discovery tests
+        tests/test_schema_discoverer.cpp
         tests/test_c_api.cpp
         # v0.9.0: Audit remediation tests
         tests/test_automata_runner.cpp
@@ -325,6 +331,12 @@ if(BUILD_TESTING)
         tests/test_search_rerank.cpp
         # T1E-07: benchmark harness smoke + parallel-CH determinism proof
         tests/test_bench_harness.cpp
+        # T2-01: persisted graph-edge store (append/migrate/load/ceiling)
+        tests/test_edge_store.cpp
+        # T2-02/T2-03: durability (CoW superblock + resize)
+        tests/test_durability.cpp
+        # T2-07/T2-08: structured-field ingestion + ingest ergonomics tests
+        tests/test_structured_ingest.cpp
     )
 
     target_link_libraries(apeiron_tests PRIVATE

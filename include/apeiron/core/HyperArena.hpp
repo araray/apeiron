@@ -112,13 +112,47 @@ public:
     // -- Persistence --------------------------------------------------------
 
     /// Flush all dirty pages to disk.
-    void flush(bool async = false) { mmap_.flush(async); }
+    ///
+    /// T2-02: when the copy-on-write protocol is armed (a backup superblock
+    /// page exists), flush() first msyncs the data pages, then writes the
+    /// backup copy at backup_sb_offset with epoch+1 and its matching
+    /// checksum, msyncs it, and only then writes the primary with the same
+    /// epoch+1/checksum. A crash at any point leaves at least one valid,
+    /// self-consistent superblock. Legacy arenas (backup_sb_offset == 0)
+    /// and read-only mappings keep the plain msync.
+    void flush(bool async = false);
 
     /// Path of the arena file.
     [[nodiscard]] const std::filesystem::path& path() const { return mmap_.path(); }
 
     /// Total mapped size in bytes.
     [[nodiscard]] std::size_t mapped_size() const { return mmap_.size(); }
+
+    // -- Resize (T2-03) -----------------------------------------------------
+
+    /// Grow or shrink the arena file to `new_size` bytes.
+    ///
+    /// Only the blob heap grows: entity capacity, the bitmask, registry and
+    /// dense component arrays are sized from the entity capacity fixed at
+    /// creation (moving them would invalidate every persisted component
+    /// pointer), and the graph region (HNSW index + persisted edge store)
+    /// is untouched. The backup superblock page moves to the new file
+    /// tail; the superblock flip to the new layout goes through the
+    /// copy-on-write path, so a crash mid-resize always leaves a
+    /// consistent file.
+    ///
+    /// Shrinking is refused (std::invalid_argument) when it would clip any
+    /// used region or the backup page; growing is limited only by the
+    /// filesystem. The new size must be a non-zero multiple of 4096 (the
+    /// superblock page). The remap may move the mapping base — sub-system
+    /// objects (EntityManager/ComponentRegistry) are re-wired
+    /// internally, but external objects holding pointers into the arena
+    /// (e.g. HNSWIndex) must be re-created afterwards.
+    ///
+    /// @throws std::runtime_error when opened read-only.
+    /// @throws std::invalid_argument on a refused/invalid size.
+    /// @throws std::system_error on OS-level truncate/remap failure.
+    void resize(std::size_t new_size);
 
     /// True when the arena was opened read-only: any write into the
     /// mapping faults, so metadata maintenance (e.g. graph_used sync)
@@ -136,6 +170,27 @@ private:
     // Cached pointers into the mapped region
     std::byte* blob_base_  = nullptr;
     std::byte* graph_base_ = nullptr;
+
+    // -- T2-02 crash-safe superblock internals -------------------------------
+
+    /// CoW flip: data pages out first, then backup (epoch+1 + checksum),
+    /// then the primary with the same values. No-op without a backup page.
+    void flip_superblock(bool async);
+
+    /// Legacy migration (first writable open, backup_sb_offset == 0):
+    /// copy the primary to the file tail when the blob heap leaves room
+    /// and publish the offset. Touches only the sb_* fields; idempotent.
+    void migrate_superblock_backup();
+
+    /// Crash recovery: consider the primary and the backup copies (the
+    /// recorded offset, plus the file tail as the fallback location),
+    /// restore the primary from the backup when the backup wins, and
+    /// return the primary's validation error (nullptr when usable).
+    /// Throws when a restore is required but the mapping is read-only.
+    [[nodiscard]] const char* recover_superblock();
+
+    /// Re-derive sb_/sub-system pointers after a remap (resize).
+    void rebase_pointers();
 };
 
 } // namespace apeiron::core

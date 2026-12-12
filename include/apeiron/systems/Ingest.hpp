@@ -24,6 +24,7 @@
 
 #pragma once
 
+#include "apeiron/components/Components.hpp"
 #include "apeiron/core/Graph.hpp"
 #include "apeiron/core/HNSWIndex.hpp"
 #include "apeiron/core/HyperArena.hpp"
@@ -34,7 +35,9 @@
 #include <expected>
 #include <filesystem>
 #include <functional>
+#include <istream>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -295,6 +298,11 @@ enum class InputFormat : uint8_t {
 /// Detect input file format from extension.
 [[nodiscard]] InputFormat detect_format(const std::filesystem::path& path);
 
+/// Split a single CSV line into fields (double-quoted, ""-escaped).
+/// Exposed for the schema discoverer (T2-06) so CSV row sampling
+/// shares the ingest parser.
+[[nodiscard]] std::vector<std::string> parse_csv_row(std::string_view line);
+
 /// Read documents from a file. Returns a vector of document strings.
 /// For PlainText: returns a single document (the file content).
 /// For CSV: returns one document per row (using the first text column).
@@ -310,6 +318,135 @@ enum class InputFormat : uint8_t {
 read_documents(const std::filesystem::path& path,
                InputFormat format,
                const std::string& text_col = "text");
+
+// ---- Structured Field Mapping (T2-07) ---------------------------------------
+
+/// Column mapping for structured ingestion, mirroring the TOML shape emitted
+/// by `aprn analyze <file>`:
+///
+/// @code
+///   [source]
+///   format = "jsonl"
+///   rows_sampled = 1000
+///
+///   [mapping]
+///   text_column = "body"          # best long-text column
+///   embedding_column = "embedding"  # float-array column; "" when none
+///   primary_key = "id"           # 100%-unique candidate; "" when none
+///   metadata_columns = ["author", "year"]
+///   categorical_columns = ["lang"]
+/// @endcode
+///
+/// `from_mapping_file` distinguishes an explicit mapping (columns honored
+/// exactly as listed; a mapping file with no [mapping] section means "text
+/// column only") from the default auto-detection conventions used when no
+/// mapping was given:
+///   - text:      `text_column` (default "text", today's convention)
+///   - embedding: the field literally named "embedding" when it holds a
+///                float array (JSON/JSONL only)
+///   - metadata:  every other top-level scalar field (JSON/JSONL only)
+///   - CSV:       a cell that parses as a float array is a vector column;
+///                no auto metadata
+///
+/// `primary_key` and `categorical_columns` are parsed and carried for
+/// completeness (the analyze contract) but are not consumed by ingestion:
+/// categorical columns are simply a subset of the metadata columns.
+struct FieldMapping {
+    std::string text_column = "text";          ///< Long-text column
+    std::string embedding_column;                ///< Float-array column; "" = none
+    std::vector<std::string> metadata_columns;   ///< Columns persisted as metadata
+    std::string primary_key;                     ///< Acknowledged; unused here
+    std::vector<std::string> categorical_columns; ///< Acknowledged; unused here
+    bool from_mapping_file = false;               ///< true = honor columns exactly
+};
+
+/// Load a field mapping from an `aprn analyze`-shaped TOML file.
+///
+/// Absent keys and absent sections are tolerated (defaults apply); only an
+/// unreadable file, a TOML syntax error, or a wrong-typed value is an
+/// error. Parsed with the confy config library.
+///
+/// @param path  Path to the mapping TOML.
+/// @returns     The parsed mapping, or a human-readable error.
+[[nodiscard]] std::expected<FieldMapping, std::string>
+load_field_mapping(const std::filesystem::path& path);
+
+/// One document with optional structured fields (T2-07).
+///
+/// `embedding` holds a pre-computed vector parsed from the input (empty =
+/// the pipeline embeds the text with its provider instead). `metadata_json`
+/// is the compact serialization of the mapped metadata fields as a single
+/// JSON object (e.g. `{"author":"Ada","year":1995}`; empty = none).
+struct StructuredDocument {
+    std::string text;              ///< Long-text content (chunked downstream)
+    std::vector<float> embedding;   ///< Pre-computed vector; empty = provider
+    std::string metadata_json;      ///< Compact JSON metadata object; empty = none
+};
+
+/// Read documents with structured fields from a file (T2-07).
+///
+/// JSONL: one record per line; JSON: a top-level array is one record per
+/// element, a top-level object is one record; both fall back to the legacy
+/// text-only extraction when a record carries no usable text column (in
+/// which case embedding/metadata are not attached for that record). CSV:
+/// text column per `mapping`, float-array cells become vectors, mapped
+/// metadata cells are persisted (numbers stay numbers). Other formats are
+/// text-only and delegate to read_documents().
+///
+/// @param path    File path.
+/// @param format  File format (from detect_format()).
+/// @param mapping Field mapping (default: auto conventions).
+/// @returns       Structured documents, or an error for unreadable
+///                 input or a mapping that names absent CSV columns.
+[[nodiscard]] std::expected<std::vector<StructuredDocument>, std::string>
+read_structured_documents(const std::filesystem::path& path,
+                         InputFormat format,
+                         const FieldMapping& mapping = {});
+
+/// Read a document stream from an open input (T2-08 stdin support).
+///
+/// Format sniffing: when the first non-blank line starts with '{' the stream
+/// is treated as JSONL (one record per line, structured fields per
+/// `mapping`); otherwise the whole stream is one PlainText document.
+///
+/// @param in      Open input stream (read to EOF).
+/// @param mapping  Field mapping for the JSONL case.
+/// @returns        Structured documents, or an error on an empty stream.
+[[nodiscard]] std::expected<std::vector<StructuredDocument>, std::string>
+read_documents_stream(std::istream& in,
+                     const FieldMapping& mapping = {});
+
+// ---- Input Collection (T2-08 directory ingestion) ---------------------------
+
+/// Recursively collect ingestable files under a directory.
+///
+/// The walk is recursive and skips hidden entries (names starting with '.').
+/// With an empty `extensions` list every file with a known ingest
+/// extension is collected (.txt, .csv, .tsv, .jsonl, .ndjson, .md, .markdown,
+/// .html, .htm, .json, .pdf); a non-empty list narrows the filter to those
+/// extensions (a leading dot is optional, matching is case-insensitive).
+/// The result is sorted by path for deterministic ingestion order.
+///
+/// @param dir         Directory to walk.
+/// @param extensions  Optional extension whitelist (e.g. {".json", ".csv"}).
+/// @returns            Sorted file list, or an error when `dir` is not a
+///                     directory or no file matches.
+[[nodiscard]] std::expected<std::vector<std::filesystem::path>, std::string>
+collect_input_files(const std::filesystem::path& dir,
+                    const std::vector<std::string>& extensions = {});
+
+// ---- MetadataRef persistence (T2-07) ---------------------------------------
+
+/// Registered name of the persisted metadata column.
+inline constexpr std::string_view kMetadataComponentName = "MetadataRef";
+
+/// Find the persisted MetadataRef column, registering it when the arena is
+/// writable and the column is absent — the same pattern as
+/// systems::ensure_topology_component. Returns std::nullopt on read-only
+/// unregistered arenas (or when registration fails), in which case callers
+/// skip metadata persistence gracefully.
+[[nodiscard]] std::optional<ComponentTypeId>
+ensure_metadata_component(core::HyperArena& arena);
 
 // ---- Ingestion Pipeline -----------------------------------------------------
 
@@ -331,6 +468,8 @@ struct IngestResult {
     std::size_t graph_edges   = 0;   ///< Number of graph edges (undirected)
     double   elapsed_ms       = 0.0; ///< Wall-clock time in milliseconds
     std::string embedding_provider;  ///< Name of the embedding provider used
+    uint32_t structured_vectors = 0; ///< Chunks whose vector came from input (T2-07)
+    uint32_t metadata_refs      = 0;  ///< Entities with a MetadataRef written (T2-07)
 };
 
 /// Orchestrates the full document ingestion pipeline.
@@ -356,10 +495,15 @@ public:
 
     /// Ingest documents from a file.
     ///
-    /// @param path  Path to the input file.
-    /// @returns     Ingestion result, or error string.
+    /// Structured fields (pre-computed vectors, metadata) are honored for
+    /// JSONL/JSON/CSV inputs per `mapping` (T2-07).
+    ///
+    /// @param path    Path to the input file.
+    /// @param mapping Field mapping (default: auto conventions).
+    /// @returns       Ingestion result, or error string.
     [[nodiscard]] std::expected<IngestResult, std::string>
-    ingest_file(const std::filesystem::path& path);
+    ingest_file(const std::filesystem::path& path,
+               const FieldMapping& mapping = {});
 
     /// Ingest pre-chunked text documents.
     ///
@@ -367,6 +511,25 @@ public:
     /// @returns          Ingestion result, or error string.
     [[nodiscard]] std::expected<IngestResult, std::string>
     ingest_documents(const std::vector<std::string>& documents);
+
+    /// Ingest documents with structured fields (T2-07).
+    ///
+    /// Chunks without a structured vector are embedded through the provider;
+    /// chunks with one reuse it (all chunks of a document share the
+    /// document-level vector). Structured vectors must be dimensionally
+    /// consistent with each other, with the provider, and with a
+    /// non-empty arena embedding_dim — otherwise the input is rejected with
+    /// a clear error before anything is written.
+    ///
+    /// Metadata blobs are appended to the blob heap and referenced by a
+    /// MetadataRef component per entity (chunks of one document share the
+    /// reference). Registration follows the ensure_* pattern and is a
+    /// graceful no-op on read-only arenas.
+    ///
+    /// @param documents  Structured documents.
+    /// @returns          Ingestion result, or error string.
+    [[nodiscard]] std::expected<IngestResult, std::string>
+    ingest_structured(const std::vector<StructuredDocument>& documents);
 
     /// Access the built Graph (valid after ingestion with build_graph=true).
     [[nodiscard]] core::Graph& graph() noexcept { return graph_; }

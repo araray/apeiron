@@ -21,6 +21,7 @@
 #include "apeiron/core/SimdVec.hpp"
 #include "apeiron/core/HNSWIndex.hpp"
 #include "apeiron/core/Graph.hpp"
+#include "apeiron/core/EdgeStore.hpp"
 
 // Components
 #include "apeiron/components/Components.hpp"

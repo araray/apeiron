@@ -1,0 +1,805 @@
+// ============================================================================
+// Apeiron — EdgeStore Tests (T2-01: persisted graph edges)
+// ============================================================================
+//
+// Coverage:
+//   - On-disk record layout pinned to 24 bytes at fixed field offsets
+//   - Fresh arenas carve the store at the graph-region tail; too-small
+//     arenas stay legacy (all-zero edge fields)
+//   - Record append + read-back for all four EdgeTypes (exact floats)
+//   - Append overflow fails cleanly; clear() resets
+//   - save_graph round-trips a mixed graph exactly (incl. one-sided and
+//     self-loop half-edges); duplicates deduped; out-of-range records
+//     skipped on load
+//   - save_graph overflow keeps the previous store fully intact
+//   - save_graph migrates a hand-built legacy arena (carve + write once)
+//   - HNSW inserts fail cleanly at the persisted ceiling and at the
+//     dynamic (mid-session carve) ceiling — store bytes never touched
+//   - Full legacy→migrate→reload flow through IngestPipeline +
+//     ArenaSession (the CLI's exact chokepoints), proving the load path
+//     via a non-HNSW probe edge with exact float round-trip
+//   - ArenaSession::open(writable) migrates a legacy arena in-open;
+//     persist_edges() then round-trips a mutation
+//   - Read-only opens never migrate and never rewrite the store
+//   - Graph duplicate-edge guard (T2-11 precondition)
+// ============================================================================
+
+#include "apeiron/Apeiron.hpp"
+
+#include "test_helpers.hpp"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <utility>
+#include <vector>
+
+using namespace apeiron;
+using apeiron::test::TempFile;
+
+namespace {
+
+/// Dimension used by the stub embedder and the HNSW test configs.
+constexpr uint32_t kDim = 8;
+
+/// Deterministic per-entity vectors for the HNSW ceiling tests (8 unit-ish
+/// vectors, L2 metric — no normalization hazards).
+const std::vector<std::vector<float>>& hnsw_vec_table() {
+    static const std::vector<std::vector<float>> table = [] {
+        std::vector<std::vector<float>> v(8, std::vector<float>(4, 0.0f));
+        for (uint32_t i = 0; i < 8; ++i) {
+            v[i][0] = 1.0f;
+            v[i][1] = 0.25f * static_cast<float>(i);
+            v[i][2] = 0.5f;
+            v[i][3] = 1.0f / (1.0f + static_cast<float>(i));
+        }
+        return v;
+    }();
+    return table;
+}
+
+/// Snapshot of every directed half-edge of a graph, keyed by (src, target).
+std::map<std::pair<uint32_t, uint32_t>, core::HalfEdge>
+snapshot_edges(const core::Graph& g) {
+    std::map<std::pair<uint32_t, uint32_t>, core::HalfEdge> out;
+    g.for_each_edge([&out](uint32_t src, const core::HalfEdge& e) {
+        out[{src, e.target}] = e;
+    });
+    return out;
+}
+
+/// Field-exact comparison of two half-edge snapshots.
+::testing::AssertionResult snapshots_equal(
+    const std::map<std::pair<uint32_t, uint32_t>, core::HalfEdge>& a,
+    const std::map<std::pair<uint32_t, uint32_t>, core::HalfEdge>& b) {
+    if (a.size() != b.size()) {
+        return ::testing::AssertionFailure()
+               << "half-edge counts differ: " << a.size() << " vs " << b.size();
+    }
+    for (const auto& [key, ea] : a) {
+        auto it = b.find(key);
+        if (it == b.end()) {
+            return ::testing::AssertionFailure()
+                   << "missing half-edge " << key.first << " -> " << key.second;
+        }
+        const auto& eb = it->second;
+        if (ea.weight != eb.weight || ea.conductivity != eb.conductivity ||
+            ea.length != eb.length || ea.type != eb.type) {
+            return ::testing::AssertionFailure()
+                   << "field mismatch on " << key.first << " -> "
+                   << key.second << " (weight " << ea.weight << "/"
+                   << eb.weight << ", conductivity " << ea.conductivity << "/"
+                   << eb.conductivity << ", length " << ea.length << "/"
+                   << eb.length << ")";
+        }
+    }
+    return ::testing::AssertionSuccess();
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Fixture: temp arena + superblock surgery helpers
+// ---------------------------------------------------------------------------
+
+class EdgeStoreTest : public ::testing::Test {
+protected:
+    static constexpr std::size_t kPage = 4096;
+
+    TempFile arena_file_;
+    std::unique_ptr<core::HyperArena> arena_;
+
+    void SetUp() override { make_arena(8); }
+
+    /// Create a FRESH arena of `size_mb` MiB at the fixture path (any
+    /// arena from a previous call is released and its file removed first,
+    /// so every call sees a pristine all-zero superblock).
+    void make_arena(std::size_t size_mb, uint64_t capacity = 1024) {
+        arena_.reset();
+        std::filesystem::remove(arena_file_.path());
+        core::ArenaOptions opts;
+        opts.path = arena_file_.path();
+        opts.size_mb = size_mb;
+        opts.entity_capacity = capacity;
+        arena_ = std::make_unique<core::HyperArena>(opts);
+    }
+
+    core::Superblock& sb() { return arena_->superblock(); }
+    const core::Superblock& sb() const { return arena_->superblock(); }
+
+    /// Simulate a pre-T2-01 arena: all edge fields back to zero.
+    void zero_edge_fields() {
+        auto& s = sb();
+        s.edge_store_offset = 0;
+        s.edge_store_capacity = 0;
+        s.edge_store_used = 0;
+        s.edge_count = 0;
+        s.edge_record_size = 0;
+    }
+
+    /// Hand-place a store reservation of exactly `capacity` bytes at the
+    /// graph-region tail (bypasses EdgeStore::carve's formula on purpose
+    /// — used only to construct ceiling/overflow fixtures).
+    void hand_carve(std::size_t capacity) {
+        auto& s = sb();
+        const auto graph_size = static_cast<std::size_t>(s.graph_size);
+        ASSERT_LT(capacity, graph_size);
+        s.edge_store_capacity = static_cast<uint64_t>(capacity);
+        s.edge_store_offset =
+            s.graph_offset + static_cast<uint64_t>(graph_size - capacity);
+        s.edge_store_used = 0;
+        s.edge_count = 0;
+        s.edge_record_size =
+            static_cast<uint32_t>(core::EdgeStore::kRecordSize);
+    }
+
+    std::byte* store_region() {
+        return core::EdgeStore::region_base(*arena_);
+    }
+
+    std::size_t store_region_size() const {
+        return static_cast<std::size_t>(sb().edge_store_capacity);
+    }
+
+    void fill_store(std::byte value) {
+        std::memset(store_region(), static_cast<int>(value),
+                    store_region_size());
+    }
+
+    bool store_bytes_are(std::byte value) const {
+        const auto* p = core::EdgeStore::region_base(*arena_);
+        const std::byte* end = p + store_region_size();
+        return std::all_of(p, end, [value](std::byte b) { return b == value; });
+    }
+
+    /// Write a two-line document and ingest it with the stub embedder.
+    /// Keeps the pipeline alive so the caller can probe its graph via `probe`.
+    /// With `save_edges` (the cmd_ingest flow) the built graph is persisted
+    /// through EdgeStore::save_graph before the flush — mirroring the CLI's
+    /// only graph-producing writable flow.
+    void ingest_document(
+        const std::function<void(core::Graph&)>& probe = nullptr,
+        bool save_edges = true) {
+        TempFile doc(".txt");
+        {
+            // Enough text for several 128-char chunks (mirrors the pattern
+            // in test_ingest.cpp) so the graph gets multiple nodes/edges.
+            std::ofstream out(doc.path());
+            for (int i = 0; i < 20; ++i) {
+                out << "This is sentence number " << i
+                    << " in our test document. ";
+            }
+        }
+        auto embedder =
+            std::make_unique<systems::StubEmbeddingProvider>(kDim, 42);
+        systems::IngestConfig cfg;
+        cfg.chunk.chunk_size = 128;
+        cfg.chunk.chunk_overlap = 16;
+        cfg.chunk.min_chunk_len = 16;
+        cfg.build_graph = true;
+        cfg.graph_k = 3;
+        cfg.hnsw.dim = kDim;
+        systems::IngestPipeline pipeline(*arena_, std::move(embedder), cfg);
+        auto result = pipeline.ingest_file(doc.path());
+        ASSERT_TRUE(result.has_value()) << result.error();
+        ASSERT_GT(result->entities_stored, 1u);
+        if (probe) probe(pipeline.graph());
+        if (save_edges) {
+            auto saved =
+                core::EdgeStore::save_graph(*arena_, pipeline.graph());
+            ASSERT_TRUE(saved.ok) << saved.error;
+        }
+        arena_->flush();
+    }
+
+    core::HNSWConfig hnsw_cfg() const {
+        return core::HNSWConfig{
+            .M = 4,
+            .ef_construction = 50,
+            .ef_search = 20,
+            .max_layers = 4,
+            .dim = 4,
+            .metric = core::simd::Metric::L2,
+        };
+    }
+
+    auto hnsw_get_vec() {
+        return [](EntityId eid) -> const float* {
+            const auto& table = hnsw_vec_table();
+            return table[static_cast<std::size_t>(eid % 8)].data();
+        };
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Record layout
+// ---------------------------------------------------------------------------
+
+TEST(EdgeStoreRecord, LayoutIsPinnedTo24Bytes) {
+    using R = core::EdgeStore::Record;
+    EXPECT_EQ(sizeof(R), 24u);
+    EXPECT_EQ(core::EdgeStore::kRecordSize, 24u);
+    EXPECT_EQ(offsetof(R, src), 0u);
+    EXPECT_EQ(offsetof(R, dst), 4u);
+    EXPECT_EQ(offsetof(R, weight), 8u);
+    EXPECT_EQ(offsetof(R, conductivity), 12u);
+    EXPECT_EQ(offsetof(R, length), 16u);
+    EXPECT_EQ(offsetof(R, type), 20u);
+
+    // Value-initialization zeroes the pad bytes.
+    const R rec{};
+    EXPECT_EQ(rec._pad[0], 0);
+    EXPECT_EQ(rec._pad[1], 0);
+    EXPECT_EQ(rec._pad[2], 0);
+}
+
+// ---------------------------------------------------------------------------
+// Fresh-arena carve
+// ---------------------------------------------------------------------------
+
+TEST_F(EdgeStoreTest, FreshArenaCarvesStoreAtTail) {
+    const auto graph_size = static_cast<std::size_t>(sb().graph_size);
+    const auto capacity = static_cast<std::size_t>(sb().edge_store_capacity);
+
+    EXPECT_TRUE(core::EdgeStore::present(sb()));
+    EXPECT_EQ(sb().edge_record_size,
+              static_cast<uint32_t>(core::EdgeStore::kRecordSize));
+    EXPECT_EQ(sb().edge_store_used, 0u);
+    EXPECT_EQ(sb().edge_count, 0u);
+    EXPECT_EQ(capacity, core::EdgeStore::default_capacity(graph_size));
+    EXPECT_EQ(capacity, std::max<std::size_t>(1024 * 1024,
+                                                 graph_size / 4));
+    // Tail placement: the store ends exactly at the region end.
+    EXPECT_EQ(sb().edge_store_offset,
+              sb().graph_offset + static_cast<uint64_t>(graph_size -
+                                                        capacity));
+}
+
+TEST_F(EdgeStoreTest, TooSmallArenaStaysLegacy) {
+    make_arena(1); // Graph region ~204 KiB — a 1 MiB store cannot fit.
+    EXPECT_FALSE(core::EdgeStore::present(sb()));
+    EXPECT_EQ(sb().edge_store_offset, 0u);
+    EXPECT_EQ(sb().edge_store_capacity, 0u);
+    EXPECT_EQ(sb().edge_store_used, 0u);
+    EXPECT_EQ(sb().edge_count, 0u);
+    EXPECT_EQ(sb().edge_record_size, 0u);
+}
+
+// ---------------------------------------------------------------------------
+// Bounded ops: append / iterate / count / overflow / clear
+// ---------------------------------------------------------------------------
+
+TEST_F(EdgeStoreTest, AppendRoundtripsAllFourEdgeTypes) {
+    auto store = core::EdgeStore::attach(*arena_);
+    ASSERT_TRUE(store.has_value());
+
+    using R = core::EdgeStore::Record;
+    const std::vector<R> written = {
+        R{.src = 0, .dst = 1, .weight = 0.25f, .conductivity = 1.5f,
+           .length = 3.75f, .type = core::EdgeType::Original, ._pad = {}},
+        R{.src = 1, .dst = 0, .weight = -0.5f, .conductivity = 0.03125f,
+           .length = 1.0f / 3.0f, .type = core::EdgeType::Original, ._pad = {}},
+        R{.src = 2, .dst = 7, .weight = 0.125f, .conductivity = 2.0f,
+           .length = 8.0f, .type = core::EdgeType::HNSW, ._pad = {}},
+        R{.src = 3, .dst = 9, .weight = 0.33333f, .conductivity = -1.25f,
+           .length = 2.5f, .type = core::EdgeType::HNSW, ._pad = {}},
+        R{.src = 4, .dst = 2, .weight = 1e-8f, .conductivity = 0.5f,
+           .length = 1e8f, .type = core::EdgeType::Hallucinated,
+           ._pad = {}},
+        R{.src = 5, .dst = 5, .weight = 0.75f, .conductivity = 3.25f,
+           .length = 0.125f, .type = core::EdgeType::Hallucinated,
+           ._pad = {}},
+        R{.src = 6, .dst = 3, .weight = 0.0f, .conductivity = 100.0f,
+           .length = 0.0625f, .type = core::EdgeType::Physarum, ._pad = {}},
+        R{.src = 9, .dst = 0, .weight = 42.0f, .conductivity = 0.0f,
+           .length = 0.5f, .type = core::EdgeType::Physarum, ._pad = {}},
+    };
+
+    for (const auto& rec : written) {
+        ASSERT_TRUE(store->append(rec));
+    }
+    EXPECT_EQ(store->count(), 8u);
+    EXPECT_FALSE(store->full());
+
+    const auto read = store->records();
+    ASSERT_EQ(read.size(), written.size());
+    for (std::size_t i = 0; i < written.size(); ++i) {
+        EXPECT_EQ(read[i].src, written[i].src) << "record " << i;
+        EXPECT_EQ(read[i].dst, written[i].dst) << "record " << i;
+        EXPECT_EQ(read[i].weight, written[i].weight) << "record " << i;
+        EXPECT_EQ(read[i].conductivity, written[i].conductivity)
+            << "record " << i;
+        EXPECT_EQ(read[i].length, written[i].length) << "record " << i;
+        EXPECT_EQ(read[i].type, written[i].type) << "record " << i;
+    }
+
+    // The record array lives inside the graph region.
+    const auto* region_begin = core::EdgeStore::region_base(*arena_);
+    EXPECT_GE(reinterpret_cast<const std::byte*>(read.data()),
+             region_begin);
+    EXPECT_LE(reinterpret_cast<const std::byte*>(read.data()) +
+                 read.size() * core::EdgeStore::kRecordSize,
+             arena_->graph_base() + arena_->graph_capacity());
+}
+
+TEST_F(EdgeStoreTest, AppendOverflowFailsCleanlyAndClearResets) {
+    auto store = core::EdgeStore::attach(*arena_);
+    ASSERT_TRUE(store.has_value());
+
+    const uint64_t cap_records = store->capacity_records();
+    ASSERT_GT(cap_records, 1000u); // 1 MiB carve on an 8 MiB arena
+
+    core::EdgeStore::Record rec{};
+    rec.src = 1;
+    rec.dst = 2;
+    for (uint64_t i = 0; i < cap_records; ++i) {
+        ASSERT_TRUE(store->append(rec)) << "append " << i;
+    }
+    EXPECT_EQ(store->count(), cap_records);
+    EXPECT_TRUE(store->full());
+
+    // One more append fails cleanly: nothing changes.
+    EXPECT_FALSE(store->append(rec));
+    EXPECT_EQ(store->count(), cap_records);
+    EXPECT_EQ(store->records().size(), static_cast<std::size_t>(cap_records));
+
+    store->clear();
+    EXPECT_EQ(store->count(), 0u);
+    EXPECT_FALSE(store->full());
+    EXPECT_TRUE(store->records().empty());
+    EXPECT_TRUE(store->append(rec));
+    EXPECT_EQ(store->count(), 1u);
+}
+
+// ---------------------------------------------------------------------------
+// save_graph / load_into round-trips
+// ---------------------------------------------------------------------------
+
+TEST_F(EdgeStoreTest, SaveLoadRoundtripsMixedGraphExactly) {
+    core::Graph g(6);
+    // Undirected pairs (both directions), all four types.
+    ASSERT_TRUE(g.add_edge(0, 1, 0.25f, 4.0f, core::EdgeType::Original,
+                          0.5f));
+    ASSERT_TRUE(g.add_edge(1, 2, 0.5f, 2.0f, core::EdgeType::HNSW, 1.5f));
+    ASSERT_TRUE(g.add_edge(2, 3, 0.125f, 8.0f, core::EdgeType::Hallucinated,
+                          0.0625f));
+    ASSERT_TRUE(g.add_edge(3, 4, 0.75f, 1.0f, core::EdgeType::Physarum, 2.25f));
+    // One-sided directed half-edge.
+    ASSERT_TRUE(g.add_directed_edge(5, 0, 0.3f, 3.0f,
+                                 core::EdgeType::Hallucinated, 0.75f));
+    // Self-loop.
+    ASSERT_TRUE(g.add_edge(4, 4, 0.9f, 9.0f, core::EdgeType::Original, 0.1f));
+
+    const auto expected = snapshot_edges(g);
+    // 4*2 + 1 one-sided + 1 self-loop (the guard collapses the mirrored
+    // duplicate of a self-loop, so it counts once).
+    ASSERT_EQ(expected.size(), 10u);
+    const auto before = g.num_edges();
+
+    auto saved = core::EdgeStore::save_graph(*arena_, g);
+    ASSERT_TRUE(saved.ok) << saved.error;
+    EXPECT_EQ(saved.stored, static_cast<uint64_t>(before));
+    EXPECT_EQ(saved.duplicates, 0u);
+
+    auto store = core::EdgeStore::attach(*arena_);
+    ASSERT_TRUE(store.has_value());
+    EXPECT_EQ(store->count(), static_cast<uint64_t>(before));
+
+    core::Graph reloaded(6);
+    auto loaded = store->load_into(reloaded);
+    EXPECT_EQ(loaded.applied + loaded.duplicates,
+              static_cast<uint64_t>(before));
+    EXPECT_EQ(loaded.skipped, 0u);
+    EXPECT_EQ(reloaded.num_edges(), before);
+
+    EXPECT_TRUE(snapshots_equal(expected, snapshot_edges(reloaded)));
+
+    // One-sidedness and the self-loop survive the round-trip exactly.
+    EXPECT_TRUE(reloaded.has_edge(5, 0));
+    EXPECT_FALSE(reloaded.has_edge(0, 5));
+    EXPECT_TRUE(reloaded.has_edge(4, 4));
+}
+
+TEST_F(EdgeStoreTest, LoadSkipsOutOfRangeAndDedupsExactRecords) {
+    core::Graph g(3);
+    ASSERT_TRUE(g.add_edge(0, 1, 0.5f, 2.0f, core::EdgeType::Original, 0.25f));
+    ASSERT_TRUE(g.add_directed_edge(2, 0, 0.25f, 4.0f,
+                                 core::EdgeType::HNSW, 1.0f));
+
+    auto saved = core::EdgeStore::save_graph(*arena_, g);
+    ASSERT_TRUE(saved.ok) << saved.error;
+    const auto unique_records = saved.stored; // 3 half-edges
+
+    auto store = core::EdgeStore::attach(*arena_);
+    ASSERT_TRUE(store.has_value());
+    // Raw appends (bypass the Graph on purpose): an exact duplicate and a
+    // record referencing a node id out of range for the load target.
+    core::EdgeStore::Record dup{};
+    dup.src = 0;
+    dup.dst = 1;
+    dup.weight = 0.5f;
+    dup.conductivity = 0.25f;
+    dup.length = 2.0f;
+    dup.type = core::EdgeType::Original;
+    ASSERT_TRUE(store->append(dup));
+    core::EdgeStore::Record oor{};
+    oor.src = 9;
+    oor.dst = 9;
+    ASSERT_TRUE(store->append(oor));
+    EXPECT_EQ(store->count(), unique_records + 2);
+
+    core::Graph g2(3);
+    auto loaded = store->load_into(g2);
+    EXPECT_EQ(loaded.applied, unique_records);
+    EXPECT_EQ(loaded.duplicates, 1u);
+    EXPECT_EQ(loaded.skipped, 1u);
+    EXPECT_EQ(g2.num_edges(), 3u);
+}
+
+TEST_F(EdgeStoreTest, SaveGraphOverflowKeepsPreviousStoreIntact) {
+    hand_carve(24 * 4); // Room for exactly four records.
+    auto store = core::EdgeStore::attach(*arena_);
+    ASSERT_TRUE(store.has_value());
+
+    core::EdgeStore::Record sentinel{};
+    sentinel.src = 100;
+    sentinel.dst = 200;
+    sentinel.weight = 7.5f;
+    sentinel.conductivity = 8.5f;
+    sentinel.length = 9.5f;
+    sentinel.type = core::EdgeType::Physarum;
+    for (int i = 0; i < 4; ++i) {
+        sentinel.dst = static_cast<uint32_t>(200 + i);
+        ASSERT_TRUE(store->append(sentinel));
+    }
+    EXPECT_EQ(store->count(), 4u);
+
+    // This graph has 10 half-edges — cannot fit the four-record store.
+    core::Graph g(5);
+    for (uint32_t i = 0; i < 5; ++i) {
+        g.add_edge(i, (i + 1) % 5);
+    }
+    auto saved = core::EdgeStore::save_graph(*arena_, g);
+    EXPECT_FALSE(saved.ok);
+    EXPECT_NE(saved.error.find("overflow"), std::string::npos)
+        << saved.error;
+
+    // Previous store fully intact: counters and bytes untouched.
+    EXPECT_EQ(store->count(), 4u);
+    const auto recs = store->records();
+    ASSERT_EQ(recs.size(), 4u);
+    for (std::size_t i = 0; i < recs.size(); ++i) {
+        EXPECT_EQ(recs[i].src, 100u);
+        EXPECT_EQ(recs[i].dst, 200u + i);
+        EXPECT_EQ(recs[i].weight, 7.5f);
+        EXPECT_EQ(recs[i].conductivity, 8.5f);
+        EXPECT_EQ(recs[i].length, 9.5f);
+        EXPECT_EQ(recs[i].type, core::EdgeType::Physarum);
+    }
+}
+
+TEST_F(EdgeStoreTest, SaveGraphMigratesLegacyArenaOnce) {
+    zero_edge_fields();
+    EXPECT_FALSE(core::EdgeStore::present(sb()));
+
+    core::Graph g(3);
+    ASSERT_TRUE(g.add_edge(0, 1, 0.5f, 2.0f, core::EdgeType::HNSW));
+    ASSERT_TRUE(g.add_edge(1, 2, 0.25f, 4.0f, core::EdgeType::HNSW));
+
+    auto saved = core::EdgeStore::save_graph(*arena_, g);
+    ASSERT_TRUE(saved.ok) << saved.error;
+    EXPECT_EQ(saved.stored, 4u); // Two undirected pairs → four half-edges
+
+    // Migration set every superblock field, store placed at the tail.
+    const auto graph_size = static_cast<std::size_t>(sb().graph_size);
+    const auto capacity = static_cast<std::size_t>(sb().edge_store_capacity);
+    EXPECT_TRUE(core::EdgeStore::present(sb()));
+    EXPECT_EQ(sb().edge_record_size,
+              static_cast<uint32_t>(core::EdgeStore::kRecordSize));
+    EXPECT_EQ(capacity, core::EdgeStore::default_capacity(graph_size));
+    EXPECT_EQ(sb().edge_store_offset,
+              sb().graph_offset +
+                  static_cast<uint64_t>(graph_size - capacity));
+    EXPECT_EQ(sb().edge_count, 4u);
+    EXPECT_EQ(sb().edge_store_used,
+              static_cast<uint64_t>(4 * core::EdgeStore::kRecordSize));
+
+    // Idempotent: a second save replaces in place, no re-carve, same fields.
+    const uint64_t offset_before = sb().edge_store_offset;
+    auto again = core::EdgeStore::save_graph(*arena_, g);
+    ASSERT_TRUE(again.ok) << again.error;
+    EXPECT_EQ(sb().edge_store_offset, offset_before);
+    EXPECT_EQ(again.stored, 4u);
+}
+
+// ---------------------------------------------------------------------------
+// HNSW ceiling (T2-01): growth must stay below the edge store
+// ---------------------------------------------------------------------------
+
+TEST_F(EdgeStoreTest, HnswInsertsFailCleanlyAtPersistedCeiling) {
+    // Leave exactly one page for the HNSW index; the store eats the rest.
+    hand_carve(static_cast<std::size_t>(sb().graph_size) - kPage);
+    const std::byte sentinel{0xAB};
+    fill_store(sentinel);
+
+    core::HNSWIndex idx(*arena_, hnsw_cfg(), hnsw_get_vec());
+    idx.seed(7);
+    EXPECT_LE(idx.max_nodes(), 100u); // 64 entries fit in the leftover page
+
+    uint32_t inserted = 0;
+    bool hit_ceiling = false;
+    for (uint32_t i = 0; i < 200; ++i) {
+        auto r = idx.insert(static_cast<EntityId>(i));
+        if (r) {
+            ++inserted;
+        } else {
+            hit_ceiling = true;
+        }
+    }
+    EXPECT_TRUE(hit_ceiling); // Fails cleanly — no throw, no clobber
+    EXPECT_GT(inserted, 0u);
+    EXPECT_LE(idx.node_count(), idx.max_nodes());
+
+    // The store reservation was never touched, byte for byte.
+    EXPECT_TRUE(store_bytes_are(sentinel));
+    EXPECT_EQ(sb().edge_store_used, 0u);
+    EXPECT_EQ(sb().edge_count, 0u);
+}
+
+TEST_F(EdgeStoreTest, HnswDynamicCeilingBelowMidSessionCarve) {
+    // Legacy arena → HNSW sizes itself against the FULL region (max_nodes
+    // is huge) → then the store is carved mid-session: the dynamic
+    // per-insert ceiling must take over, not the stale persisted max_nodes.
+    make_arena(16);
+    zero_edge_fields();
+    core::HNSWIndex idx(*arena_, hnsw_cfg(), hnsw_get_vec());
+    idx.seed(42);
+    EXPECT_GT(idx.max_nodes(), 10'000u);
+
+    hand_carve(static_cast<std::size_t>(sb().graph_size) - kPage);
+    const std::byte sentinel{0xCD};
+    fill_store(sentinel);
+
+    uint32_t inserted = 0;
+    bool hit_ceiling = false;
+    for (uint32_t i = 0; i < 200; ++i) {
+        auto r = idx.insert(static_cast<EntityId>(i));
+        if (r) {
+            ++inserted;
+        } else {
+            hit_ceiling = true;
+        }
+    }
+    // The dynamic ceiling (a page of room) fired far below the stale
+    // persisted max_nodes, and every failure was a clean nullopt.
+    EXPECT_TRUE(hit_ceiling);
+    EXPECT_GT(inserted, 0u);
+    EXPECT_LT(idx.node_count(), 10'000u);
+    EXPECT_TRUE(store_bytes_are(sentinel));
+    EXPECT_EQ(sb().edge_store_used, 0u);
+    EXPECT_EQ(sb().edge_count, 0u);
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end: ingest → save → reopen (the CLI chokepoints)
+// ---------------------------------------------------------------------------
+
+TEST_F(EdgeStoreTest, IngestSaveReloadUsesStoreNotHnswRebuild) {
+    zero_edge_fields(); // Hand-built legacy arena fixture.
+
+    // The exact cmd_ingest flow: ingest with the stub pipeline, probe the
+    // built graph, then EdgeStore::save_graph before the flush.
+    std::map<std::pair<uint32_t, uint32_t>, core::HalfEdge> expected;
+    ingest_document([&expected](core::Graph& g) {
+        // A non-HNSW probe edge: no HNSW k-NN rebuild can ever produce a
+        // Hallucinated edge with these fields, so finding it after the
+        // reopen proves the store — not a rebuild — produced the graph.
+        ASSERT_TRUE(g.add_edge(0, 1, 0.125f, 8.0f,
+                              core::EdgeType::Hallucinated, 0.0625f));
+        expected = snapshot_edges(g);
+    });
+    ASSERT_FALSE(expected.empty());
+
+    ASSERT_TRUE(core::EdgeStore::present(sb()));
+    const uint64_t stored = sb().edge_count;
+    const uint64_t offset_before = sb().edge_store_offset;
+    const uint64_t capacity_before = sb().edge_store_capacity;
+    EXPECT_EQ(stored, static_cast<uint64_t>(expected.size()));
+    arena_->flush();
+    arena_.reset();
+
+    // Reopen read-only through ArenaSession (the tui/cql/render path):
+    // a PROT_READ mapping faults on ANY write, so a successful open that
+    // yields the stored edges is itself proof that loading wrote nothing.
+    ArenaSession::Options ropts;
+    ropts.read_only = true;
+    auto session = ArenaSession::open(arena_file_.string(), ropts);
+    ASSERT_TRUE(session.has_value());
+    EXPECT_EQ(session->graph().num_edges(), expected.size());
+    EXPECT_TRUE(snapshots_equal(expected, snapshot_edges(session->graph())));
+
+    // The probe edge round-tripped exactly.
+    bool probe_found = false;
+    for (const auto& e : session->graph().neighbors(0)) {
+        if (e.target == 1) {
+            probe_found = true;
+            EXPECT_EQ(e.type, core::EdgeType::Hallucinated);
+            EXPECT_FLOAT_EQ(e.weight, 0.125f);
+            EXPECT_FLOAT_EQ(e.conductivity, 0.0625f);
+            EXPECT_FLOAT_EQ(e.length, 8.0f);
+        }
+    }
+    EXPECT_TRUE(probe_found);
+    session.reset();
+
+    // Read-only open left the store fields untouched.
+    {
+        core::ArenaOptions opts;
+        opts.path = arena_file_.path();
+        opts.size_mb = 8;
+        opts.create_if_missing = false;
+        opts.read_only = true;
+        core::HyperArena ro(opts);
+        EXPECT_EQ(ro.superblock().edge_count, stored);
+        EXPECT_EQ(ro.superblock().edge_store_offset, offset_before);
+        EXPECT_EQ(ro.superblock().edge_store_capacity, capacity_before);
+    }
+
+    // Second (writable) open: loads from the store, never re-migrates —
+    // the reservation fields are stable and the counts unchanged.
+    auto writable = ArenaSession::open(arena_file_.string());
+    ASSERT_TRUE(writable.has_value());
+    EXPECT_EQ(writable->graph().num_edges(), expected.size());
+    EXPECT_TRUE(snapshots_equal(expected, snapshot_edges(writable->graph())));
+    const auto& wsb = writable->arena().superblock();
+    EXPECT_EQ(wsb.edge_store_offset, offset_before);
+    EXPECT_EQ(wsb.edge_store_capacity, capacity_before);
+    EXPECT_EQ(wsb.edge_count, stored);
+}
+
+TEST_F(EdgeStoreTest, WritableSessionMigratesAndPersistEdges) {
+    zero_edge_fields(); // Legacy arena with content, migration NOT yet run.
+    ingest_document(nullptr, false);
+    arena_->flush();
+    arena_.reset();
+
+    // First writable open migrates inside open(): rebuild → carve → write.
+    auto session = ArenaSession::open(arena_file_.string());
+    ASSERT_TRUE(session.has_value());
+    auto& s = session->arena().superblock();
+    EXPECT_TRUE(core::EdgeStore::present(s));
+    EXPECT_EQ(s.edge_record_size,
+              static_cast<uint32_t>(core::EdgeStore::kRecordSize));
+    EXPECT_EQ(s.edge_count,
+              static_cast<uint64_t>(session->graph().num_edges()));
+    EXPECT_GT(s.edge_count, 0u);
+
+    // Mutate the graph, persist through the session hook, reload read-only.
+    ASSERT_TRUE(session->graph().add_edge(0, 1, 0.375f, 2.5f,
+                                         core::EdgeType::Physarum, 0.875f));
+    ASSERT_TRUE(session->persist_edges());
+    session->arena().flush();
+    const auto expected = snapshot_edges(session->graph());
+    session.reset();
+
+    ArenaSession::Options ropts;
+    ropts.read_only = true;
+    auto reloaded = ArenaSession::open(arena_file_.string(), ropts);
+    ASSERT_TRUE(reloaded.has_value());
+    EXPECT_EQ(reloaded->graph().num_edges(), expected.size());
+    EXPECT_TRUE(snapshots_equal(expected, snapshot_edges(reloaded->graph())));
+
+    bool probe_found = false;
+    for (const auto& e : reloaded->graph().neighbors(0)) {
+        if (e.target == 1) {
+            probe_found = true;
+            EXPECT_EQ(e.type, core::EdgeType::Physarum);
+            EXPECT_FLOAT_EQ(e.weight, 0.375f);
+            EXPECT_FLOAT_EQ(e.conductivity, 0.875f);
+            EXPECT_FLOAT_EQ(e.length, 2.5f);
+        }
+    }
+    EXPECT_TRUE(probe_found);
+}
+
+TEST_F(EdgeStoreTest, ReadOnlyOpenOfLegacyArenaNeverMigrates) {
+    zero_edge_fields();
+    ingest_document(nullptr, false); // Writable ingest WITHOUT save_graph: still legacy.
+    arena_->flush();
+    arena_.reset();
+
+    ArenaSession::Options ropts;
+    ropts.read_only = true;
+    auto session = ArenaSession::open(arena_file_.string(), ropts);
+    ASSERT_TRUE(session.has_value());
+    EXPECT_GT(session->graph().num_edges(), 0u); // Rebuild path ran
+    session.reset();
+
+    // The read-only open migrated nothing — fields still all-zero.
+    core::ArenaOptions opts;
+    opts.path = arena_file_.path();
+    opts.size_mb = 8;
+    opts.create_if_missing = false;
+    opts.read_only = true;
+    core::HyperArena ro(opts);
+    EXPECT_FALSE(core::EdgeStore::present(ro.superblock()));
+    EXPECT_EQ(ro.superblock().edge_store_offset, 0u);
+    EXPECT_EQ(ro.superblock().edge_store_capacity, 0u);
+    EXPECT_EQ(ro.superblock().edge_count, 0u);
+    EXPECT_EQ(ro.superblock().edge_record_size, 0u);
+}
+
+// ---------------------------------------------------------------------------
+// Graph duplicate-edge guard (T2-11 precondition)
+// ---------------------------------------------------------------------------
+
+TEST(GraphDuplicateEdgeGuard, ExactTripleSkippedAndReported) {
+    core::Graph g(5);
+
+    // Fresh undirected edge: both directions change.
+    EXPECT_TRUE(g.add_edge(0, 1, 0.5f, 2.0f, core::EdgeType::Original,
+                          0.25f));
+    EXPECT_EQ(g.num_edges(), 2u);
+
+    // Exact (src, dst, type) duplicate: skipped, reported, nothing changes.
+    EXPECT_FALSE(g.add_edge(0, 1, 0.9f, 9.0f, core::EdgeType::Original,
+                           0.99f));
+    EXPECT_EQ(g.num_edges(), 2u);
+    const auto& he = g.neighbors(0).front();
+    EXPECT_FLOAT_EQ(he.weight, 0.5f); // First metadata wins — no update
+    EXPECT_FLOAT_EQ(he.conductivity, 0.25f);
+    EXPECT_FLOAT_EQ(he.length, 2.0f);
+    EXPECT_EQ(he.type, core::EdgeType::Original);
+
+    // Same target, DIFFERENT type: historical update-in-place behaviour.
+    EXPECT_TRUE(g.add_edge(0, 1, 0.7f, 3.0f, core::EdgeType::Hallucinated,
+                          0.7f));
+    EXPECT_EQ(g.num_edges(), 2u); // Still one entry per directed pair
+    EXPECT_EQ(g.neighbors(0).front().type, core::EdgeType::Hallucinated);
+    // ...and the exact-triple guard now applies to the new type too.
+    EXPECT_FALSE(g.add_edge(0, 1, 1.0f, 1.0f,
+                           core::EdgeType::Hallucinated, 1.0f));
+    EXPECT_FLOAT_EQ(g.neighbors(0).front().weight, 0.7f);
+
+    // Directed form behaves identically.
+    EXPECT_TRUE(g.add_directed_edge(2, 3, 0.5f, 1.0f,
+                                  core::EdgeType::HNSW));
+    EXPECT_FALSE(g.add_directed_edge(2, 3, 0.5f, 1.0f,
+                                     core::EdgeType::HNSW));
+    EXPECT_EQ(g.num_edges(), 3u); // 2 (pair) + 1 (one-sided)
+
+    // One-sided stays one-sided across the guard.
+    EXPECT_TRUE(g.has_edge(2, 3));
+    EXPECT_FALSE(g.has_edge(3, 2));
+
+    // Self-loops count once and dedup like any edge.
+    EXPECT_TRUE(g.add_edge(4, 4, 0.5f, 1.0f, core::EdgeType::Physarum));
+    EXPECT_EQ(g.num_edges(), 4u);
+    EXPECT_FALSE(g.add_edge(4, 4, 0.5f, 1.0f, core::EdgeType::Physarum));
+    EXPECT_EQ(g.num_edges(), 4u);
+}

@@ -9,6 +9,7 @@
 // ============================================================================
 
 #include "apeiron/ArenaSession.hpp"
+#include "apeiron/core/EdgeStore.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -145,10 +146,14 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
     session.node_count_ = static_cast<uint32_t>(ix->live.size());
 
     // -----------------------------------------------------------------------
-    // Graph construction from HNSW k-NN
+    // Graph construction (T2-01)
     //
-    // Graph node i corresponds to live_entities()[i]; search-result entity
-    // ids are translated back through the same index.
+    // A populated edge store (graph-region tail) is the preferred source:
+    // edges survive restarts instead of being rebuilt from HNSW k-NN.
+    // Absent or empty store → the historical HNSW k-NN rebuild — and a
+    // writable open of a legacy (all-zero edge fields) arena migrates it:
+    // carve the store, write the rebuilt edges once, set the fields.
+    // Read-only opens never migrate.
     // -----------------------------------------------------------------------
 
     uint32_t n = static_cast<uint32_t>(ix->live.size());
@@ -156,22 +161,48 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
     for (uint32_t i = 0; i < n; ++i) {
         session.graph_->set_entity_map(i, ix->live[i]);
     }
-    for (uint32_t i = 0; i < n; ++i) {
-        const float* vec = get_vec_fn(ix->live[i]);
-        if (!vec) continue;
-        auto results = session.hnsw_->search(vec, options.graph_k);
-        for (auto& r : results) {
-            // Translate the result's entity id to a graph node index —
-            // entity ids are not node indices in general.
-            auto it = ix->to_node.find(r.entity_id);
-            if (it == ix->to_node.end()) continue;
-            uint32_t target = it->second;
-            if (target == i || target >= n) continue;
-            session.graph_->add_edge(
-                i, target,
-                1.0f / (1.0f + r.distance),
-                r.distance,
-                core::EdgeType::HNSW);
+
+    bool loaded_from_store = false;
+    if (core::EdgeStore::present(sb) && sb.edge_count > 0) {
+        if (auto store = core::EdgeStore::attach(*session.arena_)) {
+            auto loaded = store->load_into(*session.graph_);
+            loaded_from_store = loaded.applied > 0 || loaded.duplicates > 0;
+        }
+    }
+
+    if (!loaded_from_store) {
+        // Historical path: rebuild the k-NN graph from HNSW search.
+        for (uint32_t i = 0; i < n; ++i) {
+            const float* vec = get_vec_fn(ix->live[i]);
+            if (!vec) continue;
+            auto results = session.hnsw_->search(vec, options.graph_k);
+            for (auto& r : results) {
+                // Translate the result's entity id to a graph node index —
+                // entity ids are not node indices in general.
+                auto it = ix->to_node.find(r.entity_id);
+                if (it == ix->to_node.end()) continue;
+                uint32_t target = it->second;
+                if (target == i || target >= n) continue;
+                session.graph_->add_edge(
+                    i, target,
+                    1.0f / (1.0f + r.distance),
+                    r.distance,
+                    core::EdgeType::HNSW);
+            }
+        }
+
+        // T2-01 legacy migration: first writable open persists the rebuilt
+        // edges once (EdgeStore::save_graph carves the store at the
+        // graph-region tail; it may refuse when graph_used leaves no
+        // room — the arena then stays legacy and rebuilds next open).
+        if (!session.arena_->read_only() &&
+            !core::EdgeStore::present(sb)) {
+            auto saved = core::EdgeStore::save_graph(
+                *session.arena_, *session.graph_);
+            if (!saved.ok) {
+                std::cerr << "Warning: edge store migration skipped: "
+                          << saved.error << "\n";
+            }
         }
     }
     session.communities_ = std::make_unique<std::vector<uint32_t>>(n, 0u);
@@ -395,6 +426,17 @@ std::string ArenaSession::get_text(uint32_t node_id) const {
     auto sv = arena_->blob_read_string(
         abs_offset, text_offsets_[entry].length);
     return std::string(sv);
+}
+
+bool ArenaSession::persist_edges() {
+    if (!arena_ || !graph_) return false;
+    auto saved = core::EdgeStore::save_graph(*arena_, *graph_);
+    if (!saved.ok) {
+        std::cerr << "Warning: edge persistence failed: " << saved.error
+                  << "\n";
+        return false;
+    }
+    return true;
 }
 
 }  // namespace apeiron

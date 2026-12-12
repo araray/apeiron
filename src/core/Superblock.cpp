@@ -10,6 +10,14 @@
 
 namespace apeiron::core {
 
+namespace {
+
+/// FNV-1a (64-bit) parameters.
+constexpr uint64_t kFnvOffsetBasis = 14695981039346656037ULL;
+constexpr uint64_t kFnvPrime = 1099511628211ULL;
+
+} // anonymous namespace
+
 const char *validate_superblock(const Superblock &sb) noexcept {
   if (sb.magic != kArenaMagic) {
     return "Invalid magic bytes (expected 'APRN')";
@@ -122,6 +130,32 @@ void init_superblock(Superblock &sb, uint64_t capacity,
   sb.blob_heap_offset = offset;
   sb.blob_heap_size = blob_size;
   sb.blob_heap_used = 0;
+
+  // ---- Crash-safe backup page (T2-02) -----------------------------------
+  // The blob heap is the last region and (for whole-MiB files) ends exactly
+  // at the file end, so its final page doubles as the backup superblock.
+  // Appends are capped one page short of it (HyperArena::blob_append).
+  // Degenerate layouts without a full page of heap space stay legacy
+  // (backup_sb_offset == 0 → plain msync, no copy-on-write).
+  if (blob_size >= sizeof(Superblock)) {
+    sb.backup_sb_offset =
+        static_cast<uint64_t>(total_size) - sizeof(Superblock);
+  }
+}
+
+uint64_t superblock_checksum(const Superblock &sb) noexcept {
+  // The checksum field is treated as zero so the stored value can be
+  // verified against the content it covers.
+  Superblock snapshot = sb;
+  snapshot.sb_checksum = 0;
+
+  const auto *bytes =
+      reinterpret_cast<const unsigned char *>(&snapshot);
+  uint64_t hash = kFnvOffsetBasis;
+  for (std::size_t i = 0; i < sizeof(Superblock); ++i) {
+    hash = (hash ^ bytes[i]) * kFnvPrime;
+  }
+  return hash;
 }
 
 } // namespace apeiron::core

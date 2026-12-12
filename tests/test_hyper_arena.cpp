@@ -80,7 +80,9 @@ TEST(HyperArena, RejectsCorruptFile) {
         arena.flush();
     }
 
-    // Corrupt the magic bytes
+    // Corrupt the magic bytes in BOTH superblock copies — with the
+    // copy-on-write backup (T2-02) a single torn copy is recoverable
+    // from the other, so the reject path needs both copies invalid.
     {
         apeiron::platform::MemoryMap mmap(apeiron::platform::MapOptions{
             .path = tmp.path(),
@@ -89,7 +91,12 @@ TEST(HyperArena, RejectsCorruptFile) {
             .create_if_missing = false,
         });
         auto* sb = static_cast<Superblock*>(mmap.data());
+        const uint64_t backup_offset = sb->backup_sb_offset;
+        ASSERT_NE(backup_offset, 0u);
         sb->magic = 0xBADBAD;
+        auto* backup = reinterpret_cast<Superblock*>(
+            static_cast<std::byte*>(mmap.data()) + backup_offset);
+        backup->magic = 0xBADBAD;
         mmap.flush();
     }
 

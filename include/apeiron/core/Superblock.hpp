@@ -132,4 +132,10 @@ static_assert(offsetof(Superblock, sb_flags) == 220,
 /// @param total_size   Total arena file size in bytes (for bounds checking).
 void init_superblock(Superblock& sb, uint64_t capacity, std::size_t total_size);
 
+/// FNV-1a (64-bit) checksum over the full 4096-byte superblock, with the
+/// `sb_checksum` field itself treated as zero (so a stored checksum can be
+/// verified without special cases). Used by the copy-on-write flip protocol
+/// (T2-02); a stored 0 means "unchecked" (legacy arena, pre-CoW).
+[[nodiscard]] uint64_t superblock_checksum(const Superblock& sb) noexcept;
+
 } // namespace apeiron::core

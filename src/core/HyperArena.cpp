@@ -4,11 +4,25 @@
 // ============================================================================
 
 #include "apeiron/core/HyperArena.hpp"
+#include "apeiron/core/EdgeStore.hpp"
 
 #include <cstring>
 #include <stdexcept>
 
 namespace apeiron::core {
+
+namespace {
+
+/// A superblock copy is usable when its structure validates and its
+/// checksum matches (0 = "unchecked", the legacy pre-CoW state).
+bool superblock_usable(const Superblock &sb) noexcept {
+  if (validate_superblock(sb) != nullptr) {
+    return false;
+  }
+  return sb.sb_checksum == 0 || sb.sb_checksum == superblock_checksum(sb);
+}
+
+} // anonymous namespace
 
 HyperArena::HyperArena(const ArenaOptions &opts) {
   // Compute total file size in bytes
@@ -43,6 +57,11 @@ HyperArena::HyperArena(const ArenaOptions &opts) {
   // ---- Superblock ----
   sb_ = reinterpret_cast<Superblock *>(base);
 
+  // T2-02 crash recovery: a torn write can leave the primary's magic
+  // invalid while a good backup copy exists — recover before deciding
+  // whether this is a fresh file.
+  const char *recovery_err = recover_superblock();
+
   bool is_new = (sb_->magic != kArenaMagic);
 
   if (is_new && !opts.create_if_missing) {
@@ -54,11 +73,27 @@ HyperArena::HyperArena(const ArenaOptions &opts) {
   if (is_new) {
     // Fresh file: initialize the superblock.
     init_superblock(*sb_, opts.entity_capacity, total_size);
+    // T2-01: reserve the edge store at the graph-region tail. carve()
+    // refuses (all fields stay zero, legacy behaviour) when the region is
+    // too small to spare the reservation.
+    EdgeStore::carve(*sb_);
   } else {
-    // Existing file: validate.
-    const char *err = validate_superblock(*sb_);
-    if (err) {
-      throw std::runtime_error(std::string("Invalid arena file: ") + err);
+    if (recovery_err) {
+      throw std::runtime_error(std::string("Invalid arena file: ") +
+                              recovery_err);
+    }
+    // A claimed backup page must lie inside the file — the flip protocol
+    // writes through the mapping and must never fault.
+    if (sb_->backup_sb_offset != 0 &&
+        sb_->backup_sb_offset >
+            static_cast<uint64_t>(mmap_.size()) - sizeof(Superblock)) {
+      throw std::runtime_error(
+          "Invalid arena file: backup superblock lies outside the file");
+    }
+    // T2-02 legacy migration: first writable open arms the CoW protocol.
+    // Read-only opens never migrate.
+    if (!opts.read_only && sb_->backup_sb_offset == 0) {
+      migrate_superblock_backup();
     }
   }
 
@@ -103,8 +138,21 @@ HyperArena::blob_append(std::span<const std::byte> data) {
     return std::nullopt;
   }
 
+  // T2-02: when a backup superblock page is carved out of the heap's tail,
+  // appends must stop one superblock short of it. When the backup page
+  // sits beyond the nominal heap end (post-resize layout), the nominal
+  // capacity stands.
+  uint64_t capacity = sb_->blob_heap_size;
+  if (sb_->backup_sb_offset != 0) {
+    const uint64_t room_before_backup =
+        sb_->backup_sb_offset - sb_->blob_heap_offset;
+    if (room_before_backup < capacity) {
+      capacity = room_before_backup;
+    }
+  }
+
   uint64_t needed = data.size();
-  if (sb_->blob_heap_used + needed > sb_->blob_heap_size) {
+  if (sb_->blob_heap_used + needed > capacity) {
     return std::nullopt; // Heap full
   }
 
@@ -134,6 +182,200 @@ std::string_view HyperArena::blob_read_string(uint64_t offset,
     return {};
   }
   return {reinterpret_cast<const char *>(blob_base_ + offset), length};
+}
+
+// ---- Crash-safe superblock (T2-02) ----------------------------------------
+
+void HyperArena::flush(bool async) {
+  // Read-only mappings and pre-migration (legacy) arenas keep the plain
+  // msync; armed arenas flip metadata through the backup copy.
+  if (read_only() || sb_->backup_sb_offset == 0) {
+    mmap_.flush(async);
+    return;
+  }
+  flip_superblock(async);
+}
+
+void HyperArena::flip_superblock(bool async) {
+  // 1. Data pages (and the pre-flip primary) reach disk first.
+  mmap_.flush(async);
+
+  const uint64_t backup_offset = sb_->backup_sb_offset;
+  if (backup_offset == 0) {
+    return; // Legacy arena: no backup page, nothing to flip through.
+  }
+  auto *base = static_cast<std::byte *>(mmap_.data());
+
+  // 2. Backup copy first: epoch+1 with its matching checksum, made durable
+  //    before the primary changes.
+  Superblock snapshot = *sb_;
+  snapshot.sb_epoch = sb_->sb_epoch + 1;
+  snapshot.sb_checksum = superblock_checksum(snapshot);
+  auto *backup =
+      reinterpret_cast<Superblock *>(base + backup_offset);
+  std::memcpy(backup, &snapshot, sizeof(Superblock));
+  mmap_.flush(static_cast<std::size_t>(backup_offset), sizeof(Superblock),
+              false);
+
+  // 3. Primary: the same epoch+1 and checksum. A crash before this step
+  //    leaves the backup one epoch ahead — recovery picks it.
+  std::memcpy(sb_, &snapshot, sizeof(Superblock));
+  mmap_.flush(0, sizeof(Superblock), false);
+}
+
+void HyperArena::migrate_superblock_backup() {
+  // Check-and-set: only a zero backup_sb_offset is legacy, and only the
+  // sb_* fields are touched (the edge-store migration owns edge_*).
+  if (sb_->backup_sb_offset != 0) {
+    return;
+  }
+  if (mmap_.size() < sizeof(Superblock)) {
+    return;
+  }
+
+  auto *base = static_cast<std::byte *>(mmap_.data());
+  const std::size_t tail = mmap_.size() - sizeof(Superblock);
+
+  // The backup page must be page-aligned (validate_superblock requires
+  // it) and sit entirely past used blob data (holds for standard
+  // sizes; a completely full heap stays legacy).
+  if (tail % sizeof(Superblock) != 0 ||
+      tail < sb_->blob_heap_offset + sb_->blob_heap_used) {
+    return;
+  }
+
+  // Copy the current superblock (with the new offset already in it so both
+  // copies agree), then publish the offset on the primary. Epoch and
+  // checksum stay 0 ("unchecked") until the first flush() flips them.
+  Superblock snapshot = *sb_;
+  snapshot.backup_sb_offset = static_cast<uint64_t>(tail);
+  std::memcpy(base + tail, &snapshot, sizeof(Superblock));
+  mmap_.flush(tail, sizeof(Superblock), false);
+
+  sb_->backup_sb_offset = static_cast<uint64_t>(tail);
+  mmap_.flush(0, sizeof(Superblock), false);
+}
+
+const char *HyperArena::recover_superblock() {
+  if (mmap_.size() < sizeof(Superblock)) {
+    return "File too small for a superblock";
+  }
+  auto *base = static_cast<std::byte *>(mmap_.data());
+  Superblock *primary = sb_;
+  const bool primary_ok = superblock_usable(*primary);
+
+  // Backup candidates: the recorded offset first, then the file tail —
+  // the standard placement, and the only place to look when the primary
+  // is too corrupt to trust its own offset field.
+  Superblock *backup = nullptr;
+  bool backup_ok = false;
+  auto consider = [&](uint64_t offset) -> void {
+    if (backup_ok || offset == 0 || offset % sizeof(Superblock) != 0 ||
+        offset > static_cast<uint64_t>(mmap_.size()) - sizeof(Superblock)) {
+      return;
+    }
+    auto *copy = reinterpret_cast<Superblock *>(base + offset);
+    if (superblock_usable(*copy)) {
+      backup = copy;
+      backup_ok = true;
+    }
+  };
+  consider(primary->backup_sb_offset);
+  consider(static_cast<uint64_t>(mmap_.size()) - sizeof(Superblock));
+
+  // Selection: a usable backup with a strictly higher epoch wins (a torn
+  // primary flip leaves the backup one epoch ahead); with equal epochs
+  // the already-restored primary stands.
+  if (backup_ok &&
+      (!primary_ok || backup->sb_epoch > primary->sb_epoch)) {
+    if (read_only()) {
+      throw std::runtime_error(
+          "Primary superblock is corrupt and a valid backup exists — "
+          "reopen read-write to recover");
+    }
+    std::memcpy(primary, backup, sizeof(Superblock));
+    mmap_.flush(0, sizeof(Superblock), false);
+  }
+
+  return validate_superblock(*primary);
+}
+
+// ---- Resize (T2-03) --------------------------------------------------------
+
+void HyperArena::resize(std::size_t new_size) {
+  if (read_only()) {
+    throw std::runtime_error("HyperArena::resize: arena is read-only");
+  }
+  if (new_size == 0 || new_size % sizeof(Superblock) != 0) {
+    throw std::invalid_argument(
+        "HyperArena::resize: size must be a non-zero multiple of 4096");
+  }
+  if (new_size == mmap_.size()) {
+    return; // Nothing to do.
+  }
+
+  const uint64_t page = sizeof(Superblock);
+  const uint64_t new_backup = static_cast<uint64_t>(new_size) - page;
+  if (new_backup < sb_->blob_heap_offset) {
+    throw std::invalid_argument(
+        "HyperArena::resize: size too small — would clip the fixed "
+        "regions");
+  }
+  const uint64_t new_blob_size = new_backup - sb_->blob_heap_offset;
+
+  // The backup page must sit past all used blob data: this one check
+  // refuses any shrink that would clip used data or the backup page.
+  if (new_blob_size < sb_->blob_heap_used + page) {
+    throw std::invalid_argument(
+        "HyperArena::resize: would clip used blob data or the backup "
+        "page");
+  }
+
+  if (new_size > mmap_.size()) {
+    // Growing: flush (CoW) the current layout, extend + remap, then flip
+    // to the new layout. A crash at any point leaves the on-disk
+    // superblock pair consistent with the file.
+    flush();
+    mmap_.resize(new_size);
+    rebase_pointers();
+    sb_->blob_heap_size = new_blob_size;
+    sb_->backup_sb_offset = new_backup;
+    flip_superblock(false);
+  } else {
+    // Shrinking: flip to the new layout FIRST — the new backup position
+    // still lies inside the current mapping — and only then truncate.
+    // Flipping after the truncate would leave a window where the
+    // on-disk superblock claims more file than exists.
+    flush();
+    sb_->blob_heap_size = new_blob_size;
+    sb_->backup_sb_offset = new_backup;
+    flip_superblock(false);
+    mmap_.resize(new_size);
+    rebase_pointers();
+  }
+}
+
+void HyperArena::rebase_pointers() {
+  // The remap may have moved the mapping: re-derive every cached pointer
+  // and re-construct the sub-systems. Both constructors re-read existing
+  // on-disk state — neither zeroes anything outside the fresh-file path,
+  // so reconstruction over a live arena is lossless.
+  auto *base = static_cast<std::byte *>(mmap_.data());
+  sb_ = reinterpret_cast<Superblock *>(base);
+
+  auto *bitmask_ptr =
+      reinterpret_cast<uint8_t *>(base + sb_->bitmask_offset);
+  entities_ =
+      std::make_unique<EntityManager>(sb_, bitmask_ptr, sb_->entity_capacity);
+
+  auto *registry_ptr = base + sb_->registry_offset;
+  auto *dense_ptr = base + sb_->dense_arrays_offset;
+  components_ = std::make_unique<ComponentRegistry>(
+      registry_ptr, dense_ptr, static_cast<std::size_t>(sb_->dense_arrays_size),
+      sb_->entity_capacity);
+
+  blob_base_ = base + sb_->blob_heap_offset;
+  graph_base_ = base + sb_->graph_offset;
 }
 
 } // namespace apeiron::core

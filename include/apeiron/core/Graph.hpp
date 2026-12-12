@@ -15,9 +15,14 @@
 //   - Undirected by default (add_edge creates both directions).
 //
 // Memory model:
-//   This graph lives on the heap (not in the mmap arena). For persistence,
-//   the HNSW index and blob heap are the sources of truth; this graph is
-//   reconstructed on startup from those persistent structures.
+//   This graph lives on the heap (not in the mmap arena). Since the edge
+//   store landed (EdgeStore.hpp, T2-01) its edges persist in the arena
+//   itself, in an append-only record array at the graph-region tail: opens
+//   load from a populated store instead of rebuilding from HNSW, and
+//   EdgeStore::save_graph writes the current edges back on save/flush.
+//   The HNSW index and blob heap remain the sources of truth for
+//   vectors and text; with an absent or empty store, the edges are still
+//   reconstructed on startup from the HNSW k-NN graph, exactly as before.
 //
 // Thread safety:
 //   NOT thread-safe. External synchronization required.
@@ -94,8 +99,14 @@ public:
 
     // -- Edge management ------------------------------------------------------
 
-    /// Add an undirected edge between u and v.
-    /// If an edge u→v already exists, it is updated with the new metadata.
+    /// Add an undirected edge between u and v (both directions).
+    ///
+    /// Duplicate guard (T2-11 precondition): when a direction already
+    /// holds a half-edge with the exact same (target, type) pair, that
+    /// direction is SKIPPED — no metadata update, no insertion. A
+    /// same-target half-edge with a different type is still updated in
+    /// place (historical behaviour), so every directed pair keeps
+    /// appearing at most once per adjacency list.
     ///
     /// @param u     Source node.
     /// @param v     Target node.
@@ -103,7 +114,10 @@ public:
     /// @param length     Semantic length (typically 1/(1+weight)).
     /// @param type       Edge classification.
     /// @param conductivity Initial Physarum conductivity (default 1.0).
-    void add_edge(uint32_t u, uint32_t v,
+    /// @returns true when either direction was inserted or updated;
+    ///          false when both directions were exact (target, type)
+    ///          duplicates and nothing changed.
+    bool add_edge(uint32_t u, uint32_t v,
                   float weight = 1.0f,
                   float length = 1.0f,
                   EdgeType type = EdgeType::Original,
@@ -111,7 +125,12 @@ public:
 
     /// Add a directed half-edge from u to v.
     /// Use add_edge() for undirected graphs (adds both directions).
-    void add_directed_edge(uint32_t u, uint32_t v,
+    ///
+    /// Duplicate guard: an exact (u, v, type) match skips the call.
+    /// @returns true when the half-edge was inserted or updated (a
+    ///          same-target entry with a different type got the new
+    ///          metadata), false when it was an exact duplicate.
+    bool add_directed_edge(uint32_t u, uint32_t v,
                            float weight = 1.0f,
                            float length = 1.0f,
                            EdgeType type = EdgeType::Original,
