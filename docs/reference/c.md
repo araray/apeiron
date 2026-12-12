@@ -38,7 +38,7 @@ Many operations clear the thread-local string on entry. Some sentinel returns ha
 | `aprn_arena_flush(a)` | Request synchronous writeback after mutations |
 | `aprn_arena_destroy(a)` | Release mapping and owner |
 
-Use the actual file size in MiB when reopening. Although the header describes a size exception, this implementation uses the supplied size for mapping even with `read_only=1`. Pass `create=0` for a required existing file. A successful vector byte lookup does not establish that the entity is alive or the row belongs to it. Use a known valid indexed ID and the published dimension.
+When reopening an existing file (`create=0`), the supplied `size_mb` is ignored and the mapping size is derived from the file itself, so a caller can neither clip nor over-extend the arena. `size_mb` and `entity_cap` apply only to creation. A successful vector byte lookup does not establish that the entity is alive or the row belongs to it. Use a known valid indexed ID and the published dimension.
 
 ## HNSW
 

@@ -21,7 +21,25 @@ The [reader](../../src/systems/Ingest.cpp) lowercases the filename extension. Ea
 | `.html`, `.htm` | Stripped page text | Prepare dynamic page content separately. |
 | `.pdf` | Output of `pdftotext -layout` | Install Poppler utilities and check for a text layer. Scans may require separate OCR. |
 
-For precomputed embeddings, line-oriented JSON with one short text per line is the easiest way to control row order. Other fields such as document URLs are not exposed as CQL metadata. Keep a side table for source attribution.
+For precomputed embeddings, line-oriented JSON with one short text per line is the easiest way to control row order. Extra fields become persisted metadata through a [column mapping](#structured-fields-and-schema-discovery); keep a side table for anything the mapping cannot express.
+
+## Structured fields and schema discovery
+
+`aprn analyze FILE -o mapping.toml` samples the first 1,000 rows, infers one type per column and classifies each column as primary key, text, embedding, categorical or metadata. Feeding the emitted mapping back to ingestion carries pre-computed vectors and metadata alongside the text:
+
+```sh
+work=$(mktemp -d)
+printf '%s\n' \
+  '{"id":"d1","body":"ice on the ocean traps salt","embedding":[0.1,0.2,0.3,0.4],"lang":"en"}' \
+  '{"id":"d2","body":"salt sinks from melting ice","embedding":[0.2,0.1,0.3,0.4],"lang":"en"}' \
+  '{"id":"d3","body":"forest floor holds the soil","embedding":[0.0,0.0,0.1,0.9],"lang":"pt"}' \
+  > "$work/docs.jsonl"
+./build/bin/aprn analyze "$work/docs.jsonl" -o "$work/mapping.toml"
+./build/bin/aprn ingest "$work/docs.jsonl" -o "$work/structured.aprn" \
+  --mapping "$work/mapping.toml" --dim 4
+```
+
+The mapped embedding column flows through the same contiguous vector block as provider embeddings — HNSW and graph included — and mapped metadata persists as one compact JSON blob per document, readable through the `MetadataRef` component. Dimensions are validated against each other, against the provider, and against an existing output arena before anything is written; a conflict aborts with a touched arena. See [ingest options](../reference/cli.md#ingest) for the exact contract, the auto conventions without a mapping, and `--dry-run`.
 
 ## Tune chunking
 

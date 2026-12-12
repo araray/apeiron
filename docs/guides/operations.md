@@ -41,12 +41,12 @@ graph_k = 10
 
 ## Rebuild and recovery
 
-A writable mapping can change the arena before a command finishes. `flush` requests synchronization of mapped bytes. This revision has no transactional rollback, CLI repair command or active backup-superblock recovery.
+A writable mapping can change the arena before a command finishes. `flush` requests synchronization of mapped bytes. This revision has no transactional rollback or CLI repair command. The superblock itself is copy-on-write: each flush writes the data, then a checksummed backup superblock with a bumped epoch, then flips the primary, so an interrupted flush leaves at least one valid copy and the next open selects it.
 
 - Keep one writer. Stop writers and close active mappings before copying a dataset. Preserve the original until a replacement passes the checks above.
 - For a different model, dimension, corpus or chunking strategy, build a separate file. Reusing a path can append rows, replace the latest text table or publish a new vector base.
 - After an interrupted build, retain the input and logs. Use `info` for diagnosis, then restore a known-good copy or repeat the build at a fresh path. Avoid `init` as a repair operation.
-- A larger mapping does not redistribute an existing header's region budgets. To grow a full region, rebuild with a larger configured size.
+- A larger mapping does not redistribute an existing header's region budgets. `aprn resize PATH SIZE_MIB` grows the **blob heap** in place and safely refuses a shrink that would clip anything. To grow a full dense or HNSW region, rebuild with a larger configured size.
 
 For a private snapshot of the finished [tutorial arena](../../USAGE.md), after exiting the dashboard, use a fresh destination.
 

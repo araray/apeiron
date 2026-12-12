@@ -34,7 +34,11 @@ The first 4,096 bytes contain an [aligned Superblock](../../include/apeiron/core
 
 Region offsets are file-absolute. `text_offset_table` and `vector_base_offset` are blob-relative. On older arenas a zero width can trigger lookup in the HNSW header, a zero text count means no table, and vector base zero addresses the start of the blob. The extended fields at bytes 160–223 occupy previously reserved space. A zeroed extension is valid.
 
-[Initialization and validation](../../src/core/Superblock.cpp) check format identity, ordering of regions and several usage bounds. Nonzero edge metadata is checked against the graph region. A nonzero backup offset must meet page-alignment and position checks. These fields describe a proposed layout. There is no active edge store or superblock flip in the documented build. Treat the input as a trusted arena produced by a compatible build.
+[Initialization and validation](../../src/core/Superblock.cpp) check format identity, ordering of regions and several usage bounds. Nonzero edge metadata is checked against the graph region. A nonzero backup offset must meet page-alignment and position checks. The extension fields are active in the current build: new arenas carve an [edge store](#edge-store) and maintain a [copy-on-write superblock](#copy-on-write-publication) with backup, epoch and checksum. A zeroed extension marks a legacy arena; it is migrated on its first writable open that builds a graph. Read-only opens never migrate. Treat the input as a trusted arena produced by a compatible build.
+
+## Copy-on-write publication
+
+The superblock is published copy-on-write. Each flush writes the data pages first, then a backup copy of the superblock at `backup_sb_offset` with `sb_epoch` bumped and an FNV-1a checksum stored in `sb_checksum`, and only then flips the primary in place. On open, a copy with a valid checksum wins; when both are valid, the higher epoch wins. A torn primary is restored from the backup, so a crash at any point leaves at least one openable superblock. `aprn resize` relocates the backup page to the new file tail through the same protocol.
 
 ## Region allocation
 
@@ -59,6 +63,12 @@ The [index layout](../../include/apeiron/core/HNSWIndex.hpp) begins at `graph_of
 3. The upper pool follows the **full slot capacity**. Higher-level nodes store per-level counts rounded up to four bytes followed by up to `M` neighbor IDs per upper level.
 
 Creation budgets 80% of the post-header region for slots and leaves the rest for the pool. For `M=16` each slot spans 144 bytes. `graph_used` counts the header, occupied slots and occupied upper bytes. It is not the byte offset of the upper pool. Do not truncate the file at the usage counter.
+
+## Edge store
+
+A nonzero `edge_store_offset` marks an active store, carved at the tail of the graph region with `edge_store_offset = graph_offset + graph_size - edge_store_capacity` and a capacity of `max(1 MiB, 25% of graph_size)` bytes. [EdgeStore](../../include/apeiron/core/EdgeStore.hpp) appends 24-byte records: `src` and `dst` (u32 node IDs), `weight` and `conductivity` (float32), `length` (float32), `type` (u8, an `EdgeType` value), and three pad bytes. `aprn ingest` writes the built graph's edges before flushing, and a writable `ArenaSession::persist_edges()` does the same for an existing graph.
+
+On open, a populated store is loaded directly into the heap `Graph`, so weights, conductivities, lengths and type tags round-trip exactly instead of being rebuilt from HNSW neighbors. Legacy arenas with a zeroed extension keep working: the first writable open that builds a graph carves the store at the tail and writes the current edges once. When the graph region has no room below the HNSW data, the arena stays legacy and keeps the rebuild path.
 
 ## Vector and text addresses
 

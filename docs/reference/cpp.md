@@ -131,7 +131,7 @@ For manual indexing, construct [HNSWIndex](../../include/apeiron/core/HNSWIndex.
 
 ## Graph and systems API
 
-[Graph](../../include/apeiron/core/Graph.hpp) uses contiguous node IDs. `add_edge(u, v, weight, length, type, conductivity)` updates both half-edges. Defaults are 1, 1, `Original` and 1 for the last four arguments. `add_directed_edge` updates one direction. `neighbors` borrows adjacency storage. Do not retain a span during graph mutations.
+[Graph](../../include/apeiron/core/Graph.hpp) uses contiguous node IDs. `add_edge(u, v, weight, length, type, conductivity)` updates both half-edges and returns **bool**, rejecting an edge that already exists with the same target and type — check the result when several systems insert into one pair. Defaults are 1, 1, `Original` and 1 for the last four arguments. `add_directed_edge` updates one direction and returns bool with the same duplicate guard. `neighbors` borrows adjacency storage. Do not retain a span during graph mutations.
 
 ```cpp
 #include <apeiron/Apeiron.hpp>
@@ -162,5 +162,17 @@ int main() {
 | Clustering | [DBSCAN](../../include/apeiron/systems/DBSCAN.hpp) provides point, graph and subset modes. [Mapper](../../include/apeiron/systems/Mapper.hpp) takes a graph and scalar lens. |
 | Topology | [PersistentHomology](../../include/apeiron/systems/PersistentHomology.hpp) accepts vectors or distances. [SheafConsistency](../../include/apeiron/systems/SheafConsistency.hpp) accepts vector and neighbor callbacks. |
 | Terminal | [BrailleCanvas](../../include/apeiron/ui/BrailleCanvas.hpp) draws dots and lines. [ForceLayout](../../include/apeiron/ui/ForceLayout.hpp) computes positions. [TuiApp](../../include/apeiron/ui/TuiApp.hpp) binds graph, labels, node resolver and command handler. Keep their owners alive through `run`. |
+
+## Persisted edges, durability and resize
+
+A writable session persists the current heap graph with `persist_edges()`, which returns true when the records were stored; [EdgeStore::save_graph](../../include/apeiron/core/EdgeStore.hpp) is the lower-level entry point and also reports stored and duplicate-skipped counts. On open, a populated store is loaded into the graph directly and the k-NN rebuild stays a fallback for legacy arenas.
+
+```cpp
+if (session.persist_edges())
+    std::cout << "edges stored\n";
+arena.resize(512 * 1024 * 1024);   // blob heap only; throws on a clipping shrink
+```
+
+`HyperArena::resize(bytes)` grows or shrinks only the blob heap and relocates the backup superblock page to the new file tail. It requires a nonzero multiple of 4096 bytes and throws `std::invalid_argument` for a shrink that would clip used blob data, the backup page or any fixed region. A resize can move the mapping base: the arena re-wires its own sub-systems, but objects holding raw pointers into the arena, such as `HNSWIndex`, must be re-created afterward. Every flush writes the data pages, then a checksummed backup superblock with a bumped epoch, and only then flips the primary in place, so a crash leaves at least one valid copy; on open the valid copy with the higher epoch wins.
 
 See the [algorithm guide](../design/algorithms.md) for score interpretation and the [test sources](../../tests/) for smaller API examples.
