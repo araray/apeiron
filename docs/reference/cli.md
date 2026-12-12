@@ -26,6 +26,7 @@ Use `./build/bin/aprn` from the project root or put `build/bin` on `PATH`. Run `
 | `note PATH ID [TEXT...]` | Write (append) / Read (list) | A note appended, or all notes listed |
 | `edit-meta PATH ID JSON` | Write | The entity's metadata JSON replaced |
 | `pipeline STEPS.toml` | Write | A declarative ingest → index → edges → analyze → export chain over one arena |
+| `aprn-viz [SNAPSHOT]` | Snapshot only | The SDL3 + Dear ImGui graph window — a separate binary, see [`aprn-viz`](#aprn-viz) |
 
 Use a fresh path for a new build. Writers can open existing files. Re-ingestion or indexing an occupied arena can change the vector base and break earlier row associations. Read [rebuild and recovery](../guides/operations.md#rebuild-and-recovery) first.
 
@@ -329,6 +330,81 @@ Semantics worth knowing:
 - `index`, `edges`, `analyze` and `export` open the arena through a session and need a populated index — run `ingest` first in the chain, otherwise the step errors.
 - The `export` step is [`export`](#export) as-is: `node_id`, `entity`, `degree`, `text` node rows, no 2-D coordinates. The Python layer (`apeiron.pipeline.Pipeline`, the same steps schema through `from_toml`) adds the stored `Embed2D` `x`/`y` columns to its export; see [ingestion](../guides/ingestion.md#programmable-pipelines).
 - Unknown step keys are tolerated; a wrong-typed value — including inside the `hnsw` table — fails the step. The only command-line option is `--config`.
+
+## aprn-viz
+
+```text
+aprn-viz [SNAPSHOT] [--width N --height N] [--check] [--help]
+```
+
+The graphical graph viewer — a companion binary beside `aprn` in `build/bin`, not an `aprn` subcommand. It opens an SDL3 + Dear ImGui window over a graph snapshot: nodes colored by community, edge types styled, drag to pan, wheel to zoom, click to select. The layer is gated behind `APEIRON_BUILD_VIZ=ON` at configure time; see [build flags](../guides/build.md#configure-the-build) for the rest of the build configuration.
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `SNAPSHOT` | demo graph | Snapshot file to render; a second positional replaces the first |
+| `--width`, `--height` | `1280 × 800` | Initial window size in pixels; the window stays resizable |
+| `--check` | off | Render exactly one frame and exit — the smoke test below |
+| `--help`, `-h` | off | Print the usage line and exit 0 |
+
+### Snapshots
+
+A snapshot carries one graph, frozen: per node its id, community, sheaf score, layout position, degree, label and snippet; per edge its endpoints, weight, conductivity, length and type (`Original`, `HNSW`, `Hallucinated`, `Physarum`). MessagePack is the compact form, JSON the readable one, and the extension picks the reader — a path ending in `.json` loads as JSON, anything else as MessagePack. The conventional names are `snapshot.aprn-snap` and `snapshot.aprn-snap.json`. A truncated or corrupt file reports its reason on standard error and exits 1.
+
+Produce one from an arena, then view it:
+
+```sh
+./build/bin/aprn cql -f notes.aprn 'EXPORT SNAPSHOT INTO "notes.aprn-snap"'
+./build/bin/aprn-viz notes.aprn-snap
+```
+
+`EXPORT SNAPSHOT` and its `format=json`, `layout`, `persistence` and `mapper` flags are covered with the [CQL command](../CQL_USAGE.md#export-snapshot). The export embeds layout positions by default; `aprn-viz` computes a layout itself when a snapshot carries none.
+
+### Demo mode and input
+
+Without a snapshot the viewer renders a deterministic 30-node demo: three communities of ten nodes, ring `Original` edges inside each, an `HNSW` chain between them, plus one `Physarum` edge and one `Hallucinated` link — every edge style on one canvas. The input model is the same either way:
+
+- **Drag** pans the camera; the graph fits the window once at start.
+- **Wheel** zooms, anchored on the cursor — the world point under the pointer stays fixed.
+- **Click** picks a node; the overlay names it with its community and label.
+- **ESC** or closing the window quits.
+
+The overlay in the corner shows the snapshot's source, the node and edge counts and the current zoom.
+
+### Configuration
+
+The viewer reads the `[visualization]` section of `config/apeiron.toml`:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `backend` | `"imgui_sdl3"` | Rendering backend; the only supported value |
+| `window_width`, `window_height` | `1600`, `900` | Initial window size in pixels; the user can resize |
+| `target_fps` | `0` | Frame-rate target; `0` follows vsync |
+| `theme` | `"dark"` | `"dark"`, `"light"` or `"solarized"` |
+| `msaa_samples` | `4` | Anti-aliasing samples; `0` off, `2`/`4`/`8` MSAA |
+| `default_layout` | `"barnes_hut"` | Layout algorithm: `"fruchterman_reingold"` (O(N²)) or `"barnes_hut"` (O(N log N)) |
+| `layout_theta` | `0.8` | Barnes-Hut accuracy/speed trade-off; `0.0` exact, `1.0` fast |
+| `layout_steps_per_frame` | `1` | Layout iterations per frame while the layout settles |
+| `zoom_threshold_overview` | `0.1` | Zoom below which the canvas drops to the overview dot plot |
+| `zoom_threshold_labels` | `2.0` | Zoom above which node labels appear |
+| `zoom_threshold_detail` | `10.0` | Zoom above which full detail renders — snippets, edge annotations |
+| `max_visible_nodes` | `50000` | Node cap beyond which level-of-detail kicks in |
+| `max_visible_edges` | `100000` | Edge cap; beyond it only top-weight edges render |
+| `edge_width_base` | `1.0` | Base edge width in pixels |
+| `edge_width_physarum_scale` | `2.0` | Conductivity-to-width scale for Physarum edges |
+| `edge_dash_length`, `edge_dash_gap` | `4.0`, `2.0` | Dashed-edge pattern for hallucinated links, in pixels |
+| `node_radius_base` | `4.0` | Base node radius in pixels |
+| `node_radius_degree_scale` | `2.0` | Degree-to-radius scale, logarithmic |
+| `node_border_width` | `1.5` | Node border width in pixels |
+| `node_border_width_selected` | `3.0` | Border width of the selected node |
+| `export_format` | `"msgpack"` | Default snapshot format for the CQL `EXPORT SNAPSHOT` command: `"msgpack"` or `"json"` |
+
+### The `--check` smoke test
+
+`--check` initialises the video stack, renders exactly one frame, tears down and prints one confirmation line with exit status 0. On a host without a display the init fails with a reason and exit status 1. The snapshot load happens before the check, so pairing both exercises the whole pipeline — file parsed, window opened, frame drawn — without an interactive session:
+
+```sh
+./build/bin/aprn-viz notes.aprn-snap --check
+```
 
 ## Exit status and demo fallback
 
