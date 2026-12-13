@@ -336,7 +336,11 @@ TEST(AutomataRunner, RunOnceRecordsEdgeAddedEvents) {
         EXPECT_EQ(ev.type, core::EventType::EdgeAdded);
         EXPECT_EQ(ev.edge_type,
                   static_cast<uint8_t>(core::EdgeType::Hallucinated));
-        EXPECT_FLOAT_EQ(ev.value, cfg.ch.initial_weight);
+        // value = the CH score of the proposed link (the phase-10 replay
+        // opacity channel), not the inserted initial_weight. Chain
+        // 2-hop candidate scores depend on the mid-scan degree the
+        // proposal met; positivity is the recorder's contract.
+        EXPECT_GT(ev.value, 0.0f);
         // Stamped from the log's own monotonic clock.
         EXPECT_GE(ev.timestamp, prev_ts);
         prev_ts = ev.timestamp;

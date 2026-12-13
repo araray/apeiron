@@ -381,7 +381,11 @@ TEST(CannistraciHebbTest, PredictAndInsert_RecordsEdgeAddedEvents) {
     std::uint64_t prev_ts = 0;
     for (const auto& ev : log.events()) {
         EXPECT_EQ(ev.type, EventType::EdgeAdded);
-        EXPECT_FLOAT_EQ(ev.value, 0.42f); // value = inserted weight
+        // value = the CH score (the phase-10 replay opacity channel);
+        // both grid-2x2 diagonals have two degree-2 common neighbors
+        // with ext_deg 0, so each scores exactly 1/(1+0) + 1/(1+0) = 2.0
+        // (the graph row itself keeps initial_weight = 0.42).
+        EXPECT_FLOAT_EQ(ev.value, 2.0f);
         EXPECT_EQ(ev.edge_type, static_cast<std::uint8_t>(EdgeType::Hallucinated));
         EXPECT_GE(ev.timestamp, prev_ts); // stamped from the log timeline
         prev_ts = ev.timestamp;

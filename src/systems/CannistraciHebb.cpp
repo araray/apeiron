@@ -370,12 +370,16 @@ CannistraciHebbSystem::predict_and_insert(core::Graph &graph,
     }
     ++result.links_inserted;
 
-    // Tier-3 viz (spec §5.5): one EdgeAdded per inserted link — value
-    // carries the inserted weight, edge_type the Hallucinated tag.
+    // Tier-3 viz (spec §5.5, phase-10 deliverable 1): one EdgeAdded per
+    // inserted link — value carries the CH link score (the §5.5 "Score,
+    // conductivity, etc." slot, so the viz replay can scale the inserted
+    // link's opacity by how strongly CH endorsed it; the graph row
+    // itself keeps config_.initial_weight), edge_type the Hallucinated
+    // tag.
     if (event_log) {
       event_log->record(
           core::EventType::EdgeAdded, link.source, link.target,
-          config_.initial_weight,
+          link.ch_score,
           static_cast<uint8_t>(core::EdgeType::Hallucinated));
     }
   }
