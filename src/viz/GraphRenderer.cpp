@@ -26,6 +26,13 @@
 //     edges down the pressure gradient, and the primary path as a
 //     bright kYellow chain on top of everything, all fading out over
 //     5 s after the PATHFIND solve.
+//   - Phase 10 (§5.5 deliverable 1): replay insertion opacity — the
+//     base edge pass multiplies an event-inserted edge's segment
+//     alpha by insert_opacity() (CH-score-scaled, fading in over
+//     kInsertFadeUs of engine time from the event's instant); the
+//     trailing (inserts, head) pair threads through the 9a/9b
+//     overloads down to this pass, and a miss or an absent map keeps
+//     the pre-phase-10 draw.
 //
 // The pure band/ramp/radius decisions live inline in the header (shared
 // with the GUI-less test suite); this TU owns everything that touches
@@ -375,7 +382,9 @@ void GraphRenderer::step_lod_blend_(float zoom) const {
 void GraphRenderer::render(ImDrawList* dl, const core::GraphSnapshot& snap,
                            const Camera2D& camera, float origin_x,
                            float origin_y, float viewport_w, float viewport_h,
-                           uint32_t selected, uint32_t hovered) const {
+                           uint32_t selected, uint32_t hovered,
+                           const ReplayInsertions* inserts,
+                           uint64_t replay_head_us) const {
     const Vec2 viewport{viewport_w, viewport_h};
     const LodBand band = lod_band(camera.zoom, options_);
 
@@ -462,7 +471,24 @@ void GraphRenderer::render(ImDrawList* dl, const core::GraphSnapshot& snap,
                                                        viewport);
                 const ImVec2 pa{origin_x + sa.x, origin_y + sa.y};
                 const ImVec2 pb{origin_x + sb.x, origin_y + sb.y};
-                const ImU32 color = with_alpha(edge_color(edge.type), w_graph);
+                // Phase 10 (§5.5 deliverable 1): an edge the replayed
+                // events inserted draws at CH-score-scaled opacity,
+                // fading in over kInsertFadeUs of engine time from
+                // its own event's instant. A miss — or no map at
+                // all, the everyday call — keeps the pre-phase-10
+                // segment alpha untouched.
+                float edge_alpha = w_graph;
+                if (inserts != nullptr && !inserts->empty()) {
+                    const auto inserted = inserts->find(
+                        replay_insertion_key(edge.source, edge.target));
+                    if (inserted != inserts->end()) {
+                        edge_alpha *= insert_opacity(
+                            inserted->second.score, replay_head_us,
+                            inserted->second.event_us);
+                    }
+                }
+                const ImU32 color =
+                    with_alpha(edge_color(edge.type), edge_alpha);
                 if (edge.type ==
                     static_cast<uint8_t>(apeiron::core::EdgeType::
                                              Hallucinated)) {
@@ -478,7 +504,7 @@ void GraphRenderer::render(ImDrawList* dl, const core::GraphSnapshot& snap,
                     // §4.1.2 "Solid, glow": a translucent cyan underlay,
                     // then the conductivity-scaled river on top.
                     dl->AddLine(pa, pb,
-                                with_alpha(kEdgePhysarum, w_graph * 0.25f),
+                                with_alpha(kEdgePhysarum, edge_alpha * 0.25f),
                                 width * 2.5f);
                     dl->AddLine(pa, pb, color, width);
                 } else {
@@ -602,12 +628,14 @@ void GraphRenderer::render(ImDrawList* dl, const core::GraphSnapshot& snap,
                            const Camera2D& camera, float origin_x,
                            float origin_y, float viewport_w, float viewport_h,
                            uint32_t selected, uint32_t hovered,
-                           const FeatureHighlight* highlight) const {
+                           const FeatureHighlight* highlight,
+                           const ReplayInsertions* inserts,
+                           uint64_t replay_head_us) const {
     // Base scene first — the overlay must sit on top of the edges and
     // nodes — and the delegated call owns this frame's single LOD blend
     // step; the overlay below only reads state, it never steps again.
     render(dl, snap, camera, origin_x, origin_y, viewport_w, viewport_h,
-           selected, hovered);
+           selected, hovered, inserts, replay_head_us);
     if (highlight == nullptr || highlight->empty()) return;
 
     // §4.1.4 hard-band gates, folded with the per-list emptiness so a
@@ -688,12 +716,14 @@ void GraphRenderer::render(ImDrawList* dl, const core::GraphSnapshot& snap,
                           float origin_y, float viewport_w, float viewport_h,
                           uint32_t selected, uint32_t hovered,
                           const FeatureHighlight* highlight,
-                          const PhysarumFrame& physarum) const {
+                          const PhysarumFrame& physarum,
+                          const ReplayInsertions* inserts,
+                          uint64_t replay_head_us) const {
     // Base scene + 9a highlight first — the §4.4 layers must sit on
     // top of both — and the delegated call owns this frame's single
     // LOD blend step; the overlay below only reads state.
     render(dl, snap, camera, origin_x, origin_y, viewport_w, viewport_h,
-           selected, hovered, highlight);
+           selected, hovered, highlight, inserts, replay_head_us);
     if (physarum.data == nullptr || physarum.data->empty()) return;
     const PhysarumOverlay& overlay = *physarum.data;
 

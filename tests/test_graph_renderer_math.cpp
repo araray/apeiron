@@ -21,6 +21,10 @@
 //     pressure clamp-normalize (degenerate range), the 5 s fade
 //     (linear, clamped, negative age), the particle-carrier threshold
 //     boundary, and the particle advance (wrap, negative-dt guard)
+//   - §5.5 phase-10 replay insertion opacity: the score→alpha law
+//     (floor at 0.15, monotone, saturating at 1), the 0.2 s fade
+//     from each event's own instant (at/before the event, mid-window,
+//     past-window, the zero-window instant), and non-finite scores
 //
 // ============================================================================
 
@@ -579,4 +583,106 @@ TEST(GraphRendererMath, ParticleStepIgnoresNegativeDt) {
     EXPECT_FLOAT_EQ(GraphRenderer::particle_step(0.3f, 0.5f, -1.0f),
                      0.3f);
     EXPECT_FLOAT_EQ(GraphRenderer::particle_step(0.3f, 0.5f, 0.0f), 0.3f);
+}
+
+// ---- §5.5: phase-10 replay insertion opacity --------------------------------
+
+TEST(GraphRendererMath, InsertOpacityIsMonotoneInScore) {
+    // Higher CH score = more opaque, the exact complement of the
+    // engine's score→length map. The head sits far past the event,
+    // so only the score law is on trial here.
+    const uint64_t head = 10'000'000;
+    const float half = GraphRenderer::insert_opacity(0.5f, head, 0);
+    const float one = GraphRenderer::insert_opacity(1.0f, head, 0);
+    const float two = GraphRenderer::insert_opacity(2.0f, head, 0);
+    EXPECT_LT(half, one);
+    EXPECT_LT(one, two);
+}
+
+TEST(GraphRendererMath, InsertOpacityFloorsAtBarelyEndorsedScores) {
+    // The floor is pinned first: a barely-endorsed link must stay
+    // visible on the canvas at all.
+    EXPECT_FLOAT_EQ(GraphRenderer::kInsertAlphaFloor, 0.15f);
+    const uint64_t head = 10'000'000;
+    // score 0 and a vanishingly small positive both clamp up to the
+    // floor (1 + 1e-9 rounds back to 1 in float, so the ratio
+    // underflows the clamp's lower bound).
+    EXPECT_FLOAT_EQ(GraphRenderer::insert_opacity(0.0f, head, 0),
+                    GraphRenderer::kInsertAlphaFloor);
+    EXPECT_FLOAT_EQ(GraphRenderer::insert_opacity(1.0e-9f, head, 0),
+                    GraphRenderer::kInsertAlphaFloor);
+    // A corrupt non-positive score reads as the floor too: left alone,
+    // score/(1+score) wraps sign below -1 (-2 → +2 → alpha 1) and a
+    // negative must never render MORE opaque than a real score.
+    EXPECT_FLOAT_EQ(GraphRenderer::insert_opacity(-2.0f, head, 0),
+                    GraphRenderer::kInsertAlphaFloor);
+}
+
+TEST(GraphRendererMath, InsertOpacitySaturatesTowardOneAtHugeScores) {
+    const uint64_t head = 10'000'000;
+    // A strongly-endorsed link approaches — never exceeds — full
+    // opacity: score 10 lands strictly inside (0.9, 1).
+    const float strong = GraphRenderer::insert_opacity(10.0f, head, 0);
+    EXPECT_GT(strong, 0.9f);
+    EXPECT_LT(strong, 1.0f);
+    // At score 1e9 the float sum 1e9 + 1 rounds back to 1e9, so the
+    // ratio is exactly 1: saturation, to within float noise of it.
+    EXPECT_NEAR(GraphRenderer::insert_opacity(1.0e9f, head, 0), 1.0f,
+                1.0e-6f);
+}
+
+TEST(GraphRendererMath, InsertOpacityIsInvisibleUntilTheHeadPassesTheEvent) {
+    // The link materializes only once the replay head crosses its own
+    // event instant — the drawn graph never runs ahead of the log.
+    EXPECT_FLOAT_EQ(GraphRenderer::insert_opacity(2.0f, 100, 100),
+                    0.0f);
+    // A head still before the event stays invisible: the comparison,
+    // not a subtraction, decides, so unsigned order is safe.
+    EXPECT_FLOAT_EQ(GraphRenderer::insert_opacity(2.0f, 50, 100),
+                    0.0f);
+}
+
+TEST(GraphRendererMath, InsertOpacityFadesLinearlyAcrossTheWindow) {
+    // Halfway and a quarter through the 0.2 s window the link sits
+    // at the matching fraction of its steady opacity (2/3, score 2).
+    EXPECT_FLOAT_EQ(GraphRenderer::insert_opacity(2.0f, 100'000, 0),
+                    (2.0f / 3.0f) * 0.5f);
+    EXPECT_FLOAT_EQ(GraphRenderer::insert_opacity(2.0f, 50'000, 0),
+                    (2.0f / 3.0f) * 0.25f);
+}
+
+TEST(GraphRendererMath, InsertOpacityHoldsSteadyPastTheWindow) {
+    // At and past the window's far end the fade is clamped at 1: the
+    // steady CH-score opacity, never an over-bright extrapolation.
+    EXPECT_FLOAT_EQ(GraphRenderer::insert_opacity(2.0f, 200'000, 0),
+                    2.0f / 3.0f);
+    EXPECT_FLOAT_EQ(GraphRenderer::insert_opacity(2.0f, 1'000'000'000ull, 0),
+                    2.0f / 3.0f);
+}
+
+TEST(GraphRendererMath, InsertOpacityZeroWindowShowsInstantly) {
+    // A zero window is the documented instant-on: one µs past the
+    // event the link already draws at its steady opacity...
+    EXPECT_FLOAT_EQ(GraphRenderer::insert_opacity(2.0f, 101, 100, 0),
+                    2.0f / 3.0f);
+    // ...but the head-at-or-before-event guard outranks it — the link
+    // still waits for the head, even with no window left to cross.
+    EXPECT_FLOAT_EQ(GraphRenderer::insert_opacity(2.0f, 100, 100, 0),
+                    0.0f);
+    EXPECT_FLOAT_EQ(GraphRenderer::insert_opacity(2.0f, 99, 100, 0),
+                    0.0f);
+}
+
+TEST(GraphRendererMath, InsertOpacityNonFiniteScoreReadsAsFloor) {
+    // Whatever corruption arrives in the score channel, the drawn
+    // alpha is a finite, visible floor — never a NaN on the draw
+    // list. The head is far past, so only the score law is on trial.
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    EXPECT_FLOAT_EQ(GraphRenderer::insert_opacity(nan, 10'000'000, 0),
+                    GraphRenderer::kInsertAlphaFloor);
+    EXPECT_FLOAT_EQ(GraphRenderer::insert_opacity(inf, 10'000'000, 0),
+                    GraphRenderer::kInsertAlphaFloor);
+    EXPECT_FLOAT_EQ(GraphRenderer::insert_opacity(-inf, 10'000'000, 0),
+                    GraphRenderer::kInsertAlphaFloor);
 }

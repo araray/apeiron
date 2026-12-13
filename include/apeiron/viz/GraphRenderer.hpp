@@ -27,6 +27,13 @@
 //     strokes on the edges, white flow particles riding each carrier
 //     edge down the pressure gradient, and the primary path as a
 //     bright yellow chain on top of everything.
+//   - Phase 10 (§5.5 deliverable 1): replay insertion opacity —
+//     during the §5.5 time-lapse, edges the replayed EdgeAdded
+//     events inserted draw at CH-score-scaled opacity
+//     (score/(1+score), the exact complement of the engine's own
+//     score→length map), fading in over 0.2 s of engine time from
+//     each event's own instant (insert_opacity below; the map rides
+//     the trailing (inserts, head) pair on the render overloads).
 //
 // The header stays ImGui-free (ImDrawList is only forward-declared; all
 // viewport/cursor values are plain floats) so the viz-core seams compile
@@ -49,6 +56,11 @@
 // which render() draws as a canvas overlay. panels.hpp is ImGui-free
 // and self-contained, so this include adds no cycle.
 #include "apeiron/viz/panels.hpp"
+// The phase-10 replay contract: ReplayInsertions — the map of the
+// links the replayed EdgeAdded events inserted, which the render
+// overloads fade in at CH-score-scaled opacity. ReplayPanel.hpp is
+// ImGui-free and does not include this header, so no cycle either.
+#include "apeiron/viz/ReplayPanel.hpp"
 
 #include <algorithm>
 #include <array>
@@ -148,11 +160,21 @@ public:
     /// (UINT32_MAX = none). The LOD band comes from `camera.zoom`
     /// (§4.1.4); band transitions are alpha-blended over
     /// options().blend_frames calls of this function.
+    ///
+    /// Phase 10 (§5.5 deliverable 1): `inserts` is the replay
+    /// insertion map (ReplayPanel.hpp) and `replay_head_us` the play
+    /// head's instant on the engine's clock; an edge whose oriented
+    /// pair the map holds draws at insert_opacity() of the CH
+    /// score its event carried, fading in from the event's instant.
+    /// A null or empty map — the everyday call — draws every edge
+    /// exactly as before.
     void render(ImDrawList* dl, const core::GraphSnapshot& snap,
                const Camera2D& camera, float origin_x, float origin_y,
                float viewport_w, float viewport_h,
                uint32_t selected = UINT32_MAX,
-               uint32_t hovered = UINT32_MAX) const;
+               uint32_t hovered = UINT32_MAX,
+               const ReplayInsertions* inserts = nullptr,
+               uint64_t replay_head_us = 0) const;
 
     /// 9a feature-highlight overlay (§5.4): the base scene exactly as
     /// render() above draws it (selected/hovered included — this call
@@ -168,13 +190,19 @@ public:
     /// list. Both overlays follow the hard §4.1.4 band of the camera
     /// zoom (node_highlight_visible / edge_highlight_visible below).
     /// nullptr or an empty highlight is pure delegation — zero extra
-    /// draw calls. Fully explicit, no default arguments (the `= {}`
-    /// struct rule above does not reach a plain pointer, but the panel
-    /// wiring states its highlight plainly either way).
+    /// draw calls. Fully explicit on the pre-phase-10 arguments (the
+    /// `= {}` struct rule above does not reach a plain pointer, but
+    /// the panel wiring states its highlight plainly either way); the
+    /// trailing replay pair keeps pointer-nullptr / integer-0 defaults
+    /// — plain scalar defaults never hit the GCC <14 nested-NSDMI
+    /// ctor issue that rule guards against — so every pre-phase-10
+    /// call site stays source-compatible.
     void render(ImDrawList* dl, const core::GraphSnapshot& snap,
                const Camera2D& camera, float origin_x, float origin_y,
                float viewport_w, float viewport_h, uint32_t selected,
-               uint32_t hovered, const FeatureHighlight* highlight) const;
+               uint32_t hovered, const FeatureHighlight* highlight,
+               const ReplayInsertions* inserts = nullptr,
+               uint64_t replay_head_us = 0) const;
 
     /// 9b Physarum flow overlay (§4.4): the base scene plus the 9a
     /// highlight exactly as the overload above draws them (that call
@@ -191,12 +219,16 @@ public:
     /// like the highlight's. Culled §7.1 geometry skips; the disc
     /// layer follows the node-bearing bands (node_highlight_visible)
     /// and the three edge-like layers wait for the full-graph band
-    /// (edge_highlight_visible). Fully explicit, no default arguments.
+    /// (edge_highlight_visible). Fully explicit on the pre-phase-10
+    /// arguments; the trailing replay pair defaults (nullptr / 0) like
+    /// the 9a overload above.
     void render(ImDrawList* dl, const core::GraphSnapshot& snap,
                const Camera2D& camera, float origin_x, float origin_y,
                float viewport_w, float viewport_h, uint32_t selected,
                uint32_t hovered, const FeatureHighlight* highlight,
-               const PhysarumFrame& physarum) const;
+               const PhysarumFrame& physarum,
+               const ReplayInsertions* inserts = nullptr,
+               uint64_t replay_head_us = 0) const;
 
     /// Topmost node whose screen-space distance from (sx, sy) is within
     /// its drawn radius (+pick_slop); UINT32_MAX when none. Follows the
@@ -460,6 +492,59 @@ public:
                                             float dt) noexcept {
         const float step = speed * (dt < 0.0f ? 0.0f : dt);
         return std::fmod(pos + step, 1.0f);
+    }
+
+    // -- Phase-10 replay insertion opacity (inline: exercised GUI-less) --
+
+    /// Phase-10 opacity floor: CH scores are strictly > 0 but
+    /// unbounded above, and score/(1+score) collapses toward 0 as the
+    /// score does — the floor keeps a barely-endorsed link visible on
+    /// the canvas at all.
+    static constexpr float kInsertAlphaFloor = 0.15f;
+
+    /// Phase-10 fade window: 0.2 s of ENGINE time. The replay clock is
+    /// the engine's own µs context clock (the events' timestamps are
+    /// on it), so the fade crosses the same 200 ms the live view
+    /// would.
+    static constexpr uint64_t kInsertFadeUs = 200'000;
+
+    /// Phase 10 (§5.5 deliverable 1): the opacity of one replayed
+    /// event-inserted link — clamp(score/(1+score), floor, 1) ×
+    /// fade, where fade = clamp((head_us − event_us)/fade_us, 0, 1)
+    /// with head_us <= event_us reading 0 (the play head has not
+    /// reached the insertion yet) and a zero window reading 1 (the
+    /// fade is instant — the alive_edge defaulted-parameter precedent
+    /// for the window). The score term is the exact complement of
+    /// the engine's own score → length map (length = 1/(1+score),
+    /// CannistraciHebb.cpp: higher score = shorter semantic length),
+    /// so higher score = more opaque — monotone, saturating at 1
+    /// the way the score itself does instead of clamping there. A
+    /// non-finite score reads as the floor, and so does any other
+    /// corrupt non-positive one (the score → 0⁺ limit already lands
+    /// on the floor, and a negative must never render MORE opaque
+    /// than a real score) — never a NaN alpha on the draw list.
+    [[nodiscard]] static float insert_opacity(
+        float score, uint64_t head_us, uint64_t event_us,
+        uint64_t fade_us = kInsertFadeUs) noexcept {
+        float opaque;
+        if (!std::isfinite(score) || score <= 0.0f) {
+            opaque = kInsertAlphaFloor;
+        } else {
+            opaque = std::clamp(score / (1.0f + score),
+                                 kInsertAlphaFloor, 1.0f);
+        }
+        float fade;
+        if (head_us <= event_us) {
+            fade = 0.0f;
+        } else if (fade_us == 0) {
+            fade = 1.0f;
+        } else {
+            const double elapsed = static_cast<double>(head_us) -
+                                 static_cast<double>(event_us);
+            fade = static_cast<float>(std::clamp(
+                elapsed / static_cast<double>(fade_us), 0.0, 1.0));
+        }
+        return opaque * fade;
     }
 
     [[nodiscard]] const Options& options() const noexcept { return options_; }
