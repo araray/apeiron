@@ -621,6 +621,15 @@ struct AppState {
     GraphSnapshot replay_working;
     bool replay_showing = false;
     float replay_last_t = 0.0f;
+    // Deliverable 1: the insertion map the re-apply loop folds beside
+    // the reconstruction (one entry per link the applied event prefix
+    // inserted — the CH score plus the event's own instant) and the
+    // head's µs instant on the same engine clock, both handed to the
+    // canvas render call so those links fade in at CH-score opacity.
+    // Meaningful only while replay_showing holds: the render call gates
+    // on that flag, and every engaged frame rebuilds both from scratch.
+    apeiron::viz::ReplayInsertions replay_inserts;
+    uint64_t replay_head_us = 0;
     // Item 2: the drill-down pane and the node it examines.
     apeiron::viz::DrilldownPanel drilldown_panel;
     uint32_t drilldown_node = apeiron::core::kInvalidNode;
@@ -874,11 +883,21 @@ void draw_graph_canvas(AppState& app, int pw, int ph) {
                        2.0f);
     }
 
+    // Phase 10, deliverable 1: while the §5.5 time-lapse runs and the
+    // applied prefix inserted links, the (map, head-instant) pair is
+    // exactly what insert_opacity() needs — those links fade in at
+    // CH-score opacity. Every other frame — the live view, or a
+    // replay prefix with no insertions — hands the null map and
+    // draws exactly as before.
+    const apeiron::viz::ReplayInsertions* const replay_inserts_arg =
+        app.replay_showing && !app.replay_inserts.empty()
+            ? &app.replay_inserts
+            : nullptr;
     app.renderer.render(ImGui::GetBackgroundDrawList(),
                       canvas_snapshot(app),
                        app.camera, 0.0f, 0.0f, static_cast<float>(pw),
-                       static_cast<float>(ph), app.selected, app.hovered, hl,
-                       pf);
+                       static_cast<float>(ph), app.selected, app.hovered, hl, pf,
+                       replay_inserts_arg, app.replay_head_us);
 }
 
 /// Status overlay: live layout/theme/pacing state (8c item 5). It sits
@@ -942,7 +961,9 @@ void draw_status_overlay(const AppState& app, const VizConfig& cfg,
                         app.selection.size());
         }
         if (app.replay_showing) {
-            ImGui::TextUnformatted("replay: viewing history");
+            ImGui::Text("replay: viewing history (%zu inserted links, "
+                        "opacity = CH score)",
+                        app.replay_inserts.size());
         }
         ImGui::TextUnformatted("E export, F10 screenshot  —  ESC quits");
     }
@@ -1102,12 +1123,21 @@ bool frame(AppState& app, apeiron::viz::VizEngine& engine,
     }
     if (app.replay_showing && replay_engaged) {
         app.replay_working = app.replay_base;
+        // Deliverable 1: the insertion map is rebuilt from the same
+        // prefix — record_replay_insertion mirrors the apply's edge
+        // rules — and the head's own instant, hoisted once, drives
+        // both the prefix cut and the fade-ins.
+        app.replay_inserts.clear();
+        app.replay_head_us = app.replay_timeline->time_at(
+            app.replay_state.t_normalized);
         const std::span<const apeiron::core::GraphEvent> events =
             app.replay_timeline->events();
-        const std::size_t upto = app.replay_timeline->index_at(
-            app.replay_timeline->time_at(app.replay_state.t_normalized));
+        const std::size_t upto =
+            app.replay_timeline->index_at(app.replay_head_us);
         for (std::size_t i = 0; i < upto; ++i) {
             apeiron::viz::apply_graph_event(app.replay_working, events[i]);
+            apeiron::viz::record_replay_insertion(app.replay_inserts,
+                                                  events[i]);
         }
     }
     if (app.replay_showing && !app.replay_state.playing &&
