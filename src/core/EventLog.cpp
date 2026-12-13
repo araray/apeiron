@@ -121,6 +121,29 @@ void EventLog::write_to(std::vector<std::byte>& buffer) const {
     }
 }
 
+void EventLog::write_recent_to(std::vector<std::byte>& buffer,
+                              std::size_t budget_bytes) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (budget_bytes < kCountBytes) {
+        return; // Not even the count header fits: no image at all.
+    }
+    const std::size_t fit = (budget_bytes - kCountBytes) / kEventBytes;
+    const std::size_t keep = events_.size() < fit ? events_.size() : fit;
+    if (keep == 0) {
+        return; // No history: zero bytes is the snapshot's "empty" image.
+    }
+    append_field(buffer, static_cast<uint64_t>(keep));
+    for (std::size_t i = events_.size() - keep; i < events_.size(); ++i) {
+        const GraphEvent& e = events_[i];
+        append_field(buffer, static_cast<uint8_t>(e.type));
+        append_field(buffer, e.timestamp);
+        append_field(buffer, e.source);
+        append_field(buffer, e.target);
+        append_field(buffer, e.value);
+        append_field(buffer, e.edge_type);
+    }
+}
+
 void EventLog::read_from(std::span<const std::byte> buffer) {
     if (buffer.size() < kCountBytes) {
         return; // Not an image: current contents untouched.

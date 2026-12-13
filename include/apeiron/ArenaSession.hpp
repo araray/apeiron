@@ -159,7 +159,11 @@ public:
 
     /// Log-owned event timeline (viz spec §5.5): engines with a
     /// ctx_.event_log pointer append graph-evolution events here.
+    /// The const overload is the read face GraphSnapshot::from_session
+    /// serializes the bounded tail from (the graph()/executor_context()
+    /// pair pattern).
     [[nodiscard]] core::EventLog& event_log() noexcept { return *event_log_; }
+    [[nodiscard]] const core::EventLog& event_log() const noexcept { return *event_log_; }
 
     /// Filesystem path the arena was opened from (snapshot provenance).
     [[nodiscard]] const std::string& arena_path() const noexcept { return arena_path_; }

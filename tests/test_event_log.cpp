@@ -201,6 +201,57 @@ TEST(EventLog, ReadFromRejectsEmptyBuffer)
     EXPECT_EQ(reloaded.events().size(), 1u); // Untouched.
 }
 
+// ---- Budgeted window writer (wave 13, snapshot extended data) -------------------
+
+TEST(EventLog, RecentWriterBudgetKeepsMostRecentTail)
+{
+    apeiron::core::EventLog log;
+    for (int i = 0; i < 100; ++i) {
+        log.record(make_event(apeiron::core::EventType::EdgeAdded,
+                            static_cast<std::uint64_t>(i)));
+    }
+
+    // A budget that fits everything reproduces write_to's image exactly.
+    std::vector<std::byte> budgeted;
+    log.write_recent_to(budgeted, kHeaderBytes + 100 * kRecordBytes);
+    std::vector<std::byte> whole;
+    log.write_to(whole);
+    EXPECT_EQ(budgeted, whole);
+
+    // A budget for a third: the most RECENT tail survives, timestamps
+    // head-to-tail.
+    constexpr std::size_t kKept = 33;
+    std::vector<std::byte> tail;
+    log.write_recent_to(tail, kHeaderBytes + kKept * kRecordBytes);
+    EXPECT_EQ(tail.size(), kHeaderBytes + kKept * kRecordBytes);
+    apeiron::core::EventLog reloaded;
+    reloaded.read_from(tail);
+    ASSERT_EQ(reloaded.events().size(), kKept);
+    for (std::size_t i = 0; i < reloaded.events().size(); ++i) {
+        EXPECT_EQ(reloaded.events()[i].timestamp,
+                  log.events()[100 - kKept + i].timestamp)
+            << "kept window is not the source log's tail";
+    }
+}
+
+TEST(EventLog, RecentWriterEmptyWindowWritesNothing)
+{
+    // An empty kept window appends nothing — zero bytes is the
+    // snapshot's canonical "no history" image — and so does a budget
+    // without room even for the count header.
+    apeiron::core::EventLog quiet;
+    std::vector<std::byte> image;
+    quiet.write_recent_to(image, 256u * 1024u);
+    EXPECT_TRUE(image.empty());
+
+    apeiron::core::EventLog loud;
+    loud.record(make_event(apeiron::core::EventType::EdgeAdded, 10));
+    loud.write_recent_to(image, kHeaderBytes - 1);
+    EXPECT_TRUE(image.empty());
+    loud.write_recent_to(image, 0);
+    EXPECT_TRUE(image.empty());
+}
+
 // ---- Stamped recording (log-owned timeline) -----------------------------------
 
 TEST(EventLog, StampedRecordUsesLogTimeline)

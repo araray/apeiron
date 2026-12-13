@@ -109,14 +109,21 @@ public:
     //     +17     4    float   value
     //     +21     1    uint8   edge_type (EdgeType value)
     //
-    // write_to appends the image to the buffer, so a snapshot can embed it
-    // after its own sections. read_from parses one complete image from
-    // the start of the buffer and, only on success, replaces the current
-    // contents; trailing bytes beyond the declared image are ignored,
-    // and a buffer that is too short for its declared count is rejected
-    // with the log left untouched. Field values (incl. EventType) are
-    // not validated.
+    // Two writers share that layout. write_to appends the WHOLE log;
+    // write_recent_to appends only the most RECENT
+    //   N = min(events, (budget_bytes - 8) / 22)
+    // events — the bounded tail a snapshot embeds when the session log
+    // outgrew the wire (a budget under 8 bytes fits not even the count
+    // header, and an empty kept window appends nothing: zero bytes is
+    // the snapshot's canonical "no history" image). read_from parses
+    // one complete image from the start of the buffer and, only on
+    // success, replaces the current contents; trailing bytes beyond the
+    // declared image are ignored, and a buffer that is too short for
+    // its declared count is rejected with the log left untouched.
+    // Field values (incl. EventType) are not validated.
     void write_to(std::vector<std::byte>& buffer) const;
+    void write_recent_to(std::vector<std::byte>& buffer,
+                         std::size_t budget_bytes) const;
     void read_from(std::span<const std::byte> buffer);
 
 private:
