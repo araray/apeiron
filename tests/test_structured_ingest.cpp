@@ -419,6 +419,11 @@ protected:
         icfg.chunk.min_chunk_len = 8;
         icfg.build_graph = true;
         icfg.graph_k = 10;
+        // Deterministic layer assignment: the HNSWConfig default seed 0 is
+        // nondeterministic per run, and on these toy graphs the reopened
+        // index occasionally loses exact-match recall — the §25
+        // "transient StructuredIngest flake" (measured 1/20 isolated).
+        icfg.hnsw.seed = 42;
         pipeline_ = std::make_unique<IngestPipeline>(
             *arena_, std::make_unique<StubEmbeddingProvider>(kDim), icfg);
     }
@@ -810,6 +815,10 @@ TEST_F(StructuredIngestTest, SessionIngestDocumentsMergesIntoPopulatedArena) {
     icfg.chunk.chunk_overlap = 64;
     icfg.chunk.min_chunk_len = 8;
     icfg.graph_k = 10;
+    // Same determinism pin as the fixture SetUp: the merge tail rebuilds
+    // the HNSW with this config, and a seed-0 rebuild is the recall
+    // lottery behind the §25 flake.
+    icfg.hnsw.seed = 42;
     auto session = ArenaSession::open(arena_file_->path().string());
     ASSERT_TRUE(session.has_value());
     auto second =
