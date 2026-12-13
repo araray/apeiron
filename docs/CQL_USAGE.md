@@ -228,7 +228,7 @@ EXPORT SNAPSHOT INTO "run.aprn-snap"
 EXPORT SNAPSHOT format=json layout=true persistence=true mapper=true
 ```
 
-Writes the live session to a viz snapshot file — the interchange payload an external viewer loads. `format=msgpack` (the default) is the compact form, `format=json` the readable one. Without `INTO` the path follows the format — `snapshot.aprn-snap` or `snapshot.aprn-snap.json` — and a path that already carries one of those two extensions must agree with the requested format; any other extension passes through. The flags pick optional blocks, defaulting to `layout=true`, `persistence=false`, `mapper=false`.
+Writes the live session to a viz snapshot file — the interchange payload an external viewer loads. `format=msgpack` (the default) is the compact form, `format=json` the readable one. Without `INTO` the path follows the format — `snapshot.aprn-snap` or `snapshot.aprn-snap.json` — and a path that already carries one of those two extensions must agree with the requested format; any other extension passes through. The flags pick optional blocks, defaulting to `layout=true`, `persistence=false`, `mapper=false`. Alongside the optional blocks, the file always carries the session's recent event history — a bounded window — so the viewer's replay timeline is populated from load.
 
 The statement reads the session and writes only its target file, so it needs no `--write`. It does need an arena session behind the executor's snapshot hook: without one — the C ABI surface, graph-only contexts — it fails with `Snapshot export unavailable in this context: EXPORT SNAPSHOT requires a live arena session`. With a hook bound, the hook's own message reports the outcome, so a path that cannot open fails honestly.
 

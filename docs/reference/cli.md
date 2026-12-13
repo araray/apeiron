@@ -365,7 +365,7 @@ Produce one from an arena, then view it:
 
 A frozen file is one way to feed the viewer; the 9c IPC layer is the other. The engine side adds no CLI flag — it picks up the `[ipc]` section of the config file: `enabled` (default `false`) turns the listener on, `socket_path` (default `"/tmp/aprn-{pid}.sock"`; `{pid}` expands to the engine's process id) says where, and `max_clients` (4), `buffer_size_kb` (1024) and `heartbeat_interval_ms` (5000) size the serving. The walkthrough's [IPC table](../../USAGE.md#7-open-the-graph-visualizer) spells out the meanings.
 
-With the listener on, `aprn-viz --connect /tmp/aprn-1234.sock` attaches for a live view: one full snapshot on connect, then deltas as the graph changes. Disconnect and reconnect are clean on either side — closing the visualizer or stopping the engine each leaves the other side consistent — and an unreachable socket falls back to the file snapshot given on the command line. CQL results that travel over IPC are text-only for now.
+With the listener on, `aprn-viz --connect /tmp/aprn-1234.sock` attaches for a live view: one full snapshot on connect, then deltas as the graph changes. The connect snapshot also carries the engine's recent event history — a bounded window — so the replay timeline is populated from the moment of attach. Disconnect and reconnect are clean on either side — closing the visualizer or stopping the engine each leaves the other side consistent — and an unreachable socket falls back to the file snapshot given on the command line. CQL results that travel over IPC are text-only for now.
 
 ### Demo mode and input
 
