@@ -122,6 +122,16 @@ void write_bytes(const std::filesystem::path& path, std::string_view bytes) {
     snap.mapper_nodes.push_back(
         Snapshot::MapperNode{1, 1, 0.5f, {3, 4, 5, 6}});
     snap.mapper_edges.push_back(Snapshot::Edge{0, 1, 0.75f, 0.0f, 0.0f, 3});
+
+    // Wave 13 (§5.5): a real serialized history, produced through a
+    // staging log the way from_session does it — the test pins the
+    // actual layout, never a hand-rolled byte pattern.
+    core::EventLog history;
+    history.record(core::EventType::EdgeAdded, 1u, 2u, 0.5f, 2u);
+    history.record(core::EventType::NodeScoreUpdated, 3u, 0u, -0.75f);
+    history.record(core::EventType::PhysarumSolveCompleted, 4u, 5u, 2.5f,
+                 1u);
+    history.write_to(snap.event_log_image);
     return snap;
 }
 
@@ -244,6 +254,10 @@ void expect_identical(const Snapshot& want, const Snapshot& got) {
         EXPECT_EQ(want.mapper_edges[i].length, got.mapper_edges[i].length);
         EXPECT_EQ(want.mapper_edges[i].type, got.mapper_edges[i].type);
     }
+
+    // Wave 13 (§5.5): the embedded history survives byte-exact in both
+    // formats (the JSON path re-encodes it through the same layout).
+    EXPECT_EQ(want.event_log_image, got.event_log_image);
 }
 
 }  // namespace
@@ -263,6 +277,7 @@ TEST(GraphSnapshot, StructShapeAndDefaults) {
     EXPECT_TRUE(snap.worst_sheaf_edges.empty());
     EXPECT_TRUE(snap.mapper_nodes.empty());
     EXPECT_TRUE(snap.mapper_edges.empty());
+    EXPECT_TRUE(snap.event_log_image.empty());
 
     snap.arena_path = "arena.aprn";
     snap.embed_dim = 128;
@@ -495,6 +510,22 @@ TEST(GraphSnapshot, MsgpackRejectsWronglyTypedFields) {
         EXPECT_NE(result.error().find("version"), std::string::npos)
             << result.error();
     }
+    // event_log holds a string instead of a BIN blob.
+    {
+        msgpack::sbuffer buf;
+        msgpack::packer<msgpack::sbuffer> pk(buf);
+        pk.pack_map(2);
+        pk.pack("version");
+        pk.pack(1u);
+        pk.pack("event_log");
+        pk.pack(std::string("not a BIN blob"));
+        TempFile file(".aprn-snap");
+        write_bytes(file.path(), std::string_view(buf.data(), buf.size()));
+        const auto result = Snapshot::read_msgpack(file.path());
+        ASSERT_FALSE(result.has_value());
+        EXPECT_NE(result.error().find("event_log"), std::string::npos)
+            << result.error();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -528,6 +559,7 @@ TEST(GraphSnapshot, MsgpackToleratesUnknownAndMissingFields) {
     EXPECT_TRUE(result->worst_sheaf_edges.empty());
     EXPECT_TRUE(result->mapper_nodes.empty());
     EXPECT_TRUE(result->mapper_edges.empty());
+    EXPECT_TRUE(result->event_log_image.empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -699,6 +731,17 @@ TEST(GraphSnapshot, JsonRejectsWronglyTypedFields) {
         EXPECT_NE(result.error().find("nodes"), std::string::npos)
             << result.error();
     }
+    // event_log entry holds a null score (the float-null rejection rule).
+    {
+        TempFile file(".aprn-snap.json");
+        write_bytes(file.path(),
+                   "{\"version\": 1, \"event_log\": [{\"value\": null}]}");
+        const auto result = Snapshot::read_json(file.path());
+        ASSERT_FALSE(result.has_value());
+        EXPECT_NE(result.error().find("event_log[0].value"),
+                  std::string::npos)
+            << result.error();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -723,6 +766,7 @@ TEST(GraphSnapshot, JsonToleratesUnknownAndMissingFields) {
     EXPECT_TRUE(result->worst_sheaf_edges.empty());
     EXPECT_TRUE(result->mapper_nodes.empty());
     EXPECT_TRUE(result->mapper_edges.empty());
+    EXPECT_TRUE(result->event_log_image.empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -802,6 +846,11 @@ TEST_F(GraphSnapshotFromSessionTest, MirrorsLiveSession) {
     EXPECT_TRUE(snap.worst_sheaf_edges.empty());
     EXPECT_TRUE(snap.mapper_nodes.empty());
     EXPECT_TRUE(snap.mapper_edges.empty());
+    // Ingest records no graph events: a freshly-opened session's
+    // snapshot carries no history (the §5.5 "empty = no history"
+    // image).
+    EXPECT_TRUE(snap.event_log_image.empty());
+    EXPECT_TRUE(snap.event_log_image.empty());
 
     ASSERT_EQ(snap.nodes.size(), static_cast<std::size_t>(graph.num_nodes()));
     const auto& labels = session->communities();
@@ -891,6 +940,46 @@ TEST_F(GraphSnapshotFromSessionTest, SessionSnapshotRoundTripsJson) {
     const auto back = Snapshot::read_json(file.path());
     ASSERT_TRUE(back.has_value()) << back.error();
     expect_identical(snap, *back);
+}
+
+TEST_F(GraphSnapshotFromSessionTest, EventHistoryBudgetTruncatesToRecentTail) {
+    ingest_document(sample_document());
+    auto session = ArenaSession::open(arena_file_.string());
+    ASSERT_TRUE(session.has_value());
+
+    // ~60k events: far beyond the 256 KiB snapshot window (the wire
+    // cap the budget exists for).
+    constexpr int kRecorded = 60000;
+    core::EventLog& log = session->event_log();
+    for (int i = 0; i < kRecorded; ++i) {
+        log.record(core::EventType::EdgeAdded, 1u, 2u, 0.5f, 2u);
+    }
+    ASSERT_EQ(log.events().size(), static_cast<std::size_t>(kRecorded));
+
+    const Snapshot snap = Snapshot::from_session(*session);
+    constexpr std::size_t kBudgetBytes = 256u * 1024u;
+    ASSERT_FALSE(snap.event_log_image.empty());
+    EXPECT_LE(snap.event_log_image.size(), kBudgetBytes);
+
+    // Declared count consistent with the bytes (8-byte header + 22
+    // per event), through the log's own reader.
+    core::EventLog replayed;
+    replayed.read_from(snap.event_log_image);
+    const std::size_t kept = replayed.events().size();
+    ASSERT_GT(kept, 0u);
+    EXPECT_LT(kept, log.events().size());
+    EXPECT_EQ(snap.event_log_image.size(), std::size_t{8} + kept * 22u);
+
+    // The kept window is the MOST RECENT tail: timestamps line up
+    // head-to-tail with the source log's last `kept` events.
+    const auto& source = log.events();
+    for (std::size_t i = 0; i < kept; ++i) {
+        EXPECT_EQ(replayed.events()[i].timestamp,
+                  source[source.size() - kept + i].timestamp)
+            << "kept window is not the source log's tail";
+        EXPECT_EQ(replayed.events()[i].source, 1u);
+        EXPECT_FLOAT_EQ(replayed.events()[i].value, 0.5f);
+    }
 }
 
 // ---------------------------------------------------------------------------

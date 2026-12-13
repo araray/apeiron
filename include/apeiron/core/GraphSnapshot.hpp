@@ -101,6 +101,19 @@ struct GraphSnapshot {
     std::vector<MapperNode> mapper_nodes;
     std::vector<Edge> mapper_edges;       ///< Reeb graph edges
 
+    // --- Event history (wave 13, viz spec §5.5) ---
+    //
+    // The serialized EventLog image (the §5.5 fixed layout, written by
+    // EventLog::write_recent_to): the most recent events of the source
+    // session, so a viz attaching after the fact — connect snapshot,
+    // heartbeat answer or frozen file alike — finds its replay timeline
+    // populated from the first frame. EMPTY = no history (an old file,
+    // a session that recorded nothing). Serialized as the optional
+    // "event_log" member in BOTH formats: a BIN blob on the wire, a
+    // per-event map array in the readable JSON form; readers keep the
+    // field empty when the member is absent.
+    std::vector<std::byte> event_log_image;
+
     // --- Serialization ---
     //
     // Map-based encodings with string keys, one nested map per node/edge/bar
@@ -153,6 +166,11 @@ struct GraphSnapshot {
     //  - pos_x/pos_y come from a ForceLayout pass mapped to a 160x100
     //    pixel canvas (0/0 when include_layout is false or the graph is
     //    empty); layout is deterministic (fixed seed).
+    //  - event_log_image carries the session log's most recent events
+    //    under the kSnapshotEventBudgetBytes window (GraphSnapshot.cpp —
+    //    the IPC server rebuilds a snapshot on every Heartbeat answer,
+    //    so the history rides as a bounded tail); empty when the
+    //    session recorded nothing.
     [[nodiscard]] static GraphSnapshot from_session(
         const ArenaSession& session,
         bool include_persistence = false,

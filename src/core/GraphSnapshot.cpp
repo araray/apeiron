@@ -29,6 +29,9 @@
 //     their vectors empty — ArenaSession does not expose live PH barcodes
 //     or Mapper skeletons yet.
 //   - arena_path stays empty — the caller/hook stamps the real path.
+//   - event_log_image carries the session's recorded history as the
+//     bounded EventLog tail (wave 13, §5.5) — empty when nothing was
+//     recorded.
 //
 // Failure policy: writers throw std::runtime_error on IO failure (the
 // MemoryMap precedent for void-returning IO); readers never throw — every
@@ -80,6 +83,13 @@ namespace {
 constexpr uint32_t kSnapCanvasW     = 160;
 constexpr uint32_t kSnapCanvasH     = 100;
 constexpr float    kSnapCanvasMargin = 4.0f;
+
+// Wave 13 (viz spec §5.5): the from_session event-history window. The
+// IPC server rebuilds a FullSnapshot on EVERY Heartbeat answer and a
+// wire frame must stay under the client's 1 MiB payload ceiling, so the
+// embedded log is a bounded tail of the unbounded session log, not the
+// log itself.
+constexpr std::size_t kSnapshotEventBudgetBytes = 256u * 1024u;
 
 /// First max_len bytes of `text`, cut back to a UTF-8 character boundary
 /// (same rule as ArenaSession.cpp's clip_snippet).
@@ -801,6 +811,74 @@ decode_mapper_node(const Value& o, std::string_view container,
     return node;
 }
 
+template <typename Value>
+[[nodiscard]] std::expected<GraphEvent, std::string> decode_event(
+    const Value& o, std::string_view container, std::size_t index) {
+    const std::string where =
+        std::string(container) + "[" + std::to_string(index) + "]";
+    if (!is_object(o)) {
+        return std::unexpected(where + ": expected a map, got " +
+                               type_name(o));
+    }
+    FieldDecoder<Value> f(where);
+    GraphEvent event{};
+    uint8_t type = 0;
+    uint8_t edge_type = 0;
+    if (!f.uint_field(o, "type", type) ||
+        !f.uint_field(o, "timestamp", event.timestamp) ||
+        !f.uint_field(o, "source", event.source) ||
+        !f.uint_field(o, "target", event.target) ||
+        !f.float_field(o, "value", event.value) ||
+        !f.uint_field(o, "edge_type", edge_type)) {
+        return std::unexpected(f.error());
+    }
+    event.type = static_cast<EventType>(type);
+    event.edge_type = edge_type;
+    return event;
+}
+
+/// Decode the optional event_log member, MessagePack side: the §5.5 BIN
+/// image rides verbatim (nullopt = ok; the string is the field's error).
+[[nodiscard]] std::optional<std::string> event_log_field(
+    const msgpack::object& root, std::vector<std::byte>& dst) {
+    const msgpack::object* field = find_member(root, "event_log");
+    if (field == nullptr) return std::nullopt;  // optional: stays empty
+    if (field->type != msgpack::type::BIN) {
+        return "snapshot.event_log: expected binary, got " +
+               type_name(*field);
+    }
+    if (field->via.bin.size > 0) {
+        const auto* raw =
+            reinterpret_cast<const std::byte*>(field->via.bin.ptr);
+        dst.assign(raw, raw + field->via.bin.size);
+    }
+    return std::nullopt;
+}
+
+/// Decode the optional event_log member, JSON side: the readable
+/// per-event maps re-encode into the fixed image through a staging
+/// log, so the §5.5 layout stays owned by EventLog. An empty array
+/// stays the canonical zero-byte image (writer and reader agree on one
+/// "no history" representation).
+[[nodiscard]] std::optional<std::string> event_log_field(
+    const JsonValue& root, std::vector<std::byte>& dst) {
+    const JsonValue* field = find_member(root, "event_log");
+    if (field == nullptr) return std::nullopt;  // optional: stays empty
+    if (!is_array(*field)) {
+        return "snapshot.event_log: expected an array, got " +
+               type_name(*field);
+    }
+    if (array_size(*field) == 0) return std::nullopt;
+    EventLog staging;  // record() keeps each decoded (wire) timestamp
+    for (std::size_t i = 0; i < array_size(*field); ++i) {
+        auto event = decode_event(array_at(*field, i), "event_log", i);
+        if (!event) return event.error();
+        staging.record(*event);
+    }
+    staging.write_to(dst);
+    return std::nullopt;
+}
+
 /// Decode one optional array-of-struct member (absent → empty vector).
 template <typename Value, typename Element>
 [[nodiscard]] std::expected<std::vector<Element>, std::string>
@@ -882,6 +960,10 @@ template <typename Value>
     if (!mapper_edges) return std::unexpected(mapper_edges.error());
     snap.mapper_edges = std::move(*mapper_edges);
 
+    if (auto event_log_error = event_log_field(root, snap.event_log_image)) {
+        return std::unexpected(*event_log_error);
+    }
+
     return snap;
 }
 
@@ -953,6 +1035,12 @@ GraphSnapshot GraphSnapshot::from_session(
     // include_persistence / include_mapper: plumbing only — ArenaSession
     // exposes no live PH barcodes or Mapper skeletons yet, so the
     // optional vectors stay empty (see the header's scope note).
+
+    // Wave 13 (viz spec §5.5): carry the session's recorded history
+    // (the bounded tail) so a viz attaching after the event burst — a
+    // converged automaton that no longer inserts — still replays it.
+    session.event_log().write_recent_to(snap.event_log_image,
+                                      kSnapshotEventBudgetBytes);
     return snap;
 }
 
@@ -964,7 +1052,7 @@ void GraphSnapshot::write_msgpack_bytes(std::vector<std::byte>& out) const {
     msgpack::sbuffer buf;
     msgpack::packer<msgpack::sbuffer> pk(buf);
 
-    pk.pack_map(10);
+    pk.pack_map(11);
     pk.pack("version");
     pk.pack(version);
     pk.pack("arena_path");
@@ -1077,6 +1165,15 @@ void GraphSnapshot::write_msgpack_bytes(std::vector<std::byte>& out) const {
         pk.pack("type");
         pk.pack(edge.type);
     }
+
+    // Wave 13 (§5.5): the event history rides as a BIN blob — the same
+    // image EventLog::write_recent_to produced (an empty image packs as
+    // an empty blob, mirroring the other empty sections).
+    pk.pack("event_log");
+    pk.pack_bin(static_cast<uint32_t>(event_log_image.size()));
+    pk.pack_bin_body(
+        reinterpret_cast<const char*>(event_log_image.data()),
+        static_cast<uint32_t>(event_log_image.size()));
 
     const auto* raw = reinterpret_cast<const std::byte*>(buf.data());
     out.insert(out.end(), raw, raw + buf.size());
@@ -1283,6 +1380,47 @@ void GraphSnapshot::write_json(const std::filesystem::path& path) const {
         row.value(static_cast<std::uint32_t>(edge.type));
         row.end_object();
         w.raw(row.take());
+    }
+    w.end_array();
+
+    // Wave 13 (§5.5): the readable form carries per-event maps; the
+    // fixed-layout image stays owned by EventLog, so both directions
+    // bridge through a staging log. The JSON form cannot carry a
+    // non-image event_log_image (the non-finite-float rule's sibling): a
+    // populated image that fails the round-trip check is a writer
+    // failure, never a silently emptied timeline. An empty (or
+    // zero-count) image writes the empty array — the one canonical
+    // "no history" representation both formats agree on.
+    w.key("event_log");
+    w.begin_array();
+    if (!event_log_image.empty()) {
+        EventLog staging;
+        staging.read_from(event_log_image);
+        std::vector<std::byte> reparsed;
+        staging.write_to(reparsed);
+        if (reparsed != event_log_image) {
+            throw std::runtime_error(
+                "GraphSnapshot::write_json: event_log_image is not a "
+                "complete event log image");
+        }
+        for (const GraphEvent& e : staging.events()) {
+            util::JsonWriter row;
+            row.begin_object();
+            row.key("type");
+            row.value(static_cast<std::uint32_t>(e.type));
+            row.key("timestamp");
+            row.value(e.timestamp);
+            row.key("source");
+            row.value(e.source);
+            row.key("target");
+            row.value(e.target);
+            row.key("value");
+            row.value(e.value);
+            row.key("edge_type");
+            row.value(static_cast<std::uint32_t>(e.edge_type));
+            row.end_object();
+            w.raw(row.take());
+        }
     }
     w.end_array();
 
