@@ -11,6 +11,10 @@
 //     recorded events out as EdgeDelta/NodeDelta broadcasts followed by
 //     one EventBatch (this server's documented flush order), content
 //     round-tripping;
+//   - wave 13 (§5.5/§6.4): the connect snapshot embeds the session's
+//     recorded event history — a viz attaching after the event burst
+//     replays it from the first frame — and the Heartbeat rebuild
+//     carries the same history;
 //   - CommandRequest runs real CQL through a query::Executor over
 //     session->executor_context(): valid CQL → ok + id echo + a
 //     non-empty message; invalid CQL → ok=false;
@@ -284,6 +288,61 @@ TEST_F(IpcEngineTest, RecordedEventsFanOutAsDeltasThenBatch)
     EXPECT_EQ((*batch)[0].type, core::EventType::NodeScoreUpdated);
     EXPECT_EQ((*batch)[0].source, 3u);
     EXPECT_FLOAT_EQ((*batch)[0].value, 0.75f);
+}
+
+// ---------------------------------------------------------------------------
+// Wave 13 (§5.5/§6.4): the connect snapshot carries the event history
+// ---------------------------------------------------------------------------
+
+TEST_F(IpcEngineTest, ConnectSnapshotCarriesPreConnectHistory)
+{
+    // The E2E bug at unit scale: the engine's events all happened
+    // BEFORE the viz attached (a converged automaton's burst), so only
+    // the snapshot's embedded history can populate the replay timeline.
+    constexpr int kRecorded = 50;
+    core::EventLog& log = session_->event_log();
+    for (int i = 0; i < kRecorded; ++i) {
+        log.record(core::EventType::EdgeAdded, 1u, 2u, 0.5f, 2u);
+    }
+
+    // Settle past one broadcast tick: the pre-connect events fan out to zero
+    // clients now, so the later connect delivers them exactly once —
+    // through the embedded history, never as a duplicate EventBatch.
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    UnixSocketClient client(cfg_.resolved_socket_path());
+    std::vector<std::byte> buffer;
+    IncomingFrame frame{};
+    ASSERT_TRUE(receive_one(client, buffer, frame));
+    ASSERT_EQ(frame.type, MessageType::FullSnapshot);
+    const auto snap = apeiron::ipc::decode_full_snapshot(frame.payload);
+    ASSERT_TRUE(snap.has_value());
+    ASSERT_FALSE(snap->event_log_image.empty());
+
+    // The client-side replay log (what the viz fills from the snapshot):
+    // exactly the recorded history, wire timestamps intact.
+    core::EventLog replay;
+    replay.read_from(snap->event_log_image);
+    ASSERT_EQ(replay.events().size(), static_cast<std::size_t>(kRecorded));
+    for (std::size_t i = 0; i < replay.events().size(); ++i) {
+        EXPECT_EQ(replay.events()[i].timestamp, log.events()[i].timestamp)
+            << "replay event " << i << " is not the recorded one";
+        EXPECT_EQ(replay.events()[i].source, 1u);
+        EXPECT_EQ(replay.events()[i].edge_type, 2u);
+        EXPECT_FLOAT_EQ(replay.events()[i].value, 0.5f);
+    }
+
+    // A Heartbeat's rebuilt snapshot carries the same history (§6.4 step
+    // 4: a reconnecting viz re-receives it) — the replace on every
+    // snapshot stays idempotent.
+    ASSERT_TRUE(apeiron::ipc::send_frame(
+        client, apeiron::ipc::encode_heartbeat(apeiron::ipc::Heartbeat{})));
+    IncomingFrame again{};
+    ASSERT_TRUE(receive_one(client, buffer, again));
+    ASSERT_EQ(again.type, MessageType::FullSnapshot);
+    const auto rebuilt = apeiron::ipc::decode_full_snapshot(again.payload);
+    ASSERT_TRUE(rebuilt.has_value());
+    EXPECT_EQ(rebuilt->event_log_image, snap->event_log_image);
 }
 
 // ---------------------------------------------------------------------------

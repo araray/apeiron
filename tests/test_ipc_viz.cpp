@@ -26,6 +26,10 @@
 //     kAutoReconnectIntervalMs) and applies its fresh FullSnapshot;
 //     a late-appearing engine is picked up the same way; and
 //     set_auto_reconnect(false) restores manual-only reconnect.
+//   - wave 13 (§5.5): a FullSnapshot's embedded event history
+//     REPLACES the replay log (the engine's timeline is ground
+//     truth), a later EventBatch appends on top of the preloaded
+//     history, and an empty-image snapshot clears it.
 //
 // ============================================================================
 
@@ -446,6 +450,63 @@ TEST(IpcClient, HeartbeatAnswersWithFullSnapshot)
     ASSERT_EQ(snap.nodes.size(), 2u);
     ASSERT_EQ(snap.edges.size(), 2u);
     EXPECT_EQ(snap.nodes[1].label, "engine beta");
+}
+
+TEST(IpcClient, FullSnapshotPreloadsReplayThenBatchAppends)
+{
+    // Wave 13 (§5.5): the three states a live viz cycles through — the
+    // snapshot's embedded history REPLACES the replay log (whatever
+    // junk it held; the engine's timeline is ground truth), a later
+    // EventBatch appends on top of the preloaded history, and a
+    // snapshot without an image clears the timeline.
+    const std::string path = unique_socket_path();
+    UnixSocketServer server(path);
+    IpcClient client(path);
+    ASSERT_TRUE(client.connect());
+    auto engine = server.accept_connection(2000);
+    ASSERT_TRUE(engine != nullptr);
+
+    // The engine's pre-attach history, embedded exactly the way
+    // from_session does it (a staging log writes the image; the
+    // record(const GraphEvent&) path keeps the wire timestamps).
+    Snapshot snap = engine_snapshot();
+    apeiron::core::EventLog history;
+    history.record(wire_event(apeiron::core::EventType::EdgeAdded, 10));
+    history.record(
+        wire_event(apeiron::core::EventType::NodeScoreUpdated, 20));
+    history.record(
+        wire_event(apeiron::core::EventType::PhysarumSolveCompleted, 30));
+    history.write_to(snap.event_log_image);
+
+    ASSERT_TRUE(apeiron::ipc::send_frame(
+        *engine, apeiron::ipc::encode_full_snapshot(snap)));
+    Snapshot model = base_snapshot();
+    apeiron::core::EventLog replay;
+    replay.record(apeiron::core::GraphEvent{});  // stale junk: replaced
+    client.poll(500, model, replay, {});
+    ASSERT_EQ(model.arena_path, "engine.aprn");  // the snapshot applied
+    ASSERT_EQ(replay.events().size(), 3u);       // the history loaded
+    EXPECT_EQ(replay.events()[0].timestamp, std::uint64_t{10});
+    EXPECT_EQ(replay.events()[1].source, 11u);
+    EXPECT_EQ(replay.events()[2].timestamp, std::uint64_t{30});
+
+    // A broadcast EventBatch appends on top of the preloaded history.
+    const std::vector<apeiron::core::GraphEvent> batch = {
+        wire_event(apeiron::core::EventType::ConsistencyComputed, 100)};
+    ASSERT_TRUE(apeiron::ipc::send_frame(
+        *engine, apeiron::ipc::encode_event_batch(batch)));
+    client.poll(500, model, replay, {});
+    ASSERT_EQ(replay.events().size(), 4u);  // replace, then append
+    EXPECT_EQ(replay.events()[3].timestamp, std::uint64_t{100});
+
+    // A snapshot without an image is ground truth for "no events": the
+    // next replace clears the preloaded timeline (an engine restarted
+    // fresh, or a hand-built demo snapshot).
+    const Snapshot bare = base_snapshot();  // event_log_image empty
+    ASSERT_TRUE(apeiron::ipc::send_frame(
+        *engine, apeiron::ipc::encode_full_snapshot(bare)));
+    client.poll(500, model, replay, {});
+    EXPECT_TRUE(replay.events().empty());
 }
 
 TEST(IpcClient, OnePollDrainsABroadcastBurst)

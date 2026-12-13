@@ -49,7 +49,21 @@ void dispatch_frame(const IncomingFrame& frame, core::GraphSnapshot& snap,
     switch (frame.type) {
     case MessageType::FullSnapshot: {
         const auto full = decode_full_snapshot(frame.payload);
-        if (full) apply_snapshot(snap, *full);
+        if (full) {
+            apply_snapshot(snap, *full);
+            // Wave 13 (viz spec §5.5/§6.4): the snapshot carries the
+            // engine's event history image, so a viz attaching after
+            // the event burst replays from the first frame. The engine
+            // log is authoritative and append-only, so replacing on
+            // every snapshot (heartbeat answers included) is idempotent;
+            // read_from only replaces on a complete image, and an empty
+            // image is ground truth for "the engine holds no events".
+            if (!full->event_log_image.empty()) {
+                replay.read_from(full->event_log_image);
+            } else {
+                replay.clear();
+            }
+        }
         break;
     }
     case MessageType::EdgeDelta: {

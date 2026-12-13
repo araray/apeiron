@@ -1536,6 +1536,16 @@ int main(int argc, char* argv[]) {
     } else {
         app.snap = make_demo_snapshot();
     }
+    // Wave 13 (§5.5): preload the replay timeline from the snapshot's
+    // embedded event history — the same replace/clear semantics the
+    // live IPC path applies, so a frozen snapshot of a converged run
+    // replays from load. The frame() timeline rebuild picks the history
+    // up on the first frame (replay_events_seen starts at 0).
+    if (!app.snap.event_log_image.empty()) {
+        app.replay.read_from(app.snap.event_log_image);
+    } else {
+        app.replay.clear();
+    }
     init_layout(app.snap, app.layout, cfg);
     // The lens dock's FR/BH radio mirrors [viz] default_layout even when
     // the snapshot carries stored positions and no layout run seeded
