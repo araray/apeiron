@@ -5,7 +5,7 @@
 //
 // The time-lapse replay of a computation's recorded evolution — the §5.5
 // EventLog the viz-side IPC client drains into the app's replay log
-// (the append_event_batch seam in IpcClient.hpp), in three pieces:
+// (the append_event_batch seam in IpcClient.hpp), in four pieces:
 //
 //   - ReplayTimeline — the pure timeline model: a frozen,
 //     chronologically sorted image of one EventLog's contents, rebuilt
@@ -26,12 +26,14 @@
 //     per-type field mapping the live delta path cannot express:
 //       EdgeAdded       -> upsert edge{source, target, weight=value,
 //                          conductivity=0, length=0, type=edge_type} + the
-//                          degree bumps (an event carries weight and edge
-//                          type only, so the row is the same one the
-//                          engine's EdgeDelta conversion produces —
-//                          EdgeDelta{} zero-fills the fields the event
-//                          does not carry; a duplicate Add rewrites the
-//                          row instead of re-inserting)
+//                          degree bumps (value is the CH link score the
+//                          phase-10 recorder carries; apply still maps
+//                          it -> weight, so a replayed hallucinated
+//                          edge carries its score as its weight while
+//                          conductivity/length stay 0 — the same
+//                          zero-fill the engine's EdgeDelta conversion
+//                          produces; a duplicate Add rewrites the row
+//                          instead of re-inserting)
 //       EdgeRemoved     -> erase + degree drop, clamped at 0; an
 //                          absent pair is a no-op
 //       NodeScoreUpdated -> sheaf_score = value (the community stays)
@@ -47,6 +49,13 @@
 //                          to 0 rather than casting out of range.
 //       PhysarumSolveCompleted / ConsistencyComputed -> no mutation
 //                          (timeline markers only)
+//   - ReplayInsertions + record_replay_insertion — the phase-10
+//     score channel beside the reconstruction: the SAME event prefix
+//     apply_graph_event folds into the snapshot also feeds a map of
+//     the links the replayed EdgeAdded events inserted, each entry
+//     carrying the CH score (the event's value slot) and the event's
+//     own instant — the two inputs the renderer's insert_opacity
+//     fades an inserted edge on.
 //   - ReplayPanel + ReplayPanelState — the ImGui half
 //     (ReplayPanel.cpp): play/pause, a speed selector, the scrub
 //     slider, the current-T and event-count readout, and the honest
@@ -65,9 +74,10 @@
 // also the order the app replays in.
 //
 // The header stays ImGui-free (the InspectorPanel/MapperPanel precedent):
-// the timeline model, the merge primitive and the playhead frame math
-// are inline below, shared with the always-built GUI-less test suite;
-// ReplayPanel.cpp is the only TU that includes <imgui.h> here.
+// the timeline model, the merge primitive, the insertion map and the
+// playhead frame math are inline below, shared with the always-built
+// GUI-less test suite; ReplayPanel.cpp is the only TU that includes
+// <imgui.h> here.
 //
 // ============================================================================
 
@@ -81,6 +91,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 namespace apeiron::viz {
@@ -228,9 +239,11 @@ inline void apply_graph_event(core::GraphSnapshot& snap,
 
         if (event.type == core::EventType::EdgeAdded) {
             if (found == snap.edges.end()) {
-                // The event carries weight (value) and edge type only;
-                // conductivity/length are 0 on the row — the same row
-                // the engine's EdgeDelta conversion inserts.
+                // The event's value lands in the weight slot and its
+                // edge_type in type; conductivity/length are 0 on the
+                // row — the same row the engine's EdgeDelta conversion
+                // inserts (value is the CH score the phase-10
+                // recorder carries; see the mapping table above).
                 snap.edges.push_back(core::GraphSnapshot::Edge{
                     event.source, event.target, event.value, 0.0f, 0.0f,
                     event.edge_type});
@@ -275,6 +288,58 @@ inline void apply_graph_event(core::GraphSnapshot& snap,
         // their own IPC paths (NodeDelta, FullSnapshot); the replay
         // event just marks the instant on the timeline.
         break;
+    }
+}
+
+/// One event-inserted link the reconstruction is showing — the
+/// phase-10 score channel the renderer fades on: `score` is the CH
+/// link score the EdgeAdded event carried (the recorder's value slot,
+/// which is what the spec's §5.5 deliverable 1 reads), `event_us` the
+/// event's own instant — together they say both how strongly CH
+/// endorsed the link and when it appeared on the engine's clock.
+struct ReplayInsertion {
+    float score;       ///< the CH score the EdgeAdded event carried
+    uint64_t event_us;  ///< the event's timestamp, µs since context open
+};
+
+/// The links the replayed event prefix inserted so far, keyed on the
+/// ORIENTED (source, target) pair exactly as snapshot edge rows and
+/// apply_graph_event's upsert carry it (the viz convention: node id
+/// == index) — the packing replay_insertion_key below makes.
+using ReplayInsertions = std::unordered_map<uint64_t, ReplayInsertion>;
+
+/// The oriented pair packed as one map key: source in the high 32
+/// bits, target in the low. Ids are 32-bit and the pair is ordered, so
+/// (a, b) and (b, a) never collide.
+[[nodiscard]] inline uint64_t replay_insertion_key(
+    uint32_t source, uint32_t target) noexcept
+{
+    return (static_cast<uint64_t>(source) << 32) |
+           static_cast<uint64_t>(target);
+}
+
+/// One replay event folded into the insertion map — the score-channel
+/// twin of apply_graph_event, mirroring its edge rules exactly:
+/// EdgeAdded inserts (a duplicate add rewrites — the same rule the
+/// snapshot upsert follows), EdgeRemoved erases, every other event
+/// type is a no-op. There is no snapshot to validate ids against
+/// here; an entry whose pair never materializes in the
+/// reconstruction is simply never probed (the renderer keys on real
+/// snapshot edges), so a corrupt-endpoint event is harmless.
+inline void record_replay_insertion(ReplayInsertions& inserts,
+                                   const core::GraphEvent& event)
+{
+    switch (event.type) {
+    case core::EventType::EdgeAdded:
+        inserts[replay_insertion_key(event.source, event.target)] =
+            ReplayInsertion{event.value, event.timestamp};
+        break;
+    case core::EventType::EdgeRemoved:
+        inserts.erase(
+            replay_insertion_key(event.source, event.target));
+        break;
+    default:
+        break;  // node/marker events carry no edge insertion
     }
 }
 

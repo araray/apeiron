@@ -19,6 +19,11 @@
 //     rewrite, erase + clamped drop, corrupt ids ignored whole,
 //     score-only / label-only node events, marker events mutating
 //     nothing
+//   - record_replay_insertion, the score-channel twin of the merge
+//     primitive: insert / duplicate-rewrite / erase / no-op per event
+//     type, the oriented-pair key packing, and the mirror contract —
+//     the map's keys and scores are exactly the pairs and weights the
+//     same prefix left inserted in the snapshot
 //   - the round-trip the phase-10 plan pins: the SAME events applied
 //     through the IPC apply helpers (the wire shape of each event —
 //     exactly what IpcServer::broadcast_loop puts on the wire for
@@ -460,6 +465,148 @@ TEST(ReplayApply, MarkersMutateNothing)
         snap, ev(EventType::ConsistencyComputed, 20, 3, 5, 0.9f));
 
     EXPECT_EQ(image_of(snap), before);  // byte-identical: no mutation
+}
+
+// ---- record_replay_insertion (the phase-10 score channel) -------------
+
+TEST(ReplayInsert, EdgeAddedRecordsScoreAndInstant)
+{
+    apeiron::viz::ReplayInsertions inserts;
+    apeiron::viz::record_replay_insertion(
+        inserts, ev(EventType::EdgeAdded, 300, 2, 3, 1.75f, 2));
+
+    ASSERT_EQ(inserts.size(), 1u);
+    const auto entry =
+        inserts.find(apeiron::viz::replay_insertion_key(2, 3));
+    ASSERT_TRUE(entry != inserts.end());
+    EXPECT_FLOAT_EQ(entry->second.score, 1.75f);
+    EXPECT_EQ(entry->second.event_us, std::uint64_t{300});
+}
+
+TEST(ReplayInsert, DuplicateAddRewritesNotReInserts)
+{
+    apeiron::viz::ReplayInsertions inserts;
+    apeiron::viz::record_replay_insertion(
+        inserts, ev(EventType::EdgeAdded, 300, 2, 3, 1.75f, 2));
+    apeiron::viz::record_replay_insertion(
+        inserts, ev(EventType::EdgeAdded, 500, 2, 3, 0.5f, 1));
+
+    // One entry carrying the LATEST score and instant — the same rewrite
+    // rule apply_graph_event's duplicate add follows.
+    ASSERT_EQ(inserts.size(), 1u);
+    const auto entry =
+        inserts.find(apeiron::viz::replay_insertion_key(2, 3));
+    ASSERT_TRUE(entry != inserts.end());
+    EXPECT_FLOAT_EQ(entry->second.score, 0.5f);
+    EXPECT_EQ(entry->second.event_us, std::uint64_t{500});
+}
+
+TEST(ReplayInsert, EdgeRemovedErases)
+{
+    apeiron::viz::ReplayInsertions inserts;
+    apeiron::viz::record_replay_insertion(
+        inserts, ev(EventType::EdgeAdded, 300, 2, 3, 1.75f, 2));
+    apeiron::viz::record_replay_insertion(
+        inserts, ev(EventType::EdgeRemoved, 400, 2, 3, 0.0f));
+
+    EXPECT_TRUE(inserts.empty());
+}
+
+TEST(ReplayInsert, RemoveAbsentIsNoOp)
+{
+    apeiron::viz::ReplayInsertions inserts;
+    apeiron::viz::record_replay_insertion(
+        inserts, ev(EventType::EdgeRemoved, 100, 7, 9, 0.0f));
+
+    EXPECT_TRUE(inserts.empty());
+}
+
+TEST(ReplayInsert, ReAddAfterRemove)
+{
+    apeiron::viz::ReplayInsertions inserts;
+    apeiron::viz::record_replay_insertion(
+        inserts, ev(EventType::EdgeAdded, 300, 2, 3, 1.75f, 2));
+    apeiron::viz::record_replay_insertion(
+        inserts, ev(EventType::EdgeRemoved, 400, 2, 3, 0.0f));
+    apeiron::viz::record_replay_insertion(
+        inserts, ev(EventType::EdgeAdded, 600, 2, 3, 2.0f, 2));
+
+    // The re-added pair is a fresh insertion: one entry, the newest values.
+    ASSERT_EQ(inserts.size(), 1u);
+    const auto entry =
+        inserts.find(apeiron::viz::replay_insertion_key(2, 3));
+    ASSERT_TRUE(entry != inserts.end());
+    EXPECT_FLOAT_EQ(entry->second.score, 2.0f);
+    EXPECT_EQ(entry->second.event_us, std::uint64_t{600});
+}
+
+TEST(ReplayInsert, NonEdgeEventsAreNoOps)
+{
+    apeiron::viz::ReplayInsertions inserts;
+    apeiron::viz::record_replay_insertion(
+        inserts, ev(EventType::NodeScoreUpdated, 10, 2, 0, 0.9f));
+    apeiron::viz::record_replay_insertion(
+        inserts, ev(EventType::CommunityChanged, 20, 1, 0, 7.0f));
+    apeiron::viz::record_replay_insertion(
+        inserts, ev(EventType::PhysarumSolveCompleted, 30, 0, 1, 0.42f));
+    apeiron::viz::record_replay_insertion(
+        inserts, ev(EventType::ConsistencyComputed, 40, 3, 5, 0.9f));
+
+    EXPECT_TRUE(inserts.empty());
+}
+
+TEST(ReplayInsert, KeyPacksOrientedPair)
+{
+    EXPECT_EQ(apeiron::viz::replay_insertion_key(0, 0), std::uint64_t{0});
+    EXPECT_EQ(apeiron::viz::replay_insertion_key(0, 1), std::uint64_t{1});
+    EXPECT_EQ(apeiron::viz::replay_insertion_key(1, 0),
+              std::uint64_t{1} << 32);
+    EXPECT_EQ(apeiron::viz::replay_insertion_key(0x12345678u, 0x9ABCDEF0u),
+              (std::uint64_t{0x12345678} << 32) | 0x9ABCDEF0);
+    // Oriented: a reversed pair is a distinct key, exactly as the
+    // snapshot's edge rows distinguish them.
+    EXPECT_NE(apeiron::viz::replay_insertion_key(2, 3),
+              apeiron::viz::replay_insertion_key(3, 2));
+}
+
+TEST(ReplayInsert, MirrorsApplyInsertedPairs)
+{
+    // The mirror contract: the same script through the merge primitive
+    // and the score channel must agree on WHICH pairs are inserted —
+    // the map's keys are exactly the oriented pairs the
+    // reconstruction holds as edges, each carrying the same value the
+    // snapshot row took as its weight.
+    const std::vector<GraphEvent> script = {
+        ev(EventType::EdgeAdded, 10, 0, 1, 0.75f, 2),
+        ev(EventType::EdgeAdded, 20, 2, 3, 1.5f, 1),
+        ev(EventType::NodeScoreUpdated, 30, 2, 0, 0.9f),
+        ev(EventType::EdgeAdded, 40, 0, 1, 0.9f, 2),  // duplicate add
+        ev(EventType::EdgeAdded, 50, 3, 3, 2.0f, 3),  // self-loop
+        ev(EventType::PhysarumSolveCompleted, 60, 0, 1, 0.42f),
+        ev(EventType::EdgeRemoved, 70, 2, 3, 0.0f),
+        ev(EventType::ConsistencyComputed, 80, 3, 2, 0.9f),
+        ev(EventType::EdgeAdded, 90, 2, 3, 0.5f, 1),  // re-add after remove
+    };
+    Snapshot snap = bare_snapshot();
+    apeiron::viz::ReplayInsertions inserts;
+    for (const GraphEvent& event : script) {
+        apeiron::viz::apply_graph_event(snap, event);
+        apeiron::viz::record_replay_insertion(inserts, event);
+    }
+
+    // Equal sizes + every snapshot pair found = the two sets are the same
+    // (a bijection, so no stale map entry and no missing one).
+    ASSERT_EQ(snap.edges.size(), std::size_t{3});
+    ASSERT_EQ(inserts.size(), snap.edges.size());
+    for (const auto& edge : snap.edges) {
+        const auto entry = inserts.find(
+            apeiron::viz::replay_insertion_key(edge.source,
+                                                  edge.target));
+        ASSERT_TRUE(entry != inserts.end())
+            << "pair (" << edge.source << ',' << edge.target
+            << ") missing from the insertion map";
+        EXPECT_FLOAT_EQ(entry->second.score, edge.weight);
+    }
 }
 
 // ---- the IPC round-trip cross-check ------------------------------------------
