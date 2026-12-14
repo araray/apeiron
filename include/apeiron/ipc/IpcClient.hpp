@@ -252,6 +252,10 @@ public:
     /// §6.4 step 2 keep-alive; the engine answers with a FullSnapshot.
     [[nodiscard]] bool send_heartbeat();
 
+    /// Ask the server to stop command `id` (queued: answered "cancelled"
+    /// without running; running: stopped, answering with its own result).
+    [[nodiscard]] bool send_cancel(uint32_t id);
+
     [[nodiscard]] const std::string& socket_path() const noexcept;
 
     /// The live view's sequencing state and UX-03 origin label.

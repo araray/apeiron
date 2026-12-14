@@ -337,6 +337,7 @@ add_library(apeiron_core_obj OBJECT
     src/core/GraphSnapshot.cpp
     # Tier-3: graph-evolution event log (viz spec §5.5; seeded stub)
     src/core/EventLog.cpp
+    src/core/Interrupt.cpp
 
     # Phase 2: Dynamics (systems)
     src/systems/PhysarumSolver.cpp
@@ -623,6 +624,7 @@ if(BUILD_TESTING)
         tests/test_bench_harness.cpp
         # T2-01: persisted graph-edge store (append/migrate/load/ceiling)
         tests/test_edge_store.cpp
+        tests/test_cancel.cpp
         tests/test_graph_quality.cpp
         tests/test_relations.cpp
         # Tier-3: GraphSnapshot interchange (viz spec §2.2)

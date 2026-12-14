@@ -12,6 +12,7 @@
 #include "apeiron/ConfigKeys.hpp"
 #include "apeiron/util/Json.hpp"
 #include "apeiron/core/GraphQuality.hpp"
+#include "apeiron/core/Interrupt.hpp"
 #include "apeiron/core/SearchHarness.hpp"
 #include "apeiron/systems/Lineage.hpp"
 #include "apeiron/Apeiron.hpp"
@@ -3585,23 +3586,7 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
     ipc_server = apeiron::ipc::IpcServer::start(
         ipc_cfg, apeiron::ipc::IpcServer::Delegates{
             /*snapshot=*/{},
-            [&executor, &owner_lane](uint32_t id, const std::string &cql)
-                -> std::pair<bool, std::string> {
-              (void)id;
-              // Bounded admission: a full queue or a closing session is
-              // answered, never run (the server sends exactly one reply).
-              auto [admission, access] = owner_lane.admit();
-              if (admission == apeiron::core::OwnerLane::Admission::Busy) {
-                return {false, "busy: too many requests waiting for the "
-                               "session; not run"};
-              }
-              if (admission == apeiron::core::OwnerLane::Admission::Closed) {
-                return {false, "cancelled: the session is shutting down; "
-                               "not run"};
-              }
-              const apeiron::query::QueryResult result = executor.run(cql);
-              return {result.success, result.message};
-            },
+            /*command=*/{},
             [&session = *session_opt, &owner_lane]()
                 -> apeiron::ipc::IpcServer::SnapshotCapture {
               apeiron::ipc::IpcServer::SnapshotCapture cap;
@@ -3617,6 +3602,27 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
               }
               cap.snapshot.apply_force_layout();
               return cap;
+            },
+            [&executor, &owner_lane](uint32_t id, const std::string &cql,
+                                     std::stop_token stop)
+                -> std::pair<bool, std::string> {
+              (void)id;
+              // Bounded admission: a full queue or a closing session is
+              // answered, never run (the server sends exactly one reply).
+              auto [admission, access] = owner_lane.admit();
+              if (admission == apeiron::core::OwnerLane::Admission::Busy) {
+                return {false, "busy: too many requests waiting for the "
+                               "session; not run"};
+              }
+              if (admission == apeiron::core::OwnerLane::Admission::Closed) {
+                return {false, "cancelled: the session is shutting down; "
+                               "not run"};
+              }
+              // A CancelRequest for this id stops the statement (ARC-03).
+              executor.context().stop = std::move(stop);
+              const apeiron::query::QueryResult result = executor.run(cql);
+              executor.context().stop = {};
+              return {result.success, result.message};
             }});
     if (ipc_server) {
       std::cerr << "aprn: IPC listening on "
@@ -3679,7 +3685,13 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
       if (!std::getline(std::cin, line)) break;
       // The REPL is the local owner now (the IPC server may still run).
       repl_access = owner_lane.acquire();
-      auto response = repl_shell.handle_line(line);
+      apeiron::ui::ShellResponse response;
+      {
+        apeiron::core::InterruptScope interrupt;
+        executor.context().stop = interrupt.token();
+        response = repl_shell.handle_line(line);
+        executor.context().stop = {};
+      }
       repl_access.reset();
       if (!response.output.empty()) std::cout << response.output << "\n";
       if (response.action == apeiron::ui::ShellResponse::Action::Exit) break;
@@ -4000,7 +4012,15 @@ int cmd_shell(int argc, char *argv[], const std::string &config_path) {
   while (true) {
     std::cout << apeiron::ui::kShellPrompt << std::flush;
     if (!std::getline(std::cin, line)) break;
-    auto response = shell.handle_line(line);
+    // Ctrl-C while the statement runs stops it (ARC-03); at the prompt it
+    // keeps its usual meaning.
+    apeiron::ui::ShellResponse response;
+    {
+      apeiron::core::InterruptScope interrupt;
+      executor.context().stop = interrupt.token();
+      response = shell.handle_line(line);
+      executor.context().stop = {};
+    }
     if (!response.output.empty()) std::cout << response.output << "\n";
     if (response.action == apeiron::ui::ShellResponse::Action::Exit) break;
   }

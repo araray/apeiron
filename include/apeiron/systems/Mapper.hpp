@@ -40,6 +40,7 @@
 #pragma once
 
 #include "apeiron/core/Graph.hpp"
+#include "apeiron/core/OpControl.hpp"
 #include "apeiron/systems/DBSCAN.hpp"
 
 #include <cstdint>
@@ -64,6 +65,10 @@ struct MapperConfig {
 
     /// DBSCAN configuration for clustering within each cover interval.
     DBSCANConfig dbscan = {.epsilon = 0.0f, .min_points = 2};
+
+    /// Stop token and deadline (spec ARC-03), checked before each cover
+    /// interval. A stopped run returns an empty result with stop_reason set.
+    core::OpControl control{};
 };
 
 // ---- Lens functions -------------------------------------------------------
@@ -79,6 +84,13 @@ using LensFunction = std::function<float(uint32_t node_id)>;
 /// Returns max shortest-path distance from each node (BFS-based).
 /// Expensive for large graphs: O(N * (N + E)).
 [[nodiscard]] LensFunction make_eccentricity_lens(const core::Graph& graph);
+
+/// The eccentricity lens under a stop token (spec ARC-03): it runs one BFS
+/// per node, checked before each. On a stop it returns an empty function
+/// and sets `*stopped`.
+[[nodiscard]] LensFunction make_eccentricity_lens(const core::Graph& graph,
+                                                  const core::OpControl& control,
+                                                  core::StopReason* stopped);
 
 /// Built-in lens: local edge density.
 /// Returns the ratio of actual edges among a node's neighbors to
@@ -118,6 +130,10 @@ struct MapperResult {
 
     /// Cover interval boundaries: intervals[i] = {low, high}.
     std::vector<std::pair<float, float>> intervals;
+
+    /// Why the run stopped early (None when it finished). A stopped result
+    /// holds nothing else.
+    core::StopReason stop_reason = core::StopReason::None;
 };
 
 // ---- Mapper class ---------------------------------------------------------

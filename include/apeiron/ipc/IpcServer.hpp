@@ -96,6 +96,8 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <utility>
@@ -124,6 +126,12 @@ public:
         /// Preferred: snapshot + watermark read as one operation under the
         /// host's owner lane (see the class banner).
         std::function<SnapshotCapture()> capture{};
+        /// Preferred (last, so positional initializers keep their meaning): run one command under a stop token (a CancelRequest
+        /// or server shutdown requests the stop). Used instead of
+        /// `command` when set.
+        std::function<std::pair<bool, std::string>(uint32_t id, const std::string& cql,
+                                                   std::stop_token stop)>
+            command_stoppable{};
     };
 
     /// Binds the listener at cfg.resolved_socket_path() and spawns the
@@ -189,6 +197,16 @@ private:
         std::atomic<bool> resync_pending{false};
         std::thread service;
         std::atomic<bool> dead{false};
+
+        // Commands run on a runner thread, one at a time and in arrival
+        // order, so the service thread keeps reading frames (a
+        // CancelRequest among them) while a command runs.
+        std::mutex cmd_mutex;                   ///< guards the four below
+        std::deque<CommandRequest> cmd_pending; ///< received, not started
+        std::optional<uint32_t> cmd_running;    ///< id of the running command
+        std::stop_source cmd_stop;              ///< stop for the running command
+        bool runner_busy = false;
+        std::thread runner;                     ///< joined by the service thread
     };
 
     /// Binds the listener; throws std::runtime_error when the socket
@@ -216,7 +234,7 @@ private:
 
     /// Inbound dispatch: enqueues the reply payload(s) into the
     /// client's outbound queue (never sends directly — FIFO ordering).
-    void handle_inbound(Client& client, const IncomingFrame& frame);
+    void handle_inbound(const std::shared_ptr<Client>& client, const IncomingFrame& frame);
 
     /// Drains the client's outbound queue on its owner thread.
     /// Returns false when a send failed (caller drops the client).
@@ -239,6 +257,19 @@ private:
     /// buffer with "cancelled: server shutting down" (exactly one reply
     /// per request, even for those that never ran).
     void cancel_pending_requests(Client& client);
+
+    /// Queue a decoded command and start the runner if it is idle.
+    void submit_command(const std::shared_ptr<Client>& client, CommandRequest request);
+
+    /// Runner body: run queued commands until none is left.
+    void run_commands(const std::shared_ptr<Client>& client);
+
+    /// Run one command through the delegates (exceptions become replies).
+    CommandResult execute_command(const CommandRequest& request, std::stop_token stop);
+
+    /// A CancelRequest: drop a queued command (answered "cancelled") or
+    /// request a stop on the running one.
+    void cancel_command(Client& client, uint32_t id);
 
     /// Derived from [ipc].heartbeat_interval_ms, clamped so broadcast
     /// latency stays viz-smooth even when the config is coarse.

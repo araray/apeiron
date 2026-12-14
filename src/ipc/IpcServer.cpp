@@ -374,7 +374,7 @@ void IpcServer::service_loop(const std::shared_ptr<Client>& client)
         if (stopping_.load(std::memory_order_relaxed)) break;
 
         if (got) {
-            handle_inbound(*client, frame);
+            handle_inbound(client, frame);
         } else if (!client->conn->is_connected()) {
             break;  // peer closed (§6.4 step 4): drop quietly
         } else {
@@ -404,6 +404,27 @@ void IpcServer::service_loop(const std::shared_ptr<Client>& client)
         if (!drain_outbound(*client)) break;
     }
 
+    // The runner: on shutdown its queued commands are answered
+    // "cancelled" and the running one is asked to stop; a client that only
+    // disconnected does not cancel anything, and its command finishes.
+    std::thread runner;
+    {
+        std::lock_guard<std::mutex> lock(client->cmd_mutex);
+        if (stopping_.load(std::memory_order_relaxed)) {
+            for (const auto& queued : client->cmd_pending) {
+                enqueue_outbound(*client,
+                                 encode_command_result(CommandResult{
+                                     .id = queued.id,
+                                     .ok = false,
+                                     .message = "cancelled: server shutting down before it ran"}));
+            }
+            client->cmd_pending.clear();
+            if (client->cmd_running) client->cmd_stop.request_stop();
+        }
+        runner.swap(client->runner);
+    }
+    if (runner.joinable()) runner.join();
+
     // Shutdown: one reply per request (spec ARC-04). Requests that arrived
     // but were never handled are answered "cancelled", and replies already
     // queued are flushed (best effort: the peer may already be gone).
@@ -420,8 +441,9 @@ void IpcServer::service_loop(const std::shared_ptr<Client>& client)
     client->dead.store(true);
 }
 
-void IpcServer::handle_inbound(Client& client, const IncomingFrame& frame)
+void IpcServer::handle_inbound(const std::shared_ptr<Client>& owner, const IncomingFrame& frame)
 {
+    Client& client = *owner;
     switch (frame.type) {
     case MessageType::Heartbeat: {
         // §6.4 step 2: every Heartbeat answers with a fresh
@@ -432,36 +454,21 @@ void IpcServer::handle_inbound(Client& client, const IncomingFrame& frame)
         break;
     }
     case MessageType::CommandRequest: {
-        const auto request = decode_command_request(frame.payload);
-        CommandResult result{};
+        auto request = decode_command_request(frame.payload);
         if (!request) {
             // Undecodable command: still answer, so the viz is never
             // left waiting on an id that will never come.
-            result.ok = false;
-            result.message = request.error();
-        } else {
-            result.id = request->id;
-            if (delegates_.command) {
-                // Serialized against every other IPC-side execution —
-                // see the header banner for what this does NOT cover.
-                std::lock_guard<std::mutex> lock(command_mutex_);
-                try {
-                    std::tie(result.ok, result.message) =
-                        delegates_.command(request->id, request->cql);
-                } catch (const std::exception& e) {
-                    result.ok = false;
-                    result.message = "command failed: ";
-                    result.message += e.what();
-                } catch (...) {
-                    result.ok = false;
-                    result.message = "command failed: unknown error";
-                }
-            } else {
-                result.ok = false;
-                result.message = "no command delegate wired";
-            }
+            enqueue_outbound(client, encode_command_result(CommandResult{
+                                         .id = 0, .ok = false, .message = request.error()}));
+            break;
         }
-        enqueue_outbound(client, encode_command_result(result));
+        submit_command(owner, std::move(*request));
+        break;
+    }
+    case MessageType::CancelRequest: {
+        if (const auto cancel = decode_cancel_request(frame.payload)) {
+            cancel_command(client, cancel->id);
+        }
         break;
     }
     case MessageType::LayoutRequest:
@@ -562,6 +569,92 @@ bool IpcServer::send_snapshot(Client& client)
     for (const auto& o : q) total += o.bytes.size();
     client.queued_bytes = total;
     return true;
+}
+
+CommandResult IpcServer::execute_command(const CommandRequest& request, std::stop_token stop)
+{
+    CommandResult result{.id = request.id, .ok = false, .message = {}};
+    if (!delegates_.command && !delegates_.command_stoppable) {
+        result.message = "no command delegate wired";
+        return result;
+    }
+    // Serialized against every other IPC-side execution — see the header
+    // banner for what this does NOT cover.
+    std::lock_guard<std::mutex> lock(command_mutex_);
+    try {
+        std::tie(result.ok, result.message) =
+            delegates_.command_stoppable
+                ? delegates_.command_stoppable(request.id, request.cql, std::move(stop))
+                : delegates_.command(request.id, request.cql);
+    } catch (const std::exception& e) {
+        result.ok = false;
+        result.message = "command failed: ";
+        result.message += e.what();
+    } catch (...) {
+        result.ok = false;
+        result.message = "command failed: unknown error";
+    }
+    return result;
+}
+
+void IpcServer::submit_command(const std::shared_ptr<Client>& client, CommandRequest request)
+{
+    std::thread finished;
+    {
+        std::lock_guard<std::mutex> lock(client->cmd_mutex);
+        client->cmd_pending.push_back(std::move(request));
+        if (client->runner_busy) return;  // the running runner will take it
+        client->runner_busy = true;
+        finished.swap(client->runner);    // an idle runner has returned
+        client->runner = std::thread([this, client] { run_commands(client); });
+    }
+    if (finished.joinable()) finished.join();
+}
+
+void IpcServer::run_commands(const std::shared_ptr<Client>& client)
+{
+    while (true) {
+        CommandRequest request;
+        std::stop_token token;
+        {
+            std::lock_guard<std::mutex> lock(client->cmd_mutex);
+            if (client->cmd_pending.empty()) {
+                client->runner_busy = false;
+                return;
+            }
+            request = std::move(client->cmd_pending.front());
+            client->cmd_pending.pop_front();
+            client->cmd_running = request.id;
+            client->cmd_stop = std::stop_source{};
+            token = client->cmd_stop.get_token();
+        }
+        const CommandResult result = execute_command(request, std::move(token));
+        {
+            std::lock_guard<std::mutex> lock(client->cmd_mutex);
+            client->cmd_running.reset();
+        }
+        enqueue_outbound(*client, encode_command_result(result));
+    }
+}
+
+void IpcServer::cancel_command(Client& client, uint32_t id)
+{
+    std::lock_guard<std::mutex> lock(client.cmd_mutex);
+    if (client.cmd_running && *client.cmd_running == id) {
+        client.cmd_stop.request_stop();
+        return;
+    }
+    auto& q = client.cmd_pending;
+    for (auto it = q.begin(); it != q.end(); ++it) {
+        if (it->id == id) {
+            q.erase(it);
+            enqueue_outbound(client, encode_command_result(CommandResult{
+                                         .id = id,
+                                         .ok = false,
+                                         .message = "cancelled: stopped before it ran"}));
+            return;
+        }
+    }
 }
 
 void IpcServer::cancel_pending_requests(Client& client)

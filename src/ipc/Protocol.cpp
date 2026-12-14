@@ -469,6 +469,30 @@ decode_command_request(std::span<const std::byte> payload)
         });
 }
 
+std::vector<std::byte>
+encode_cancel_request(const CancelRequest& request)
+{
+    msgpack::sbuffer buf;
+    msgpack::packer<msgpack::sbuffer> pk(buf);
+    pk.pack_map(2);
+    pk.pack("type");
+    pk.pack(static_cast<uint8_t>(MessageType::CancelRequest));
+    pk.pack("id");
+    pk.pack(request.id);
+    return to_bytes(buf);
+}
+
+std::expected<CancelRequest, std::string>
+decode_cancel_request(std::span<const std::byte> payload)
+{
+    constexpr std::string_view kWhat = "ipc::decode_cancel_request";
+    return decode_fields<CancelRequest>(
+        payload, MessageType::CancelRequest, kWhat,
+        [&](const msgpack::object& root, CancelRequest& r) {
+            r.id = required_field<uint32_t>(root, "id", kWhat);
+        });
+}
+
 // ---- EventBatch --------------------------------------------------------------
 
 std::vector<std::byte>

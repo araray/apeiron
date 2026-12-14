@@ -72,6 +72,7 @@ enum class MessageType : uint8_t {
     CommandRequest = 0x81,  ///< CQL command to execute
     LayoutRequest  = 0x82,  ///< Request re-layout
     SubgraphRequest = 0x83, ///< Request k-hop subgraph
+    CancelRequest  = 0x84,  ///< Stop a queued or running command by id
     Heartbeat      = 0x8F,  ///< Keep-alive
 };
 
@@ -142,6 +143,14 @@ struct CommandRequest {
     std::string cql;
 };
 
+/// Stop the command with this id (spec ARC-03/04): a queued command is
+/// answered "cancelled" without running; a running one gets a stop request
+/// and answers with its own stopped result. An unknown or finished id is
+/// ignored. A cancel has no reply of its own.
+struct CancelRequest {
+    uint32_t id = 0;
+};
+
 struct LayoutRequest {};
 
 struct SubgraphRequest {
@@ -197,6 +206,10 @@ decode_event_batch(std::span<const std::byte> payload);
 std::vector<std::byte> encode_command_request(const CommandRequest& request);
 std::expected<CommandRequest, std::string>
 decode_command_request(std::span<const std::byte> payload);
+
+std::vector<std::byte> encode_cancel_request(const CancelRequest& request);
+std::expected<CancelRequest, std::string>
+decode_cancel_request(std::span<const std::byte> payload);
 
 std::vector<std::byte> encode_layout_request(const LayoutRequest& request);
 std::expected<LayoutRequest, std::string>

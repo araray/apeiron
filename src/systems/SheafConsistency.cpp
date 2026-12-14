@@ -684,6 +684,7 @@ ConsistencyResult compute_consistency(
             threads, units,
             [&](uint32_t u) -> EdgeChunk {
                 EdgeChunk part;
+                if (config.control.check() != core::StopReason::None) return part;
                 const uint32_t begin = chunk_begin(u);
                 const uint32_t end = chunk_begin(u + 1);
                 for (uint32_t i = begin; i < end; ++i) {
@@ -737,6 +738,7 @@ ConsistencyResult compute_consistency(
             util::parallel_reduce<MetaListMonoid>(threads, units,
                 [&](uint32_t u) -> std::vector<NodeMetaEntry> {
                     std::vector<NodeMetaEntry> part;
+                    if (config.control.check() != core::StopReason::None) return part;
                     const uint32_t begin = chunk_begin(u);
                     const uint32_t end = chunk_begin(u + 1);
                     for (uint32_t i = begin; i < end; ++i) {
@@ -791,7 +793,9 @@ ConsistencyResult compute_consistency(
         //    no comparison (skip policy); an edge sharing no field
         //    imposes no constraint at all.
         all_edges.reserve(static_cast<std::size_t>(n) * 4u);
+        core::OpMeter meter(config.control);
         for (uint32_t uid : active_nodes) {
+            if (meter.tick()) break;
             auto neighbors = get_neighbors(uid);
             for (auto& [vid, _weight] : neighbors) {
                 if (uid >= vid) continue;
@@ -917,6 +921,17 @@ ConsistencyResult compute_consistency(
         result.metadata_edges_with_disagreement = inconsistent_count;
         result.metadata_edges_without_shared_fields =
             edges_without_shared_fields;
+    }
+
+    // ARC-03: a stop seen by any scan chunk is still visible here (a
+    // cancel stays requested, a passed deadline stays passed). Nothing
+    // computed from a partial scan is reported.
+    if (const auto stop = config.control.check(); stop != core::StopReason::None) {
+        result = ConsistencyResult{};
+        result.stop_reason = stop;
+        result.error = std::string("stopped (") + core::stop_reason_name(stop) +
+                       "); nothing reported";
+        return result;
     }
 
     // -- Per-node scores --

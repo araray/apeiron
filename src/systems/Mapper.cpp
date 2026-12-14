@@ -45,12 +45,23 @@ LensFunction make_degree_lens(const core::Graph &graph) {
 }
 
 LensFunction make_eccentricity_lens(const core::Graph &graph) {
+  return make_eccentricity_lens(graph, core::OpControl{}, nullptr);
+}
+
+LensFunction make_eccentricity_lens(const core::Graph &graph,
+                                    const core::OpControl &control,
+                                    core::StopReason *stopped) {
   // Precompute eccentricity for all nodes via BFS.
   // eccentricity(v) = max_{u} d(v, u) where d is shortest path in hops.
   uint32_t n = graph.num_nodes();
   std::vector<float> eccentricity(n, 0.0f);
 
+  core::OpMeter meter(control);
   for (uint32_t src = 0; src < n; ++src) {
+    if (meter.check_now()) {
+      if (stopped) *stopped = meter.reason();
+      return {};
+    }
     // BFS from src
     std::vector<int32_t> dist(n, -1);
     std::queue<uint32_t> q;
@@ -284,6 +295,11 @@ MapperResult Mapper::compute(const core::Graph &graph,
   for (uint32_t interval_idx = 0;
        interval_idx < static_cast<uint32_t>(result.intervals.size());
        ++interval_idx) {
+    if (const auto stop = config_.control.check(); stop != core::StopReason::None) {
+      MapperResult stopped;
+      stopped.stop_reason = stop;
+      return stopped;
+    }
     auto [low, high] = result.intervals[interval_idx];
     float center = (low + high) / 2.0f;
 

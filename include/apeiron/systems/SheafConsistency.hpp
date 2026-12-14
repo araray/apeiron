@@ -77,6 +77,7 @@
 #pragma once
 
 #include "apeiron/core/EventLog.hpp"
+#include "apeiron/core/OpControl.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -166,6 +167,11 @@ struct SheafConfig {
     /// size and combined in a deterministic order.
     uint32_t threads = 0;
 
+    /// Stop token and deadline (spec ARC-03), checked at the start of each
+    /// scan chunk and per node in the metadata labeling. A stopped run
+    /// reports nothing but the reason (ConsistencyResult::stop_reason).
+    core::OpControl control{};
+
     /// Spec v1.1 STR-03: refuse an invalid restriction spec
     /// (ConsistencyResult::error) instead of silently comparing whole
     /// embeddings. false reproduces the historical identity fallback.
@@ -216,6 +222,10 @@ struct ConsistencyResult {
     /// Non-empty when the computation was refused (e.g. an invalid
     /// restriction spec under strict mode); nothing else is meaningful.
     std::string error;
+
+    /// Why the run stopped early (None when it finished); `error` then
+    /// says the same in words and nothing else is meaningful.
+    core::StopReason stop_reason = core::StopReason::None;
 
     // -- What was computed (STR-03 provenance) --
     std::string base_space = "graph";   ///< 1-dimensional: no 2-cells, so H¹ = C¹ / im δ₀

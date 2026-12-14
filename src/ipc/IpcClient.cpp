@@ -249,6 +249,12 @@ bool IpcClient::send_command(uint32_t id, const std::string& cql)
                       encode_command_request(CommandRequest{id, cql}));
 }
 
+bool IpcClient::send_cancel(uint32_t id)
+{
+    if (!is_connected()) return false;
+    return send_frame(*connection_, encode_cancel_request(CancelRequest{id}));
+}
+
 bool IpcClient::send_heartbeat()
 {
     if (!is_connected()) return false;

@@ -1787,7 +1787,17 @@ QueryResult Executor::exec_mapper(const MapperStmt& stmt) {
     auto& g = *ctx_.graph;
     systems::LensFunction lens;
     if (stmt.lens == "degree")              lens = systems::make_degree_lens(g);
-    else if (stmt.lens == "eccentricity")   lens = systems::make_eccentricity_lens(g);
+    else if (stmt.lens == "eccentricity") {
+        core::StopReason stopped = core::StopReason::None;
+        lens = systems::make_eccentricity_lens(g, op_, &stopped);
+        if (stopped != core::StopReason::None) {
+            return QueryResult{.success = false,
+                               .message = std::string{"MAPPER: stopped ("} +
+                                          core::stop_reason_name(stopped) +
+                                          ") building the eccentricity lens; nothing reported",
+                               .data = {}};
+        }
+    }
     else if (stmt.lens == "density")        lens = systems::make_density_lens(g);
     else if (stmt.lens == "component")      lens = systems::make_component_lens(g);
     else
@@ -1795,9 +1805,17 @@ QueryResult Executor::exec_mapper(const MapperStmt& stmt) {
                            .message = "Unknown lens '" + stmt.lens +
                                       "'. Valid lenses: degree, eccentricity, density, component", .data = {}};
 
+    cfg.control = op_;
     systems::Mapper mapper(cfg);
     auto owned = std::make_shared<systems::MapperResult>(
         mapper.compute(g, lens));
+    if (owned->stop_reason != core::StopReason::None) {
+        return QueryResult{.success = false,
+                           .message = std::string{"MAPPER: stopped ("} +
+                                      core::stop_reason_name(owned->stop_reason) +
+                                      "); nothing reported",
+                           .data = {}};
+    }
     ctx_.mapper_result_owned = owned;  // publish for SELECT * FROM clusters
 
     if (ctx_.arena && ctx_.node_entity) {
@@ -2168,6 +2186,7 @@ QueryResult Executor::exec_consistency(const ConsistencyStmt& stmt) {
         return ctx_.get_metadata ? ctx_.get_metadata(nid) : std::string{};
     };
 
+    cfg.control = op_;
     auto result = systems::compute_consistency(
         vec_fn, nbr_fn, n, ctx_.embed_dim, cfg, meta_fn, ctx_.event_log);
 
