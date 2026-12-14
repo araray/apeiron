@@ -87,6 +87,11 @@ public:
     /// Convenience overload for string data.
     [[nodiscard]] std::optional<uint64_t> blob_append(std::string_view text);
 
+    /// Bytes blob_append() can still take (the heap stops short of a backup
+    /// superblock page carved from its tail). Appends are unpadded, so a
+    /// writer needing N bytes in total fits exactly when N <= blob_free().
+    [[nodiscard]] uint64_t blob_free() const noexcept;
+
     /// Take back appends made since the heap stood at `used` bytes (a
     /// stopped writer's unpublished blobs). Only shrinks; a larger value
     /// is ignored. Nothing may reference the released bytes.

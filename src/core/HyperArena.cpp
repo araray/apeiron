@@ -163,6 +163,18 @@ HyperArena::blob_append(std::span<const std::byte> data) {
   return offset;
 }
 
+uint64_t HyperArena::blob_free() const noexcept {
+  uint64_t capacity = sb_->blob_heap_size;
+  if (sb_->backup_sb_offset != 0) {
+    const uint64_t room_before_backup =
+        sb_->backup_sb_offset - sb_->blob_heap_offset;
+    if (room_before_backup < capacity) {
+      capacity = room_before_backup;
+    }
+  }
+  return capacity > sb_->blob_heap_used ? capacity - sb_->blob_heap_used : 0;
+}
+
 std::optional<uint64_t> HyperArena::blob_append(std::string_view text) {
   auto bytes = std::as_bytes(std::span{text.data(), text.size()});
   return blob_append(bytes);

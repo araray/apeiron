@@ -2326,6 +2326,32 @@ IngestPipeline::ingest_structured(
         }
     }
 
+    // Step 1b: Preflight (review 7fea3c6 finding 01, spec STO-01). Every
+    // reservation this run makes in the entity table and the blob heap is
+    // checked before the first write, so a run that cannot fit is refused
+    // with the arena untouched instead of failing halfway through.
+    {
+        const uint64_t free_slots =
+            arena_.entities().capacity() - arena_.entities().count();
+        if (total_chunks > free_slots) {
+            return std::unexpected(
+                "Entity capacity exceeded: the run needs " + std::to_string(total_chunks) +
+                " entities and the arena has " + std::to_string(free_slots) +
+                " free of " + std::to_string(arena_.entities().capacity()) +
+                " (arena.entity_capacity); nothing was written");
+        }
+        uint64_t blob_need = static_cast<uint64_t>(total_chunks) *
+                             (vec_bytes + sizeof(TextOffsetEntry));
+        for (const auto& c : all_chunks) blob_need += c.text.size();
+        for (const auto& d : documents) blob_need += d.metadata_json.size();
+        if (blob_need > arena_.blob_free()) {
+            return std::unexpected(
+                "Blob heap too small: the run needs " + std::to_string(blob_need) +
+                " bytes and the arena has " + std::to_string(arena_.blob_free()) +
+                " free (arena.size_mb); nothing was written");
+        }
+    }
+
     // Step 2: Embed all chunks and store vectors CONTIGUOUSLY in the blob heap.
     // This ensures entity i's vector is at vec_blob_base_ + i * (dim * sizeof(float)).
     //

@@ -30,6 +30,7 @@
 #include <confy/Loader.hpp>
 #include <confy/Config.hpp>
 
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -1715,6 +1716,97 @@ std::string json_escape(const std::string &s) {
   return out;
 }
 
+/// Staged append (review 7fea3c6 finding 01; spec STO-01, ING-04). An
+/// ingest into an existing arena writes to a sibling copy of the arena and
+/// its companions (`.lineage.jsonl`, `.log`), which is verified and then
+/// renamed over the original. A refusal or failure at any point removes the
+/// copy and leaves the original byte for byte as it was. The arena is
+/// renamed before its companions: a crash between the renames can leave a
+/// ledger that lacks the last run (a later --resume ingests it again), never
+/// one that vouches for an unpublished run.
+class StagedArena {
+public:
+  static constexpr std::array<const char *, 2> kCompanions{".lineage.jsonl", ".log"};
+
+  /// Copy `target` (and the companions it has) to the staging name.
+  bool begin(const std::string &target, std::string &err) {
+    target_ = target;
+    staged_ = target + ".staging." + std::to_string(::getpid());
+    std::error_code ec;
+    for (const std::string suffix : {std::string{}, std::string(kCompanions[0]),
+                                     std::string(kCompanions[1])}) {
+      if (!suffix.empty() && !std::filesystem::exists(target + suffix)) continue;
+      std::filesystem::copy_file(target + suffix, staged_ + suffix,
+                                 std::filesystem::copy_options::overwrite_existing, ec);
+      if (ec) {
+        err = "cannot stage " + target + suffix + ": " + ec.message();
+        return false;
+      }
+    }
+    return true;
+  }
+
+  const std::string &path() const { return staged_; }
+
+  /// Rename the staged arena, then its companions, over the originals.
+  bool publish(std::string &err) {
+    std::error_code ec;
+    std::filesystem::rename(staged_, target_, ec);
+    if (ec) {
+      err = "cannot publish " + staged_ + " as " + target_ + ": " + ec.message();
+      return false;
+    }
+    published_ = true;
+    for (const char *suffix : kCompanions) {
+      if (!std::filesystem::exists(staged_ + suffix)) continue;
+      std::filesystem::rename(staged_ + suffix, target_ + suffix, ec);
+      if (ec) {
+        err = "published the arena but not its " + std::string(suffix) + " companion (" +
+              ec.message() + "); it is left at " + staged_ + suffix;
+        return false;
+      }
+    }
+    return true;
+  }
+
+  ~StagedArena() {
+    if (staged_.empty() || published_) return;
+    std::error_code ec;
+    std::filesystem::remove(staged_, ec);
+    for (const char *suffix : kCompanions) std::filesystem::remove(staged_ + suffix, ec);
+  }
+
+private:
+  std::string target_;
+  std::string staged_;
+  bool published_ = false;
+};
+
+/// The staged arena is consistent enough to replace the original: it
+/// opens as a session, its live rows match the published count, every row
+/// is indexed, and its edge store verified.
+std::optional<std::string> staged_arena_problem(const std::string &path) {
+  apeiron::ArenaSession::Options ro;
+  ro.read_only = true;
+  std::string why;
+  auto s = apeiron::ArenaSession::open(path, ro, why);
+  if (!s) return "the staged arena does not open (" + why + ")";
+  const uint64_t declared = s->arena().superblock().entity_count;
+  const uint64_t live = s->live_entities().size();
+  if (live != declared) {
+    return "the staged arena has " + std::to_string(live) + " live rows but declares " +
+           std::to_string(declared);
+  }
+  if (s->hnsw().node_count() != live) {
+    return "the staged index holds " + std::to_string(s->hnsw().node_count()) + " of " +
+           std::to_string(live) + " rows";
+  }
+  if (s->graph_source() == apeiron::ArenaSession::GraphSource::Withheld) {
+    return "the staged edge store failed verification (" + s->graph_source_detail() + ")";
+  }
+  return std::nullopt;
+}
+
 int cmd_ingest(int argc, char *argv[]) {
   if (argc < 3) {
     std::cerr << "Error: usage: aprn ingest <file|dir|-> [-o arena.aprn] "
@@ -2208,7 +2300,19 @@ int cmd_ingest(int argc, char *argv[]) {
     // build and is deleted.
     apeiron::core::InterruptScope interrupt;
     icfg.control.stop = interrupt.token();
-    icfg.stop_in_index_build = !arena_exists;
+    // An existing arena is extended through a staged copy, so the run can
+    // stop anywhere: the copy is discarded.
+    icfg.stop_in_index_build = true;
+    const std::string target_path = output_path;
+    StagedArena staged;
+    if (arena_exists) {
+      std::string err;
+      if (!staged.begin(target_path, err)) {
+        std::cerr << "Error: " << err << "\n";
+        return 1;
+      }
+      output_path = staged.path();
+    }
     const auto report_stop = [&]() {
       std::cerr << "\nIngest stopped (interrupted); "
                 << (arena_exists ? "the arena is unchanged"
@@ -2276,7 +2380,6 @@ int cmd_ingest(int argc, char *argv[]) {
                << "Merged: vectors repacked, texts and graph rebuilt around "
                   "the earlier runs\n";
       session->arena().flush();
-      std::cout << "Arena saved to: " << output_path << "\n";
     } else {
       // Fresh target: the raw pipeline path.
       auto arena_size = static_cast<std::size_t>(cfg.get<int>("arena.size_mb", 256));
@@ -2343,7 +2446,6 @@ int cmd_ingest(int argc, char *argv[]) {
       }
 
       arena.flush();
-      std::cout << "Arena saved to: " << output_path << "\n";
     }
 
     // T2-18: --emodel records the model name in the arena's provenance
@@ -2358,9 +2460,21 @@ int cmd_ingest(int argc, char *argv[]) {
         std::cerr << "Warning: --emodel not recorded (provenance log "
                      "unwritable)\n";
       } else {
-        std::cout << "Embed model recorded to: " << output_path << ".log\n";
+        std::cout << "Embed model recorded to: " << target_path << ".log\n";
       }
     }
+    if (arena_exists) {
+      if (const auto problem = staged_arena_problem(output_path)) {
+        std::cerr << "Error: " << *problem << "; the original arena is unchanged\n";
+        return 1;
+      }
+      std::string err;
+      if (!staged.publish(err)) {
+        std::cerr << "Error: " << err << "\n";
+        return 1;
+      }
+    }
+    std::cout << "Arena saved to: " << target_path << "\n";
     return 0;
 
   } catch (const std::exception &e) {
