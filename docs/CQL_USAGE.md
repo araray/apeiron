@@ -181,9 +181,15 @@ CONSISTENCY mode=metadata fields="year,author"
 
 Defaults shown. A zero sample examines all nodes. A positive smaller sample selects evenly spaced nodes. `mode=metadata` compares metadata fields instead of vectors; `fields=` takes a quoted, comma-separated list and applies only in that mode. `scope=global` is the only scope; `scope=local` is refused as not implemented.
 
-`mode=embedding` (the default) scores Euclidean disagreement across incident links; a high score is a reason to inspect the passages. `mode=metadata` compares the entities' metadata JSON blobs instead — no vectors are needed, but the arena must carry a metadata component (see [ingestion](guides/ingestion.md)) or the statement fails. `fields=` (metadata mode) restricts the comparison to a comma-separated list of comparable fields; without it every shared scalar or string field participates. A field present on only one endpoint imposes no constraint. The report's metadata section counts disagreeing edges and lists fields with a parity conflict — a cycle of documents whose pairwise agreements cannot be explained by any single assignment, the spec's "A matches B, B matches C, A conflicts C" case.
+`mode=embedding` (the default) scores Euclidean disagreement across incident links; a high score is a reason to inspect the passages. `mode=metadata` compares the entities' metadata JSON blobs instead — no vectors are needed, but the arena must carry a metadata component (see [ingestion](guides/ingestion.md)) or the statement fails. `fields=` (metadata mode) restricts the comparison to a comma-separated list of comparable fields; without it every shared scalar or string field participates. A field present on only one endpoint imposes no constraint. The report's metadata section counts disagreeing edges, lists the fields with an odd-parity cycle, and names nested fields it skipped. Odd parity means the field takes three or more values around a cycle, such as three different dates on three linked documents. It is not a contradiction. Values stored on nodes always glue, because each node holds one value.
 
-Both modes now report a true H¹ gluing-obstruction dimension: in embedding mode it is the dimension of C¹/im δ₀ (with identity restriction maps this is d·β₁, the embedding dimension times the cycle rank, per connected component); in metadata mode it is the number of parity-conflicted field components over Z₂. Restriction maps default to the identity; see [the algorithm guide](design/algorithms.md#sheaf-consistency) for the restriction-map and cohomology details.
+The report keeps three numbers apart:
+
+- **Residual** (`frobenius_norm`): ‖δ₀F‖ for this data, 0 when the stalks agree.
+- **H¹ dimension** (`h1_dimension`): dim C¹ − rank δ₀. It is a property of the graph and the restriction maps, not of the data. In embedding mode with identity maps it is d·β₁, the embedding dimension times the cycle rank. In metadata mode it is the cycle rank of each field's constraint graph, summed over fields. It measures room for obstructions, not evidence of one.
+- **Parity** (`parity_classes`, `parity_fields`): metadata mode only, as described above.
+
+The result also states the field (`real` or `Z2`), the active rows (dim C¹), the rank method and any skipped fields. A filled `HOMOLOGY` complex is a separate measurement. Three equal vectors on a triangle give residual 0, identity-sheaf H¹ dimension d and H₁ = 0, under three different labels. Restriction maps default to the identity; see [the algorithm guide](design/algorithms.md#sheaf-consistency).
 
 ### STATS
 
