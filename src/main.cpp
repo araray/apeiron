@@ -1198,6 +1198,8 @@ int cmd_doctor(int argc, char *argv[], const std::string &config_path) {
     bool graph_built = false;
     bool lineage = false, provenance = false;
     uint64_t lineage_bytes = 0, provenance_lines = 0;
+    uint64_t lineage_bound = 0;  // superblock lineage_digest (0 = unbound)
+    std::string lineage_binding = "unbound";  // bound | mismatch | unbound
   } arena;
   if (!arena_path.empty()) {
     arena.present = true;
@@ -1218,6 +1220,7 @@ int cmd_doctor(int argc, char *argv[], const std::string &config_path) {
           const auto &sb = raw.superblock();
           arena.format_version = sb.version;
           arena.epoch = sb.sb_epoch;
+          arena.lineage_bound = sb.lineage_digest;
           arena.dim = sb.embedding_dim;
           arena.live = sb.entity_count;
           arena.capacity = sb.entity_capacity;
@@ -1230,6 +1233,7 @@ int cmd_doctor(int argc, char *argv[], const std::string &config_path) {
         const auto &sb = session->arena().superblock();
         arena.format_version = sb.version;
         arena.epoch = sb.sb_epoch;
+        arena.lineage_bound = sb.lineage_digest;
         arena.dim = session->embed_dim();
         arena.live = sb.entity_count;
         arena.capacity = sb.entity_capacity;
@@ -1248,6 +1252,11 @@ int cmd_doctor(int argc, char *argv[], const std::string &config_path) {
         const auto lineage = apeiron::systems::lineage_path(arena_path);
         arena.lineage = std::filesystem::exists(lineage, ec);
         if (arena.lineage) arena.lineage_bytes = std::filesystem::file_size(lineage, ec);
+        if (arena.lineage_bound != 0) {
+          arena.lineage_binding =
+              apeiron::systems::ledger_digest(arena_path) == arena.lineage_bound ? "bound"
+                                                                                 : "mismatch";
+        }
         const std::string log = arena_path + ".log";
         arena.provenance = std::filesystem::exists(log, ec);
         if (arena.provenance) {
@@ -1324,6 +1333,7 @@ int cmd_doctor(int argc, char *argv[], const std::string &config_path) {
         w.key("graph_built");      w.value(arena.graph_built);
         w.key("lineage_companion"); w.value(arena.lineage);
         w.key("lineage_bytes");    w.value(arena.lineage_bytes);
+        w.key("lineage_binding");  w.value(arena.lineage_binding);
         w.key("provenance_log");   w.value(arena.provenance);
         w.key("provenance_lines"); w.value(arena.provenance_lines);
       }
@@ -1389,6 +1399,12 @@ int cmd_doctor(int argc, char *argv[], const std::string &config_path) {
               << (arena.lineage
                       ? std::to_string(arena.lineage_bytes) + " bytes"
                       : std::string("absent"))
+              << (arena.lineage_binding == "bound"
+                      ? ", bound to this arena"
+                      : arena.lineage_binding == "mismatch"
+                            ? ", DOES NOT MATCH the ledger this arena recorded (appends "
+                              "are refused as unknown lineage)"
+                            : ", not bound (no run recorded by this build)")
               << "\n  Provenance log: "
               << (arena.provenance
                       ? std::to_string(arena.provenance_lines) + " lines"

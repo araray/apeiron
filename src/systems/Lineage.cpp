@@ -372,6 +372,17 @@ bool append_lineage(const std::filesystem::path& arena_path, const LineageRun& r
     return true;
 }
 
+uint64_t ledger_digest(const std::filesystem::path& arena_path)
+{
+    std::ifstream in(lineage_path(arena_path), std::ios::binary);
+    if (!in) return 0;
+    const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const auto digest = core::Sha256::of(bytes);
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v = (v << 8) | static_cast<uint8_t>(digest[i]);
+    return v == 0 ? 1 : v;
+}
+
 LineageIndex LineageIndex::load(const std::filesystem::path& arena_path)
 {
     LineageIndex index;

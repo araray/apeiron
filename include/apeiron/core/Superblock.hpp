@@ -100,9 +100,18 @@ struct alignas(64) Superblock {
     uint32_t edge_record_size;       ///< Bytes per persisted edge record (24 when a store exists, else 0)
     uint32_t sb_flags;                ///< Superblock flags (kSbFlag*; legacy files: 0)
 
+    // ---- Lineage binding (spec ING-04; review 7fea3c6 finding 06) ---------
+    // The first 8 bytes of the SHA-256 of `<arena>.lineage.jsonl` as the
+    // last recorded run left it (never 0 when set). 0 = never bound: legacy
+    // files and arenas no run has recorded into. A companion whose digest
+    // differs is not this arena's lineage (copied, edited, or stale), and
+    // an append treats it as unknown. Older builds copy the superblock
+    // whole and ignore the field.
+    uint64_t lineage_digest;
+
     // ---- Reserved (padding to fill 4096 bytes) ----------------------------
-    // 16 + 24 + 96 + 16 + 8 + 32 + 24 + 8 = 224
-    uint8_t reserved[4096 - 224];
+    // 16 + 24 + 96 + 16 + 8 + 32 + 24 + 8 + 8 = 232
+    uint8_t reserved[4096 - 232];
 };
 
 static_assert(sizeof(Superblock) == 4096,
@@ -121,6 +130,8 @@ static_assert(offsetof(Superblock, edge_record_size) == 216,
               "edge_record_size must live at byte offset 216");
 static_assert(offsetof(Superblock, sb_flags) == 220,
               "sb_flags must live at byte offset 220");
+static_assert(offsetof(Superblock, lineage_digest) == 224,
+              "lineage_digest must live at byte offset 224 (former reserved space)");
 
 // ---- Superblock flags (sb_flags) --------------------------------------------
 //

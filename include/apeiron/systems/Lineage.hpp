@@ -219,6 +219,11 @@ void make_run_key(LineageRun& run);
 bool append_lineage(const std::filesystem::path& arena_path, const LineageRun& run,
                     std::string* error = nullptr);
 
+/// The binding of `<arena>.lineage.jsonl` to its arena (superblock
+/// lineage_digest): the first 8 bytes of the file's SHA-256, never 0;
+/// 0 when the file is absent or unreadable.
+[[nodiscard]] uint64_t ledger_digest(const std::filesystem::path& arena_path);
+
 /// The latest lineage of each entity, loaded from the companion.
 class LineageIndex {
 public:
