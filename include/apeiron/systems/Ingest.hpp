@@ -579,6 +579,15 @@ struct IngestConfig {
     /// profile is compatible with its last recorded run (see
     /// profile_drift() in Lineage.hpp): the check runs before any write.
     std::string embed_model{};
+
+    /// Extend a populated arena whose `<arena>.lineage.jsonl` is missing or
+    /// records no run (spec ING-04, OPS-01; conformance review 7fea3c6,
+    /// finding 06). Without a ledger the stored vectors' profile is unknown,
+    /// so by default such an extension is refused: deleting the companion
+    /// let another encoder's rows join the index. With this set the run
+    /// proceeds and records its profile, which later runs are checked
+    /// against.
+    bool accept_unknown_lineage = false;
 };
 
 /// The representation profile a run with `embedder` under `config`

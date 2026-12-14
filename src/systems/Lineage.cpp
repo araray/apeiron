@@ -35,6 +35,7 @@ std::string source_line(const std::string& run, const LineageSource& s)
     w.key("format"); w.value(s.format);
     w.key("sha256"); w.value(s.sha256);
     w.key("bytes");  w.value(s.bytes);
+    w.key("revision"); w.value(s.revision.empty() ? s.sha256 : s.revision);
     w.end_object();
     return w.take();
 }
@@ -64,6 +65,7 @@ void write_source(util::JsonWriter& w, const LineageSource& s)
     w.key("format"); w.value(s.format);
     w.key("sha256"); w.value(s.sha256);
     w.key("bytes");  w.value(s.bytes);
+    w.key("revision"); w.value(s.revision.empty() ? s.sha256 : s.revision);
     w.end_object();
 }
 
@@ -74,6 +76,24 @@ std::filesystem::path lineage_path(const std::filesystem::path& arena_path)
     std::filesystem::path p = arena_path;
     p += ".lineage.jsonl";
     return p;
+}
+
+std::string source_revision(std::string_view text, std::string_view metadata_json,
+                            std::span<const float> embedding)
+{
+    const std::string text_digest = core::to_hex(core::Sha256::of(text));
+    if (metadata_json.empty() && embedding.empty()) return text_digest;
+    std::string meta(metadata_json);
+    try {
+        meta = confy::Value::parse(metadata_json).dump();  // sorted keys
+    } catch (const std::exception&) {
+        // Not JSON: its bytes are its identity.
+    }
+    core::FramedDigest d(kSourceRevisionTag);
+    d.bytes(text_digest).bytes(meta).u64(embedding.size());
+    d.bytes(std::string_view(reinterpret_cast<const char*>(embedding.data()),
+                             embedding.size_bytes()));
+    return core::to_hex(d.finish());
 }
 
 std::string passage_key(std::string_view stream_sha256_hex, uint64_t begin, uint64_t end,
@@ -91,6 +111,11 @@ void make_run_key(LineageRun& run)
     d.u64(run.chunk_size).u64(run.chunk_overlap).u64(run.min_chunk_len);
     d.u64(run.sources.size());
     for (const auto& s : run.sources) d.bytes(s.sha256);
+    // Revisions that differ from the text digest (sources with fields):
+    // absent for text-only runs, so their keys are unchanged.
+    for (const auto& s : run.sources) {
+        if (!s.revision.empty() && s.revision != s.sha256) d.u64(s.index).bytes(s.revision);
+    }
     if (run.partial) {  // absent for complete runs, so their keys are unchanged
         d.bytes("partial").u64(run.rejections.size());
         for (const auto& r : run.rejections) d.bytes(r.source).bytes(r.key);
@@ -220,7 +245,9 @@ std::vector<RecordedRunSources> recorded_runs(const std::filesystem::path& arena
                 // A repeated key (the same run replayed) keeps one entry.
                 if (at.emplace(run, runs.size()).second) runs.push_back(std::move(r));
             } else if (const auto it = at.find(run); it != at.end()) {
-                runs[it->second].source_digests.push_back(v.at("sha256").get<std::string>());
+                runs[it->second].source_digests.push_back(
+                    v.contains("revision") ? v.at("revision").get<std::string>()
+                                           : v.at("sha256").get<std::string>());
             }
         } catch (const std::exception&) {
             // A malformed line is no evidence of a published source.
@@ -258,18 +285,20 @@ ResumePlan plan_resume(const std::vector<RecordedRunSources>& runs, uint32_t chu
                        "Ingest without --resume into a new arena";
         return plan;
     }
-    std::unordered_map<std::string, std::size_t> recorded;  // digest -> run index
-    for (std::size_t i = 0; i < runs.size(); ++i) {
+    // Each recorded occurrence vouches for one input occurrence.
+    std::unordered_map<std::string, std::vector<std::size_t>> recorded;  // revision -> runs
+    for (std::size_t i = runs.size(); i-- > 0;) {
         if (difference(runs[i])) continue;
-        for (const auto& d : runs[i].source_digests) recorded.emplace(d, i);
+        for (const auto& d : runs[i].source_digests) recorded[d].push_back(i);
     }
     std::vector<bool> receipt(runs.size(), false);
     for (std::size_t i = 0; i < source_digests.size(); ++i) {
         const auto it = recorded.find(source_digests[i]);
-        if (it == recorded.end()) continue;
+        if (it == recorded.end() || it->second.empty()) continue;
         plan.skip[i] = true;
         ++plan.skipped;
-        receipt[it->second] = true;
+        receipt[it->second.back()] = true;  // earliest run first
+        it->second.pop_back();
     }
     for (std::size_t i = 0; i < runs.size(); ++i) {
         if (receipt[i]) plan.receipts.push_back(runs[i].run);
@@ -366,6 +395,8 @@ LineageIndex LineageIndex::load(const std::filesystem::path& arena_path)
                 s.format = v.at("format").get<std::string>();
                 s.sha256 = v.at("sha256").get<std::string>();
                 s.bytes = v.at("bytes").get<uint64_t>();
+                s.revision = v.contains("revision") ? v.at("revision").get<std::string>()
+                                                    : s.sha256;
                 index.sources_[source_key(v.at("run").get<std::string>(), s.index)] = s;
             } else if (kind == "passage") {
                 LineagePassage p;

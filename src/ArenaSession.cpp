@@ -615,6 +615,7 @@ SessionIdentity ArenaSession::IdentityState::refresh() {
     now.graph_revision = graph ? graph->revision() : 0;
     now.committed_revision = committed ? committed->revision() + 1 : 0;
     now.labels_digest = labels ? identity_digest(*labels) : 0;
+    now.field_revision = field_revision;
     if (index) {
         now.live_rows = index->live.size();
         now.live_digest = identity_digest(index->live);
@@ -644,6 +645,7 @@ std::string ArenaSession::introspect_json(std::string_view backend) const {
     w.key("graph_source");        w.value(graph_source_name(graph_source_));
     w.key("graph_source_detail"); w.value(graph_source_detail_);
     w.key("generation");          w.value(id.generation);
+    w.key("field_revision");      w.value(id.field_revision);
     w.key("nodes");               w.value(graph_->num_nodes());
     w.key("edges");               w.value(static_cast<uint64_t>(pairs));
     w.key("edge_types");

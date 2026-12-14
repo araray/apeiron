@@ -2053,12 +2053,24 @@ IngestPipeline::ingest_structured(
 
     // Representation profile (ING-04): equal widths are not enough. A
     // populated arena is extended only under a profile compatible with
-    // its last recorded run; refused here, before any write. An arena
-    // without a companion (or one whose runs predate profiles and name
-    // the same provider) has nothing to compare and proceeds.
+    // its last recorded run; refused here, before any write. Runs that
+    // predate profiles are compared by provider name. A populated arena
+    // without a recorded run has an unknown profile and is refused unless
+    // the caller accepts that (accept_unknown_lineage).
     const RepresentationProfile profile = representation_profile(*embedder_, config_);
     if (arena_.superblock().entity_count > 0) {
-        if (const auto last = last_recorded_run(arena_.path())) {
+        const auto last = last_recorded_run(arena_.path());
+        if (!last && !config_.accept_unknown_lineage) {
+            return std::unexpected(
+                "unknown lineage: the arena holds " +
+                std::to_string(arena_.superblock().entity_count) + " entities but " +
+                lineage_path(arena_.path()).string() +
+                " records no run, so the profile of its vectors is unknown (spec ING-04). "
+                "Restore the companion, ingest into a new arena, or accept the unknown "
+                "lineage explicitly (--accept-unknown-lineage); this run's profile is "
+                "then recorded");
+        }
+        if (last) {
             std::optional<std::string> drift;
             if (last->profile) {
                 drift = profile_drift(*last->profile, profile);
@@ -2834,6 +2846,8 @@ IngestPipeline::ingest_structured(
                               ? std::string("inline") : documents[d].source_format,
                 .sha256 = core::to_hex(core::Sha256::of(documents[d].text)),
                 .bytes = documents[d].text.size(),
+                .revision = source_revision(documents[d].text, documents[d].metadata_json,
+                                            documents[d].embedding),
             });
         }
         run.passages.reserve(result.entities_stored);

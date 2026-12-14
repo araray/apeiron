@@ -45,6 +45,7 @@
 #include <expected>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -56,6 +57,7 @@ inline constexpr std::string_view kLineageSchema = "aprn/lineage/1";
 inline constexpr std::string_view kNormalizationPolicy = "aprn/norm/verbatim/1";
 inline constexpr std::string_view kPassageTag = "aprn/passage/1";
 inline constexpr std::string_view kRunTag = "aprn/ingest-run/1";
+inline constexpr std::string_view kSourceRevisionTag = "aprn/source-revision/1";
 inline constexpr std::string_view kProfileTag = "aprn/repr-profile/1";
 /// RepresentationProfile::normalization when the producer cannot tell.
 inline constexpr std::string_view kNormalizationUnknown = "as-produced";
@@ -70,7 +72,19 @@ struct LineageSource {
     std::string format;   ///< "plain", "csv", "jsonl", "markdown", "html", "json", "pdf", "inline"
     std::string sha256;   ///< Digest of the stream (hex)
     uint64_t bytes = 0;
+    std::string revision; ///< source_revision(): equals sha256 for a text-only source
 };
+
+/// The revision of one input source (spec ID-01, ING-03; conformance review
+/// 7fea3c6, finding 05): what was ingested, not only its text. A source
+/// with metadata or a supplied vector digests, under kSourceRevisionTag,
+/// the text, the canonical metadata (parsed and re-serialized with sorted
+/// keys, so key order does not matter while a missing key and a null one
+/// differ) and the vector bytes. A text-only source's revision is its text
+/// digest, so runs recorded before revisions still vouch for text-only
+/// sources and never for ones that carry fields.
+[[nodiscard]] std::string source_revision(std::string_view text, std::string_view metadata_json,
+                                          std::span<const float> embedding);
 
 /// One stored passage.
 struct LineagePassage {
@@ -131,7 +145,7 @@ struct RecordedRunSources {
     uint32_t chunk_overlap = 0;
     uint32_t min_chunk_len = 0;
     std::optional<RepresentationProfile> profile;
-    std::vector<std::string> source_digests;  ///< In source order
+    std::vector<std::string> source_digests;  ///< Source revisions, in source order
 };
 
 /// Every run in `<arena>.lineage.jsonl` with its configuration and source
@@ -142,7 +156,9 @@ struct RecordedRunSources {
 /// The checkpoint decision for `aprn ingest --resume` (spec ING-03, and
 /// ING-04's replay rule). The lineage ledger is the checkpoint: a published
 /// run recorded its configuration and the digest of every source stream.
-///   - A source whose digest a compatible run recorded is skipped.
+///   - A source whose revision (source_revision) a compatible run recorded
+///     is skipped, once per recorded occurrence: two identical sources in
+///     the input need two recorded ones.
 ///   - A run is compatible when its chunker settings are this run's and
 ///     its profile does not drift from this one (profile_drift; runs
 ///     before profiles compare provider names).

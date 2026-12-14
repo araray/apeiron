@@ -317,6 +317,15 @@ public:
     /// @returns false on a read-only session or when the save fails.
     bool persist_committed();
 
+    /// Record that a committed entity field (tag, note, metadata) changed,
+    /// so the next result's generation differs from earlier ones (spec
+    /// ARC-01; conformance review 7fea3c6, finding 05: a field edit kept
+    /// the generation and a cache keyed on it would serve stale rows).
+    /// Curation's field operations call it.
+    void note_field_change() noexcept {
+        if (identity_) ++identity_->field_revision;
+    }
+
     /// EXPLICIT publication of the whole working graph: saves graph() into
     /// the edge store and makes it the new committed set. This is the one
     /// way session-local changes (predictions, flow state) become durable,
@@ -579,6 +588,7 @@ private:
         const std::vector<uint32_t>* labels = nullptr;
         const EntityIndex* index = nullptr;
         const char* source = "";
+        uint64_t field_revision = 0;     ///< Bumped by note_field_change()
         SessionIdentity last{};          ///< generation 0 = never computed
         std::shared_ptr<const PinnedView> pinned;  ///< Cache for pin()
 

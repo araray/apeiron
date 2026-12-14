@@ -58,13 +58,15 @@ struct SessionIdentity {
     uint64_t live_rows = 0;           ///< Live entity count
     uint64_t live_digest = 0;         ///< FNV-1a of the live entity ids
     uint64_t vector_base = 0;         ///< Canonical vector block base
+    uint64_t field_revision = 0;      ///< Count of committed field edits (tags, notes, metadata)
 
     /// Same state, ignoring the generation number itself.
     [[nodiscard]] bool same_state(const SessionIdentity& o) const noexcept {
         return graph_source == o.graph_source && graph_revision == o.graph_revision &&
                committed_revision == o.committed_revision &&
                labels_digest == o.labels_digest && live_rows == o.live_rows &&
-               live_digest == o.live_digest && vector_base == o.vector_base;
+               live_digest == o.live_digest && vector_base == o.vector_base &&
+               field_revision == o.field_revision;
     }
 };
 

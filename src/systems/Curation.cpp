@@ -193,6 +193,7 @@ CurationResult finish_relations(ArenaSession& session, std::string message) {
 /// writes. The edge store is not touched at all.
 CurationResult finish_fields(ArenaSession& session, std::string message) {
     session.arena().flush();
+    session.note_field_change();
     return message;
 }
 

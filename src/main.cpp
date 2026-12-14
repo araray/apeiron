@@ -1814,7 +1814,8 @@ int cmd_ingest(int argc, char *argv[]) {
   if (argc < 3) {
     std::cerr << "Error: usage: aprn ingest <file|dir|-> [-o arena.aprn] "
                  "[--dim N] [--mapping map.toml] [--text-col NAME] "
-                 "[--ext .json,.csv] [--dry-run] [--partial] [--resume] [--chunk-size N] "
+                 "[--ext .json,.csv] [--dry-run] [--partial] [--resume] "
+               "[--accept-unknown-lineage] [--chunk-size N] "
                  "[--threads N] [--config path]\n";
     return 1;
   }
@@ -1854,6 +1855,7 @@ int cmd_ingest(int argc, char *argv[]) {
   bool dry_run = false;
   bool partial = false;  // ING-01: --partial records rejected rows instead of failing
   bool resume = false;   // ING-03: --resume skips sources already published
+  bool accept_unknown_lineage = false;  // ING-04: extend an arena without a ledger
   std::vector<apeiron::systems::IngestRejection> rejections;
   std::string mapping_path;
   std::string text_col_override;
@@ -1969,6 +1971,8 @@ int cmd_ingest(int argc, char *argv[]) {
       }
     } else if (arg == "--resume") {
       resume = true;
+    } else if (arg == "--accept-unknown-lineage") {
+      accept_unknown_lineage = true;
     } else if (arg == "--partial") {
       partial = true;
     } else if (arg == "--dry-run") {
@@ -2254,6 +2258,7 @@ int cmd_ingest(int argc, char *argv[]) {
     icfg.threads = threads;
     icfg.partial = partial;
     icfg.embed_model = emodel_name;  // ING-04 representation profile
+    icfg.accept_unknown_lineage = accept_unknown_lineage;
     icfg.rejections = rejections;
 
     // ING-03: --resume treats the lineage ledger as the checkpoint. Sources
@@ -2264,7 +2269,7 @@ int cmd_ingest(int argc, char *argv[]) {
       std::vector<std::string> digests;
       digests.reserve(documents.size());
       for (const auto &d : documents) {
-        digests.push_back(apeiron::core::to_hex(apeiron::core::Sha256::of(d.text)));
+        digests.push_back(apeiron::systems::source_revision(d.text, d.metadata_json, d.embedding));
       }
       const auto plan = apeiron::systems::plan_resume(
           apeiron::systems::recorded_runs(output_path), chunk_size, chunk_overlap,
@@ -2327,6 +2332,14 @@ int cmd_ingest(int argc, char *argv[]) {
       }
       output_path = staged.path();
     }
+    // Messages from a staged run name the user's arena, not the copy.
+    const auto unstaged = [&](std::string msg) {
+      if (!arena_exists) return msg;
+      for (std::size_t at; (at = msg.find(output_path)) != std::string::npos;) {
+        msg.replace(at, output_path.size(), target_path);
+      }
+      return msg;
+    };
     const auto report_stop = [&]() {
       std::cerr << "\nIngest stopped (interrupted); "
                 << (arena_exists ? "the arena is unchanged"
@@ -2371,7 +2384,7 @@ int cmd_ingest(int argc, char *argv[]) {
           });
       if (!result) {
         if (interrupt.interrupted()) return report_stop();
-        std::cerr << "\nError: " << result.error() << "\n";
+        std::cerr << "\nError: " << unstaged(result.error()) << "\n";
         return 1;
       }
       std::cout << "\n\nIngestion complete:\n"
@@ -2428,7 +2441,7 @@ int cmd_ingest(int argc, char *argv[]) {
           discard.armed = !arena_exists;
           return report_stop();
         }
-        std::cerr << "\nError: " << result.error() << "\n";
+        std::cerr << "\nError: " << unstaged(result.error()) << "\n";
         return 1;
       }
 
