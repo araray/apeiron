@@ -403,3 +403,48 @@ TEST_F(PersistenceIsolationTest, ShellPredictThenNoteLeavesNoHallucinatedEdge) {
     EXPECT_NE(stats.find("Hallucinated:   0"), std::string::npos) << stats;
     EXPECT_EQ(reopened_edges(), original_);
 }
+
+// ---- One writer per arena (review 7fea3c6 finding 03; PRD-04, T13, T18) ----
+
+TEST_F(PersistenceIsolationTest, SecondWriterIsRefusedAndNoAcknowledgedLinkIsLost) {
+    const auto manual = static_cast<int>(core::EdgeType::Manual);
+    ASSERT_EQ(original_.count({0, 7, manual}), 0u);
+    ASSERT_EQ(original_.count({1, 7, manual}), 0u);
+    {
+        auto a = open_writable();
+        ASSERT_TRUE(a.has_value());
+        // B opens while A is live: refused with the cause, not a private copy.
+        std::string why;
+        auto b = ArenaSession::open(arena_file_.string(), {}, why);
+        EXPECT_FALSE(b.has_value());
+        EXPECT_NE(why.find("open for writing by another session"), std::string::npos) << why;
+        // Readers are not blocked.
+        EXPECT_TRUE(open_read_only().has_value());
+        ASSERT_TRUE(systems::link(*a, 0, 7).has_value());
+    }
+    {   // A closed: B now owns the arena and starts from A's published state.
+        auto b = open_writable();
+        ASSERT_TRUE(b.has_value());
+        ASSERT_TRUE(systems::link(*b, 1, 7).has_value());
+    }
+    const auto edges = reopened_edges();
+    EXPECT_EQ(edges.count({0, 7, manual}), 1u) << "A's acknowledged link was lost";
+    EXPECT_EQ(edges.count({1, 7, manual}), 1u);
+
+    // Reverse order, after a "restart" (fresh opens).
+    {
+        auto b = open_writable();
+        ASSERT_TRUE(b.has_value());
+        EXPECT_FALSE(open_writable().has_value());
+        ASSERT_TRUE(systems::link(*b, 2, 7).has_value());
+    }
+    {
+        auto a = open_writable();
+        ASSERT_TRUE(a.has_value());
+        ASSERT_TRUE(systems::link(*a, 3, 7).has_value());
+    }
+    const auto after = reopened_edges();
+    for (const EntityId src : {0u, 1u, 2u, 3u}) {
+        EXPECT_EQ(after.count({src, 7, manual}), 1u) << src << "-7 lost";
+    }
+}

@@ -37,6 +37,8 @@ public:
         std::filesystem::remove(path_, ec);
         // Companion written beside an arena by every ingest (Lineage.hpp).
         std::filesystem::remove(path_.string() + ".lineage.jsonl", ec);
+        // Writer-lock sidecar a writable session takes (WriterLock.hpp).
+        std::filesystem::remove(path_.string() + ".lock", ec);
     }
 
     TempFile(const TempFile&) = delete;

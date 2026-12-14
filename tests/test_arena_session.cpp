@@ -153,6 +153,7 @@ TEST_F(ArenaSessionTest, TextSearchRefusedUnderAnotherEncoder) {
             return true;
         };
         o.embed_model = "other-model";
+        o.read_only = true;  // two sessions at once: only one may write
         auto s = ArenaSession::open(arena_file_.string(), o);
         ASSERT_TRUE(s.has_value());
         EXPECT_EQ(search(*s).status, query::Status::Unavailable);
