@@ -7,7 +7,9 @@ size_mb = 256
 entity_capacity = 1048576    # 1M entities
 
 [embedding]
-dimension = 128              # Default runtime dimension (override with APEIRON_EMBED_DIM at build time)
+dimension = 128              # Runtime embedding-width fallback for ingestion. Unrelated
+                             # to the APEIRON_EMBED_DIM CMake setting, which only sizes
+                             # the typed C++ VectorComponent
 
 [hnsw]
 M = 16                       # Max connections per layer
@@ -25,7 +27,8 @@ adaptation_step = 0.1
 [automata]
 ch_threshold = 0.3           # Minimum CH-score to hallucinate a link
 scan_interval_ms = 1000      # Background scan interval
-auto_insert = true           # Whether to auto-insert predicted links
+auto_insert = true           # Insert predicted links into the session graph
+                             # (background scans run only under `aprn tui --automata`)
 
 [community]
 # Community detection (COMMUNITY). algorithm is reserved — louvain is the
@@ -36,9 +39,9 @@ convergence_theta = 1e-7     # Min modularity gain per level to keep iterating
 seed = 0                      # RNG seed for the node visit order
 
 [tui]
-braille_enabled = true
-color_mode = "truecolor"     # "truecolor", "256", "basic"
-refresh_rate_ms = 16          # ~60 FPS
+braille_enabled = true        # Reserved: parsed, no effect yet
+color_mode = "truecolor"     # Reserved: parsed, no effect yet
+refresh_rate_ms = 16          # Dashboard redraw interval (~60 FPS)
 command_history_lines = 4     # Lines of command history shown in bottom pane
 
 [query]
@@ -47,13 +50,17 @@ homology_sample_cap = 500     # Default max sample size for HOMOLOGY command
 graph_rerank_weight = 0.15    # NEAREST graph-rerank strength; 0 disables (T1B-11 CH→HNSW loop)
 
 [ingest]
-chunk_size = 512              # Target chunk size in characters
+chunk_size = 512              # Target chunk size in bytes
 chunk_overlap = 64            # Overlap between consecutive chunks
-min_chunk_len = 32            # Minimum chunk length (discard shorter)
-embedding_provider = "stub"   # "stub" (random vectors) or "file" (pre-computed)
-embedding_file = ""           # Path to binary embedding file (for "file" provider)
-embedding_dim = 128           # Embedding dimension (for "stub" provider)
-graph_k = 10                  # k-NN for building graph from HNSW edges
+min_chunk_len = 32            # Minimum bytes for intermediate chunks; a nonempty
+                             # final piece is always kept
+embedding_provider = "stub"   # "stub" (deterministic test vectors), "file"
+                             # (pre-computed matrix) or "external" (a command)
+embedding_file = ""           # Matrix path ("file") or shell command ("external")
+embedding_dim = 128           # Embedding width before CLI options
+graph_k = 10                  # HNSW hits per passage when ingest builds the stored
+                             # graph; sessions load that graph and use graph_k only
+                             # to rebuild an arena that has no edge store
 threads = 1                   # Worker threads for parallel ingest stages;
                              # N > 1 = parallel chunking/embedding/graph
                              # build, byte-identical arena result
@@ -64,3 +71,46 @@ threads = 1                   # Worker threads for parallel ingest stages;
 # consumer path yet. Keys are parsed but intentionally unwired.
 auto_epsilon_k = 5            # k for k-NN distance heuristic in auto-epsilon
 auto_epsilon_percentile = 0.9 # Percentile of sorted k-distances to use [0,1]
+
+[plugins]
+# Plug-in modules loaded by `aprn` before command dispatch. Both empty = none.
+directory = ""                # Drop-in folder: every *.so inside, by file name
+libraries = []                # Explicit .so paths, loaded before the folder scan
+
+[ipc]
+# Engine side of the aprn-viz live view. Read by `aprn tui -f ARENA` only;
+# aprn-viz takes the socket path from --connect and never reads this section.
+enabled = false               # Start the listener when an arena is open
+# socket_path = "/tmp/aprn-{pid}.sock"  # Left unset so each platform keeps its
+                             # default (Windows: \\.\pipe\aprn-{pid}); {pid} =
+                             # engine process id
+max_clients = 4               # Viewers served at once
+buffer_size_kb = 1024         # Per-frame payload ceiling, KiB
+heartbeat_interval_ms = 5000  # Keep-alive cadence
+
+[viz]
+# aprn-viz window settings (see docs/reference/cli.md#configuration). Values
+# here are the built-in defaults.
+backend = "imgui_sdl3"        # Reserved: parsed, SDL3 + Dear ImGui is the only backend
+window_width = 1280           # --width/--height override
+window_height = 800
+target_fps = 0                # 0 = follow vsync
+theme = "dark"                # "dark", "light" or "solarized" (T cycles; remembered)
+msaa_samples = 0              # 0 off; 2, 4 or 8
+default_layout = "fruchterman_reingold"  # or "barnes_hut"
+layout_theta = 0.0            # Barnes-Hut theta; 0.0 with barnes_hut means 0.8
+layout_steps_per_frame = 1
+zoom_threshold_overview = 0.1
+zoom_threshold_labels = 2.0
+zoom_threshold_detail = 10.0
+max_visible_nodes = 50000
+max_visible_edges = 100000
+edge_width_base = 1.0
+edge_width_physarum_scale = 2.0
+edge_dash_length = 4.0
+edge_dash_gap = 2.0
+node_radius_base = 4.0
+node_radius_degree_scale = 1.6
+node_border_width = 2.0
+node_border_width_selected = 4.0
+export_format = "msgpack"     # Reserved: parsed, EXPORT SNAPSHOT uses its own format=
