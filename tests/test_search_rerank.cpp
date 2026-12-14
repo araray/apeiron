@@ -77,8 +77,32 @@ protected:
     Graph graph;
 };
 
+/// The pre-v1.1 configuration: predicted links earn the strongest bonus.
+static GraphRerankConfig legacy() {
+    GraphRerankConfig cfg;
+    cfg.hallucinated_bonus = kLegacyPredictedBonus;
+    return cfg;
+}
+
+TEST_F(GraphRerankTest, DefaultGivesPredictedLinksNoRank) {
+    // Spec RET-02: by default a CH proposal (Hallucinated) earns nothing;
+    // an observed link still does.
+    GraphReranker reranker;
+    auto ranked = reranker.rerank(0, make_candidates(), &graph);
+    ASSERT_EQ(ranked.size(), 5u);
+    for (std::size_t i = 0; i < ranked.size(); ++i) {
+        EXPECT_EQ(ranked[i].entity_id, make_candidates()[i].entity_id);
+    }
+    // Observed link at 0.30 vs unlinked at 0.25: 0.30 - 0.075 < 0.25.
+    auto observed = reranker.rerank(0, {cand(2, 0.25f), cand(1, 0.30f)}, &graph);
+    EXPECT_EQ(observed[0].entity_id, 1u);
+    // Predicted link at 0.26 vs unlinked at 0.25: no promotion.
+    auto predicted = reranker.rerank(0, {cand(2, 0.25f), cand(4, 0.26f)}, &graph);
+    EXPECT_EQ(predicted[0].entity_id, 2u);
+}
+
 TEST_F(GraphRerankTest, PromotesHallucinatedLink) {
-    GraphReranker reranker;  // default weight 0.15
+    GraphReranker reranker(legacy());  // weight 0.15, predicted bonus 1.0
     auto ranked = reranker.rerank(0, make_candidates(), &graph);
 
     ASSERT_EQ(ranked.size(), 5u);
@@ -96,8 +120,8 @@ TEST_F(GraphRerankTest, PromotesHallucinatedLink) {
 TEST_F(GraphRerankTest, HallucinatedOutranksOtherEdgeTypes) {
     // Two linked candidates: node 1 (Original, dist 0.30) and node 4
     // (Hallucinated, dist 0.35). The stronger Hallucinated bonus must
-    // flip the pure-distance order: 0.35−0.15 < 0.30−0.075.
-    GraphReranker reranker;
+    // flip the pure-distance order: 0.35−0.15 < 0.30−0.075 (legacy only).
+    GraphReranker reranker(legacy());
     auto ranked = reranker.rerank(
         0, {cand(1, 0.30f), cand(4, 0.35f)}, &graph);
     ASSERT_EQ(ranked.size(), 2u);
@@ -181,11 +205,11 @@ TEST_F(GraphRerankTest, DirectedReverseLinkStillCounts) {
     // One-sided link 3 → 0 (the query node is the target): candidate 3
     // is still a graph-neighbour of node 0 and must be promoted.
     Graph g(4);
-    g.add_directed_edge(3, 0, 0.5f, 2.0f, EdgeType::Hallucinated);
+    g.add_directed_edge(3, 0, 0.5f, 2.0f, EdgeType::Original);
     GraphReranker reranker;
     auto ranked = reranker.rerank(
-        0, {cand(1, 0.30f), cand(2, 0.31f), cand(3, 0.40f)}, &g);
-    // Adjusted: 1→0.30, 2→0.31, 3→0.40−0.15
+        0, {cand(1, 0.30f), cand(2, 0.31f), cand(3, 0.35f)}, &g);
+    // Adjusted: 1→0.30, 2→0.31, 3→0.35−0.075 (an observed link)
     ASSERT_EQ(ranked.size(), 3u);
     EXPECT_EQ(ranked[0].entity_id, 3u);
     EXPECT_EQ(ranked[1].entity_id, 1u);
@@ -195,9 +219,10 @@ TEST_F(GraphRerankTest, DirectedReverseLinkStillCounts) {
 TEST_F(GraphRerankTest, ConfigDefaults) {
     GraphRerankConfig cfg;
     EXPECT_FLOAT_EQ(cfg.weight, 0.15f);
-    EXPECT_FLOAT_EQ(cfg.hallucinated_bonus, 1.0f);
-    EXPECT_GT(cfg.hallucinated_bonus, cfg.linked_bonus);
+    EXPECT_FLOAT_EQ(cfg.hallucinated_bonus, 0.0f);  // RET-02
+    EXPECT_LT(cfg.hallucinated_bonus, cfg.linked_bonus);
     EXPECT_FLOAT_EQ(cfg.linked_bonus, 0.5f);
+    EXPECT_FLOAT_EQ(kLegacyPredictedBonus, 1.0f);
 }
 
 TEST_F(GraphRerankTest, ConfigAccessor) {
@@ -217,6 +242,7 @@ protected:
         graph.add_edge(0, 4, 0.5f, 2.0f, EdgeType::Hallucinated);
         ctx.graph = &graph;
         ctx.graph_rerank_weight = 0.15f;
+        ctx.graph_rerank_predicted_bonus = kLegacyPredictedBonus;  // legacy reproduction
         // Fake HNSW: returns up to k candidates in ascending distance
         // order; node 4 sits 4th by pure distance. Records the k the
         // executor asked for so tests can pin the widening behaviour.
@@ -253,6 +279,21 @@ TEST_F(RerankExecutorTest, NearestReranksPromotedIntoTopK) {
     EXPECT_EQ((*rows)[2].node_id, 4u);
     EXPECT_NEAR((*rows)[2].ch_score, 0.40f, 1e-6f);  // true distance kept
     EXPECT_EQ(result.message.compare(0, 14, "3 nearest of 0"), 0);
+}
+
+TEST_F(RerankExecutorTest, NearestDefaultDoesNotPromotePredictedLinks) {
+    ctx.graph_rerank_predicted_bonus = ExecutorContext{}.graph_rerank_predicted_bonus;
+    EXPECT_FLOAT_EQ(ctx.graph_rerank_predicted_bonus, 0.0f);
+    Executor exec(ctx);
+    auto result = exec.run("NEAREST 0 k=3");
+    ASSERT_TRUE(result.success);
+    auto* rows = std::get_if<std::vector<NodeRow>>(&result.data);
+    ASSERT_NE(rows, nullptr);
+    ASSERT_EQ(rows->size(), 3u);
+    // Node 4's only advantage was the predicted link: it stays out.
+    EXPECT_EQ((*rows)[0].node_id, 1u);
+    EXPECT_EQ((*rows)[1].node_id, 2u);
+    EXPECT_EQ((*rows)[2].node_id, 3u);
 }
 
 TEST_F(RerankExecutorTest, NearestDisabledKeepsDistanceOrder) {
@@ -341,6 +382,7 @@ protected:
         ctx_.graph = graph_.get();
         ctx_.hnsw_index = index_.get();
         ctx_.graph_rerank_weight = 0.15f;
+        ctx_.graph_rerank_predicted_bonus = kLegacyPredictedBonus;  // legacy reproduction
         // Mirror the ArenaSession wiring: HNSW k-NN over the node's own
         // vector, entity ids translated to node ids, self excluded.
         auto* idx = index_.get();
