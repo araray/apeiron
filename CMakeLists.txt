@@ -589,6 +589,7 @@ if(BUILD_TESTING)
         tests/test_owner_lane.cpp
         tests/test_append_gate.cpp
         tests/test_op_control.cpp
+        tests/test_pinned_view.cpp
         # 9b: MapperPanel §4.5 model helpers (header-inline)
         tests/test_mapper_panel.cpp
         tests/test_ingest.cpp

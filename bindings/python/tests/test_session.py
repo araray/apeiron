@@ -124,3 +124,27 @@ def test_slot_indexed_session(slot_path):
     assert session.get_text(0) == ""
     assert session.get_text(1) in PROSE
     del session
+
+
+def test_pinned_executor_reads_one_generation(ingested_path):
+    """Spec ARC-01 / T05: results carry the generation they read; a
+    pinned executor keeps answering from its copy while the session
+    changes, and refuses every effect."""
+    path, chunks = ingested_path
+    session = ap.ArenaSession.open(path)
+    g0 = session.identity()["generation"]
+    assert g0 > 0 and session.identity()["live_rows"] == chunks
+    assert session.run("STATS").generation == g0
+
+    pinned = session.pinned_executor()
+    before = pinned.run("SELECT * FROM edges").format()
+    predicted = session.run("PREDICT threshold=0 max=3")
+    assert predicted.success and predicted.generation == g0
+    assert session.identity()["generation"] > g0
+
+    after = pinned.run("SELECT * FROM edges")
+    assert after.format() == before and after.generation == g0
+    refused = pinned.run("COMMUNITY")
+    assert not refused.success and "not permitted" in refused.message
+    del pinned
+    del session
