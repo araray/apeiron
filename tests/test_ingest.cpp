@@ -14,6 +14,7 @@
 // ============================================================================
 
 #include "apeiron/systems/Ingest.hpp"
+#include "apeiron/systems/Lineage.hpp"
 #include "apeiron/core/HyperArena.hpp"
 #include "apeiron/core/Types.hpp"
 #include "test_helpers.hpp"
@@ -30,6 +31,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <atomic>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -1535,5 +1537,58 @@ TEST(IngestStop, IndexBuildStopsOnlyForADisposableOutput)
             ASSERT_TRUE(r.has_value()) << r.error();
             EXPECT_EQ(r->hnsw_nodes, 12u);
         }
+    }
+}
+
+// ---- A failed embedding rewinds like a stop (review 7fea3c6 finding 01) -----
+
+namespace {
+
+/// Wraps the stub and fails from the `at`-th embedding on.
+class FailingEmbedder final : public EmbeddingProvider {
+public:
+    FailingEmbedder(uint32_t dim, uint32_t at, bool concurrent)
+        : stub_(dim), at_(at), concurrent_(concurrent) {}
+    bool embed(std::string_view text, std::span<float> out) override {
+        if (calls_.fetch_add(1) + 1 >= at_) return false;
+        return stub_.embed(text, out);
+    }
+    [[nodiscard]] uint32_t dim() const noexcept override { return stub_.dim(); }
+    [[nodiscard]] std::string_view name() const noexcept override { return "failing"; }
+    [[nodiscard]] bool concurrent_embed_safe() const noexcept override { return concurrent_; }
+private:
+    StubEmbeddingProvider stub_;
+    std::atomic<uint32_t> calls_{0};
+    uint32_t at_;
+    bool concurrent_;
+};
+
+}  // namespace
+
+TEST(IngestStop, AFailedEmbeddingLeavesTheArenaUnchanged)
+{
+    for (const bool parallel : {false, true}) {
+        TempFile f(".aprn");
+        auto arena = small_arena(f);
+        // A first run so the failure is an append to a populated arena.
+        {
+            IngestConfig cfg;
+            cfg.hnsw.dim = 16;
+            cfg.embed_model = "same-model";  // one declared model for both runs
+            IngestPipeline first(*arena, std::make_unique<StubEmbeddingProvider>(16), cfg);
+            ASSERT_TRUE(first.ingest_documents(stop_docs()).has_value());
+        }
+        const SbFields before = fields(*arena);
+        IngestConfig cfg;
+        cfg.hnsw.dim = 16;
+        cfg.embed_model = "same-model";
+        cfg.threads = parallel ? 4 : 1;
+        IngestPipeline pipeline(*arena, std::make_unique<FailingEmbedder>(16, 5, parallel), cfg);
+        auto r = pipeline.ingest_documents(stop_docs());
+        ASSERT_FALSE(r.has_value()) << (parallel ? "parallel" : "sequential");
+        EXPECT_NE(r.error().find("Embedding failed at chunk"), std::string::npos) << r.error();
+        EXPECT_NE(r.error().find("the arena is unchanged"), std::string::npos) << r.error();
+        EXPECT_EQ(fields(*arena), before) << (parallel ? "parallel" : "sequential");
+        std::filesystem::remove(systems::lineage_path(f.path()));
     }
 }
