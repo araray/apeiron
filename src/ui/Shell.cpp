@@ -172,10 +172,12 @@ std::string shell_help_text() {
            "  :stats                  Graph statistics + session counters\n"
            "  :history [N]            List dispatched statements; re-run\n"
            "                          entry N (1-based, oldest first)\n"
+           "  :ask <question>         Ask in natural language (the NL agent)\n"
            "  :help                   This text\n"
            "  :quit, :q               Exit the shell (also: quit, exit, EOF)\n"
-           "Anything else is a CQL statement (try HELP). Statements that\n"
-           "fail to parse fall through to the natural-language hook.\n"
+           "Anything else is a CQL statement (try HELP). A statement that\n"
+           "does not parse is reported as a parse error; it is never sent\n"
+           "to the natural-language agent (use :ask for that).\n"
            "TAB completion lives in the TUI command pane (:tui); the\n"
            "plain shell prompt reads cooked lines and cannot intercept TAB.";
 }
@@ -233,15 +235,16 @@ ShellResponse Shell::handle_statement(const std::string& line) {
     record_history(line);
     ++statements_executed_;
 
-    auto parsed = query::parse(line);
-    if (!parsed) {
-        // Not valid CQL: either a typo or natural language. The NL hook
-        // (T2-10 placeholder) answers the latter; the parse error is
-        // still printed so the former is debuggable.
-        return reply("Error: " + parsed.error().format() + "\n" +
-                    nl_dispatch_(line));
+    // Through Executor::run, so the size limits and typed parse errors
+    // apply here as in every other client (spec v1.1 CQL-02). A line that
+    // does not parse stays a parse error: natural language goes only
+    // through the explicit :ask escape (CQL-03).
+    const auto result = executor_->run(line);
+    std::string out = result.format();
+    if (result.error && result.error->stage == "parse") {
+        out += "\n(not CQL; to ask in natural language: :ask " + line + ")";
     }
-    return reply(executor_->execute(*parsed).format());
+    return reply(std::move(out));
 }
 
 ShellResponse Shell::handle_escape(const std::string& line) {
@@ -260,6 +263,10 @@ ShellResponse Shell::handle_escape(const std::string& line) {
                             .output = {}};
     }
     if (iequals(name, "help")) return reply(shell_help_text());
+    if (iequals(name, "ask")) {
+        if (args.empty()) return reply("usage: :ask <question in natural language>");
+        return reply(nl_dispatch_(args));
+    }
     if (iequals(name, "stats")) {
         auto result = executor_->run("STATS");
         std::ostringstream oss;
