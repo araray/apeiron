@@ -80,6 +80,14 @@ struct LineagePassage {
 };
 
 /// Everything a run records (see the banner).
+/// One rejected input row of a partial run (ING-01).
+struct LineageRejection {
+    std::string source;
+    std::string key;
+    std::string stage;
+    std::string reason;
+};
+
 struct LineageRun {
     std::string run;  ///< Filled by make_run_key()
     std::string provider;
@@ -89,6 +97,10 @@ struct LineageRun {
     uint32_t min_chunk_len = 0;
     std::vector<LineageSource> sources;
     std::vector<LineagePassage> passages;
+    /// Partial mode (ING-01): the run left rows out, listed here. A
+    /// partial run's key covers the flag and the rejected row keys.
+    bool partial = false;
+    std::vector<LineageRejection> rejections;
 };
 
 /// The passage key for a byte range of a stream (hex).

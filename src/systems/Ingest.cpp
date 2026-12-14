@@ -1292,7 +1292,8 @@ bool append_record_from_json_object(const confy::Value& obj,
 /// Process one JSONL line: the structured record path when the line is an
 /// object with a top-level text column, else the legacy per-line text
 /// extraction (text only, any depth).
-void append_jsonl_line(std::string_view line,
+/// True when the line yielded a document; false when it was rejected.
+bool append_jsonl_line(std::string_view line,
                        const FieldMapping& mapping,
                        std::vector<StructuredDocument>& out) {
     confy::Value obj;
@@ -1302,13 +1303,15 @@ void append_jsonl_line(std::string_view line,
         obj = confy::Value();
     }
     if (append_record_from_json_object(obj, mapping, out)) {
-        return;
+        return true;
     }
     if (auto text = extract_jsonl_text_field(line, mapping.text_column)) {
         StructuredDocument doc;
         doc.text = std::move(*text);
         out.push_back(std::move(doc));
+        return true;
     }
+    return false;
 }
 
 /// Extensions recognized as ingestable inputs by directory scanning (T2-08).
@@ -1544,7 +1547,8 @@ namespace {
 std::expected<std::vector<StructuredDocument>, std::string>
 read_structured_documents_unlabeled(const std::filesystem::path& path,
                          InputFormat format,
-                         const FieldMapping& mapping) {
+                         const FieldMapping& mapping,
+                         std::vector<IngestRejection>* rejected) {
     std::vector<StructuredDocument> docs;
 
     // Legacy fallback for a JSON record with no usable text column: run the
@@ -1563,9 +1567,23 @@ read_structured_documents_unlabeled(const std::filesystem::path& path,
             return std::unexpected("Cannot open file: " + path.string());
         }
         std::string line;
+        uint64_t line_no = 0;
+        const std::string reason =
+            "not a JSON record with a text field (\"" + mapping.text_column + "\")";
         while (std::getline(in, line)) {
-            if (line.empty()) continue;
-            append_jsonl_line(line, mapping, docs);
+            ++line_no;
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.find_first_not_of(" \t") == std::string::npos) continue;
+            if (append_jsonl_line(line, mapping, docs)) continue;
+            // ING-01: a row that yields no document is a rejection.
+            if (rejected == nullptr) {
+                return std::unexpected(
+                    path.string() + " line " + std::to_string(line_no) + ": " + reason +
+                    "; nothing was ingested (all or nothing; partial mode ingests the rest "
+                    "and records the rejection)");
+            }
+            rejected->push_back(IngestRejection{path.string(), "line " + std::to_string(line_no),
+                                                "read", reason});
         }
         return docs;
     }
@@ -1752,8 +1770,9 @@ read_structured_documents_unlabeled(const std::filesystem::path& path,
 std::expected<std::vector<StructuredDocument>, std::string>
 read_structured_documents(const std::filesystem::path& path,
                          InputFormat format,
-                         const FieldMapping& mapping) {
-    auto docs = read_structured_documents_unlabeled(path, format, mapping);
+                         const FieldMapping& mapping,
+                         std::vector<IngestRejection>* rejected) {
+    auto docs = read_structured_documents_unlabeled(path, format, mapping, rejected);
     if (docs) {
         const std::string label = path.string();
         const std::string fmt(input_format_name(format));
@@ -1950,7 +1969,8 @@ std::expected<IngestResult, std::string>
 IngestPipeline::ingest_file(const std::filesystem::path& path,
                             const FieldMapping& mapping) {
     auto format = detect_format(path);
-    auto docs_result = read_structured_documents(path, format, mapping);
+    auto docs_result = read_structured_documents(
+        path, format, mapping, config_.partial ? &config_.rejections : nullptr);
     if (!docs_result) {
         return std::unexpected(docs_result.error());
     }
@@ -2757,6 +2777,11 @@ IngestPipeline::ingest_structured(
             p.passage = passage_key(run.sources[c.source_index].sha256, p.begin, p.end,
                                     p.text_sha256);
             run.passages.push_back(std::move(p));
+        }
+        // ING-01: a partial run says so and lists what it left out.
+        run.partial = config_.partial;
+        for (const auto& r : config_.rejections) {
+            run.rejections.push_back(LineageRejection{r.source, r.key, r.stage, r.reason});
         }
         make_run_key(run);
         result.lineage_run = run.run;

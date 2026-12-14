@@ -1595,7 +1595,7 @@ int cmd_ingest(int argc, char *argv[]) {
   if (argc < 3) {
     std::cerr << "Error: usage: aprn ingest <file|dir|-> [-o arena.aprn] "
                  "[--dim N] [--mapping map.toml] [--text-col NAME] "
-                 "[--ext .json,.csv] [--dry-run] [--chunk-size N] "
+                 "[--ext .json,.csv] [--dry-run] [--partial] [--chunk-size N] "
                  "[--threads N] [--config path]\n";
     return 1;
   }
@@ -1633,6 +1633,8 @@ int cmd_ingest(int argc, char *argv[]) {
   // T2-07/T2-08 flags
   bool dim_explicit = false;
   bool dry_run = false;
+  bool partial = false;  // ING-01: --partial records rejected rows instead of failing
+  std::vector<apeiron::systems::IngestRejection> rejections;
   std::string mapping_path;
   std::string text_col_override;
   std::vector<std::string> ext_filter;
@@ -1745,6 +1747,8 @@ int cmd_ingest(int argc, char *argv[]) {
       while (std::getline(exts, token, ',')) {
         ext_filter.push_back(token);
       }
+    } else if (arg == "--partial") {
+      partial = true;
     } else if (arg == "--dry-run") {
       dry_run = true;
     } else if (arg == "--config") {
@@ -1772,6 +1776,14 @@ int cmd_ingest(int argc, char *argv[]) {
   std::vector<std::filesystem::path> input_files;
   bool from_directory = false;
 
+  // ING-01: a vector matrix is served one row per chunk in order, so a
+  // rejected row would shift every later vector onto the wrong text.
+  if (partial && embed_provider == "file") {
+    std::cerr << "Error: --partial cannot be combined with --embeddings: the matrix "
+                 "rows are served in order, and a rejected input row would shift "
+                 "every later vector\n";
+    return 1;
+  }
   if (input_path == "-") {
     auto docs = apeiron::systems::read_documents_stream(std::cin, mapping);
     if (!docs) {
@@ -1789,8 +1801,8 @@ int cmd_ingest(int argc, char *argv[]) {
     input_files = std::move(*files);
     for (const auto &file : input_files) {
       auto fmt = apeiron::systems::detect_format(file);
-      auto docs =
-          apeiron::systems::read_structured_documents(file, fmt, mapping);
+      auto docs = apeiron::systems::read_structured_documents(
+          file, fmt, mapping, partial ? &rejections : nullptr);
       if (!docs) {
         std::cerr << "Error: " << docs.error() << "\n";
         return 1;
@@ -1807,8 +1819,8 @@ int cmd_ingest(int argc, char *argv[]) {
     std::filesystem::path file(input_path);
     input_files.push_back(file);
     auto fmt = apeiron::systems::detect_format(file);
-    auto docs =
-        apeiron::systems::read_structured_documents(file, fmt, mapping);
+    auto docs = apeiron::systems::read_structured_documents(
+        file, fmt, mapping, partial ? &rejections : nullptr);
     if (!docs) {
       std::cerr << "Error: " << docs.error() << "\n";
       return 1;
@@ -1819,6 +1831,14 @@ int cmd_ingest(int argc, char *argv[]) {
   if (documents.empty()) {
     std::cerr << "Error: no documents found in input: " << input_path << "\n";
     return 1;
+  }
+  // ING-01: partial evidence is acknowledged where it is created.
+  if (!rejections.empty()) {
+    const auto &first = rejections.front();
+    std::cerr << "Warning: partial ingest: " << rejections.size()
+              << " row(s) rejected (first: " << first.source << " " << first.key
+              << ": " << first.reason
+              << "); the run is marked partial in the lineage ledger\n";
   }
 
   // Dimension resolution (T2-07): structured vectors in the input win over
@@ -2004,6 +2024,8 @@ int cmd_ingest(int argc, char *argv[]) {
     }
     if (!hnsw_config_ok(icfg.hnsw, apply_hnsw_selection(cfg, icfg.hnsw))) return 1;
     icfg.threads = threads;
+    icfg.partial = partial;
+    icfg.rejections = rejections;
 
     // ARC-03: Ctrl-C asks the run to stop (a second press kills). A stop
     // before the pipeline publishes leaves an existing arena unchanged; a

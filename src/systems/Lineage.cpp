@@ -91,6 +91,10 @@ void make_run_key(LineageRun& run)
     d.u64(run.chunk_size).u64(run.chunk_overlap).u64(run.min_chunk_len);
     d.u64(run.sources.size());
     for (const auto& s : run.sources) d.bytes(s.sha256);
+    if (run.partial) {  // absent for complete runs, so their keys are unchanged
+        d.bytes("partial").u64(run.rejections.size());
+        for (const auto& r : run.rejections) d.bytes(r.source).bytes(r.key);
+    }
     run.run = core::to_hex(d.finish());
     for (auto& p : run.passages) p.run = run.run;
 }
@@ -115,12 +119,28 @@ bool append_lineage(const std::filesystem::path& arena_path, const LineageRun& r
     head.key("dim");      head.value(run.dim);
     head.key("sources");  head.value(static_cast<uint64_t>(run.sources.size()));
     head.key("passages"); head.value(static_cast<uint64_t>(run.passages.size()));
+    if (run.partial) {
+        head.key("partial");  head.value(true);
+        head.key("rejected"); head.value(static_cast<uint64_t>(run.rejections.size()));
+    }
     head.end_object();
 
     // One buffered write: a run is appended whole or the write fails.
     std::string buffer = head.take() + "\n";
     for (const auto& s : run.sources) buffer += source_line(run.run, s) + "\n";
     for (const auto& p : run.passages) buffer += passage_line(p) + "\n";
+    for (const auto& r : run.rejections) {
+        util::JsonWriter w;
+        w.begin_object();
+        w.key("kind");   w.value("rejection");
+        w.key("run");    w.value(run.run);
+        w.key("source"); w.value(r.source);
+        w.key("key");    w.value(r.key);
+        w.key("stage");  w.value(r.stage);
+        w.key("reason"); w.value(r.reason);
+        w.end_object();
+        buffer += w.take() + "\n";
+    }
 
     std::ofstream out(lineage_path(arena_path), std::ios::app | std::ios::binary);
     if (out) out << buffer;

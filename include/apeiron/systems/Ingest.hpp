@@ -424,6 +424,15 @@ struct StructuredDocument {
     std::string source_format{};
 };
 
+/// One input row an ingest could not use (spec v1.1 ING-01): which
+/// document (file and row key, e.g. "line 7"), at which stage, and why.
+struct IngestRejection {
+    std::string source;
+    std::string key;
+    std::string stage;
+    std::string reason;
+};
+
 /// Read documents with structured fields from a file (T2-07).
 ///
 /// JSONL: one record per line; JSON: a top-level array is one record per
@@ -437,12 +446,20 @@ struct StructuredDocument {
 /// @param path    File path.
 /// @param format  File format (from detect_format()).
 /// @param mapping Field mapping (default: auto conventions).
+/// A JSONL line that is neither a record with a text field nor carries
+/// one is rejected (ING-01). With `rejected` null the read is all or
+/// nothing: the first rejection fails it, naming the line. With a vector,
+/// rejections are appended to it and the remaining rows are returned
+/// (partial mode; the caller records them in the lineage ledger).
+///
 /// @returns       Structured documents, or an error for unreadable
-///                 input or a mapping that names absent CSV columns.
+///                 input, a rejected row (all-or-nothing) or a mapping
+///                 that names absent CSV columns.
 [[nodiscard]] std::expected<std::vector<StructuredDocument>, std::string>
 read_structured_documents(const std::filesystem::path& path,
                          InputFormat format,
-                         const FieldMapping& mapping = {});
+                         const FieldMapping& mapping = {},
+                         std::vector<IngestRejection>* rejected = nullptr);
 
 /// Read a document stream from an open input (T2-08 stdin support).
 ///
@@ -531,6 +548,14 @@ struct IngestConfig {
     /// the caller will discard on a stop (a fresh file `aprn ingest`
     /// created): the arena is left incomplete.
     bool stop_in_index_build = false;
+
+    /// Partial mode (ING-01): rows the reader rejects are recorded instead
+    /// of failing the run. The lineage run is marked partial and lists
+    /// them, with `rejections` (rows the caller's own reader already
+    /// rejected). Off by default: a rejected row fails the run before
+    /// anything is written.
+    bool partial = false;
+    std::vector<IngestRejection> rejections{};
 };
 
 /// Prefix of the error a stopped ingest returns.
