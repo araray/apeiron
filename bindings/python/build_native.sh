@@ -7,6 +7,7 @@
 #   ./build_native.sh                       # default: .venv-nb, else python3
 #   ./build_native.sh /path/to/python        # explicit interpreter ($1)
 #   PYTHON=/path/to/python ./build_native.sh # explicit interpreter (env)
+#   JOBS=6 ./build_native.sh                 # cap parallel compile jobs
 #
 # The interpreter must have nanobind installed (pip install nanobind numpy
 # pytest). The engine must be built first: cmake -B build && cmake --build
@@ -36,7 +37,7 @@ fi
 cmake -S "$here" -B "$here/build-ext" \
     -DPython_EXECUTABLE="$PY" \
     -DCMAKE_BUILD_TYPE=Release
-cmake --build "$here/build-ext" -j "$(nproc)"
+cmake --build "$here/build-ext" -j "${JOBS:-$(nproc)}"
 
 echo "built:"
 ls "$here"/apeiron_native/_native.*.so
