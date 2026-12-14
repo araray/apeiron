@@ -464,10 +464,7 @@ TEST(CannistraciHebbTest, Integration_CHthenPhysarum) {
     EXPECT_GT(g.num_edges(), 8u); // Original: 4 undirected = 8 half-edges
 
     // Physarum should now find a shorter path via the hallucinated shortcuts
-    PhysarumConfig ph_cfg;
-    ph_cfg.iterations = 50;
-    ph_cfg.relaxation_sweeps = 10;
-    PhysarumSolver solver(ph_cfg);
+    PhysarumSolver solver;  // default cap: the field converges
     auto ph_result = solver.solve(g, 0, 4);
 
     ASSERT_FALSE(ph_result.primary_path.empty());

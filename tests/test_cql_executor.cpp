@@ -243,7 +243,7 @@ TEST_F(CQLExecutorTest, NearestOutOfRange) {
 
 TEST_F(CQLExecutorTest, PathfindBasic) {
     Executor exec(ctx);
-    auto result = exec.run("PATHFIND 0 TO 5 iterations=50");
+    auto result = exec.run("PATHFIND 0 TO 5");
     EXPECT_TRUE(result.success);
 
     auto* pr = std::get_if<PathResult>(&result.data);
@@ -425,7 +425,7 @@ TEST_F(CQLExecutorTest, FormatErrorResult) {
 
 TEST_F(CQLExecutorTest, FormatPathResult) {
     Executor exec(ctx);
-    auto result = exec.run("PATHFIND 0 TO 5 iterations=20");
+    auto result = exec.run("PATHFIND 0 TO 5");
     std::string formatted = result.format();
     EXPECT_NE(formatted.find("Path"), std::string::npos);
 }
@@ -477,33 +477,88 @@ TEST_F(CQLExecutorTest, SelectEdgesAndCondition) {
 // ---- PATHFIND base config from ExecutorContext (T1C-01) ----------------------
 
 TEST_F(CQLExecutorTest, PathfindUsesContextPhysarumConfig) {
+    // The context cap drives the solve: 7 updates cannot converge on this
+    // graph, which is an explicit failure (never a partial route).
     ctx.physarum.iterations = 7;
     Executor exec(ctx);
-
-    // No named args → the context config drives the solve.
     auto result = exec.run("PATHFIND 0 TO 5");
-    EXPECT_TRUE(result.success);
-    auto* pr = std::get_if<PathResult>(&result.data);
-    ASSERT_NE(pr, nullptr);
-    EXPECT_EQ(pr->iterations, 7u);
-    EXPECT_FALSE(pr->path.empty());
+    EXPECT_FALSE(result.success);
+    EXPECT_NE(result.message.find("not_converged"), std::string::npos)
+        << result.message;
+    EXPECT_NE(result.message.find("7 updates"), std::string::npos);
 
     // CQL named args override the context config.
-    auto overridden = exec.run("PATHFIND 0 TO 5 iterations=20");
-    EXPECT_TRUE(overridden.success);
+    auto overridden = exec.run("PATHFIND 0 TO 5 iterations=300");
+    EXPECT_TRUE(overridden.success) << overridden.message;
     auto* pr2 = std::get_if<PathResult>(&overridden.data);
     ASSERT_NE(pr2, nullptr);
-    EXPECT_EQ(pr2->iterations, 20u);
+    EXPECT_GT(pr2->iterations, 7u);
+    EXPECT_LE(pr2->iterations, 300u);
 }
 
-TEST_F(CQLExecutorTest, PathfindDefaultConfigIterations) {
-    // Default-constructed PhysarumConfig: iterations = 100.
+TEST_F(CQLExecutorTest, PathfindDefaultConfigConverges) {
+    // Default PhysarumConfig: cap 200; `iterations` reports the updates
+    // actually performed before convergence.
     Executor exec(ctx);
     auto result = exec.run("PATHFIND 0 TO 5");
-    EXPECT_TRUE(result.success);
+    EXPECT_TRUE(result.success) << result.message;
     auto* pr = std::get_if<PathResult>(&result.data);
     ASSERT_NE(pr, nullptr);
-    EXPECT_EQ(pr->iterations, 100u);
+    EXPECT_EQ(pr->status, "found");
+    EXPECT_LE(pr->iterations, 200u);
+    EXPECT_EQ(pr->hops, pr->path.size() - 1);
+    EXPECT_LE(pr->conservation_error, 1e-8);
+}
+
+TEST_F(CQLExecutorTest, PathfindLeavesTheGraphUnchanged) {
+    std::vector<std::tuple<uint32_t, uint32_t, float, float, int>> before, after;
+    auto dump = [this](auto& out) {
+        out.clear();
+        graph.for_each_edge([&](uint32_t u, const HalfEdge& e) {
+            out.emplace_back(u, e.target, e.length, e.conductivity,
+                             static_cast<int>(e.type));
+        });
+    };
+    dump(before);
+    Executor exec(ctx);
+    ASSERT_TRUE(exec.run("PATHFIND 0 TO 5").success);
+    dump(after);
+    EXPECT_EQ(after, before);
+}
+
+TEST_F(CQLExecutorTest, PathfindRetiredDecayAndBadEtaAreRefused) {
+    Executor exec(ctx);
+    auto decay = exec.run("PATHFIND 0 TO 5 decay=0.5");
+    EXPECT_FALSE(decay.success);
+    EXPECT_NE(decay.message.find("eta="), std::string::npos);
+    auto eta = exec.run("PATHFIND 0 TO 5 eta=0");
+    EXPECT_FALSE(eta.success);
+    EXPECT_NE(eta.message.find("invalid_input"), std::string::npos);
+    EXPECT_TRUE(exec.run("PATHFIND 0 TO 5 eta=0.5").success);
+}
+
+TEST_F(CQLExecutorTest, PathfindIdenticalAndUnreachable) {
+    Executor exec(ctx);
+    auto same = exec.run("PATHFIND 3 TO 3");
+    ASSERT_TRUE(same.success);
+    auto* sp = std::get_if<PathResult>(&same.data);
+    ASSERT_NE(sp, nullptr);
+    EXPECT_EQ(sp->status, "identical");
+    EXPECT_EQ(sp->path, std::vector<uint32_t>{3});
+    EXPECT_EQ(sp->hops, 0u);
+
+    Graph split(4);
+    split.add_edge(0, 1);
+    split.add_edge(2, 3);
+    ctx.graph = &split;
+    Executor exec2(ctx);
+    auto none = exec2.run("PATHFIND 0 TO 3");
+    ASSERT_TRUE(none.success) << none.message;  // a complete answer
+    auto* np = std::get_if<PathResult>(&none.data);
+    ASSERT_NE(np, nullptr);
+    EXPECT_EQ(np->status, "no_path");
+    EXPECT_TRUE(np->path.empty());
+    EXPECT_NE(none.format().find("No path"), std::string::npos);
 }
 
 // ---- format(): SEARCH TEXT column -------------------------------------------

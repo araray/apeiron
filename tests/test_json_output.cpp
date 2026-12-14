@@ -557,27 +557,33 @@ TEST(FormatJson, PathResultRow) {
                          .data = query::PathResult{.path = {1, 2, 3},
                                                    .total_conductivity = 0.5f,
                                                    .alive_edges = 4,
-                                                   .iterations = 10}};
+                                                   .iterations = 10,
+                                                   .status = "found",
+                                                   .hops = 2,
+                                                   .length = 2.5}};
     EXPECT_EQ(r.format_json(),
               "{\"success\":true,"
               "\"columns\":[\"path\",\"total_conductivity\","
-              "\"alive_edges\",\"iterations\"],"
-              "\"rows\":[[[1,2,3],0.5,4,10]],"
+              "\"alive_edges\",\"iterations\",\"status\",\"hops\",\"length\"],"
+              "\"rows\":[[[1,2,3],0.5,4,10,\"found\",2,2.5]],"
               "\"message\":\"Path found\"}");
 }
 
-TEST(FormatJson, EmptyPathHasNoRows) {
+TEST(FormatJson, NoPathRowCarriesTheStatus) {
+    // An unreachable sink is a complete answer: one row carries the
+    // explicit status (spec PTH-01), never an absent row.
     query::QueryResult r{.success = true,
                          .message = "No path found",
                          .data = query::PathResult{.path = {},
                                                    .total_conductivity = 0.0f,
                                                    .alive_edges = 0,
-                                                   .iterations = 7}};
+                                                   .iterations = 0,
+                                                   .status = "no_path"}};
     EXPECT_EQ(r.format_json(),
               "{\"success\":true,"
               "\"columns\":[\"path\",\"total_conductivity\","
-              "\"alive_edges\",\"iterations\"],"
-              "\"rows\":[],\"message\":\"No path found\"}");
+              "\"alive_edges\",\"iterations\",\"status\",\"hops\",\"length\"],"
+              "\"rows\":[[[],0,0,0,\"no_path\",0,0]],\"message\":\"No path found\"}");
 }
 
 TEST(FormatJson, PredictionResultRow) {

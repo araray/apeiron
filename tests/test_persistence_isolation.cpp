@@ -4,7 +4,8 @@
 //
 // Contract under test: an operation commits only its declared effect.
 //
-//   - PREDICT / PATHFIND change the session's WORKING graph only; no later
+//   - PREDICT changes the session's WORKING graph only (PATHFIND, since
+//     wave 18, changes nothing at all); no later
 //     durable operation may carry those changes onto disk.
 //   - note / tag / metadata edits write their field and nothing else: the
 //     reopened relation set equals the original exactly (field-exact
@@ -252,8 +253,9 @@ TEST_F(PersistenceIsolationTest, PathfindFlowStateIsNotCommittedByANote) {
         query::Executor ex(s->executor_context());
         auto r = ex.run("PATHFIND 0 TO " + std::to_string(n_ - 1));
         ASSERT_TRUE(r.success) << r.message;
-        ASSERT_NE(entity_edges(*s, s->graph()), original_)
-            << "PATHFIND changed no conductivity; the test proves nothing";
+        // Since wave 18 the solver works on a private field: PATHFIND
+        // leaves even the WORKING graph untouched (spec Part 11).
+        EXPECT_EQ(entity_edges(*s, s->graph()), original_);
         ASSERT_TRUE(systems::add_note(*s, s->entity_of(0), "flow").has_value());
     }
     EXPECT_EQ(reopened_edges(), original_);

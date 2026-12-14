@@ -338,10 +338,12 @@ TEST(SnapshotQuery, FullPathfindPublishesOverlay) {
     const apeiron::viz::PhysarumOverlay& overlay = *run.overlay;
     EXPECT_FALSE(overlay.empty());
 
-    // Pressure field: one entry per snapshot node, boundaries pinned.
+    // Pressure field: one entry per snapshot node; the sink is grounded
+    // and the unit flow needs a positive source pressure (solved, not
+    // pinned, under the fixed-throughput model).
     ASSERT_EQ(overlay.pressures.size(), snap.nodes.size());
-    EXPECT_FLOAT_EQ(overlay.pressures[0], 1.0f);  // source, fixed
-    EXPECT_FLOAT_EQ(overlay.pressures[4], 0.0f);   // sink, fixed
+    EXPECT_GT(overlay.pressures[0], 0.0f);       // source
+    EXPECT_FLOAT_EQ(overlay.pressures[4], 0.0f); // sink, grounded
 
     // Primary path: a real route with the endpoint ids honored, every hop
     // an actual snapshot edge.
@@ -387,12 +389,10 @@ TEST(SnapshotQuery, FullSelectHasNoOverlay) {
     EXPECT_FALSE(run.overlay.has_value());
 }
 
-TEST(SnapshotQuery, FullPathfindNoRouteOverlayPresentEmptyPath) {
-    // Pinned behavior (documented on SnapshotRun): a disconnected
-    // pair still runs a full solve — the executor reports success and
-    // the solver still publishes its pressure field — so the overlay
-    // is PRESENT with an empty path and bottleneck 0; the empty path
-    // is the honest "no route".
+TEST(SnapshotQuery, FullPathfindNoRouteLeavesOverlayAbsent) {
+    // A disconnected pair is a complete answer (status no_path, query
+    // success) but no flow field exists, so there is nothing to draw:
+    // the overlay stays absent and the text result carries the status.
     const GraphSnapshot snap = make_split_snapshot();
     const apeiron::viz::SnapshotRun run =
         apeiron::viz::run_snapshot_query_full(snap, "PATHFIND 0 TO 3");
@@ -400,14 +400,9 @@ TEST(SnapshotQuery, FullPathfindNoRouteOverlayPresentEmptyPath) {
     ASSERT_TRUE(run.qr.success);
     const auto* path = std::get_if<query::PathResult>(&run.qr.data);
     ASSERT_NE(path, nullptr);
-    EXPECT_TRUE(path->path.empty());  // the executor's honest no-route
-
-    ASSERT_TRUE(run.overlay.has_value());
-    EXPECT_FALSE(run.overlay->empty());      // pressures published
-    EXPECT_TRUE(run.overlay->path.empty());  // no route in the seam
-    EXPECT_EQ(run.overlay->path_conductivity, 0.0f);
-    ASSERT_EQ(run.overlay->pressures.size(), snap.nodes.size());
-    ASSERT_EQ(run.overlay->edge_conductivity.size(), snap.edges.size());
+    EXPECT_TRUE(path->path.empty());
+    EXPECT_EQ(path->status, "no_path");
+    EXPECT_FALSE(run.overlay.has_value());
 }
 
 TEST(SnapshotQuery, FullPathfindMapsIndicesToSnapshotIds) {
