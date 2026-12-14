@@ -469,6 +469,52 @@ TEST_F(EdgeStoreTest, SuppressedRelationsPersistVisibleLast) {
     EXPECT_FLOAT_EQ(reloaded.neighbors(0).front().weight, 0.4f);
 }
 
+TEST_F(EdgeStoreTest, SymmetricRecordsGateTheVersion) {
+    // Review 7fea3c6 finding 04 (spec STO-04): a reader older than the
+    // symmetric records ignores the type bit and halves the graph, so a
+    // store holding them stamps a version those readers refuse.
+    EXPECT_EQ(sb().version, kArenaVersion);  // a fresh file
+    core::Graph one_sided(3);
+    ASSERT_TRUE(one_sided.add_directed_edge(0, 1, 0.5f, 1.0f, core::EdgeType::Manual, 1.0f));
+    ASSERT_TRUE(core::EdgeStore::save_graph(*arena_, one_sided).ok);
+    EXPECT_EQ(sb().version, kArenaVersion);  // nothing an old reader misreads
+
+    core::Graph pair(3);
+    ASSERT_TRUE(pair.add_edge(0, 1, 0.5f, 1.0f, core::EdgeType::HNSW, 1.0f));
+    ASSERT_TRUE(core::EdgeStore::save_graph(*arena_, pair).ok);
+    EXPECT_EQ(sb().version, kArenaVersionSymmetricEdges);
+    EXPECT_EQ(core::validate_superblock(sb()), nullptr);
+
+    // The version survives reopening and this build reads it.
+    arena_->flush();
+    arena_.reset();
+    {
+        core::ArenaOptions ro;
+        ro.path = arena_file_.path();
+        ro.size_mb = 8;
+        ro.create_if_missing = false;
+        ro.read_only = true;
+        core::HyperArena reopened(ro);
+        EXPECT_EQ(reopened.superblock().version, kArenaVersionSymmetricEdges);
+        core::Graph g(3);
+        EXPECT_EQ(core::EdgeStore::attach(reopened)->load_into(g).applied, 1u);
+        EXPECT_TRUE(g.has_edge(1, 0));
+    }
+    make_arena(8);
+    // The old reader's check (version == 1) refuses version 2; this build
+    // refuses what it does not know.
+    core::Superblock copy = sb();
+    copy.version = kArenaVersionMax + 1;
+    EXPECT_NE(core::validate_superblock(copy), nullptr);
+    copy.version = 0;
+    EXPECT_NE(core::validate_superblock(copy), nullptr);
+
+    // A later save without symmetric records returns the file to version 1.
+    ASSERT_TRUE(core::EdgeStore::save_graph(*arena_, pair).ok);
+    ASSERT_TRUE(core::EdgeStore::save_graph(*arena_, one_sided).ok);
+    EXPECT_EQ(sb().version, kArenaVersion);
+}
+
 TEST_F(EdgeStoreTest, SymmetricPairIsOneLogicalRecord) {
     // GRA-01: "store a single logical symmetric relation and two traversal
     // arcs". A pair whose arcs agree is one record; anything else stays a
@@ -499,8 +545,8 @@ TEST_F(EdgeStoreTest, SymmetricPairIsOneLogicalRecord) {
         EXPECT_EQ(r.src, 0u);
         EXPECT_EQ(r.dst, 1u);
         EXPECT_EQ(core::EdgeStore::record_type(r), core::EdgeType::HNSW);
-        // A build before the symmetric bit reads a type above Manual and
-        // reports the store invalid instead of loading one arc.
+        // Builds that do not check the type would load this as one arc;
+        // the arena version keeps them out (SymmetricRecordsGateTheVersion).
         EXPECT_GT(static_cast<uint8_t>(r.type), static_cast<uint8_t>(core::EdgeType::Manual));
     }
     EXPECT_EQ(symmetric, 1u);
