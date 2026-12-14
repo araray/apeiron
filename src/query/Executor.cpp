@@ -1668,12 +1668,37 @@ QueryResult Executor::exec_predict(const PredictStmt& stmt) {
         cfg.max_work = static_cast<uint64_t>(work);
     }
 
+    // support=evidence (default) scores only evidence; support=all is the
+    // legacy recursive mode, where earlier predictions count as support.
+    // apply=false is the pure form: propose only, change nothing.
+    bool apply = true;
+    for (const auto& a : stmt.params) {
+        if (a.name == "apply") {
+            const auto* v = std::get_if<std::string>(&a.value);
+            if (v && *v == "true") apply = true;
+            else if (v && *v == "false") apply = false;
+            else return refuse("apply must be true or false");
+            continue;
+        }
+        if (a.name != "support") continue;
+        const auto* v = std::get_if<std::string>(&a.value);
+        if (v && *v == "evidence") {
+            cfg.evidence_only = true;
+        } else if (v && *v == "all") {
+            cfg.evidence_only = false;
+        } else {
+            return refuse("support must be evidence (default) or all (legacy: earlier "
+                          "predictions count as support)");
+        }
+    }
+
     // predict_and_insert inserts only a COMPLETE top-k: a partial scan
     // makes no global claim, so its proposals are reported, never applied
     // (spec LNK-02). max=0 scans nothing and inserts nothing.
     cfg.control = op_;
     systems::CannistraciHebbSystem ch(cfg);
-    auto result = ch.predict_and_insert(*ctx_.graph, ctx_.event_log);
+    auto result = apply ? ch.predict_and_insert(*ctx_.graph, ctx_.event_log)
+                        : ch.predict(*ctx_.graph);
     PredictionResult pr;
     pr.candidates_evaluated = result.candidates_evaluated;
     pr.links_inserted = result.links_inserted;
@@ -1687,6 +1712,8 @@ QueryResult Executor::exec_predict(const PredictStmt& stmt) {
 
     std::ostringstream msg;
     msg << "Link prediction (" << pr.algorithm << ", threshold=" << cfg.threshold
+        << ", support=" << (cfg.evidence_only ? "evidence" : "all")
+        << (apply ? "" : ", apply=false")
         << ") [" << pr.status << "]";
     if (result.status == systems::PredictStatus::Stopped) {
         msg << ": stopped (" << core::stop_reason_name(result.stop_reason) << ") after "

@@ -71,6 +71,15 @@ struct CannistraciHebbConfig {
     float    initial_conductivity = 0.5f; ///< Initial Physarum conductivity
     bool     symmetric      = true;   ///< Add links in both directions
 
+    /// Score only evidence (spec EVO-01/02, LNK-01; conformance review
+    /// 7fea3c6, finding 08): predicted (Hallucinated) arcs are left out of
+    /// the projection a scan reads, so a hypothesis never supports another
+    /// and a repeated scan over unchanged evidence proposes the same pairs
+    /// with the same scores, inserting nothing new. false is the legacy
+    /// recursive mode, kept for comparison: each scan reads the previous
+    /// scan's insertions, and a path of 12 reaches the complete graph.
+    bool     evidence_only  = true;
+
     /// Worker threads for predict() scans (T1E-07).
     ///   0 = auto: min(hardware_concurrency, 16) workers, sequential if unknown
     ///   1 = force a single worker

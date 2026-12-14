@@ -47,7 +47,8 @@ struct Projection {
 
 /// Collapse every node's adjacency (both stored orientations count: an
 /// edge u→v makes u and v neighbors) into sorted distinct neighbor sets.
-Projection build_projection(const core::Graph& graph, core::OpMeter* meter = nullptr) {
+Projection build_projection(const core::Graph& graph, core::OpMeter* meter = nullptr,
+                            bool evidence_only = false) {
     const uint32_t n = graph.num_nodes();
     std::vector<std::vector<uint32_t>> sets(n);
     for (uint32_t u = 0; u < n; ++u) {
@@ -55,6 +56,7 @@ Projection build_projection(const core::Graph& graph, core::OpMeter* meter = nul
         for (const auto& e : graph.neighbors(u)) {
             const uint32_t v = e.target;
             if (v == u || v >= n) continue;  // self-loop / corrupt
+            if (evidence_only && e.type == core::EdgeType::Hallucinated) continue;
             sets[u].push_back(v);
             sets[v].push_back(u);
         }
@@ -204,7 +206,7 @@ float CannistraciHebbSystem::score(const core::Graph& graph, uint32_t u, uint32_
     // Distinct simple-projection neighbors of one node. Incoming-only
     // half-edges are invisible from the node itself, so use the full
     // projection for exact parity with predict().
-    const Projection proj = build_projection(graph);
+    const Projection proj = build_projection(graph, nullptr, config_.evidence_only);
     std::vector<uint32_t> cn;
     auto degree = [&proj](uint32_t z) { return proj.degree(z); };
     return legacy_cn_score(proj.begin(u), proj.end(u), proj.begin(v), proj.end(v),
@@ -229,7 +231,7 @@ CannistraciHebbResult CannistraciHebbSystem::predict(const core::Graph& graph) c
         result.next_source = 0;
         return result;
     }
-    const Projection proj = build_projection(graph, &build_meter);
+    const Projection proj = build_projection(graph, &build_meter, config_.evidence_only);
     if (proj.stopped) {
         result.status = PredictStatus::Stopped;
         result.stop_reason = build_meter.reason();
@@ -358,15 +360,16 @@ CannistraciHebbSystem::predict_and_insert(core::Graph &graph,
     // Compute semantic length from the CH score (higher score = shorter length)
     float length = 1.0f / (1.0f + link.ch_score);
 
-    if (config_.symmetric) {
-      graph.add_edge(link.source, link.target, config_.initial_weight, length,
-                     core::EdgeType::Hallucinated,
-                     config_.initial_conductivity);
-    } else {
-      graph.add_directed_edge(link.source, link.target, config_.initial_weight,
-                              length, core::EdgeType::Hallucinated,
-                              config_.initial_conductivity);
-    }
+    // An evidence-only scan re-proposes pairs an earlier scan already
+    // linked; only a new link counts and is recorded.
+    const bool added =
+        config_.symmetric
+            ? graph.add_edge(link.source, link.target, config_.initial_weight, length,
+                             core::EdgeType::Hallucinated, config_.initial_conductivity)
+            : graph.add_directed_edge(link.source, link.target, config_.initial_weight,
+                                      length, core::EdgeType::Hallucinated,
+                                      config_.initial_conductivity);
+    if (!added) continue;
     ++result.links_inserted;
 
     // Tier-3 viz (spec §5.5, phase-10 deliverable 1): one EdgeAdded per

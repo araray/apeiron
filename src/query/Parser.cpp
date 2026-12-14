@@ -588,7 +588,9 @@ ParseResult Parser::parse_predict() {
     if (auto e = check_args("PREDICT", *args,
                             {{"threshold", ArgKind::Number},
                              {"max", ArgKind::Integer},
-                             {"max_work", ArgKind::Integer}})) {
+                             {"max_work", ArgKind::Integer},
+                             {"support", ArgKind::Text},
+                             {"apply", ArgKind::Text}})) {
         return std::unexpected(*e);
     }
     stmt.params = std::move(*args);
