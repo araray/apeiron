@@ -5,6 +5,7 @@
 
 #include "apeiron/query/Executor.hpp"
 #include "apeiron/query/Parser.hpp"
+#include "apeiron/core/SimdVec.hpp"
 #include "apeiron/systems/CannistraciHebb.hpp"
 #include "apeiron/systems/Mapper.hpp"
 #include "apeiron/systems/PersistentHomology.hpp"
@@ -808,7 +809,14 @@ std::string QueryResult::format() const {
                     oss << "    ... and " << (d.proposals.size() - shown) << " more\n";
             }
         } else if constexpr (std::is_same_v<T, HomologyResult>) {
-            oss << message << "\n" << d.barcode_text;
+            oss << message << "\n"
+                << "  Completed radius: " << d.completed_radius
+                << (d.requested_radius > 0.0f
+                        ? " of " + std::to_string(d.requested_radius) + " requested"
+                        : std::string{" (automatic)"})
+                << "  |  Edges: " << d.edges << "  |  Triangles: " << d.triangles
+                << "  |  Field: Z/2\n"
+                << d.barcode_text;
         } else if constexpr (std::is_same_v<T, ConsistencyQueryResult>) {
             oss << message << "\n" << d.report_text;
         } else if constexpr (std::is_same_v<T, SubgraphResult>) {
@@ -949,6 +957,11 @@ std::string homology_row_json(const HomologyResult& r) {
     w.value(r.max_persistence_0);
     w.value(r.max_persistence_1);
     w.value(r.barcode_text);
+    w.value(r.status);
+    w.value(r.completed_radius);
+    w.value(r.edges);
+    w.value(r.triangles);
+    w.value(r.suggested_radius);
     w.end_array();
     return w.take();
 }
@@ -1045,7 +1058,8 @@ std::string QueryResult::format_json() const {
         } else if constexpr (std::is_same_v<T, HomologyResult>) {
             columns = {"betti_0", "betti_1", "total_intervals",
                        "max_persistence_0", "max_persistence_1",
-                       "barcode_text"};
+                       "barcode_text", "status", "completed_radius",
+                       "edges", "triangles", "suggested_radius"};
             rows.push_back(homology_row_json(d));
         } else if constexpr (std::is_same_v<T, ConsistencyQueryResult>) {
             columns = {"nodes_examined", "edges_examined", "flagged_count",
@@ -1553,45 +1567,73 @@ QueryResult Executor::exec_homology(const HomologyStmt& stmt) {
     cfg.max_dimension = max_dim;
     cfg.max_threshold = threshold;
 
-    std::vector<systems::PersistenceInterval> intervals;
+    systems::PersistenceReport report;
     std::vector<float> merge_heights;
+    std::string input_space;
 
     if (ctx_.get_vector && ctx_.embed_dim > 0) {
-        // Use raw vectors for distance computation (more accurate)
-        // Collect vectors for the sample
+        // Raw vectors, Euclidean distance. Every sampled row must have a
+        // vector: a missing one is refused, never silently read as the
+        // origin (spec TDA-01).
+        input_space = "vectors (L2)";
         std::vector<float> sample_vecs(static_cast<std::size_t>(sample) * ctx_.embed_dim);
+        uint32_t missing = 0;
+        uint32_t first_missing = 0;
         for (uint32_t i = 0; i < sample; ++i) {
             const float* v = ctx_.get_vector(i);
-            if (v) {
-                std::copy(v, v + ctx_.embed_dim,
-                          sample_vecs.data() + static_cast<std::size_t>(i) * ctx_.embed_dim);
+            if (!v) {
+                if (missing++ == 0) first_missing = i;
+                continue;
             }
+            std::copy(v, v + ctx_.embed_dim,
+                      sample_vecs.data() + static_cast<std::size_t>(i) * ctx_.embed_dim);
         }
-        intervals = systems::compute_persistence_from_vectors(
-            sample_vecs.data(), sample, ctx_.embed_dim, cfg);
-        if (ctx_.arena && ctx_.node_entity) {
-            merge_heights = systems::compute_dim0_merge_heights_from_vectors(
-                sample_vecs.data(), sample, ctx_.embed_dim, cfg);
+        if (missing > 0) {
+            return QueryResult{.success = false,
+                               .message = "HOMOLOGY: " + std::to_string(missing) +
+                                          " sampled node(s) have no vector (first: node " +
+                                          std::to_string(first_missing) + "); refused",
+                               .data = {}};
+        }
+        const float* base = sample_vecs.data();
+        const uint32_t dim = ctx_.embed_dim;
+        auto dist_fn = [base, dim](uint32_t i, uint32_t j) -> float {
+            return core::simd::distance_l2(base + static_cast<std::size_t>(i) * dim,
+                                           base + static_cast<std::size_t>(j) * dim, dim);
+        };
+        report = systems::compute_persistence_report(dist_fn, sample, cfg);
+        if (ctx_.arena && ctx_.node_entity &&
+            report.status != systems::HomologyStatus::InvalidInput) {
+            merge_heights = systems::compute_dim0_merge_heights(dist_fn, sample, cfg);
         }
     } else {
-        // Fall back to graph-based shortest-path distance
+        // Weighted graph as a flag complex: an edge's filtration value is
+        // its length, and absent edges stay ABSENT (+inf) — no substituted
+        // distance for nonadjacent pairs (spec TDA-01).
+        input_space = "graph edges (flag complex)";
         auto dist_fn = [&g](uint32_t i, uint32_t j) -> float {
-            if (g.has_edge(i, j)) {
-                for (auto& e : g.neighbors(i)) {
-                    if (e.target == j) return e.length;
-                }
-            }
-            return 100.0f; // Large distance for disconnected pairs
+            float best = std::numeric_limits<float>::infinity();
+            for (const auto& e : g.neighbors(i))
+                if (e.target == j) best = std::min(best, e.length);
+            for (const auto& e : g.neighbors(j))
+                if (e.target == i) best = std::min(best, e.length);
+            return best;
         };
-        intervals = systems::compute_persistence(dist_fn, sample, cfg);
-        if (ctx_.arena && ctx_.node_entity) {
+        report = systems::compute_persistence_report(dist_fn, sample, cfg);
+        if (ctx_.arena && ctx_.node_entity &&
+            report.status != systems::HomologyStatus::InvalidInput) {
             merge_heights = systems::compute_dim0_merge_heights(dist_fn, sample, cfg);
         }
     }
 
+    if (report.status == systems::HomologyStatus::InvalidInput) {
+        return QueryResult{.success = false,
+                           .message = "HOMOLOGY: " + report.detail, .data = {}};
+    }
     if (!merge_heights.empty() && ctx_.arena && ctx_.node_entity) {
         systems::persist_persistence(*ctx_.arena, merge_heights, ctx_.node_entity);
     }
+    const auto& intervals = report.intervals;
 
     auto stats = systems::persistence_stats(intervals);
     auto barcode_text = systems::format_barcodes(intervals);
@@ -1603,12 +1645,26 @@ QueryResult Executor::exec_homology(const HomologyStmt& stmt) {
     hr.max_persistence_0 = stats.max_persistence_0;
     hr.max_persistence_1 = stats.max_persistence_1;
     hr.barcode_text = std::move(barcode_text);
+    hr.status = systems::homology_status_name(report.status);
+    hr.detail = report.detail;
+    hr.input_space = input_space;
+    hr.sample = sample;
+    hr.nodes = n;
+    hr.requested_radius = threshold > 0.0f ? threshold : 0.0f;
+    hr.completed_radius = report.completed_radius;
+    hr.edges = report.edges;
+    hr.triangles = report.triangles;
+    hr.suggested_radius = report.suggested_radius;
 
-    return QueryResult{
-        .success = true,
-        .message = "Persistent homology computed on " +
-                   std::to_string(sample) + " nodes",
-        .data = std::move(hr)};
+    std::string message = "Persistent homology [" + hr.status + "] on " +
+                          std::to_string(sample) + " nodes" +
+                          (sample == n ? std::string{}
+                                       : " (the first " + std::to_string(sample) +
+                                             " of " + std::to_string(n) + ")") +
+                          ", " + input_space;
+    if (!report.detail.empty()) message += ": " + report.detail;
+    return QueryResult{.success = true, .message = std::move(message),
+                       .data = std::move(hr)};
 }
 
 QueryResult Executor::exec_consistency(const ConsistencyStmt& stmt) {

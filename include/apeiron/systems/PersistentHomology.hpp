@@ -103,9 +103,60 @@ struct HomologyConfig {
     uint32_t max_triangles = 200000;  ///< Safety limit on triangles to enumerate
 };
 
+// ---- Grade-complete reporting (spec v1.1 TDA-01, T01, wave 18) ---------------
+//
+// A grade is one exact distance value at which edges arrive. The report
+// only ever describes WHOLE grades:
+//   - The edge cap keeps the smallest distances; if any pair within the
+//     requested radius had to be left out, the entire grade of the first
+//     excluded distance (and everything above it) is dropped, so the
+//     result is the exact Rips filtration through `completed_radius`
+//     (status Truncated, an explicit stop).
+//   - Triangles are COUNTED before any is materialized. When the count
+//     through the completed radius exceeds max_triangles, H1 is refused
+//     (status H1Refused) with the count and a suggested radius whose
+//     triangles fit; H0 — independent of triangles — is still returned.
+//     A capped triangle list is never reduced: dropping a triangle whose
+//     edges are present would manufacture cycles that the Rips complex
+//     does not have.
+// Distances: +infinity means "absent" (a flag complex keeps absent edges
+// absent); NaN or negative values are invalid input; -0 is normalized to 0.
+
+enum class HomologyStatus : uint8_t {
+    Complete,     ///< Exact through the requested radius
+    Truncated,    ///< Exact through completed_radius (edge cap), then stopped
+    H1Refused,    ///< H0 exact; H1 refused, its triangles exceed the cap
+    InvalidInput, ///< A NaN or negative distance, or a zero cap
+};
+
+[[nodiscard]] const char* homology_status_name(HomologyStatus s) noexcept;
+
+struct PersistenceReport {
+    std::vector<PersistenceInterval> intervals;  ///< As compute_persistence
+    HomologyStatus status = HomologyStatus::Complete;
+    std::string detail;               ///< Why it stopped / what was refused
+    float    requested_radius = kInfiniteBar;   ///< max_threshold, or ∞ (auto)
+    float    completed_radius = 0.0f; ///< Last whole grade processed
+    uint64_t candidate_pairs = 0;     ///< Finite pairs within the request
+    uint64_t edges = 0;               ///< Edges in the reported filtration
+    uint64_t triangles = 0;           ///< Triangles reduced (0 when refused)
+    uint64_t triangles_counted = 0;   ///< Saturated count (cap + 1 when over)
+    float    suggested_radius = 0.0f; ///< H1Refused: largest radius that fits
+};
+
+/// Compute persistence with the grade-complete contract above. Infinite
+/// bars mean "alive at completed_radius" (censored when Truncated).
+[[nodiscard]] PersistenceReport compute_persistence_report(
+    const std::function<float(uint32_t, uint32_t)>& distance_fn,
+    uint32_t n,
+    const HomologyConfig& config = {});
+
 // ---- Computation API --------------------------------------------------------
 
 /// Compute Vietoris-Rips persistent homology from a distance function.
+/// Equivalent to compute_persistence_report(...).intervals: a refused H1
+/// contributes no dimension-1 bars, a truncated run stops at its
+/// completed radius. Use the report form to see which happened.
 ///
 /// @param distance_fn  Symmetric pairwise distance: (i, j) → float, i < j.
 /// @param n            Number of points.

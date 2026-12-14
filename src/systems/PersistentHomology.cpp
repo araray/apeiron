@@ -99,8 +99,13 @@ struct FiltTriangle {
     // Indices into the global edge array (for boundary computation)
     uint32_t edge_01, edge_02, edge_12;
 
+    // Fixed tie order within a grade (spec TDA: "establish ties before
+    // sorting"): vertex triple breaks equal filtration values.
     bool operator<(const FiltTriangle& o) const {
-        return dist < o.dist;
+        if (dist != o.dist) return dist < o.dist;
+        if (v0 != o.v0) return v0 < o.v0;
+        if (v1 != o.v1) return v1 < o.v1;
+        return v2 < o.v2;
     }
 };
 
@@ -166,60 +171,121 @@ private:
     std::vector<std::vector<uint32_t>> members_;
 };
 
-/// Filtration edge set with the effective threshold.
+/// Filtration edge set, cut at a whole grade.
 struct Filtration {
     std::vector<FiltEdge> edges;   ///< Sorted by (dist, i, j).
-    float threshold = 0.0f;         ///< Effective max filtration value.
+    float threshold = 0.0f;         ///< Completed radius (last whole grade).
+    uint64_t candidates = 0;        ///< Finite pairs within the request.
+    bool truncated = false;         ///< The edge cap dropped a grade.
+    float first_excluded = kInfiniteBar;  ///< Smallest dropped distance.
+    std::string error;              ///< Non-empty: invalid input.
 };
 
-/// Build and sort the edge filtration (shared by compute_persistence and
-/// compute_dim0_merge_heights). When the number of candidate pairs
-/// exceeds max_edges, retain the globally smallest max_edges distances
-/// via a bounded max-heap keyed by distance; lexicographic-first
-/// truncation would bias the filtration toward low-index vertices and can
-/// split tight clusters.
+/// Build and sort the edge filtration (shared by the report and
+/// compute_dim0_merge_heights). The edge cap keeps the globally smallest
+/// distances via a bounded max-heap (lexicographic-first truncation would
+/// bias toward low-index vertices); then, if any pair within the request
+/// was left out, every edge at or above the first excluded distance is
+/// dropped too, so the result is a COMPLETE filtration through its last
+/// grade (a partial tied grade is never kept). +inf distances are absent
+/// edges; NaN or negative distances are refused.
 ///
 /// @pre n >= 2.
 [[nodiscard]] Filtration build_edge_filtration(
     const std::function<float(uint32_t, uint32_t)>& distance_fn,
     uint32_t n,
     const HomologyConfig& config) {
-
-    uint64_t total_edges = static_cast<uint64_t>(n) * (n - 1) / 2;
-    auto safe_edge_count = std::min(
-        total_edges, static_cast<uint64_t>(config.max_edges));
-
+    Filtration filt;
+    if (config.max_edges == 0) {
+        filt.error = "max_edges is zero";
+        return filt;
+    }
+    const bool has_request = config.max_threshold > 0.0f;
+    const std::size_t cap = config.max_edges;
     std::priority_queue<FiltEdge> retained;
-
     for (uint32_t i = 0; i < n; ++i) {
         for (uint32_t j = i + 1; j < n; ++j) {
             float d = distance_fn(i, j);
-            if (config.max_threshold > 0.0f && d > config.max_threshold) continue;
-            if (retained.size() < safe_edge_count) {
-                retained.push(FiltEdge{.dist = d, .i = i, .j = j});
-            } else if (d < retained.top().dist) {
+            if (std::isnan(d) || d < 0.0f) {
+                filt.error = "invalid distance between " + std::to_string(i) +
+                             " and " + std::to_string(j) +
+                             " (NaN or negative)";
+                return filt;
+            }
+            if (std::isinf(d)) continue;       // absent edge
+            if (d == 0.0f) d = 0.0f;           // normalize -0
+            if (has_request && d > config.max_threshold) continue;
+            ++filt.candidates;
+            const FiltEdge e{.dist = d, .i = i, .j = j};
+            if (retained.size() < cap) {
+                retained.push(e);
+            } else if (e < retained.top()) {
+                filt.first_excluded =
+                    std::min(filt.first_excluded, retained.top().dist);
                 retained.pop();
-                retained.push(FiltEdge{.dist = d, .i = i, .j = j});
+                retained.push(e);
+            } else {
+                filt.first_excluded = std::min(filt.first_excluded, d);
             }
         }
     }
-
-    Filtration filt;
     filt.edges.reserve(retained.size());
-
-    float auto_threshold = 0.0f;
     while (!retained.empty()) {
-        auto_threshold = std::max(auto_threshold, retained.top().dist);
         filt.edges.push_back(retained.top());
         retained.pop();
     }
-
     std::sort(filt.edges.begin(), filt.edges.end());
-
-    filt.threshold = (config.max_threshold > 0.0f)
-                         ? config.max_threshold
-                         : auto_threshold;
+    if (filt.first_excluded != kInfiniteBar) {
+        filt.truncated = true;
+        const float cut = filt.first_excluded;
+        std::erase_if(filt.edges, [cut](const FiltEdge& e) { return e.dist >= cut; });
+        filt.threshold = filt.edges.empty() ? 0.0f : filt.edges.back().dist;
+    } else {
+        filt.threshold = has_request ? config.max_threshold
+                         : (filt.edges.empty() ? 0.0f : filt.edges.back().dist);
+    }
     return filt;
+}
+
+/// Forward adjacency (neighbors greater than the vertex, ascending) of the
+/// edges with dist <= r.
+std::vector<std::vector<uint32_t>> forward_adjacency(
+    const std::vector<FiltEdge>& edges, uint32_t n, float r) {
+    std::vector<std::vector<uint32_t>> fwd(n);
+    for (const auto& e : edges) {
+        if (e.dist > r) break;  // edges are sorted by distance
+        fwd[std::min(e.i, e.j)].push_back(std::max(e.i, e.j));
+    }
+    for (auto& list : fwd) std::sort(list.begin(), list.end());
+    return fwd;
+}
+
+/// Count triangles {a<b<c} whose three edges have dist <= r, stopping at
+/// `limit` (the count saturates there: "count-first, saturating at the
+/// remaining capacity plus one").
+uint64_t count_triangles(const std::vector<FiltEdge>& edges, uint32_t n,
+                         float r, uint64_t limit) {
+    const auto fwd = forward_adjacency(edges, n, r);
+    uint64_t count = 0;
+    for (uint32_t a = 0; a < n; ++a) {
+        const auto& fa = fwd[a];
+        for (std::size_t bi = 0; bi < fa.size(); ++bi) {
+            const auto& fb = fwd[fa[bi]];
+            // c ∈ fwd[a] ∩ fwd[b], c > b (fwd[a] beyond position bi).
+            auto x = fa.begin() + static_cast<std::ptrdiff_t>(bi) + 1;
+            auto y = fb.begin();
+            while (x != fa.end() && y != fb.end()) {
+                if (*x < *y) ++x;
+                else if (*y < *x) ++y;
+                else {
+                    if (++count >= limit) return count;
+                    ++x;
+                    ++y;
+                }
+            }
+        }
+    }
+    return count;
 }
 
 } // anonymous namespace
@@ -311,54 +377,40 @@ static std::vector<PersistenceInterval> compute_dim1(
 
     if (num_edges == 0) return intervals;
 
-    // Step 2: Enumerate triangles.
-    // A triangle (a, b, c) exists when all three edges (a,b), (a,c), (b,c)
-    // are in the filtration. Its birth time = max edge weight.
+    // Step 2: Enumerate EVERY triangle through the threshold. The caller
+    // has already counted them against max_triangles (count-first), so
+    // nothing is dropped here: a partial triangle set would create cycles
+    // the Rips complex does not have.
     std::vector<FiltTriangle> triangles;
-    triangles.reserve(std::min(max_triangles, num_edges * 2));
-
-    // Build adjacency list for edges within threshold
-    std::vector<std::vector<uint32_t>> adj(n);
-    for (uint32_t ei = 0; ei < num_edges; ++ei) {
-        auto& e = edges[ei];
-        adj[e.i].push_back(e.j);
-        adj[e.j].push_back(e.i);
-    }
-
-    for (uint32_t a = 0; a < n && triangles.size() < max_triangles; ++a) {
-        for (uint32_t ai = 0; ai < adj[a].size(); ++ai) {
-            uint32_t b = adj[a][ai];
-            if (b <= a) continue; // enforce a < b < c
-            for (uint32_t bi = 0; bi < adj[b].size(); ++bi) {
-                uint32_t c = adj[b][bi];
-                if (c <= b) continue;
-                // Check if edge (a, c) exists
-                auto it_ac = edge_idx_map.find(edge_key(a, c));
-                if (it_ac == edge_idx_map.end()) continue;
-
-                auto it_ab = edge_idx_map.find(edge_key(a, b));
-                auto it_bc = edge_idx_map.find(edge_key(b, c));
-                if (it_ab == edge_idx_map.end() || it_bc == edge_idx_map.end())
-                    continue;
-
-                float max_dist = std::max({
-                    edges[it_ab->second].dist,
-                    edges[it_bc->second].dist,
-                    edges[it_ac->second].dist});
-
-                if (max_threshold > 0.0f && max_dist > max_threshold) continue;
-
-                triangles.push_back(FiltTriangle{
-                    .dist = max_dist,
-                    .v0 = a, .v1 = b, .v2 = c,
-                    .edge_01 = it_ab->second,
-                    .edge_02 = it_ac->second,
-                    .edge_12 = it_bc->second,
-                });
-
-                if (triangles.size() >= max_triangles) break;
+    triangles.reserve(max_triangles);
+    {
+        const float r = max_threshold > 0.0f ? max_threshold : kInfiniteBar;
+        const auto fwd = forward_adjacency(
+            std::vector<FiltEdge>(edges.begin(), edges.begin() + num_edges), n, r);
+        for (uint32_t a = 0; a < n; ++a) {
+            const auto& fa = fwd[a];
+            for (std::size_t bi = 0; bi < fa.size(); ++bi) {
+                const uint32_t b = fa[bi];
+                const auto& fb = fwd[b];
+                auto x = fa.begin() + static_cast<std::ptrdiff_t>(bi) + 1;
+                auto y = fb.begin();
+                while (x != fa.end() && y != fb.end()) {
+                    if (*x < *y) { ++x; continue; }
+                    if (*y < *x) { ++y; continue; }
+                    const uint32_t c = *x;
+                    ++x;
+                    ++y;
+                    const uint32_t ab = edge_idx_map.at(edge_key(a, b));
+                    const uint32_t ac = edge_idx_map.at(edge_key(a, c));
+                    const uint32_t bc = edge_idx_map.at(edge_key(b, c));
+                    triangles.push_back(FiltTriangle{
+                        .dist = std::max({edges[ab].dist, edges[ac].dist,
+                                          edges[bc].dist}),
+                        .v0 = a, .v1 = b, .v2 = c,
+                        .edge_01 = ab, .edge_02 = ac, .edge_12 = bc,
+                    });
+                }
             }
-            if (triangles.size() >= max_triangles) break;
         }
     }
     std::sort(triangles.begin(), triangles.end());
@@ -520,50 +572,110 @@ static std::vector<PersistenceInterval> compute_dim1(
 
 // ---- Public API: compute_persistence ----------------------------------------
 
+const char* homology_status_name(HomologyStatus s) noexcept {
+    switch (s) {
+    case HomologyStatus::Complete:     return "complete";
+    case HomologyStatus::Truncated:    return "truncated";
+    case HomologyStatus::H1Refused:    return "h1_refused";
+    case HomologyStatus::InvalidInput: return "invalid_input";
+    }
+    return "unknown";
+}
+
+PersistenceReport compute_persistence_report(
+    const std::function<float(uint32_t, uint32_t)>& distance_fn,
+    uint32_t n,
+    const HomologyConfig& config) {
+    PersistenceReport rep;
+    if (config.max_threshold > 0.0f) rep.requested_radius = config.max_threshold;
+    if (n < 2) {
+        // Single point or empty: one component, no features
+        if (n == 1) {
+            rep.intervals = {{.dimension = 0,
+                              .birth = 0.0f,
+                              .death = kInfiniteBar,
+                              .birth_simplex = {0},
+                              .death_simplex = {}}};
+        }
+        return rep;
+    }
+
+    // Step 1: the edge filtration, cut at a whole grade.
+    Filtration filt = build_edge_filtration(distance_fn, n, config);
+    if (!filt.error.empty()) {
+        rep.status = HomologyStatus::InvalidInput;
+        rep.detail = filt.error;
+        return rep;
+    }
+    const auto& edges = filt.edges;
+    const float threshold = filt.threshold;
+    rep.candidate_pairs = filt.candidates;
+    rep.edges = edges.size();
+    rep.completed_radius = threshold;
+    if (filt.truncated) {
+        rep.status = HomologyStatus::Truncated;
+        rep.detail = "edge cap " + std::to_string(config.max_edges) +
+                     " reached: exact through radius " + std::to_string(threshold) +
+                     "; the grade at " + std::to_string(filt.first_excluded) +
+                     " and above was not processed";
+    }
+
+    // Step 2: dimension 0 (needs no triangles).
+    auto dim0 = compute_dim0(edges, n, threshold);
+
+    // Step 3: dimension 1, only when EVERY triangle fits (count first).
+    std::vector<PersistenceInterval> dim1;
+    if (config.max_dimension >= 1 && n >= 3) {
+        const uint64_t cap = config.max_triangles;
+        const float r = threshold > 0.0f ? threshold : kInfiniteBar;
+        // Preflight a zero limit: no enumeration at all (count saturates
+        // at 1 immediately when any triangle exists).
+        rep.triangles_counted = count_triangles(edges, n, r, cap + 1);
+        if (rep.triangles_counted > cap) {
+            // Suggest the largest whole grade whose triangles fit.
+            std::vector<float> grades;
+            for (const auto& e : edges) {
+                if (grades.empty() || grades.back() != e.dist) grades.push_back(e.dist);
+            }
+            std::size_t lo = 0, hi = grades.size();  // answer in [0, hi)
+            while (lo < hi) {
+                const std::size_t mid = (lo + hi) / 2;
+                if (count_triangles(edges, n, grades[mid], cap + 1) <= cap) lo = mid + 1;
+                else hi = mid;
+            }
+            rep.suggested_radius = lo > 0 ? grades[lo - 1] : 0.0f;
+            rep.status = HomologyStatus::H1Refused;
+            rep.detail = "H1 refused: more than " + std::to_string(cap) +
+                         " triangles through radius " + std::to_string(threshold) +
+                         " (" + std::to_string(edges.size()) +
+                         " edges); try threshold=" +
+                         std::to_string(rep.suggested_radius) +
+                         " or a smaller sample. H0 is exact." +
+                         (filt.truncated ? " " + rep.detail : std::string{});
+        } else {
+            dim1 = compute_dim1(edges, n, threshold, config.max_triangles);
+            rep.triangles = rep.triangles_counted;
+        }
+    }
+
+    // Combine; a total order keeps equal-birth bars deterministic.
+    rep.intervals.reserve(dim0.size() + dim1.size());
+    rep.intervals.insert(rep.intervals.end(), dim0.begin(), dim0.end());
+    rep.intervals.insert(rep.intervals.end(), dim1.begin(), dim1.end());
+    std::sort(rep.intervals.begin(), rep.intervals.end(), [](auto& a, auto& b) {
+        if (a.dimension != b.dimension) return a.dimension < b.dimension;
+        if (a.birth != b.birth) return a.birth < b.birth;
+        if (a.death != b.death) return a.death < b.death;
+        return a.birth_simplex < b.birth_simplex;
+    });
+    return rep;
+}
+
 std::vector<PersistenceInterval> compute_persistence(
     const std::function<float(uint32_t, uint32_t)>& distance_fn,
     uint32_t n,
     const HomologyConfig& config) {
-
-    if (n < 2) {
-        // Single point or empty: one component, no features
-        if (n == 1) {
-            return {{.dimension = 0,
-                     .birth = 0.0f,
-                     .death = kInfiniteBar,
-                     .birth_simplex = {0},
-                     .death_simplex = {}}};
-        }
-        return {};
-    }
-
-    // Step 1: Build and sort the edge filtration (bounded max-heap
-    // truncation + threshold; see build_edge_filtration).
-    Filtration filt = build_edge_filtration(distance_fn, n, config);
-    auto& edges = filt.edges;
-    const float threshold = filt.threshold;
-
-    // Step 2: Compute dim 0 persistence
-    auto dim0 = compute_dim0(edges, n, threshold);
-
-    // Step 3: Compute dim 1 persistence (if requested)
-    std::vector<PersistenceInterval> dim1;
-    if (config.max_dimension >= 1 && n >= 3) {
-        dim1 = compute_dim1(edges, n, threshold, config.max_triangles);
-    }
-
-    // Combine and sort
-    std::vector<PersistenceInterval> result;
-    result.reserve(dim0.size() + dim1.size());
-    result.insert(result.end(), dim0.begin(), dim0.end());
-    result.insert(result.end(), dim1.begin(), dim1.end());
-
-    std::sort(result.begin(), result.end(), [](auto& a, auto& b) {
-        if (a.dimension != b.dimension) return a.dimension < b.dimension;
-        return a.birth < b.birth;
-    });
-
-    return result;
+    return compute_persistence_report(distance_fn, n, config).intervals;
 }
 
 std::vector<PersistenceInterval> compute_persistence(
@@ -608,8 +720,10 @@ std::vector<float> compute_dim0_merge_heights(
     std::vector<float> heights(n, kInfiniteBar);
     if (n < 2) return heights;
 
-    // Same filtration as compute_persistence (bounded heap + threshold).
+    // Same filtration as compute_persistence (bounded heap, whole-grade
+    // cut, threshold). Invalid distances leave every height infinite.
     const Filtration filt = build_edge_filtration(distance_fn, n, config);
+    if (!filt.error.empty()) return heights;
 
     // Replay the merges in filtration order, attributing each merge height
     // to every member of the dying component.

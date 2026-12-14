@@ -107,6 +107,17 @@ struct HomologyResult {
     float    max_persistence_0 = 0.0f;
     float    max_persistence_1 = 0.0f;
     std::string barcode_text;         ///< Formatted barcode display
+    // Report (spec v1.1 TDA-01): what was computed and where it stopped.
+    std::string status;               ///< systems::homology_status_name()
+    std::string detail;               ///< Stop reason / refusal, if any
+    std::string input_space;          ///< "vectors (L2)" or "graph edges (flag complex)"
+    uint32_t sample = 0;              ///< Rows computed (the first `sample` nodes)
+    uint32_t nodes  = 0;              ///< Nodes in the graph
+    float    requested_radius = 0.0f; ///< 0 = automatic (all finite pairs)
+    float    completed_radius = 0.0f; ///< Last whole grade processed
+    uint64_t edges = 0;
+    uint64_t triangles = 0;
+    float    suggested_radius = 0.0f; ///< h1_refused: a radius that fits
 };
 
 /// Sheaf consistency result.

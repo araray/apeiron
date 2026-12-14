@@ -1233,6 +1233,14 @@ NB_MODULE(_native, m) {
                         d["max_persistence_0"] = payload.max_persistence_0;
                         d["max_persistence_1"] = payload.max_persistence_1;
                         d["barcode_text"] = payload.barcode_text;
+                        d["status"] = payload.status;
+                        d["detail"] = payload.detail;
+                        d["input_space"] = payload.input_space;
+                        d["sample"] = payload.sample;
+                        d["completed_radius"] = payload.completed_radius;
+                        d["edges"] = payload.edges;
+                        d["triangles"] = payload.triangles;
+                        d["suggested_radius"] = payload.suggested_radius;
                         return d;
                     } else if constexpr (std::is_same_v<T,
                                                     aq::ConsistencyQueryResult>) {

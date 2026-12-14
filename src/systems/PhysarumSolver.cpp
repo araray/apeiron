@@ -428,7 +428,10 @@ PhysarumResult PhysarumSolver::solve_impl(const core::Graph& graph,
     if (!r.converged) {
         return fail(PathStatus::NotConverged,
                     "field did not converge within " +
-                        std::to_string(cfg.iterations) + " updates");
+                        std::to_string(cfg.iterations) +
+                        " updates; near-equal routes converge slowly — raise "
+                        "iterations= (e.g. " + std::to_string(cfg.iterations * 2) +
+                        ") or eta=");
     }
     if (!solve_field()) return fail(PathStatus::NumericalFailure, r.detail);
 

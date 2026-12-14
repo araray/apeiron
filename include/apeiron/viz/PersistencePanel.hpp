@@ -15,8 +15,8 @@
 //   - Compute is on demand ("Compute from graph" button), straight from
 //     the snapshot through systems::compute_persistence with the
 //     HOMOLOGY command's graph-distance parity (Executor.cpp: an edge
-//     in either orientation contributes its `length`, everything else is
-//     100.0f). The snapshot's own persistence_bars field is IGNORED:
+//     in either orientation contributes its `length`, every other pair is
+//     an absent edge, +inf). The snapshot's own persistence_bars field is IGNORED:
 //     the factory never populates it (GraphSnapshot.hpp honest-scope
 //     note), and on-demand compute keeps the panel and the command bar
 //     on one code path.
@@ -88,7 +88,8 @@ public:
     /// Snapshot distance with the HOMOLOGY graph-fallback parity
     /// (Executor.cpp:1549-1557): an edge matching the pair in EITHER
     /// orientation contributes that edge's `length` field (never its
-    /// weight), any other pair is the 100.0f "disconnected" distance.
+    /// weight); any other pair is absent (+inf: a flag complex keeps absent
+    /// edges absent, spec TDA-01 — the retired 100.0f stand-in is gone).
     /// Corrupt edges (an endpoint >= nodes.size()) are skipped by the
     /// snapshot-wide convention; the first stored match wins, matching the
     /// executor's first-adjacency-hit scan. Straightforward scan —
@@ -96,7 +97,8 @@ public:
     [[nodiscard]] static float snapshot_distance(
         const core::GraphSnapshot& snap, uint32_t i, uint32_t j) {
         const std::size_t n = snap.nodes.size();
-        if (i >= n || j >= n) return 100.0f;  // out-of-range pair: no edge
+        constexpr float kAbsent = std::numeric_limits<float>::infinity();
+        if (i >= n || j >= n) return kAbsent;  // out-of-range pair: no edge
         for (const auto& e : snap.edges) {
             if (e.source >= n || e.target >= n) continue;  // corrupt
             if ((e.source == i && e.target == j) ||
@@ -104,7 +106,7 @@ public:
                 return e.length;
             }
         }
-        return 100.0f;
+        return kAbsent;
     }
 
     /// On-demand compute: build the O(1) edge-length lookup (packed
@@ -132,7 +134,11 @@ public:
         }
         const auto dist = [&lengths, &pack](uint32_t i, uint32_t j) -> float {
             const auto it = lengths.find(pack(i, j));
-            return it != lengths.end() ? it->second : 100.0f;
+            // Absent edges stay absent (spec TDA-01): +inf, never a
+            // substituted distance.
+            return it != lengths.end()
+                       ? it->second
+                       : std::numeric_limits<float>::infinity();
         };
         return systems::compute_persistence(
             dist, static_cast<uint32_t>(n), config);
