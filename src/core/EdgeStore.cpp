@@ -376,6 +376,12 @@ EdgeStore::SaveResult EdgeStore::save_graph(HyperArena& arena,
     }
     sb.edge_store_used = static_cast<uint64_t>(needed);
     sb.edge_count = static_cast<uint64_t>(recs.size());
+    // Version gate (spec STO-04): symmetric records need a reader that
+    // knows them, so the file says so where every older build looks
+    // first. A store without them stays readable by those builds.
+    const bool any_symmetric = std::any_of(recs.begin(), recs.end(),
+                                           [](const Record& r) { return record_symmetric(r); });
+    sb.version = any_symmetric ? kArenaVersionSymmetricEdges : kArenaVersion;
     // Every save is a commitment: a zero count now means committed empty
     // (kSbFlagEdgeStoreCommitted, spec STO-04).
     sb.sb_flags |= kSbFlagEdgeStoreCommitted;

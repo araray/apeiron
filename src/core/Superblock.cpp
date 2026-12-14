@@ -22,7 +22,7 @@ const char *validate_superblock(const Superblock &sb) noexcept {
   if (sb.magic != kArenaMagic) {
     return "Invalid magic bytes (expected 'APRN')";
   }
-  if (sb.version != kArenaVersion) {
+  if (sb.version < kArenaVersion || sb.version > kArenaVersionMax) {
     return "Unsupported arena version";
   }
   if (sb.entity_capacity == 0) {

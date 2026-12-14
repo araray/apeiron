@@ -42,8 +42,19 @@ inline constexpr ComponentTypeId kInvalidComponentType = std::numeric_limits<Com
 /// Magic bytes stored in the Superblock header ('APRN' as little-endian u32).
 inline constexpr uint32_t kArenaMagic = 0x4E525041;
 
-/// Current arena format version.
+/// Arena format version a file is created with, and the version of any
+/// file whose edge store holds no symmetric records.
 inline constexpr uint32_t kArenaVersion = 1;
+
+/// Version stamped on a file whose edge store holds symmetric records
+/// (EdgeStore::kSymmetricBit, spec GRA-01). Builds before those records
+/// accept only version 1, so they refuse such a file instead of loading
+/// one arc per pair (spec STO-04: a version gate until every old reader
+/// can honor the encoding; conformance review 7fea3c6, finding 04).
+inline constexpr uint32_t kArenaVersionSymmetricEdges = 2;
+
+/// Highest arena version this build reads.
+inline constexpr uint32_t kArenaVersionMax = kArenaVersionSymmetricEdges;
 
 /// Typical CPU cache-line size used for alignment hints.
 inline constexpr std::size_t kCacheLineSize = 64;

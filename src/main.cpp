@@ -368,6 +368,25 @@ int cmd_info(const std::string &path_str) {
               << "  File size:       " << file_size << " bytes ("
               << (file_size / (1024 * 1024)) << " MiB)\n";
 
+    // Files written between the symmetric records and their version gate
+    // carry them under version 1, which builds older than the records
+    // misread as one arc per pair. Any save stamps the right version.
+    if (sb.version < apeiron::kArenaVersionSymmetricEdges) {
+      if (auto store = apeiron::core::EdgeStore::attach(arena)) {
+        uint64_t symmetric = 0;
+        for (const auto &r : store->records()) {
+          symmetric += apeiron::core::EdgeStore::record_symmetric(r) ? 1 : 0;
+        }
+        if (symmetric > 0) {
+          std::cout << "  Note: " << symmetric
+                    << " symmetric edge records under format version " << sb.version
+                    << "; builds that predate them read one arc per pair. aprn graph build "
+                       "resaves it with version "
+                    << apeiron::kArenaVersionSymmetricEdges << ".\n";
+        }
+      }
+    }
+
     // HNSW statistics: read the persisted header directly. Constructing an
     // HNSWIndex here would be wrong anyway — its constructor writes
     // graph_used, which a read-only mapping forbids.
@@ -1199,7 +1218,7 @@ int cmd_doctor(int argc, char *argv[], const std::string &config_path) {
     w.key("viz");        w.value(build.viz);
     w.key("plugins");    w.value(build.plugins);
     w.key("cql_dialect"); w.value(build.cql_dialect);
-    w.key("arena_format"); w.value(apeiron::kArenaVersion);
+    w.key("arena_format"); w.value(apeiron::kArenaVersionMax);
     w.end_object();
     w.key("ipc");
     w.begin_object();
@@ -1265,7 +1284,8 @@ int cmd_doctor(int argc, char *argv[], const std::string &config_path) {
             << "  Optional parts: tui " << (tui ? "yes" : "no") << ", viz "
             << (build.viz ? "yes" : "no") << ", plugins "
             << (build.plugins ? "yes" : "no") << "\n"
-            << "  Formats: arena v" << apeiron::kArenaVersion << ", "
+            << "  Formats: arena v" << apeiron::kArenaVersion << "-"
+            << apeiron::kArenaVersionMax << ", "
             << build.cql_dialect << "\n"
             << "Live IPC\n"
             << "  Transport: " << build.ipc_transport
@@ -1407,6 +1427,29 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
   }
 
   // build
+  // A store with symmetric records saved under version 1 (before the
+  // version gate) is resaved, which stamps the version older readers refuse.
+  if (session->graph_source() == Source::Loaded &&
+      session->arena().superblock().version < apeiron::kArenaVersionSymmetricEdges) {
+    bool symmetric = false;
+    if (auto store = apeiron::core::EdgeStore::attach(session->arena())) {
+      for (const auto &r : store->records()) {
+        if (apeiron::core::EdgeStore::record_symmetric(r)) { symmetric = true; break; }
+      }
+    }
+    if (symmetric) {
+      if (!session->persist_edges()) {
+        std::cerr << "Error: could not resave the edge store to stamp its version\n";
+        return 1;
+      }
+      session->arena().flush();
+      std::cout << "Edge store resaved: format version "
+                << session->arena().superblock().version
+                << " (symmetric records; older builds now refuse the file instead of "
+                   "reading half the arcs)\n";
+      return 0;
+    }
+  }
   switch (session->graph_source()) {
   case Source::Loaded:
   case Source::CommittedEmpty:
