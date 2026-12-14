@@ -416,6 +416,35 @@ TEST(PathfindStatus, IterationCapIsLimitWithDiagnosticAndNoRoute)
 }
 
 // ---------------------------------------------------------------------------
+// HOMOLOGY radius semantics (spec TDA-01, Part 15; review 7fea3c6 finding 09)
+// ---------------------------------------------------------------------------
+
+TEST(HomologyRadius, OmittedZeroAndNegativeAreDistinct)
+{
+    auto g = ring(6);  // unit-length edges
+    auto exec = make(&g);
+    const auto full = exec.run("HOMOLOGY");
+    ASSERT_TRUE(full.success) << full.message;
+    const auto& f = std::get<HomologyResult>(full.data);
+    EXPECT_EQ(f.betti_0, 1u);  // the ring is connected over the full range
+
+    const auto zero = exec.run("HOMOLOGY threshold=0");
+    ASSERT_TRUE(zero.success) << zero.message;
+    const auto& z = std::get<HomologyResult>(zero.data);
+    EXPECT_EQ(z.betti_0, 6u);  // grade zero: no edge has entered
+    EXPECT_EQ(z.requested_radius, 0.0f);
+    EXPECT_EQ(z.edges, 0u);
+
+    // -1 stays the v1 spelling of the full range; other negatives fail.
+    const auto legacy = exec.run("HOMOLOGY threshold=-1");
+    ASSERT_TRUE(legacy.success);
+    EXPECT_EQ(std::get<HomologyResult>(legacy.data).betti_0, 1u);
+    const auto bad = exec.run("HOMOLOGY threshold=-2");
+    EXPECT_FALSE(bad.success);
+    EXPECT_EQ(bad.status, Status::InvalidInput);
+}
+
+// ---------------------------------------------------------------------------
 // The typed C call's argument contract (spec v1.1 API-02)
 // ---------------------------------------------------------------------------
 

@@ -1958,12 +1958,22 @@ TEST_F(CQLExecutorTest, SnapshotExportStubReceivesAllFlags) {
     Executor exec(ctx);
     auto result = exec.run(
         "EXPORT SNAPSHOT INTO \"" + out.string() +
-        "\" format=json layout=false persistence=true mapper=true");
+        "\" format=json layout=false persistence=false mapper=false");
     EXPECT_TRUE(result.success);
     EXPECT_EQ(seen_format, "json");
     EXPECT_FALSE(seen_layout);
-    EXPECT_TRUE(seen_persistence);
-    EXPECT_TRUE(seen_mapper);
+    EXPECT_FALSE(seen_persistence);
+    EXPECT_FALSE(seen_mapper);
+
+    // Persistence and Mapper blocks are not produced yet: asking for them
+    // is refused before the hook runs (review 7fea3c6 finding 09).
+    seen_format.clear();
+    for (const char* flag : {"persistence=true", "mapper=true"}) {
+        auto refused = exec.run("EXPORT SNAPSHOT INTO \"" + out.string() + "\" format=json " + flag);
+        EXPECT_FALSE(refused.success) << flag;
+        EXPECT_EQ(refused.status, Status::Unavailable) << flag;
+    }
+    EXPECT_TRUE(seen_format.empty());
 }
 
 TEST_F(CQLExecutorTest, SnapshotExportDefaultPathsFollowFormat) {

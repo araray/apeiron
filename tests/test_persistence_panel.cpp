@@ -160,7 +160,7 @@ TEST(PersistencePanelCompute, PathGraphBetti0OneNoDim1Bars) {
     snap.edges.push_back(make_edge(0, 1, 1.0f));
     snap.edges.push_back(make_edge(1, 2, 2.0f));
 
-    const auto ivs = PersistencePanel::compute_from_snapshot(snap);
+    const auto ivs = PersistencePanel::compute_from_snapshot(snap).intervals;
     const auto stats = apeiron::systems::persistence_stats(ivs);
 
     // Dim 0: merges at 1.0 and 2.0, one component survives forever.
@@ -181,7 +181,7 @@ TEST(PersistencePanelCompute, CompleteTriangleHasNoDim1Bars) {
     snap.edges.push_back(make_edge(0, 2, 2.0f));
     snap.edges.push_back(make_edge(1, 2, 3.0f));
 
-    const auto ivs = PersistencePanel::compute_from_snapshot(snap);
+    const auto ivs = PersistencePanel::compute_from_snapshot(snap).intervals;
     const auto stats = apeiron::systems::persistence_stats(ivs);
 
     EXPECT_EQ(stats.betti_0, 1u);
@@ -201,7 +201,7 @@ TEST(PersistencePanelCompute, SquareWithoutDiagonalsKeepsAnOpenLoop) {
     snap.edges.push_back(make_edge(2, 3, 3.0f));
     snap.edges.push_back(make_edge(0, 3, 4.0f));
 
-    const auto ivs = PersistencePanel::compute_from_snapshot(snap);
+    const auto ivs = PersistencePanel::compute_from_snapshot(snap).intervals;
     const auto stats = apeiron::systems::persistence_stats(ivs);
 
     EXPECT_EQ(stats.betti_0, 1u);
@@ -230,7 +230,7 @@ TEST(PersistencePanelCompute, SquareCompletesAtSqrt2) {
     snap.edges.push_back(make_edge(0, 2, d));
     snap.edges.push_back(make_edge(1, 3, d));
 
-    const auto ivs = PersistencePanel::compute_from_snapshot(snap);
+    const auto ivs = PersistencePanel::compute_from_snapshot(snap).intervals;
     ASSERT_EQ(count_dim(ivs, 1), 1u);
     for (const auto& iv : ivs) {
         if (iv.dimension != 1) continue;
@@ -242,7 +242,7 @@ TEST(PersistencePanelCompute, SquareCompletesAtSqrt2) {
 TEST(PersistencePanelCompute, TwoDisconnectedNodesStayTwoComponents) {
     GraphSnapshot snap = plain_snapshot(2);  // no edges at all
 
-    const auto ivs = PersistencePanel::compute_from_snapshot(snap);
+    const auto ivs = PersistencePanel::compute_from_snapshot(snap).intervals;
     // No edge, no merge: two eternal components (the retired 100.0f
     // stand-in used to merge them at 100).
     ASSERT_EQ(ivs.size(), std::size_t{2});
@@ -440,7 +440,7 @@ TEST(PersistencePanelEndToEnd, ComputedBarsHighlightTheirFeature) {
     snap.edges.push_back(make_edge(0, 2, 5.0f));
     snap.edges.push_back(make_edge(1, 3, 5.0f));
 
-    const auto ivs = PersistencePanel::compute_from_snapshot(snap);
+    const auto ivs = PersistencePanel::compute_from_snapshot(snap).intervals;
     const PersistenceInterval* loop = nullptr;
     for (const auto& iv : ivs) {
         if (iv.dimension == 1) loop = &iv;
@@ -635,4 +635,34 @@ TEST(PersistencePanelPick, BarcodeNoCandidateIsNpos) {
     EXPECT_EQ(PersistencePanel::nearest_barcode_bar(finite_only, 1e9f, 0, 5,
                                                 10, 5, 100),
               PersistencePanel::npos);
+}
+
+// ---- A refused H1 is reported, not shown as "no loops" (review 7fea3c6 #09) --
+
+TEST(PersistencePanelCompute, RefusedH1IsReportedNotEmpty) {
+    // 110 vertices: a unit square 0-1-2-3 and every other pair at 2.0.
+    // The square's loop is born at 1 and dies at 2. The full flag complex
+    // has C(110,3) = 215,820 triangles.
+    constexpr uint32_t n = 110;
+    GraphSnapshot snap = plain_snapshot(n);
+    const auto side = [](uint32_t a, uint32_t b) {
+        return (a < 4 && b < 4 && (b - a == 1 || b - a == 3));
+    };
+    for (uint32_t a = 0; a < n; ++a) {
+        for (uint32_t b = a + 1; b < n; ++b) {
+            snap.edges.push_back(make_edge(a, b, side(a, b) ? 1.0f : 2.0f));
+        }
+    }
+    apeiron::systems::HomologyConfig small;
+    small.max_edges = 10000;
+    small.max_triangles = 200000;
+    const auto refused = PersistencePanel::compute_from_snapshot(snap, small);
+    EXPECT_EQ(refused.status, apeiron::systems::HomologyStatus::H1Refused);
+    EXPECT_EQ(count_dim(refused.intervals, 1), 0u);  // absent bars, status says why
+
+    apeiron::systems::HomologyConfig enough = small;
+    enough.max_triangles = 250000;
+    const auto full = PersistencePanel::compute_from_snapshot(snap, enough);
+    EXPECT_EQ(full.status, apeiron::systems::HomologyStatus::Complete);
+    EXPECT_EQ(count_dim(full.intervals, 1), 1u);  // the real loop
 }
