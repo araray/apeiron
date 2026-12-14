@@ -569,6 +569,7 @@ TEST_F(IngestTest, GraphUsesRealEntityIdsWhenNonContiguous) {
     };
 
     IngestConfig cfg;
+    cfg.accept_unknown_lineage = true;  // raw allocations: no ledger
     cfg.chunk.chunk_size = 256;
     cfg.chunk.min_chunk_len = 5;
     cfg.build_graph = true;

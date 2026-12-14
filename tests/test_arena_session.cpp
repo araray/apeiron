@@ -485,6 +485,7 @@ TEST_F(ArenaSessionTest, SearchTranslatesEntityIdsToNodeIds) {
     auto embedder =
         std::make_unique<systems::StubEmbeddingProvider>(kDim, kSeed);
     systems::IngestConfig cfg;
+    cfg.accept_unknown_lineage = true;  // raw allocations: no ledger
     cfg.chunk.chunk_size = 256;
     cfg.chunk.min_chunk_len = 5;
     cfg.build_graph = true;

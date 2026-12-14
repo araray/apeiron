@@ -21,7 +21,9 @@
 
 #include "apeiron/ArenaSession.hpp"
 #include "apeiron/core/Digest.hpp"
+#include "apeiron/core/EdgeStore.hpp"
 #include "apeiron/core/HyperArena.hpp"
+#include "apeiron/systems/Curation.hpp"
 #include "apeiron/systems/Ingest.hpp"
 #include "apeiron/systems/Lineage.hpp"
 
@@ -29,6 +31,7 @@
 
 #include <gtest/gtest.h>
 
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -767,4 +770,127 @@ TEST(ResumeCheckpoint, ChangedIdentityRefusesAndOnlyCompatibleRunsCount)
     plan = systems::plan_resume({}, 512, 64, 32, stub, {"d1"});
     EXPECT_TRUE(plan.refusal.empty());
     EXPECT_EQ(plan.skipped, 0u);
+}
+
+// ---- Source revisions (review 7fea3c6 finding 05; ID-01, ING-03) ----------
+
+TEST(SourceRevision, CoversFieldsAndVectorsNotKeyOrder)
+{
+    const std::string text = "a note about the river";
+    // Text only: the text digest, so older ledgers still match.
+    EXPECT_EQ(systems::source_revision(text, "", {}), hex_of(text));
+    const auto y2020 = systems::source_revision(text, R"({"year":2020,"site":"a"})", {});
+    EXPECT_NE(y2020, hex_of(text));
+    EXPECT_EQ(systems::source_revision(text, R"({"site":"a","year":2020})", {}), y2020);
+    EXPECT_NE(systems::source_revision(text, R"({"year":2026,"site":"a"})", {}), y2020);
+    EXPECT_NE(systems::source_revision(text, R"({"year":null,"site":"a"})", {}),
+              systems::source_revision(text, R"({"site":"a"})", {}));
+    const std::vector<float> v{1.0f, 0.0f};
+    const std::vector<float> w{1.0f, 0.5f};
+    EXPECT_NE(systems::source_revision(text, "", v), hex_of(text));
+    EXPECT_NE(systems::source_revision(text, "", v), systems::source_revision(text, "", w));
+}
+
+TEST(SourceRevision, ResumeIngestsAChangedYearAndCountsOccurrences)
+{
+    TempFile arena_file(".aprn");
+    core::ArenaOptions opts;
+    opts.path = arena_file.path();
+    opts.size_mb = 8;
+    opts.entity_capacity = 1024;
+    systems::IngestConfig cfg;
+    cfg.hnsw.dim = kDim;
+    systems::StructuredDocument doc{"a field note about the river delta in spring", {},
+                                    R"({"year":2020})"};
+    {
+        core::HyperArena arena(opts);
+        systems::IngestPipeline pipeline(
+            arena, std::make_unique<systems::StubEmbeddingProvider>(kDim, 1), cfg);
+        ASSERT_TRUE(pipeline.ingest_structured({doc}).has_value());
+    }
+    const auto runs = systems::recorded_runs(arena_file.path());
+    ASSERT_EQ(runs.size(), 1u);
+    systems::StubEmbeddingProvider stub(kDim, 1);
+    const auto profile = systems::representation_profile(stub, cfg);
+    const auto plan_for = [&](const std::vector<std::string>& revisions) {
+        return systems::plan_resume(runs, cfg.chunk.chunk_size, cfg.chunk.chunk_overlap,
+                                    cfg.chunk.min_chunk_len, profile, revisions);
+    };
+    const auto same = systems::source_revision(doc.text, R"({"year":2020})", {});
+    const auto edited = systems::source_revision(doc.text, R"({"year":2026})", {});
+    EXPECT_EQ(runs[0].source_digests, std::vector<std::string>{same});
+    EXPECT_EQ(plan_for({same}).skipped, 1u);        // unchanged retry: a receipt
+    EXPECT_EQ(plan_for({edited}).skipped, 0u);      // the edit is ingested
+    EXPECT_EQ(plan_for({hex_of(doc.text)}).skipped, 0u);  // text alone is not the source
+    // One recorded occurrence vouches for one input occurrence.
+    EXPECT_EQ(plan_for({same, same}).skip, (std::vector<bool>{true, false}));
+}
+
+// ---- A missing ledger is unknown lineage (review 7fea3c6 finding 06) -------
+
+TEST(UnknownLineage, ExtensionWithoutALedgerIsRefusedUnlessAccepted)
+{
+    TempFile arena_file(".aprn");
+    core::ArenaOptions opts;
+    opts.path = arena_file.path();
+    opts.size_mb = 8;
+    opts.entity_capacity = 1024;
+    systems::IngestConfig cfg;
+    cfg.hnsw.dim = kDim;
+    core::HyperArena arena(opts);
+    const auto run = [&](const std::string& text, bool accept) {
+        auto c = cfg;
+        c.accept_unknown_lineage = accept;
+        systems::IngestPipeline pipeline(
+            arena, std::make_unique<systems::StubEmbeddingProvider>(kDim, 1), c);
+        return pipeline.ingest_structured({{text, {}, ""}});
+    };
+    ASSERT_TRUE(run("the first note talks about rivers for a while", false).has_value());
+    std::filesystem::remove(systems::lineage_path(arena_file.path()));
+    const uint64_t before = arena.superblock().entity_count;
+
+    const auto refused = run("the second note talks about mountains for a while", false);
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_NE(refused.error().find("unknown lineage"), std::string::npos) << refused.error();
+    EXPECT_EQ(arena.superblock().entity_count, before);
+
+    ASSERT_TRUE(run("the second note talks about mountains for a while", true).has_value());
+    EXPECT_TRUE(systems::last_recorded_run(arena_file.path()).has_value());
+    // From then on the recorded profile is checked again, without the flag.
+    EXPECT_TRUE(run("the third note talks about snow for a while", false).has_value());
+}
+
+// ---- Field edits advance the result generation (finding 05, ARC-01) --------
+
+TEST(SourceRevision, FieldEditAdvancesTheGeneration)
+{
+    TempFile arena_file(".aprn");
+    {
+        core::ArenaOptions opts;
+        opts.path = arena_file.path();
+        opts.size_mb = 8;
+        opts.entity_capacity = 1024;
+        core::HyperArena arena(opts);
+        systems::IngestConfig cfg;
+        cfg.hnsw.dim = kDim;
+        systems::IngestPipeline pipeline(
+            arena, std::make_unique<systems::StubEmbeddingProvider>(kDim, 1), cfg);
+        ASSERT_TRUE(pipeline
+                        .ingest_structured({{"a note about the river", {}, R"({"year":2019})"},
+                                            {"a note about the sea", {}, R"({"year":2021})"}})
+                        .has_value());
+        ASSERT_TRUE(core::EdgeStore::save_graph(arena, pipeline.graph()).ok);
+        arena.flush();
+    }
+    auto s = ArenaSession::open(arena_file.string());
+    ASSERT_TRUE(s.has_value());
+    query::Executor exec(s->executor_context());
+    const auto before = exec.run("SELECT * FROM nodes WHERE metadata[\"year\"] > 2020");
+    ASSERT_TRUE(before.success) << before.message;
+    const auto again = exec.run("SELECT * FROM nodes WHERE metadata[\"year\"] > 2020");
+    EXPECT_EQ(again.generation, before.generation);  // nothing changed
+    ASSERT_TRUE(systems::edit_meta(*s, 0, R"({"year":2026})").has_value());
+    const auto after = exec.run("SELECT * FROM nodes WHERE metadata[\"year\"] > 2020");
+    ASSERT_TRUE(after.success);
+    EXPECT_NE(after.generation, before.generation);
 }
