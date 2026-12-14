@@ -135,7 +135,7 @@ int main(int argc, char** argv) {
 
 The [pipeline](../../include/apeiron/systems/Ingest.hpp) takes ownership of its provider and borrows the arena. `ingest_file` and `ingest_documents` return `std::expected<IngestResult, std::string>`. `set_progress_callback` receives two counts. Keep the pipeline alive while using its graph, index or vector accessor.
 
-For manual indexing, construct [HNSWIndex](../../include/apeiron/core/HNSWIndex.hpp) with an arena, `HNSWConfig` and an `EntityId → const float*` accessor. Keep backing rows stable. Insert each eligible entity once. `insert` returns an optional internal slot. `search(query, k, ef)` returns entity and distance pairs. Use `node_entity` to translate a slot. A positive explicit beam affects that search only. `set_ef_search` writes header state and requires a writable arena.
+For manual indexing, construct [HNSWIndex](../../include/apeiron/core/HNSWIndex.hpp) with an arena, `HNSWConfig` and an `EntityId → const float*` accessor. Keep backing rows stable. Insert each eligible entity once; it must be allocated (alive) in the arena. `insert` returns an optional internal slot. `search(query, k, ef)` returns entity and distance pairs for live entities only: a node whose entity is no longer alive, or that `retire_entity(eid)` marked retired, still guides the traversal but is never returned, and the beam widens when deletions would leave fewer than `k` hits. Retire an entity before destroying it so a recycled ID is never answered by its old node; curation's delete does this. Use `node_entity` to translate a slot. A positive explicit beam affects that search only. `set_ef_search` writes header state and requires a writable arena.
 
 ## Thread safety
 

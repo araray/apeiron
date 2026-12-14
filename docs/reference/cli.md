@@ -253,7 +253,7 @@ Severs every edge between A and B — both directions and every type, manual and
 aprn delete PATH ID
 ```
 
-Deletes an entity: severs every half-edge touching it, clears its tags, notes and metadata references, removes it from the session index and rewrites the store in place. Surviving entities keep their entity IDs; node IDs shift down by one. The same session accepts further operations afterwards. Deleting the last entity of an arena is refused. Logged with the severed count in the [provenance log](../guides/operations.md#curation-and-the-provenance-log).
+Deletes an entity: severs every half-edge touching it, clears its tags, notes and metadata references, removes it from the session index, marks its HNSW node retired (no later search returns it, even if the id is reused) and rewrites the store in place. Surviving entities keep their entity IDs; node IDs shift down by one. The same session accepts further operations afterwards. Deleting the last entity of an arena is refused. Logged with the severed count in the [provenance log](../guides/operations.md#curation-and-the-provenance-log).
 
 ## tag
 

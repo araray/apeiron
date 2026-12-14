@@ -286,7 +286,7 @@ Severs every half-edge between the two nodes — all types, both directions — 
 DELETE 4
 ```
 
-Destroys one entity: every incident edge is severed, the store is rewritten in place and the id stops being alive. Destroying the highest live id keeps the remaining ids contiguous; a mid-range deletion leaves a hole that blocks a later `LOAD` (see [writable sessions](#writable-sessions)).
+Destroys one entity: every incident edge is severed, the store is rewritten in place and the id stops being alive. Its HNSW node is marked retired, so no search — `SEARCH`, `NEAREST`, `aprn query`, the C, Python or Rust bindings — returns the deleted id, even after the id is reused. Destroying the highest live id keeps the remaining ids contiguous; a mid-range deletion leaves a hole that blocks a later `LOAD` (see [writable sessions](#writable-sessions)).
 
 ### INSERT
 
