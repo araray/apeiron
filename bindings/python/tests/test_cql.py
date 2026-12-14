@@ -8,7 +8,7 @@ import pytest
 
 import apeiron_native as ap
 
-EDGE_KEYS = {"source", "target", "weight", "conductivity", "type"}
+EDGE_KEYS = {"source", "target", "weight", "conductivity", "type", "key", "suppressed"}
 NODE_KEYS = {"node_id", "degree", "community", "ch_score",
             "text_snippet"}
 

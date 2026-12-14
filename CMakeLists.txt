@@ -622,6 +622,7 @@ if(BUILD_TESTING)
         tests/test_bench_harness.cpp
         # T2-01: persisted graph-edge store (append/migrate/load/ceiling)
         tests/test_edge_store.cpp
+        tests/test_relations.cpp
         # Tier-3: GraphSnapshot interchange (viz spec §2.2)
         tests/test_graph_snapshot.cpp
         # Tier-3: EventLog for evolution replay (viz spec §5.5)

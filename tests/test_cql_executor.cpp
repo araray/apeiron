@@ -1237,7 +1237,7 @@ TEST_F(CQLExecutorTest, ExportEdgesCsvRoundTrip) {
     ASSERT_TRUE(in.good());
     std::string header;
     ASSERT_TRUE(std::getline(in, header));
-    EXPECT_EQ(header, "source,target,weight,conductivity,type");
+    EXPECT_EQ(header, "source,target,weight,conductivity,type,key,suppressed");
 
     std::size_t rows = 0;
     std::string line;
@@ -1257,7 +1257,8 @@ TEST_F(CQLExecutorTest, ExportEdgesCsvRoundTrip) {
             cells.push_back(line.substr(pos, comma - pos));
             pos = comma + 1;
         }
-        ASSERT_EQ(cells.size(), 5u);
+        ASSERT_EQ(cells.size(), 7u);
+        EXPECT_EQ(cells[5].size(), 16u);  // the relation key in hex
         const auto s = static_cast<uint32_t>(std::stoul(cells[0]));
         const auto t = static_cast<uint32_t>(std::stoul(cells[1]));
         EXPECT_LE(s, t);
@@ -1454,9 +1455,13 @@ TEST_F(CQLDmlTest, DmlFlowWithProvenance) {
     auto typed = exec.run("LINK 0 1 TYPE Physarum WEIGHT 3");
     EXPECT_TRUE(typed.success);
     EXPECT_NE(typed.message.find("Physarum"), std::string::npos);
+    // GRA-01: the Physarum relation coexists under the Manual link, and a
+    // typed MATCH still finds it, naming the relation above it.
     auto phy = exec.run("MATCH (a)-[e:Physarum]-(b)");
     ASSERT_TRUE(phy.success);
-    ASSERT_EQ(std::get_if<std::vector<EdgeRow>>(&phy.data)->size(), 1u);
+    const auto* phy_rows = std::get_if<std::vector<EdgeRow>>(&phy.data);
+    ASSERT_EQ(phy_rows->size(), 1u);
+    EXPECT_EQ(phy_rows->front().suppressed, "by Manual");
 
     // INSERT: plain, then with explicit metadata.
     auto ins = exec.run("INSERT NODE \"inserted by cql\"");

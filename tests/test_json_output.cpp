@@ -496,10 +496,11 @@ TEST(FormatJson, EdgesExact) {
     EXPECT_EQ(res.format_json(),
               "{\"success\":true,"
               "\"columns\":[\"source\",\"target\",\"weight\","
-              "\"conductivity\",\"type\"],"
-              "\"rows\":[[0,1,0.5,1,\"Original\"],"
-              "[0,2,0.75,1,\"Hallucinated\"],"
-              "[1,2,0.25,1,\"Original\"]],"
+              "\"conductivity\",\"type\",\"key\",\"suppressed\"],"
+              // The keys are pinned: GRA-01 keys are the same in every build.
+              "\"rows\":[[0,1,0.5,1,\"Original\",\"2b5406241802da85\",\"\"],"
+              "[0,2,0.75,1,\"Hallucinated\",\"6c1238f9d0e56908\",\"\"],"
+              "[1,2,0.25,1,\"Original\",\"994ce2f536073ce7\",\"\"]],"
               "\"message\":\"3 edge(s) matched\",\"status\":\"ok\"}");
 }
 

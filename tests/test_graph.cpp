@@ -76,19 +76,22 @@ TEST(GraphTest, SelfLoop) {
     EXPECT_TRUE(g.has_edge(0, 0));
 }
 
-TEST(GraphTest, UpdateExistingEdge) {
+TEST(GraphTest, AnotherTypeOnAPairCoexistsUnderPrecedence) {
     Graph g(3);
     g.add_edge(0, 1, 0.5f, 1.0f, EdgeType::Original);
-    g.add_edge(0, 1, 0.9f, 0.5f, EdgeType::Hallucinated);
+    EXPECT_TRUE(g.add_edge(0, 1, 0.9f, 0.5f, EdgeType::Hallucinated));
 
-    // Edge count should not increase (update in place)
-    EXPECT_EQ(g.num_edges(), 2u); // Still 2 half-edges
-
-    // Verify updated metadata
+    // GRA-01: the lower-precedence proposal is kept, not written over the
+    // declared relation; the visible view still has one arc per direction.
+    EXPECT_EQ(g.num_edges(), 2u);
+    EXPECT_EQ(g.num_suppressed(), 2u);
     auto nbrs = g.neighbors(0);
     ASSERT_EQ(nbrs.size(), 1u);
-    EXPECT_FLOAT_EQ(nbrs[0].weight, 0.9f);
-    EXPECT_EQ(nbrs[0].type, EdgeType::Hallucinated);
+    EXPECT_FLOAT_EQ(nbrs[0].weight, 0.5f);
+    EXPECT_EQ(nbrs[0].type, EdgeType::Original);
+    ASSERT_EQ(g.suppressed(0, 1).size(), 1u);
+    EXPECT_EQ(g.suppressed(0, 1)[0].type, EdgeType::Hallucinated);
+    EXPECT_FLOAT_EQ(g.suppressed(0, 1)[0].weight, 0.9f);
 }
 
 TEST(GraphTest, OutOfRangeThrows) {

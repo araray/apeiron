@@ -426,6 +426,45 @@ TEST_F(EdgeStoreTest, SaveLoadRoundtripsMixedGraphExactly) {
     EXPECT_TRUE(reloaded.has_edge(4, 4));
 }
 
+TEST_F(EdgeStoreTest, SuppressedRelationsPersistVisibleLast) {
+    // GRA-01: coexisting relations survive a save and load, and within a
+    // pair the visible relation is the last record, so a reader whose last
+    // record wins (before GRA-01) still shows what this build shows.
+    core::Graph g(3);
+    ASSERT_TRUE(g.add_edge(0, 1, 0.4f, 2.5f, core::EdgeType::HNSW, 1.0f));
+    ASSERT_TRUE(g.add_edge(0, 1, 2.0f, 1.0f / 3.0f, core::EdgeType::Manual, 1.0f));
+    ASSERT_TRUE(g.add_edge(0, 1, 0.1f, 9.0f, core::EdgeType::Hallucinated, 1.0f));
+    ASSERT_EQ(g.num_edges(), 2u);
+    ASSERT_EQ(g.num_suppressed(), 4u);
+
+    auto saved = core::EdgeStore::save_graph(*arena_, g);
+    ASSERT_TRUE(saved.ok) << saved.error;
+    EXPECT_EQ(saved.stored, 6u);
+
+    auto store = core::EdgeStore::attach(*arena_);
+    ASSERT_TRUE(store.has_value());
+    const auto recs = store->records();
+    ASSERT_EQ(recs.size(), 6u);
+    for (std::size_t i = 0; i + 1 < recs.size(); ++i) {
+        if (recs[i].src == recs[i + 1].src && recs[i].dst == recs[i + 1].dst) {
+            EXPECT_LT(core::relation_precedence(recs[i].type),
+                      core::relation_precedence(recs[i + 1].type));
+        }
+    }
+    EXPECT_EQ(recs[2].type, core::EdgeType::Manual);  // last record of (0, 1)
+
+    core::Graph reloaded(3);
+    (void)store->load_into(reloaded);
+    EXPECT_EQ(reloaded.num_edges(), 2u);
+    EXPECT_EQ(reloaded.num_suppressed(), 4u);
+    EXPECT_EQ(reloaded.neighbors(0).front().type, core::EdgeType::Manual);
+    ASSERT_EQ(reloaded.suppressed(1, 0).size(), 2u);
+    // The derived relation keeps its own metadata under the link.
+    ASSERT_TRUE(reloaded.remove_relation(0, 1, core::EdgeType::Manual));
+    EXPECT_EQ(reloaded.neighbors(0).front().type, core::EdgeType::HNSW);
+    EXPECT_FLOAT_EQ(reloaded.neighbors(0).front().weight, 0.4f);
+}
+
 TEST_F(EdgeStoreTest, LoadSkipsOutOfRangeAndDedupsExactRecords) {
     core::Graph g(3);
     ASSERT_TRUE(g.add_edge(0, 1, 0.5f, 2.0f, core::EdgeType::Original, 0.25f));
@@ -895,15 +934,17 @@ TEST(GraphDuplicateEdgeGuard, ExactTripleSkippedAndReported) {
     EXPECT_FLOAT_EQ(he.length, 2.0f);
     EXPECT_EQ(he.type, core::EdgeType::Original);
 
-    // Same target, DIFFERENT type: historical update-in-place behaviour.
+    // Same target, DIFFERENT type: the relations coexist (spec v1.1
+    // GRA-01). Hallucinated ranks below Original, so it is suppressed.
     EXPECT_TRUE(g.add_edge(0, 1, 0.7f, 3.0f, core::EdgeType::Hallucinated,
                           0.7f));
-    EXPECT_EQ(g.num_edges(), 2u); // Still one entry per directed pair
-    EXPECT_EQ(g.neighbors(0).front().type, core::EdgeType::Hallucinated);
-    // ...and the exact-triple guard now applies to the new type too.
+    EXPECT_EQ(g.num_edges(), 2u); // Still one visible entry per direction
+    EXPECT_EQ(g.num_suppressed(), 2u);
+    EXPECT_EQ(g.neighbors(0).front().type, core::EdgeType::Original);
+    // ...and the repeat guard covers the suppressed relation too.
     EXPECT_FALSE(g.add_edge(0, 1, 1.0f, 1.0f,
                            core::EdgeType::Hallucinated, 1.0f));
-    EXPECT_FLOAT_EQ(g.neighbors(0).front().weight, 0.7f);
+    EXPECT_FLOAT_EQ(g.suppressed(0, 1).front().weight, 0.7f);
 
     // Directed form behaves identically.
     EXPECT_TRUE(g.add_directed_edge(2, 3, 0.5f, 1.0f,
