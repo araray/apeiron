@@ -6,7 +6,7 @@
 
 Apeiron is a C++23 engine for exploring relationships between passages. Start with a similarity search, follow a path through neighboring passages, then look for communities, missing links or outliers. The same data is available from the `aprn` terminal application, C++, C, Python and Rust.
 
-One memory-mapped `.aprn` file holds the text, vectors, entities and HNSW search index. When you open a query session, Apeiron builds a weighted graph from the index. You can change that graph while exploring and reopen the file to start again.
+One memory-mapped `.aprn` file holds the text, vectors, entities, HNSW search index and a weighted graph of neighboring passages, built at ingestion and stored as an edge list. A query session loads that graph. You can change it while exploring; a session opened without `--write` never writes the file, so reopening it starts again.
 
 ## Try it
 
@@ -52,7 +52,7 @@ The two sea-ice notes share all three search terms. One run reached the forest t
 
 - The default embedder generates deterministic test vectors. For semantic retrieval, supply the same trained model and preprocessing at ingestion and query time.
 - Use a fresh output path for each corpus build. Keep the original documents and embedding configuration. A failed write can leave a partial arena.
-- `aprn cql` runs one statement. Use `aprn tui` or keep a C++ executor alive to inspect changes across statements. The CLI opens query sessions read-only.
+- `aprn cql` runs one statement. Use `aprn shell`, `aprn tui` or a long-lived C++ executor to inspect changes across statements. The CLI opens query sessions read-only unless you pass `--write` to `cql`, `shell` or `tui`, which enables the DML statements and lets `COMMUNITY` save its labels.
 
 These documents cover the **0.9.0** implementation. [Design status](docs/design/architecture.md#implementation-boundary) distinguishes active behavior from proposed extensions.
 

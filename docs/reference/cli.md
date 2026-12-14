@@ -12,10 +12,10 @@ Use `./build/bin/aprn` from the project root or put `build/bin` on `PATH`. Run `
 | `info PATH` | Read | Header, capacities and persisted index statistics |
 | `resize PATH SIZE_MIB` | Write | Grown, or safely refused, blob heap in place |
 | `query PATH MATRIX` | Read | IDs and distances per query row; `--json` for NDJSON |
-| `cql -f PATH STATEMENT` | Read | One formatted result; `--json` for machine output |
-| `shell [-f PATH]` | Read | A persistent CQL loop; `:tui`, `:render`, `:stats`, `:history` escapes |
+| `cql -f PATH STATEMENT` | Read; write with `--write` | One formatted result; `--json` for machine output |
+| `shell [-f PATH]` | Read; write with `--write` | A persistent CQL loop; `:tui`, `:render`, `:stats`, `:history` escapes |
 | `ask PATH QUESTION` | Read | One natural-language answer through the Python NL agent |
-| `tui -f PATH` | Read | A long-lived interactive graph |
+| `tui -f PATH` | Read; write with `--write` | A long-lived interactive graph; the engine side of the [live view](#live-view-over-ipc) |
 | `export PATH` | Read | The session graph as CSV or JSON, stdout by default |
 | `render PATH` | Read | Braille graph on standard output |
 | `analyze FILE` | Data file only | Schema summary and a mapping TOML for structured ingestion |
@@ -119,10 +119,12 @@ With `--json`, the index preamble is suppressed and each query row prints one co
 ## cql
 
 ```text
-aprn cql [-f PATH | --file PATH] [--embed-cmd COMMAND] [--json] [--config FILE] STATEMENT
+aprn cql [-f PATH | --file PATH] [--embed-cmd COMMAND] [--json] [--write] [--config FILE] STATEMENT
 ```
 
 Quote the whole [statement](../CQL_USAGE.md) so the shell passes `*`, comparison signs and string literals intact. One process runs one statement. When provided, `--embed-cmd` supplies the query encoder for `SEARCH`. Always repeat your ingestion encoder for text retrieval. Besides row queries, statements cover aggregates with `GROUP BY` and `LIMIT`, `CONTAINS` and metadata predicates, `SEARCH … FILTER IN community[M]` and `DESCRIBE` for schema introspection.
+
+The arena opens read-only by default. `--write` opens it writable: the DML statements (`LOAD`, `LINK`, `UNLINK`, `DELETE`, `INSERT NODE`, `UPDATE`) run and are logged — see [writable sessions](../CQL_USAGE.md#writable-sessions) — and `COMMUNITY` and `MAPPER` save their labels to the arena. Without it those statements fail with `arena opened read-only: use --write to enable DML`, and analysis labels stay in memory.
 
 ```sh
 ./build/bin/aprn cql 'SELECT * FROM nodes WHERE degree > 3'
@@ -158,17 +160,17 @@ Node rows carry `node_id`, `entity`, `degree`, the optional `community`, the opt
 ## shell
 
 ```text
-aprn shell [-f PATH | --file PATH] [--embed-cmd COMMAND] [--config FILE]
+aprn shell [-f PATH | --file PATH] [--embed-cmd COMMAND] [--write] [--config FILE]
 ```
 
-An interactive [CQL](../CQL_USAGE.md) loop over one `ArenaSession` and one executor for the whole process, so in-session state persists across statements: a `COMMUNITY seed=7` statement re-labels communities in memory and a following `SELECT * FROM nodes WHERE community = 0` sees the labels. One-shot [`cql`](#cql) cannot — it rebuilds its executor per invocation. Input lines are read with `std::getline`, so piping a script works:
+An interactive [CQL](../CQL_USAGE.md) loop over one `ArenaSession` and one executor for the whole process, so in-session state persists across statements: a `COMMUNITY seed=7` statement re-labels communities in memory and a following `SELECT * FROM nodes WHERE community = 0` sees the labels. One-shot [`cql`](#cql) cannot — it rebuilds its executor per invocation. `--write` has the same meaning as for [`cql`](#cql): DML statements run, and the labels `COMMUNITY` computes are saved. Input lines are read with `std::getline`, so piping a script works:
 
 ```sh
 printf 'STATS\nCOMMUNITY seed=7\nSELECT * FROM nodes WHERE community = 0\n:quit\n' |
   ./build/bin/aprn shell -f notes.aprn --config docs/examples/fieldnotes.toml
 ```
 
-The prompt is `aprn> `. Exit with `quit`, `:q`, `:quit` or the end of input; the exit status is 0 either way. Blank lines do nothing. Lines starting with `:` are shell escapes:
+The prompt is `aprn> `. Exit with `quit`, `exit`, `:q`, `:quit`, `:exit` or the end of input; the exit status is 0 either way. Blank lines do nothing. Lines starting with `:` are shell escapes:
 
 | Escape | Effect |
 | --- | --- |
@@ -176,8 +178,10 @@ The prompt is `aprn> `. Exit with `quit`, `:q`, `:quit` or the end of input; the
 | `:render [-w N] [-h N]` | Braille render of the session graph on standard output, the [`render`](#render) engine; dot sizes default to 160 × 80 |
 | `:stats` | `STATS` output plus this session's statement and history counters |
 | `:history [N]` | List dispatched statements, oldest first; `:history N` re-runs entry `N` |
+| `:mode [tui\|repl]` | Show the mode; `:mode tui` opens the dashboard like `:tui` |
+| `:repl`, `:map` | Dashboard escapes; the plain shell replies with a hint |
 | `:help` | The escape summary |
-| `:quit`, `:q` | Exit |
+| `:quit`, `:q`, `:exit` | Exit |
 
 Every dispatched statement — successful, failed, or natural language — is appended to `<arena>.history` beside the arena file, one line each; escapes and exits are not recorded, and demo sessions keep history in memory only. Statements that fail CQL parsing print the parse error plus the natural-language hook's reply: with an arena loaded, the line is routed to the same [`ask`](#ask) subprocess and the reply notes the outcome; demo sessions keep the built-in placeholder text. TAB completion is available in the TUI command pane reached through `:tui` (CQL keywords and escape names); the plain shell prompt reads cooked lines and cannot intercept TAB there.
 
@@ -201,7 +205,7 @@ There is no demo fallback: without an arena path the command fails, unlike [`she
 aprn tui [-f PATH | --file PATH] [--embed-cmd COMMAND] [--automata] [--write] [--config FILE]
 ```
 
-Reuses an executor until exit. `--automata` steps link-prediction scans on the dashboard's refresh tick (no background thread); `--write` opens a writable session so the inspector can edit nodes in place. See the [dashboard guide](../guides/exploration.md) before combining it with graph operations. Use `quit` in the input or `q` outside it.
+Reuses an executor until exit. `--automata` steps link-prediction scans on the dashboard's refresh tick (no background thread); `--write` opens a writable session: the inspector can edit nodes in place, and DML statements typed in the command pane run as under [`cql --write`](#cql). With `[ipc] enabled = true` and an arena open, this command also starts the IPC listener for [`aprn-viz --connect`](#live-view-over-ipc); it is the only command that does. See the [dashboard guide](../guides/exploration.md) before combining it with graph operations. Use `quit` in the input or `q` outside it.
 
 ## render
 
@@ -209,7 +213,7 @@ Reuses an executor until exit. `--automata` steps link-prediction scans on the d
 aprn render [PATH] [-w N | --width N] [-h N | --height N] [--no-color]
 ```
 
-Supply the path positionally. Width and height are **dot** counts, default 160 × 80. Use multiples of 2 and 4 respectively. ANSI colors are on by default. This command opens a session with default settings, including `graph_k = 10`. It skips `--config`.
+Supply the path positionally. Width and height are **dot** counts, default 160 × 80. Use multiples of 2 and 4 respectively. ANSI colors are on by default. This command opens a session with default settings, It skips `--config`. The graph comes from the arena's persisted [edge store](../design/storage.md#edge-store); only an arena without one falls back to an HNSW rebuild with the default `graph_k = 10`.
 
 ## resize
 
@@ -335,7 +339,7 @@ Semantics worth knowing:
 ## aprn-viz
 
 ```text
-aprn-viz [SNAPSHOT] [--width N --height N] [--connect PATH] [--check] [--help]
+aprn-viz [SNAPSHOT] [--config FILE] [--width N --height N] [--connect PATH] [--check] [--help]
 ```
 
 The graphical graph viewer — a companion binary beside `aprn` in `build/bin`, not an `aprn` subcommand. It opens an SDL3 + Dear ImGui window over a graph snapshot: nodes colored by community, edge types styled, drag to pan, wheel to zoom, click to select. The layer is gated behind `APEIRON_BUILD_VIZ=ON` at configure time; see [build flags](../guides/build.md#configure-the-build) for the rest of the build configuration.
@@ -343,6 +347,7 @@ The graphical graph viewer — a companion binary beside `aprn` in `build/bin`, 
 | Option | Default | Effect |
 | --- | --- | --- |
 | `SNAPSHOT` | demo graph | Snapshot file to render; a second positional replaces the first |
+| `--config FILE` | see [Configuration](#configuration) | TOML file whose `[viz]` section configures the window |
 | `--width`, `--height` | `1280 × 800` | Initial window size in pixels; the window stays resizable |
 | `--connect PATH` | unset | Attach to a running engine's IPC socket for the [live view](#live-view-over-ipc); an unreachable socket falls back to the file snapshot |
 | `--check` | off | Render exactly one frame and exit — the smoke test below |
@@ -350,7 +355,7 @@ The graphical graph viewer — a companion binary beside `aprn` in `build/bin`, 
 
 ### Snapshots
 
-A snapshot carries one graph, frozen: per node its id, community, sheaf score, layout position, degree, label, snippet and — when the source session carried one — an embedding vector; per edge its endpoints, weight, conductivity, length and type (`Original`, `HNSW`, `Hallucinated`, `Physarum`). MessagePack is the compact form, JSON the readable one, and the extension picks the reader — a path ending in `.json` loads as JSON, anything else as MessagePack. The conventional names are `snapshot.aprn-snap` and `snapshot.aprn-snap.json`. A truncated or corrupt file reports its reason on standard error and exits 1.
+A snapshot carries one graph, frozen: per node its id, community, sheaf score, layout position, degree, label, snippet and — when the source session carried one — an embedding vector; per edge its endpoints, weight, conductivity, length and type (`Original`, `HNSW`, `Hallucinated`, `Physarum`, `Manual`). MessagePack is the compact form, JSON the readable one, and the extension picks the reader — a path ending in `.json` loads as JSON, anything else as MessagePack. The conventional names are `snapshot.aprn-snap` and `snapshot.aprn-snap.json`. A truncated or corrupt file reports its reason on standard error and exits 1.
 
 Produce one from an arena, then view it:
 
@@ -363,9 +368,9 @@ Produce one from an arena, then view it:
 
 ### Live view over IPC
 
-A frozen file is one way to feed the viewer; the 9c IPC layer is the other. The engine side adds no CLI flag — it picks up the `[ipc]` section of the config file: `enabled` (default `false`) turns the listener on, `socket_path` (default `"/tmp/aprn-{pid}.sock"`; `{pid}` expands to the engine's process id) says where, and `max_clients` (4), `buffer_size_kb` (1024) and `heartbeat_interval_ms` (5000) size the serving. The walkthrough's [IPC table](../../USAGE.md#7-open-the-graph-visualizer) spells out the meanings.
+A frozen file is one way to feed the viewer; the 9c IPC layer is the other. The engine side adds no CLI flag — [`aprn tui -f PATH`](#tui) picks up the `[ipc]` section of its config file (no other command listens): `enabled` (default `false`) turns the listener on, `socket_path` (default `"/tmp/aprn-{pid}.sock"`; `{pid}` expands to the engine's process id) says where, and `max_clients` (4), `buffer_size_kb` (1024) and `heartbeat_interval_ms` (5000) size the serving. The walkthrough's [IPC table](../../USAGE.md#7-open-the-graph-visualizer) spells out the meanings.
 
-With the listener on, `aprn-viz --connect /tmp/aprn-1234.sock` attaches for a live view: one full snapshot on connect, then deltas as the graph changes. The connect snapshot also carries the engine's recent event history — a bounded window — so the replay timeline is populated from the moment of attach. Disconnect and reconnect are clean on either side — closing the visualizer or stopping the engine each leaves the other side consistent — and an unreachable socket falls back to the file snapshot given on the command line. CQL results that travel over IPC are text-only for now.
+The viewer does not read `[ipc]`; the socket comes only from `--connect`. With the listener on, `aprn-viz --connect /tmp/aprn-1234.sock` attaches for a live view: one full snapshot on connect, then deltas as the graph changes. The connect snapshot also carries the engine's recent event history — a bounded window — so the replay timeline is populated from the moment of attach. Disconnect and reconnect are clean on either side — closing the visualizer or stopping the engine each leaves the other side consistent — and an unreachable socket falls back to the file snapshot given on the command line. CQL results that travel over IPC are text-only for now.
 
 ### Demo mode and input
 
@@ -382,7 +387,7 @@ The overlay in the corner shows the snapshot's source, the node and edge counts 
 
 ### Panels and fit shortcuts
 
-Three panels and a set of §4.1.5 fit shortcuts arrive with the 8d app wiring — the panel code and the fit helpers land first, the app-layer window follows. The 9a persistence panel and the 9b Mapper skeleton join the docks the same way, the 9b flow overlay rides the canvas, and the 9c embedding strip extends the inspector:
+Three panels and a set of §4.1.5 fit shortcuts came with the 8d app wiring. The 9a persistence panel and the 9b Mapper skeleton join the docks, the 9b flow overlay rides the canvas, and the 9c embedding strip extends the inspector:
 
 - **Inspector** docks the right side: the selected node's community, label, degree, sheaf score and snippet, its embedding as a Viridis heatmap strip when the node carries a vector (an honest no-data line otherwise), its neighbors as a clickable table, and actions that run as CQL ("Run Physarum from here" runs `PATHFIND`, "Check consistency" runs `CONSISTENCY`).
 - **Command Bar** docks the bottom: one CQL statement at a time against the loaded snapshot, results in a shared output area, and node ids in results clickable (they select the node in the canvas).
@@ -398,23 +403,23 @@ The fit shortcuts:
 | `F` | Fit the whole graph in the window again — the start-up fit, on demand |
 | `L` | Re-run the layout with the current lens settings (the Re-layout button on a key) |
 | Double-click a node | Frame that node plus everything within two hops of it |
-| `T` | Cycle the theme, dark → light → solarized (already wired) |
+| `T` | Cycle the theme, dark → light → solarized; the choice is remembered |
 
 `F` and double-click share the subset-fit math: double-click collects the two-hop neighborhood and frames exactly those nodes, centered and padded, leaving unrelated regions off screen.
 
 ### Configuration
 
-The viewer reads the `[viz]` section of `config/apeiron.toml`:
+The viewer reads the `[viz]` section of the file given with `--config`, else `./apeiron.toml`, else `./config/apeiron.toml`; with none of them it runs on the defaults below. Each key falls back to its default on its own when absent or of the wrong type, and `APRN_VIZ_*` environment variables override the file (for example `APRN_VIZ_THEME=light`). A theme picked with `T` is remembered in a sidecar file next to the config (or under `~/.config/aprn`) and wins over `theme`.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `backend` | `"imgui_sdl3"` | Rendering backend; the only supported value |
-| `window_width`, `window_height` | `1600`, `900` | Initial window size in pixels; the user can resize |
+| `backend` | `"imgui_sdl3"` | Reserved: parsed but unused; SDL3 + Dear ImGui is the only backend |
+| `window_width`, `window_height` | `1280`, `800` | Initial window size in pixels; the user can resize; `--width`/`--height` win |
 | `target_fps` | `0` | Frame-rate target; `0` follows vsync |
 | `theme` | `"dark"` | `"dark"`, `"light"` or `"solarized"` |
-| `msaa_samples` | `4` | Anti-aliasing samples; `0` off, `2`/`4`/`8` MSAA |
-| `default_layout` | `"barnes_hut"` | Layout algorithm: `"fruchterman_reingold"` (O(N²)) or `"barnes_hut"` (O(N log N)) |
-| `layout_theta` | `0.8` | Barnes-Hut accuracy/speed trade-off; `0.0` exact, `1.0` fast |
+| `msaa_samples` | `0` | Anti-aliasing samples; `0` off, `2`/`4`/`8` MSAA |
+| `default_layout` | `"fruchterman_reingold"` | Layout algorithm: `"fruchterman_reingold"` (exact, O(N²)) or `"barnes_hut"` (quadtree approximation) |
+| `layout_theta` | `0.0` | Barnes-Hut accuracy/speed trade-off; with `barnes_hut`, `0.0` means the built-in 0.8 |
 | `layout_steps_per_frame` | `1` | Layout iterations per frame while the layout settles |
 | `zoom_threshold_overview` | `0.1` | Zoom below which the canvas drops to the overview dot plot |
 | `zoom_threshold_labels` | `2.0` | Zoom above which node labels appear |
@@ -425,10 +430,10 @@ The viewer reads the `[viz]` section of `config/apeiron.toml`:
 | `edge_width_physarum_scale` | `2.0` | Conductivity-to-width scale for Physarum edges |
 | `edge_dash_length`, `edge_dash_gap` | `4.0`, `2.0` | Dashed-edge pattern for hallucinated links, in pixels |
 | `node_radius_base` | `4.0` | Base node radius in pixels |
-| `node_radius_degree_scale` | `2.0` | Degree-to-radius scale, logarithmic |
-| `node_border_width` | `1.5` | Node border width in pixels |
-| `node_border_width_selected` | `3.0` | Border width of the selected node |
-| `export_format` | `"msgpack"` | Default snapshot format for the CQL `EXPORT SNAPSHOT` command: `"msgpack"` or `"json"` |
+| `node_radius_degree_scale` | `1.6` | Degree-to-radius scale, logarithmic |
+| `node_border_width` | `2.0` | Node border width in pixels |
+| `node_border_width_selected` | `4.0` | Border width of the selected node |
+| `export_format` | `"msgpack"` | Reserved: parsed but unused. `EXPORT SNAPSHOT` picks its format from its own `format=` option |
 
 ### The `--check` smoke test
 

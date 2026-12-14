@@ -145,7 +145,7 @@ COMMUNITY seed=7 iterations=20
 SELECT * FROM nodes WHERE community = 0
 ```
 
-Defaults `seed=0` and `iterations=20`, subject to the community configuration. Louvain reports a partition and modularity. Labels are local to that run. In CLI query sessions they remain in memory. A writable C++ context with an arena and node translation can also persist them. Inspect the status message.
+Defaults `seed=0` and `iterations=20`, subject to the community configuration. Louvain reports a partition and modularity. Labels are local to that run. In CLI sessions opened without `--write` they remain in memory; under `--write` (and in a writable C++ context with an arena and node translation) they are saved to the arena. Inspect the status message.
 
 ### MAPPER
 

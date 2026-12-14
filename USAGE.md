@@ -105,7 +105,7 @@ The first pair computes a partition and reads one group. The second inspects ove
 "$aprn" cql -f "$arena" --config "$cfg" STATS
 ```
 
-The original links return. Each `aprn cql` process creates a new executor. CLI query sessions map the file read-only, while the graph and temporary labels can change in memory. A [writable C++ session](docs/reference/cpp.md#save-community-labels) can save selected analysis fields.
+The original links return: each `aprn cql` process creates a new executor and loads the stored graph again. Without `--write`, CLI sessions map the file read-only, so predicted links and community labels change only in memory. Pass `--write` to `cql`, `shell` or `tui` to run the DML statements and let `COMMUNITY` and `MAPPER` save their labels; see [writable sessions](docs/CQL_USAGE.md#writable-sessions). A [writable C++ session](docs/reference/cpp.md#save-community-labels) can do the same from code.
 
 ## 6. Save a terminal view
 
@@ -114,7 +114,7 @@ The original links return. Each `aprn cql` process creates a new executor. CLI q
 cat "$work/map.txt"
 ```
 
-A Braille cell spans 2 × 4 dots, so this requests 80 columns by 20 rows. Use a monospaced font with Braille support. `render` uses the default graph width of 10, even when the walkthrough uses 4. Its map can therefore have more edges.
+A Braille cell spans 2 × 4 dots, so this requests 80 columns by 20 rows. Use a monospaced font with Braille support. `render` ignores `--config`, but it draws the graph stored at ingestion (built here with `graph_k = 4`), so its map shows the same links as the other commands.
 
 ## 7. Open the graph visualizer
 
@@ -131,7 +131,7 @@ The 9a wave adds the **Persistence** panel: **Compute from graph** runs persiste
 
 The 9b wave adds the **Mapper** skeleton panel and the `PATHFIND` flow overlay. The Mapper panel draws the snapshot's Reeb skeleton as draggable, color-graded boxes — interval index, member count and center value on each box, size scaled to the member count, plain ImGui rather than ImNodes — where clicking a box highlights its member nodes on the canvas, clicking an edge highlights the members the two clusters share, and a snapshot without a skeleton says so honestly. Running `PATHFIND` (from the command bar or the inspector's action) paints the canvas with the Viridis pressure field (warm = high pressure), conductivity-width rivers, animated flow particles and the bright, thick primary path; the overlay fades over about five seconds.
 
-The 9c wave adds the live view. With `[ipc] enabled = true` in the config, a running engine listens on a Unix-domain socket (a named pipe on Windows). `aprn-viz --connect <path>` attaches to that socket: the visualizer receives a full snapshot once on connect, then only deltas as the graph changes, and either side can disconnect and reconnect cleanly. The connect snapshot also carries the engine's recent event history — a bounded window — so the replay timeline is populated from the moment of attach. If the engine's socket disappears, the visualizer keeps polling and re-attaches on its own once the engine listens again — an offline view comes back live without an app restart. Results of CQL statements that travel over IPC are text-only for now. The `[ipc]` settings are shared by both binaries — the engine reads whether and where to listen, the visualizer where to connect:
+The 9c wave adds the live view. With `[ipc] enabled = true` in the config, a running engine listens on a Unix-domain socket (a named pipe on Windows). `aprn-viz --connect <path>` attaches to that socket: the visualizer receives a full snapshot once on connect, then only deltas as the graph changes, and either side can disconnect and reconnect cleanly. The connect snapshot also carries the engine's recent event history — a bounded window — so the replay timeline is populated from the moment of attach. If the engine's socket disappears, the visualizer keeps polling and re-attaches on its own once the engine listens again — an offline view comes back live without an app restart. Results of CQL statements that travel over IPC are text-only for now. The `[ipc]` settings are read by the engine only — `aprn tui -f <arena>` is the command that listens, and the visualizer takes the socket path from `--connect` alone:
 
 | Key | Default | Meaning |
 | --- | --- | --- |

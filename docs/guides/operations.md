@@ -48,7 +48,7 @@ graph_k = 10
 A writable mapping can change the arena before a command finishes. `flush` requests synchronization of mapped bytes. This revision has no transactional rollback or CLI repair command. The superblock itself is copy-on-write: each flush writes the data, then a checksummed backup superblock with a bumped epoch, then flips the primary, so an interrupted flush leaves at least one valid copy and the next open selects it.
 
 - Keep one writer. Stop writers and close active mappings before copying a dataset. Preserve the original until a replacement passes the checks above.
-- For a different model, dimension, corpus or chunking strategy, build a separate file. Reusing a path can append rows, replace the latest text table or publish a new vector base.
+- For a different model, dimension, corpus or chunking strategy, build a separate file. Reusing a path is not a clean rebuild: `ingest` merges the new rows into what is already there, and `index` publishes a new canonical vector base.
 - After an interrupted build, retain the input and logs. Use `info` for diagnosis, then restore a known-good copy or repeat the build at a fresh path. Avoid `init` as a repair operation.
 - A larger mapping does not redistribute an existing header's region budgets. `aprn resize PATH SIZE_MIB` grows the **blob heap** in place and safely refuses a shrink that would clip anything. To grow a full dense or HNSW region, rebuild with a larger configured size.
 
@@ -69,9 +69,9 @@ The curation commands — `link`, `unlink`, `delete`, `tag`, `note` and `edit-me
 {"op":"link","entity":3,"args":{"a":3,"b":7,"weight":1},"timestamp":"2026-12-12T10:00:00Z"}
 ```
 
-The `op` field names the command, `entity` is the target entity ID, `args` carries the operation's arguments, and `timestamp` is UTC. The log is append-only and never rewritten; removals and deletions are recorded there, so the arena plus its log together tell the whole story. Ingestion is not a curation operation and is not logged.
+The `op` field names the command, `entity` is the target entity ID, `args` carries the operation's arguments, and `timestamp` is UTC. The log is append-only and never rewritten; removals and deletions are recorded there, so the arena plus its log together tell the whole story. Ingestion is not a curation command, but an ingest that merges into an occupied arena appends an `ingest` line and a CQL `LOAD` a `load` line; the first ingest into a fresh path writes none.
 
-Each mutation commits only what it names. Notes, tags and metadata edits write their own field and leave the edge store alone. Links, unlinks and deletes apply their change to the arena's committed relations and rewrite the edge store in place (no tombstones, no stale rows). Links that `PREDICT` or the automata added in the same session, and conductivities `PATHFIND` changed, stay in that session's working graph: a later curation command does not save them. Reopening the arena returns the committed relations exactly. Entity IDs of survivors never change; deleting an entity severs its edges, drops its tags, notes and metadata, and shifts HNSW node IDs down by one.
+Each mutation commits only what it names. Notes, tags and metadata edits write their own field and leave the edge store alone. Links, unlinks and deletes apply their change to the arena's committed relations and rewrite the edge store in place (no tombstones, no stale rows). Links that `PREDICT` or the automata added in the same session, and conductivities `PATHFIND` changed, stay in that session's working graph: a later curation command does not save them. Reopening the arena returns the committed relations exactly. Entity IDs of survivors never change; deleting an entity severs its edges, drops its tags, notes and metadata, and shifts the graph node IDs of later entities down by one.
 
 Keep the `.log` file with the arena when copying or backing up a curated dataset; the arena itself does not record provenance.
 
@@ -79,7 +79,7 @@ Keep the `.log` file with the arena when copying or backing up a curated dataset
 
 Measure answers and latency together. For a held-out set, compare HNSW's top k with exact neighbors under the same metric. Recall at k is the fraction of exact top-k items recovered, averaged over queries. Decide how to handle ties and self-matches before measuring.
 
-Change one variable at a time. Start with `hnsw.ef_search` on `query`. Larger beams can improve recall at additional cost. Vary `M` or `ef_construction` by rebuilding. Measure `NEAREST` separately because its graph bonus changes ordering. `graph_k` changes session graph construction and opening cost. The [published runs](../../benchmarks/BENCHMARKS.md) use synthetic data. See [methodology](../../benchmarks/README.md) before comparing numbers.
+Change one variable at a time. Start with `hnsw.ef_search` on `query`. Larger beams can improve recall at additional cost. Vary `M` or `ef_construction` by rebuilding. Measure `NEAREST` separately because its graph bonus changes ordering. `graph_k` sets how many neighbors ingestion links per passage; reopening a file loads the stored graph, so compare densities by ingesting at fresh paths. The [published runs](../../benchmarks/BENCHMARKS.md) use synthetic data. See [methodology](../../benchmarks/README.md) before comparing numbers.
 
 ## Ask questions in natural language
 
@@ -94,8 +94,8 @@ Change one variable at a time. Start with `hnsw.ef_search` on `query`. Larger be
 | `Embedding failed at chunk` | Wrong row count, width, exit status or protocol | Run the encoder alone. Check for stray stdout and verify the frame length. |
 | Results look random | Stub, hash fallback, mismatched model or preprocessing | Verify the encoder on both sides with a known sentence. |
 | `No embedding provider available` | C ABI context without a text callback | Use a query vector or configure a CLI or C++ session. |
-| `No Mapper result` | A new executor was created | Run both statements in the same TUI or C++ executor. |
-| Community labels vanish | The CLI session is read-only | Use [writable C++](../reference/cpp.md#save-community-labels) on a copy and check the persistence message. |
+| `No Mapper result` | A new executor was created | Run both statements in the same `shell`, TUI or C++ executor. |
+| Community labels vanish | The session was opened without `--write` | Rerun `COMMUNITY` on a copy under `cql`, `shell` or `tui --write` (or [writable C++](../reference/cpp.md#save-community-labels)) and check for `persisted to TopologyComponent`. |
 | Too few indexed rows | HNSW or entity capacity reached | Check ingest counts and warnings. Rebuild with more capacity. |
 | `Blob heap full` | Text or vector budget exhausted | Estimate bytes per chunk, reduce overlap or enlarge the arena. |
 | Layout appears as boxes | Font or terminal lacks Braille | Try a UTF-8 terminal with a Braille-capable font and `--no-color`. |
