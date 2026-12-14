@@ -83,7 +83,7 @@ Change one variable at a time. Start with `hnsw.ef_search` on `query`. Larger be
 
 ## Ask questions in natural language
 
-`aprn ask PATH "QUESTION"` hands the question to the Python NL agent, which builds the arena's schema context, translates the question to one CQL statement, executes it and answers in plain language. A rejected statement is retried with the executor's exact error text for up to three attempts before the agent reports failure honestly. The same path serves the shell: with an arena loaded, lines that fail CQL parsing are routed to `aprn ask`. Real questions need an llmcore provider; setting `APRN_AGENT_CQL` to a statement runs it canned, with no model, for offline checks. See [ask in the CLI reference](../reference/cli.md#ask) and the [agent README](../../bindings/python/apeiron/README.md).
+`aprn ask PATH "QUESTION"` hands the question to the Python NL agent, which builds the arena's schema context, translates the question to one CQL statement, executes it and answers in plain language. A rejected statement is retried with the executor's exact error text for up to three attempts before the agent reports failure honestly. The same path serves the shell through its `:ask QUESTION` escape. A line that fails CQL parsing stays a parse error and is not routed to the agent. Real questions need an llmcore provider; setting `APRN_AGENT_CQL` to a statement runs it canned, with no model, for offline checks. See [ask in the CLI reference](../reference/cli.md#ask) and the [agent README](../../bindings/python/apeiron/README.md).
 
 ## Troubleshooting
 

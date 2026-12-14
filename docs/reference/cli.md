@@ -243,9 +243,10 @@ The prompt is `aprn> `. Exit with `quit`, `exit`, `:q`, `:quit`, `:exit` or the 
 | `:mode [tui\|repl]` | Show the mode; `:mode tui` opens the dashboard like `:tui` |
 | `:repl`, `:map` | Dashboard escapes; the plain shell replies with a hint |
 | `:help` | The escape summary |
+| `:ask QUESTION` | Ask in natural language through the [`ask`](#ask) agent |
 | `:quit`, `:q`, `:exit` | Exit |
 
-Every dispatched statement — successful, failed, or natural language — is appended to `<arena>.history` beside the arena file, one line each; escapes and exits are not recorded, and demo sessions keep history in memory only. Statements that fail CQL parsing print the parse error plus the natural-language hook's reply: with an arena loaded, the line is routed to the same [`ask`](#ask) subprocess and the reply notes the outcome; demo sessions keep the built-in placeholder text. TAB completion is available in the TUI command pane reached through `:tui` (CQL keywords and escape names); the plain shell prompt reads cooked lines and cannot intercept TAB there.
+Every dispatched statement, successful or failed, is appended to `<arena>.history` beside the arena file, one line each; escapes and exits are not recorded, and demo sessions keep history in memory only. Statements run through the same executor entry as `cql`, so the [size limits](../CQL_USAGE.md) and typed errors apply. A line that does not parse is reported as a parse error, with a reminder of the `:ask` escape. It is never sent to the natural-language agent on its own (spec v1.1 CQL-03). `:ask QUESTION` is the only route there: with an arena loaded it runs the same [`ask`](#ask) subprocess and the reply notes the outcome; demo sessions answer with the built-in placeholder text. TAB completion is available in the TUI command pane reached through `:tui` (CQL keywords and escape names); the plain shell prompt reads cooked lines and cannot intercept TAB there.
 
 ## ask
 
