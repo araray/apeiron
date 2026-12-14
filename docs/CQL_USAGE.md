@@ -380,17 +380,26 @@ Every result has a status: `ok`, `degraded` (PATHFIND `not_converged`) or `parti
 - `invalid_input`: the statement or its arguments.
 - `unavailable`: the context lacks a graph, index, embedder or permission.
 - `io`: an export target.
-- `limit`: `query.deadline_ms`.
+- `limit`: `query.deadline_ms`, or a statement over a size limit (below).
 - `canceled`: stopped by the caller.
 - `numerical`: a failed solve.
 
-A failure also carries an error with the stage that refused it (`parse`, `authorize` or `execute`) and the statement's number. For parse errors it adds the byte range `[begin, end)` of the offending text, its 1-based line and column (counted in characters), what was expected there and, for a near-miss option name, a hint:
+A failure also carries an error with the stage that refused it (`limits`, `parse`, `authorize` or `execute`) and the statement's number. For parse errors it adds the byte range `[begin, end)` of the offending text, its 1-based line and column (counted in characters), what was expected there and, for a near-miss option name, a hint:
 
 ```text
 PREDICT treshold=0.5    →  invalid_input, bytes 8–20 "treshold=0.5",
                            expected "threshold, max or max_work",
                            hint "did you mean threshold?"
 ```
+
+Size limits are checked before a statement is parsed or run, and nothing runs when one is exceeded. The status is `limit`, the stage is `limits`, and the byte range points at the excess:
+
+- statement text above 1 MiB;
+- more than 100,000 tokens;
+- more than 1,000,000 rows asked for with `k=` or `LIMIT` (`LIMIT 0` still means no limit);
+- a `WHERE` condition nested more than 64 parentheses deep.
+
+Embedders change the first three through `ExecutorContext::limits` (0 disables one). The depth bound is fixed: it protects the parser's stack.
 
 `aprn cql --json`, Python's `QueryResult.status` and `.error`, and the C and Rust sessions' JSON all carry these fields. Branch on them; message text may change.
 
