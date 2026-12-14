@@ -89,8 +89,9 @@ def main() -> int:
 
     # 7. The nanobind layer: one facade over the finished arena, with
     #    writable zero-copy vector views and CQL run() returning
-    #    structured rows.
-    session = ap.ArenaSession.open(path)
+    #    structured rows. Writing needs read_only=False: the default
+    #    open is read-only (spec STO-01).
+    session = ap.ArenaSession.open(path, read_only=False)
     view = session.vector_view(0)          # zero-copy, writable
     view[0] = 1.0                          # the engine sees it live
     hits = session.hnsw().search(np.asarray(view).tolist(), 2)

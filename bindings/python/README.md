@@ -75,7 +75,7 @@ mutation.
 | `QueryResult` | `success`, `message`, `rows` (list of dicts, or one dict, or `None`), `format()→str`, `format_json()→str` |
 | `SchemaDiscoverer` | `SchemaDiscoverer(max_rows=1000, categorical_max_ratio=0.05, min_key_rows=2)`; `analyze(path)→SchemaMapping` (raises `RuntimeError` on unreadable files) |
 | `SchemaMapping` | `format`, `rows_sampled`, `primary_key`, `text_column`, `embedding_column`, `categorical_columns`, `metadata_columns`, `columns` (`ColumnStats`: `name`, `kind`, `rows_seen`, `null_count`, `distinct`, `all_unique`, `mean_len`, `max_len`, `array_len`, `array_len_consistent`), `emit_toml()` |
-| `ArenaSession` | `ArenaSession.open(path, read_only=False, graph_k=10, embed=None, embed_cmd='', …)` — the facade; `arena()`, `hnsw()`, `graph()`, `executor()`, `run(cql)`, `identity()` (dict with `generation` and the state it summarizes), `introspect()` (graph source, generation, counts, edge types, capabilities — as `aprn cql --introspect` prints), `pinned_executor()` (read-only executor over an immutable copy; effects refused; survives `close()`), `close()` / `closed` (later calls raise "session is closed"); props `embed_dim`, `vec_bytes`, `node_count`, `vector_layout`, `vector_base_offset`; `vector_view(eid)`, `vector_block()`, `vector_rows()`, `get_vector(eid)`, `get_text(node)`, `node_of(eid)`, `entity_of(node)`, `live_entities()`, `persist_edges()`, `forget_entity(eid)` |
+| `ArenaSession` | `ArenaSession.open(path, read_only=True, graph_k=10, embed=None, embed_cmd='', …)` — the facade. It opens read-only, like the ctypes `Session`, so inspecting a legacy arena never migrates it; pass `read_only=False` to write (a writable open of a legacy arena commits its derived edges once, a write effect reported on stderr); `arena()`, `hnsw()`, `graph()`, `executor()`, `run(cql)`, `identity()` (dict with `generation` and the state it summarizes), `introspect()` (graph source, generation, counts, edge types, capabilities — as `aprn cql --introspect` prints), `pinned_executor()` (read-only executor over an immutable copy; effects refused; survives `close()`), `close()` / `closed` (later calls raise "session is closed"); props `embed_dim`, `vec_bytes`, `node_count`, `vector_layout`, `vector_base_offset`; `vector_view(eid)`, `vector_block()`, `vector_rows()`, `get_vector(eid)`, `get_text(node)`, `node_of(eid)`, `entity_of(node)`, `live_entities()`, `persist_edges()`, `forget_entity(eid)` |
 
 CQL row shapes: `SELECT … FROM nodes` / `NEAREST` / `SEARCH` return
 `{node_id, degree, community, ch_score, text_snippet}` dicts; edge rows
@@ -96,7 +96,7 @@ mutation is visible to the engine and persists through `flush()`:
 import numpy as np
 import apeiron_native as ap
 
-session = ap.ArenaSession.open("notes.aprn")
+session = ap.ArenaSession.open("notes.aprn", read_only=False)
 view = session.vector_view(1)              # ndarray over the mmap, writable
 old = np.array(view, copy=True)
 d_before = session.hnsw().search(old.tolist(), 1)[0][1]
