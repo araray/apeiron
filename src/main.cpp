@@ -16,6 +16,7 @@
 
 // 9c: engine-side viz IPC server + [ipc] config (viz spec §6.4/§6.5).
 #include "apeiron/ipc/IpcServer.hpp"
+#include "apeiron/core/OwnerLane.hpp"
 
 #include <confy/Config.hpp>
 
@@ -2313,7 +2314,8 @@ apeiron::ui::ExitMode run_tui_dashboard(
     std::size_t command_history_lines,
     apeiron::systems::AutomataRunner *automata = nullptr,
     uint32_t refresh_rate_ms = 16,
-    uint32_t automata_interval_ms = 0) {
+    uint32_t automata_interval_ms = 0,
+    apeiron::core::OwnerLane *owner_lane = nullptr) {
   // Sheaf consistency scores for visual flagging (IP-AUDIT-0006).
   // Declared before the TuiApp so the node-info resolver's captured
   // reference always outlives it.
@@ -2351,6 +2353,13 @@ apeiron::ui::ExitMode run_tui_dashboard(
   app.set_graph(graph);
   app.set_communities(communities);
   app.set_command_history_lines(command_history_lines);
+  if (owner_lane) {
+    // Every dashboard event and frame runs inside the owner lane (ARC-04).
+    app.set_access_guard([owner_lane]() -> std::shared_ptr<void> {
+      return std::make_shared<apeiron::core::OwnerLane::Access>(
+          owner_lane->acquire());
+    });
+  }
   app.set_refresh_rate_ms(refresh_rate_ms);
   if (!sheaf_scores.empty()) {
     app.set_sheaf_scores(sheaf_scores, sheaf_threshold);
@@ -2821,6 +2830,13 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
       session_opt ? session_opt->executor_context() : demo_ctx;
   apeiron::query::Executor executor(exec_ctx);
 
+  // Spec v1.1 ARC-04 (wave 20): one owner for the session. The dashboard
+  // holds the lane for every input event and frame, the REPL for every
+  // statement, and the IPC server's delegates take it for each command
+  // and each snapshot capture — so no two of them ever touch the graph,
+  // executor or event log at once.
+  apeiron::core::OwnerLane owner_lane;
+
   // 9c (viz spec §6.4): the engine-side IPC server. [ipc].enabled opens
   // the Unix-socket listener over this session — every event recorded in
   // the session log fans out to connected visualizers, and CQL arriving
@@ -2840,20 +2856,39 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
   } else {
     ipc_server = apeiron::ipc::IpcServer::start(
         ipc_cfg, apeiron::ipc::IpcServer::Delegates{
-            [&session = *session_opt]() {
-              return apeiron::core::GraphSnapshot::from_session(
-                  session, /*include_persistence=*/true,
-                  /*include_mapper=*/true, /*include_layout=*/true);
-            },
-            [&executor](uint32_t id,
-                         const std::string &cql)
+            /*snapshot=*/{},
+            [&executor, &owner_lane](uint32_t id, const std::string &cql)
                 -> std::pair<bool, std::string> {
-              // The server serializes this against other IPC-side
-              // executions only — an interactive-thread CQL run may
-              // still overlap (IpcServer.hpp's honest-limitation note).
               (void)id;
+              // Bounded admission: a full queue or a closing session is
+              // answered, never run (the server sends exactly one reply).
+              auto [admission, access] = owner_lane.admit();
+              if (admission == apeiron::core::OwnerLane::Admission::Busy) {
+                return {false, "busy: too many requests waiting for the "
+                               "session; not run"};
+              }
+              if (admission == apeiron::core::OwnerLane::Admission::Closed) {
+                return {false, "cancelled: the session is shutting down; "
+                               "not run"};
+              }
               const apeiron::query::QueryResult result = executor.run(cql);
               return {result.success, result.message};
+            },
+            [&session = *session_opt, &owner_lane]()
+                -> apeiron::ipc::IpcServer::SnapshotCapture {
+              apeiron::ipc::IpcServer::SnapshotCapture cap;
+              {
+                // State and watermark in one admission; the layout runs
+                // after release (ARC-04).
+                auto access = owner_lane.acquire();
+                if (!access) return cap;  // shutting down: empty snapshot
+                cap.snapshot = apeiron::core::GraphSnapshot::from_session(
+                    session, /*include_persistence=*/true,
+                    /*include_mapper=*/true, /*include_layout=*/false);
+                cap.watermark = session.event_log().recorded_total();
+              }
+              cap.snapshot.apply_force_layout();
+              return cap;
             }});
     if (ipc_server) {
       std::cerr << "aprn: IPC listening on "
@@ -2862,8 +2897,11 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
       // executor activity and dashboard-driven automata ticks alike —
       // funnels through the log's hook into the server's queue.
       session_opt->event_log().set_event_hook(
-          [&ipc_server](const apeiron::core::GraphEvent &ev) {
-            ipc_server->enqueue(ev);
+          [&ipc_server, &log = session_opt->event_log()](
+              const apeiron::core::GraphEvent &ev) {
+            // Runs under the log's lock right after the append, so
+            // recorded_total() is this event's own sequence number.
+            ipc_server->enqueue(ev, log.recorded_total());
           });
     }
     // A bind failure already said why on stderr (IpcServer::start).
@@ -2879,7 +2917,7 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
       cfg.get<int>("automata.scan_interval_ms", 1000));
   const auto mode = run_tui_dashboard(
       session_opt, graph, communities, executor, history_lines,
-      automata.get(), refresh_ms, automata_ms);
+      automata.get(), refresh_ms, automata_ms, &owner_lane);
   if (automata) automata->stop();
 
   if (mode == apeiron::ui::ExitMode::ToRepl) {
@@ -2891,10 +2929,16 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
       repl_opts.history_path = arena_path + ".history";
     }
     apeiron::ui::Shell repl_shell(executor, repl_opts);
+    // The REPL statement's owner access; the :tui launcher hands it back
+    // while the relaunched dashboard runs (the dashboard guards each of
+    // its own events and frames), so IPC is not shut out meanwhile.
+    apeiron::core::OwnerLane::Access repl_access;
     repl_shell.set_tui_launcher([&]() -> std::string {
+      repl_access.reset();
       const auto again = run_tui_dashboard(
           session_opt, graph, communities, executor, history_lines,
-          automata.get(), refresh_ms, automata_ms);
+          automata.get(), refresh_ms, automata_ms, &owner_lane);
+      repl_access = owner_lane.acquire();
       return again == apeiron::ui::ExitMode::ToRepl
                  ? "Dashboard switched to the REPL — back to the shell."
                  : "TUI closed — back to the shell.";
@@ -2905,7 +2949,10 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
     while (true) {
       std::cout << apeiron::ui::kShellPrompt << std::flush;
       if (!std::getline(std::cin, line)) break;
+      // The REPL is the local owner now (the IPC server may still run).
+      repl_access = owner_lane.acquire();
       auto response = repl_shell.handle_line(line);
+      repl_access.reset();
       if (!response.output.empty()) std::cout << response.output << "\n";
       if (response.action == apeiron::ui::ShellResponse::Action::Exit) break;
     }
@@ -2916,6 +2963,10 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
   // lock also proves no hook call is still in flight), and the server
   // must stop before the session it observes dies. Same discipline as
   // the automata->stop() above; covers the dashboard and REPL phases.
+  // Close the lane first: queued IPC commands are answered "cancelled"
+  // instead of running against a session that is going away, and the
+  // close waits for a command already running to finish.
+  owner_lane.close();
   if (ipc_server) {
     session_opt->event_log().set_event_hook(nullptr);
     ipc_server->stop();

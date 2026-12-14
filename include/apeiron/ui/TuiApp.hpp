@@ -319,6 +319,15 @@ public:
     /// disabled; must be >= the refresh rate to mean anything).
     void set_automata_step_interval_ms(uint32_t ms);
 
+    /// Owner access (spec ARC-04, wave 20): when set, run() calls `acquire`
+    /// at the start of every input event and every frame and holds the
+    /// returned token until that event or frame is done — the graph,
+    /// executor and every callback (command handler, resolvers, automata
+    /// stepper) then run inside the host's owner lane, so an IPC command
+    /// or snapshot capture never overlaps them. The token is opaque (the
+    /// CLI returns a core::OwnerLane::Access). Unset: no guarding.
+    void set_access_guard(std::function<std::shared_ptr<void>()> acquire);
+
     /// One automata step: called by tick() when the step interval elapses.
     /// The CLI wires this to AutomataRunner::run_once() (the runner's own
     /// background thread stays stopped while the dashboard drives it).

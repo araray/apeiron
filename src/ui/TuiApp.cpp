@@ -188,6 +188,9 @@ uint64_t now_ms() {
 // ============================================================================
 
 struct TuiApp::Impl {
+  // --- Owner access (wave 20) ---
+  std::function<std::shared_ptr<void>()> access_guard;
+
   // --- Data ---
   const core::Graph *graph = nullptr;
   std::vector<uint32_t> communities;
@@ -623,6 +626,10 @@ void TuiApp::enable_vector_stats_pane(NodeVectorSource source,
 
 // ---- Live refresh (T2-17) ----------------------------------------------------
 
+void TuiApp::set_access_guard(std::function<std::shared_ptr<void>()> acquire) {
+  impl_->access_guard = std::move(acquire);
+}
+
 void TuiApp::set_refresh_rate_ms(uint32_t ms) {
   impl_->refresh_rate_ms = std::max<uint32_t>(1, ms);
 }
@@ -1025,6 +1032,9 @@ void TuiApp::run() {
   });
 
   auto cmd_with_handler = CatchEvent(main_container, [&](Event event) -> bool {
+    // Owner lane for the whole event (wave 20): commands, edits, automata.
+    const std::shared_ptr<void> access =
+        impl_->access_guard ? impl_->access_guard() : nullptr;
     // --- Live refresh tick: automata steps + pulse decay ---
     if (event == Event::Custom) {
       (void)tick(now_ms());
@@ -1143,6 +1153,9 @@ void TuiApp::run() {
 
   // --- Renderer ---
   auto renderer = Renderer(cmd_with_handler, [&]() -> Element {
+    // Owner lane for the whole frame (wave 20): every graph read below.
+    const std::shared_ptr<void> access =
+        impl_->access_guard ? impl_->access_guard() : nullptr;
     // Ensure layout is computed
     if (impl_->layout_dirty) {
       impl_->recompute_layout();
