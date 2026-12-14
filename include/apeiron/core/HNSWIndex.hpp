@@ -40,6 +40,7 @@
 #include <optional>
 #include <random>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -50,6 +51,23 @@ class HyperArena;
 
 // ---- HNSW Configuration ---------------------------------------------------
 
+/// How a node's neighbor list is chosen (spec v1.1 "Repairing HNSW").
+///   Simple      — keep the nearest candidates; on overflow replace the
+///                 farthest (the legacy policy; every older index).
+///   Diversified — the HNSW paper's heuristic: visit candidates by
+///                 increasing distance to the node and admit c only when
+///                 every admitted s satisfies d(c, s) >= d(c, node). The
+///                 same selection is applied to the whole overflowing
+///                 reciprocal list, the new candidate included.
+/// Persisted in the index header (0 = Simple), so an index keeps the
+/// recipe it was built with whatever the configuration says later.
+enum class NeighborSelection : uint8_t { Simple = 0, Diversified = 1 };
+
+[[nodiscard]] inline const char* neighbor_selection_name(NeighborSelection s) noexcept
+{
+    return s == NeighborSelection::Diversified ? "diversified" : "simple";
+}
+
 /// Parameters for the HNSW index.
 struct HNSWConfig {
     uint16_t    M               = 16;    ///< Max connections per upper layer
@@ -59,6 +77,7 @@ struct HNSWConfig {
     uint32_t    dim             = 1536;  ///< Embedding dimension
     uint64_t    seed            = 0;     ///< RNG seed (0 = nondeterministic)
     simd::Metric metric         = simd::Metric::Cosine; ///< Distance metric
+    NeighborSelection selection = NeighborSelection::Diversified; ///< New indexes only
 
     /// M0 = 2*M (connections at layer 0). Computed, not configurable directly.
     [[nodiscard]] uint16_t M0() const noexcept { return static_cast<uint16_t>(2 * M); }
@@ -66,6 +85,29 @@ struct HNSWConfig {
     /// Level generation multiplier: 1/ln(M).
     [[nodiscard]] float mL() const noexcept {
         return 1.0f / std::log(static_cast<float>(M));
+    }
+
+    /// Why these parameters cannot build an index, or empty. M >= 2 (the
+    /// level multiplier divides by ln M), M <= 127 (layer 0 holds 2M links
+    /// in a one-byte count), ef_construction >= M, 1 <= max_layers <= 32,
+    /// dim > 0.
+    [[nodiscard]] std::string error() const
+    {
+        if (M < 2) return "hnsw M must be at least 2 (got " + std::to_string(M) + ")";
+        if (M > 127) {
+            return "hnsw M must be at most 127 (layer 0 keeps 2M links in one byte; got " +
+                   std::to_string(M) + ")";
+        }
+        if (ef_construction < M) {
+            return "hnsw ef_construction must be at least M (got " +
+                   std::to_string(ef_construction) + " < " + std::to_string(M) + ")";
+        }
+        if (max_layers < 1 || max_layers > 32) {
+            return "hnsw max_layers must be between 1 and 32 (got " +
+                   std::to_string(max_layers) + ")";
+        }
+        if (dim == 0) return "hnsw dim must be positive";
+        return {};
     }
 };
 
@@ -95,7 +137,8 @@ struct alignas(64) HNSWHeader {
     uint32_t dim;                ///< Embedding dimension
 
     uint8_t  metric;             ///< 0=L2, 1=Cosine, 2=IP
-    uint8_t  _pad2[3];
+    uint8_t  selection;          ///< NeighborSelection (0 = Simple; legacy padding)
+    uint8_t  _pad2[2];
     float    mL;                 ///< Level multiplier = 1/ln(M)
     uint32_t upper_pool_used;    ///< Bytes consumed in the upper-layer pool
 
@@ -280,6 +323,21 @@ public:
     /// The configured distance metric.
     [[nodiscard]] simd::Metric metric() const noexcept;
 
+    /// The neighbor selection this index was built with (header byte).
+    [[nodiscard]] NeighborSelection selection() const noexcept;
+
+    /// Nodes reachable at layer 0 from the entry point, retired nodes
+    /// included (they stay waypoints): a connectivity diagnostic.
+    [[nodiscard]] uint32_t reachable_from_entry() const;
+
+    /// A node's neighbor ids at `layer` (empty above its level).
+    [[nodiscard]] std::vector<uint32_t> neighbors_of(uint32_t node_id, uint8_t layer) const;
+
+    /// The first structural problem in the link lists, or empty: a count
+    /// above its cap (M0 at layer 0, M above), a self link, a repeated
+    /// target, a target out of range or a target missing that layer.
+    [[nodiscard]] std::string link_problem() const;
+
     /// Get the EntityId for an internal node ID.
     [[nodiscard]] EntityId node_entity(uint32_t node_id) const;
 
@@ -387,9 +445,18 @@ private:
         std::size_t ef,
         uint8_t layer) const;
 
-    /// Select the best M neighbors from candidates (simple strategy).
+    /// Select at most M_max neighbors from candidates sorted by (distance,
+    /// node id), under the index's NeighborSelection.
     [[nodiscard]] std::vector<Candidate> select_neighbors(
         const std::vector<Candidate>& candidates, std::size_t M_max) const;
+
+    /// The node's vector, or nullptr when unavailable.
+    [[nodiscard]] const float* node_vector(uint32_t node_id) const;
+
+    /// Rewrite a full neighbor list of `src` to admit `dst` (at distance
+    /// `d` from src) under the index's selection; returns the new count.
+    uint8_t prune_into(uint32_t src, uint32_t* nbrs, uint8_t count, uint8_t capacity,
+                       uint32_t dst, float d);
 
     /// Add a bidirectional link between two nodes at the given layer.
     void connect(uint32_t from, uint32_t to, float dist, uint8_t layer);

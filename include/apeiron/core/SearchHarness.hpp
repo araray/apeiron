@@ -55,6 +55,10 @@ struct RecallReport {
     std::size_t queries = 0;
     uint64_t seed = 0;
     std::string metric;
+    std::string selection;          ///< The index's neighbor selection
+    uint32_t nodes = 0;             ///< Index nodes
+    uint32_t reachable = 0;         ///< Reachable at layer 0 from the entry point
+    std::string link_problem;       ///< HNSWIndex::link_problem (empty = sound)
     double exact_mean_evaluations = 0.0;
     double exact_mean_latency_us = 0.0;
     std::vector<RecallPoint> curve;

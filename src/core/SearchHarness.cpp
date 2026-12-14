@@ -53,6 +53,10 @@ RecallReport recall_curve(const HNSWIndex& index, std::size_t k, const std::vect
     report.k = k;
     report.seed = seed;
     report.metric = metric_name(index.metric());
+    report.selection = neighbor_selection_name(index.selection());
+    report.nodes = index.node_count();
+    report.reachable = index.reachable_from_entry();
+    report.link_problem = index.link_problem();
 
     // Eligible entities with vectors, ascending and unique: the query pool.
     std::vector<EntityId> pool;
@@ -145,6 +149,10 @@ std::string recall_report_json(const RecallReport& report)
     w.key("queries"); w.value(static_cast<uint64_t>(report.queries));
     w.key("seed");    w.value(report.seed);
     w.key("metric");  w.value(report.metric);
+    w.key("selection"); w.value(report.selection);
+    w.key("nodes");   w.value(report.nodes);
+    w.key("reachable"); w.value(report.reachable);
+    w.key("links");   w.value(report.link_problem.empty() ? std::string("ok") : report.link_problem);
     w.key("exact");
     w.begin_object();
     w.key("mean_evaluations"); w.value(report.exact_mean_evaluations);

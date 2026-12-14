@@ -18,6 +18,9 @@ ef_search = 50               # Query-time beam width
 max_layers = 6
 seed = 42                     # RNG seed for layer assignment; 0 = random each
                              # run, nonzero = reproducible HNSW graphs
+selection = "diversified"    # Neighbor choice for NEW indexes: "simple" (keep the
+                             # nearest) or "diversified" (HNSW heuristic); an index
+                             # keeps the policy it was built with
 
 [physarum]
 iterations = 200             # Outer conductivity updates (PATHFIND stops early on convergence)

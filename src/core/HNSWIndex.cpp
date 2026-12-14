@@ -58,6 +58,10 @@ HNSWIndex::HNSWIndex(HyperArena &arena, const HNSWConfig &config,
   bool is_new = (header_->magic != kHNSWMagic);
 
   if (is_new) {
+    // Spec v1.1 "Repairing HNSW" step 1: validate before narrowing.
+    if (const std::string why = config.error(); !why.empty()) {
+      throw std::invalid_argument(why);
+    }
     // ---- Initialize fresh HNSW header ----
     std::memset(header_, 0, sizeof(HNSWHeader));
     header_->magic = kHNSWMagic;
@@ -70,6 +74,7 @@ HNSWIndex::HNSWIndex(HyperArena &arena, const HNSWConfig &config,
     header_->ef_search = config.ef_search;
     header_->dim = config.dim;
     header_->metric = static_cast<uint8_t>(config.metric);
+    header_->selection = static_cast<uint8_t>(config.selection);
     header_->mL = config.mL();
     header_->node_count = 0;
     header_->upper_pool_used = 0;
@@ -161,6 +166,71 @@ void HNSWIndex::set_ef_search(uint16_t ef) noexcept { header_->ef_search = ef; }
 
 simd::Metric HNSWIndex::metric() const noexcept {
   return static_cast<simd::Metric>(header_->metric);
+}
+
+NeighborSelection HNSWIndex::selection() const noexcept {
+  return header_->selection == static_cast<uint8_t>(NeighborSelection::Diversified)
+             ? NeighborSelection::Diversified
+             : NeighborSelection::Simple;
+}
+
+std::vector<uint32_t> HNSWIndex::neighbors_of(uint32_t node_id, uint8_t layer) const {
+  if (node_id >= header_->node_count || layer > node_meta(node_id)->level) return {};
+  return get_neighbors(node_id, layer);
+}
+
+std::string HNSWIndex::link_problem() const {
+  const uint32_t n = header_->node_count;
+  for (uint32_t u = 0; u < n; ++u) {
+    const uint8_t level = node_meta(u)->level;
+    if (level > header_->max_layers) {
+      return "node " + std::to_string(u) + " has level " + std::to_string(level) +
+             " above max_layers";
+    }
+    for (int l = 0; l <= static_cast<int>(level); ++l) {
+      const auto layer = static_cast<uint8_t>(l);
+      const auto links = get_neighbors(u, layer);
+      const std::size_t cap = layer == 0 ? header_->M0 : header_->M;
+      if (links.size() > cap) {
+        return "node " + std::to_string(u) + " layer " + std::to_string(l) + " holds " +
+               std::to_string(links.size()) + " links (cap " + std::to_string(cap) + ")";
+      }
+      for (std::size_t i = 0; i < links.size(); ++i) {
+        const uint32_t v = links[i];
+        const std::string at = "node " + std::to_string(u) + " layer " + std::to_string(l);
+        if (v == u) return at + " links to itself";
+        if (v >= n) return at + " links to missing node " + std::to_string(v);
+        if (node_meta(v)->level < layer) {
+          return at + " links to node " + std::to_string(v) + " below that layer";
+        }
+        for (std::size_t j = 0; j < i; ++j) {
+          if (links[j] == v) return at + " repeats node " + std::to_string(v);
+        }
+      }
+    }
+  }
+  return {};
+}
+
+uint32_t HNSWIndex::reachable_from_entry() const {
+  const uint32_t n = header_->node_count;
+  if (n == 0 || header_->entry_point >= n) return 0;
+  std::vector<uint8_t> seen(n, 0);
+  std::vector<uint32_t> stack{header_->entry_point};
+  seen[header_->entry_point] = 1;
+  uint32_t reached = 0;
+  while (!stack.empty()) {
+    const uint32_t u = stack.back();
+    stack.pop_back();
+    ++reached;
+    for (uint32_t v : get_neighbors(u, 0)) {
+      if (v < n && seen[v] == 0) {
+        seen[v] = 1;
+        stack.push_back(v);
+      }
+    }
+  }
+  return reached;
 }
 
 EntityId HNSWIndex::node_entity(uint32_t node_id) const {
@@ -343,16 +413,23 @@ struct SearchCandidate {
     float    dist;
 };
 
+/// The stable total order every comparison here uses (spec v1.1: compare
+/// under a stable total order): distance, then node id. Distances can be
+/// negative (inner product) and equal (duplicates); neither changes it.
+[[nodiscard]] constexpr bool nearer(float da, uint32_t ia, float db, uint32_t ib) {
+    return da < db || (da == db && ia < ib);
+}
+
 /// Min-heap ordering: front() is the closest candidate.
 constexpr auto kCloserFirst = [](const SearchCandidate &a,
                                  const SearchCandidate &b) {
-    return a.dist > b.dist;
+    return nearer(b.dist, b.node_id, a.dist, a.node_id);
 };
 
 /// Max-heap ordering: front() is the farthest result (pruning pivot).
 constexpr auto kFartherFirst = [](const SearchCandidate &a,
                                   const SearchCandidate &b) {
-    return a.dist < b.dist;
+    return nearer(a.dist, a.node_id, b.dist, b.node_id);
 };
 
 /// Per-thread search scratch (T2-04). Vectors keep their capacity across
@@ -429,7 +506,8 @@ HNSWIndex::search_layer(const float *query,
       float d = compute_distance(query, nbr_id);
       ++sc.evaluations;
 
-      if (d < result.front().dist || result.size() < ef) {
+      if (result.size() < ef ||
+          nearer(d, nbr_id, result.front().dist, result.front().node_id)) {
         candidates.push_back({nbr_id, d});
         std::push_heap(candidates.begin(), candidates.end(), kCloserFirst);
         result.push_back({nbr_id, d});
@@ -451,99 +529,126 @@ HNSWIndex::search_layer(const float *query,
     out.push_back({result.back().node_id, result.back().dist});
     result.pop_back();
   }
-  // Sort by ascending distance
+  // Ascending (distance, node id): the order selection visits.
   std::sort(out.begin(), out.end(), [](const Candidate &a, const Candidate &b) {
-    return a.dist < b.dist;
+    return nearer(a.dist, a.node_id, b.dist, b.node_id);
   });
   return out;
 }
 
-// ---- Neighbor selection (simple: keep M closest) --------------------------
+// ---- Neighbor selection ----------------------------------------------------
+
+const float *HNSWIndex::node_vector(uint32_t node_id) const {
+  return get_vector_(node_meta(node_id)->entity_id);
+}
 
 std::vector<HNSWIndex::Candidate>
 HNSWIndex::select_neighbors(const std::vector<Candidate> &candidates,
                             std::size_t M_max) const {
-  // Already sorted by distance (ascending) — just truncate.
-  if (candidates.size() <= M_max) {
-    return candidates;
+  // Candidates arrive sorted by (distance, node id); repeated ids keep
+  // their first (nearest) occurrence.
+  std::vector<Candidate> out;
+  out.reserve(std::min(candidates.size(), M_max));
+  const bool diversified =
+      static_cast<NeighborSelection>(header_->selection) == NeighborSelection::Diversified;
+  for (const auto &c : candidates) {
+    if (out.size() >= M_max) break;
+    if (c.node_id == kInvalidNode) continue;
+    bool repeated = false;
+    for (const auto &s : out) repeated = repeated || s.node_id == c.node_id;
+    if (repeated) continue;
+    if (diversified) {
+      // Admit c when every admitted s is at least as far from c as the
+      // inserted point is: d(c, s) >= d(c, q). A row without a vector
+      // cannot be compared and is left out.
+      const float *cv = node_vector(c.node_id);
+      if (cv == nullptr) continue;
+      bool admit = true;
+      for (const auto &s : out) {
+        if (compute_distance(cv, s.node_id) < c.dist) {
+          admit = false;
+          break;
+        }
+      }
+      if (!admit) continue;
+    }
+    out.push_back(c);
   }
-  return {candidates.begin(),
-          candidates.begin() + static_cast<std::ptrdiff_t>(M_max)};
+  return out;
+}
+
+uint8_t HNSWIndex::prune_into(uint32_t src, uint32_t *nbrs, uint8_t count,
+                              uint8_t capacity, uint32_t dst, float d) {
+  const float *src_vec = node_vector(src);
+  // Vector unavailable: keep the current neighbor list rather than refine
+  // it against a null vector (defense for any accessor).
+  if (src_vec == nullptr) return count;
+
+  if (static_cast<NeighborSelection>(header_->selection) == NeighborSelection::Diversified) {
+    // The whole overflowing list, new candidate included, goes through
+    // the same selection (spec step 4).
+    std::vector<Candidate> pool;
+    pool.reserve(static_cast<std::size_t>(count) + 1);
+    for (uint8_t i = 0; i < count; ++i) {
+      pool.push_back({nbrs[i], compute_distance(src_vec, nbrs[i])});
+    }
+    pool.push_back({dst, d});
+    std::sort(pool.begin(), pool.end(), [](const Candidate &a, const Candidate &b) {
+      return nearer(a.dist, a.node_id, b.dist, b.node_id);
+    });
+    const auto kept = select_neighbors(pool, capacity);
+    for (std::size_t i = 0; i < kept.size(); ++i) nbrs[i] = kept[i].node_id;
+    for (std::size_t i = kept.size(); i < capacity; ++i) nbrs[i] = kInvalidNode;
+    return static_cast<uint8_t>(kept.size());
+  }
+
+  // Simple: replace the farthest under the total order. The farthest is
+  // seeded from a real element, never from 0: with inner-product
+  // distances every link can be negative, and a 0 seed would always
+  // evict slot 0 (spec v1.1: "initialize a farthest candidate from a real
+  // element").
+  uint8_t max_idx = 0;
+  float max_dist = compute_distance(src_vec, nbrs[0]);
+  for (uint8_t i = 1; i < count; ++i) {
+    const float nd = compute_distance(src_vec, nbrs[i]);
+    if (nearer(max_dist, nbrs[max_idx], nd, nbrs[i])) {
+      max_dist = nd;
+      max_idx = i;
+    }
+  }
+  if (nearer(d, dst, max_dist, nbrs[max_idx])) nbrs[max_idx] = dst;
+  return count;
 }
 
 // ---- Connect two nodes bidirectionally ------------------------------------
 
 void HNSWIndex::connect(uint32_t from, uint32_t to, float dist, uint8_t layer) {
   auto add_link = [this](uint32_t src, uint32_t dst, float d, uint8_t l) {
+    if (src == dst) return;  // never a self link
     if (l == 0) {
       auto *meta = node_meta(src);
       auto *nbrs = layer0_neighbors(src);
       uint8_t &count = meta->layer0_count;
-
-      // Check if already connected
       for (uint8_t i = 0; i < count; ++i) {
-        if (nbrs[i] == dst)
-          return;
+        if (nbrs[i] == dst) return;  // already connected
       }
-
       if (count < header_->M0) {
-        // Space available — just append
         nbrs[count] = dst;
         ++count;
       } else {
-        // Full — find the farthest neighbor and replace if new is closer
-        float max_dist = 0.0f;
-        uint8_t max_idx = 0;
-        EntityId src_eid = meta->entity_id;
-        const float *src_vec = get_vector_(src_eid);
-        // Vector unavailable: keep the current neighbor list rather than
-        // refine it against a null vector (defense for any accessor).
-        if (!src_vec) return;
-
-        for (uint8_t i = 0; i < count; ++i) {
-          float nd = compute_distance(src_vec, nbrs[i]);
-          if (nd > max_dist) {
-            max_dist = nd;
-            max_idx = i;
-          }
-        }
-        if (d < max_dist) {
-          nbrs[max_idx] = dst;
-        }
+        count = prune_into(src, nbrs, count, static_cast<uint8_t>(header_->M0), dst, d);
       }
     } else {
       auto [count_ref, nbrs] = upper_neighbors_mut(src, l);
-      uint8_t count = count_ref;
-
-      // Check if already connected
+      const uint8_t count = count_ref;
       for (uint8_t i = 0; i < count; ++i) {
-        if (nbrs[i] == dst)
-          return;
+        if (nbrs[i] == dst) return;  // already connected
       }
-
       if (count < header_->M) {
         nbrs[count] = dst;
-        count_ref = count + 1;
+        count_ref = static_cast<uint8_t>(count + 1);
       } else {
-        // Full — replace farthest
-        float max_dist = 0.0f;
-        uint8_t max_idx = 0;
-        EntityId src_eid = node_meta(src)->entity_id;
-        const float *src_vec = get_vector_(src_eid);
-        // Vector unavailable: keep the current neighbor list rather than
-        // refine it against a null vector (defense for any accessor).
-        if (!src_vec) return;
-
-        for (uint8_t i = 0; i < count; ++i) {
-          float nd = compute_distance(src_vec, nbrs[i]);
-          if (nd > max_dist) {
-            max_dist = nd;
-            max_idx = i;
-          }
-        }
-        if (d < max_dist) {
-          nbrs[max_idx] = dst;
-        }
+        count_ref = prune_into(src, nbrs, count, static_cast<uint8_t>(header_->M), dst, d);
       }
     }
   };

@@ -41,6 +41,7 @@ const std::vector<std::string_view>& known_config_keys()
             "arena.size_mb", "arena.entity_capacity",
             "embedding.dimension",
             "hnsw.M", "hnsw.ef_construction", "hnsw.ef_search", "hnsw.max_layers", "hnsw.seed",
+            "hnsw.selection",
             "physarum.iterations", "physarum.eta",
             "automata.ch_threshold", "automata.scan_interval_ms", "automata.auto_insert",
             "community.algorithm", "community.max_iterations", "community.convergence_theta",

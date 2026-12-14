@@ -387,7 +387,11 @@ int cmd_info(const std::string &path_str) {
                 << "    ef_construction: " << hdr->ef_construction << "\n"
                 << "    ef_search:       " << hdr->ef_search << "\n"
                 << "    dim:             " << hdr->dim << "\n"
-                << "    metric:          " << metric_name << "\n";
+                << "    metric:          " << metric_name << "\n"
+                << "    selection:       "
+                << apeiron::core::neighbor_selection_name(
+                       static_cast<apeiron::core::NeighborSelection>(hdr->selection))
+                << "\n";
     } else {
       std::cout << "  HNSW index:      none\n";
     }
@@ -485,6 +489,32 @@ VectorFile read_vector_file(const std::filesystem::path &path) {
                              std::to_string(total_floats) + " floats");
   }
   return vf;
+}
+
+/// The [hnsw] selection key (spec v1.1 "Repairing HNSW"): "simple", the
+/// legacy policy, or "diversified". Anything else is an error message.
+std::string apply_hnsw_selection(const confy::Config &cfg,
+                                 apeiron::core::HNSWConfig &hnsw) {
+  if (!cfg.contains("hnsw.selection")) return {};
+  const auto value = cfg.get("hnsw.selection");
+  const std::string name = value.is_string() ? value.get<std::string>() : value.dump();
+  if (name == "simple") {
+    hnsw.selection = apeiron::core::NeighborSelection::Simple;
+  } else if (name == "diversified") {
+    hnsw.selection = apeiron::core::NeighborSelection::Diversified;
+  } else {
+    return "hnsw.selection must be \"simple\" or \"diversified\" (got " + name + ")";
+  }
+  return {};
+}
+
+/// Reports an [hnsw] configuration that cannot build an index (before any
+/// narrowing wraps a value): true when it is usable.
+bool hnsw_config_ok(const apeiron::core::HNSWConfig &hnsw, const std::string &selection_error) {
+  const std::string why = selection_error.empty() ? hnsw.error() : selection_error;
+  if (why.empty()) return true;
+  std::cerr << "Error: " << why << "\n";
+  return false;
 }
 
 int cmd_index(int argc, char *argv[]) {
@@ -605,6 +635,7 @@ int cmd_index(int argc, char *argv[]) {
     config.ef_construction = static_cast<uint16_t>(cfg.get<int>("hnsw.ef_construction", 200));
     config.ef_search = static_cast<uint16_t>(cfg.get<int>("hnsw.ef_search", 50));
     config.max_layers = static_cast<uint8_t>(cfg.get<int>("hnsw.max_layers", 6));
+    if (!hnsw_config_ok(config, apply_hnsw_selection(cfg, config))) return 1;
 
     apeiron::core::HNSWIndex idx(arena, config, get_vec);
 
@@ -709,6 +740,9 @@ int cmd_recall(int argc, char *argv[]) {
   std::cout << "Recall@" << report.k << " against exact search, " << report.queries
             << " in-corpus queries (seed " << report.seed << ", metric " << report.metric
             << ", self excluded)\n"
+            << "  index: " << report.selection << " selection, " << report.reachable << " of "
+            << report.nodes << " nodes reachable at layer 0 from the entry point; links "
+            << (report.link_problem.empty() ? std::string("sound") : report.link_problem) << "\n"
             << "  exact: " << report.exact_mean_evaluations << " distances/query\n"
             << "      ef   recall  min_recall  distances/query  underfilled\n";
   for (const auto &p : report.curve) {
@@ -1570,6 +1604,9 @@ int cmd_ingest(int argc, char *argv[]) {
         return "key '" + key + "' needs a non-negative integer, got '" +
                value + "'";
       }
+      if (it->second != "seed" && parsed_value > 65535) {
+        return "key '" + key + "' is out of range: " + value;
+      }
       parsed[it->second] = parsed_value;
     }
     if (parsed.empty()) {
@@ -1883,6 +1920,7 @@ int cmd_ingest(int argc, char *argv[]) {
         icfg.hnsw.seed = static_cast<uint64_t>(value);
       }
     }
+    if (!hnsw_config_ok(icfg.hnsw, apply_hnsw_selection(cfg, icfg.hnsw))) return 1;
     icfg.threads = threads;
 
     if (populated_target) {
@@ -2263,6 +2301,13 @@ void pipeline_step_ingest(const confy::Value &t,
     if (auto v = hnsw_int("seed")) {
       icfg.hnsw.seed = static_cast<uint64_t>(*v);
     }
+  }
+  if (const std::string why = [&] {
+        const std::string sel = apply_hnsw_selection(cfg, icfg.hnsw);
+        return sel.empty() ? icfg.hnsw.error() : sel;
+      }();
+      !why.empty()) {
+    throw std::runtime_error(why);
   }
   icfg.threads = threads;
 
