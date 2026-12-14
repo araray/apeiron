@@ -595,6 +595,7 @@ if(BUILD_TESTING)
         tests/test_pinned_view.cpp
         tests/test_session_resolver.cpp
         tests/test_lineage.cpp
+        tests/test_search_harness.cpp
         # 9b: MapperPanel §4.5 model helpers (header-inline)
         tests/test_mapper_panel.cpp
         tests/test_ingest.cpp
