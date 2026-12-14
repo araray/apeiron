@@ -83,7 +83,7 @@ Editing writes through to the arena, so start the dashboard with `--write`:
 "$aprn" tui -f "$arena" --config "$cfg" --embed-cmd "$embed" --write
 ```
 
-Press `e` on a selected node to cycle the editor through label, edge weight and community; a fourth press closes it. The label replaces the node's tags, the weight re-links the edge with the number you type (an asymmetric edge pair is refused with a pointer to CQL `LINK`), and the community persists with a provenance line and shows up in `SELECT` at once. On a read-only session the editor pins "arena opened read-only; restart tui with a writable session" instead. Reopen the arena without `--write` to repeat the exercises above on clean data.
+Press `e` on a selected node to cycle the editor through label, edge weight and community; a fourth press closes it. The label replaces the node's tags, the weight sets the visible relation's weight to the positive number you type and leaves any relation under it alone (zero, a negative number or an asymmetric edge pair is refused before anything changes; the log line has op `reweight`), and the community persists with a provenance line and shows up in `SELECT` at once. On a read-only session the editor pins "arena opened read-only; restart tui with a writable session" instead. Reopen the arena without `--write` to repeat the exercises above on clean data.
 
 ## Exchange graph files
 
