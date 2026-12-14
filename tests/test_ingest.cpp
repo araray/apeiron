@@ -21,6 +21,10 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
+#include <memory>
+#include <span>
+#include <stop_token>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -1400,6 +1404,136 @@ TEST_F(IngestTest, ParallelThreadsProduceByteIdenticalArena) {
             EXPECT_EQ(0, std::memcmp(buf_a.data(), buf_b.data(),
                                     static_cast<std::size_t>(na)))
                 << "arena files diverge";
+        }
+    }
+}
+
+// ============================================================================
+// ARC-03 stop checks
+// ============================================================================
+
+namespace {
+
+/// Wraps the stub and requests a stop after `after` embeddings.
+class StoppingEmbedder final : public EmbeddingProvider {
+public:
+    StoppingEmbedder(uint32_t dim, std::stop_source& src, uint32_t after)
+        : stub_(dim), src_(src), after_(after) {}
+    bool embed(std::string_view text, std::span<float> out) override {
+        if (++calls_ >= after_) src_.request_stop();
+        return stub_.embed(text, out);
+    }
+    [[nodiscard]] uint32_t dim() const noexcept override { return stub_.dim(); }
+    [[nodiscard]] std::string_view name() const noexcept override { return "stopping"; }
+    uint32_t calls_ = 0;
+private:
+    StubEmbeddingProvider stub_;
+    std::stop_source& src_;
+    uint32_t after_;
+};
+
+struct SbFields {
+    uint64_t blob_used, entities, text_count, text_table, vector_base;
+    bool operator==(const SbFields&) const = default;
+};
+SbFields fields(HyperArena& a) {
+    const auto& sb = a.superblock();
+    return {sb.blob_heap_used, sb.entity_count, sb.text_offset_count,
+            sb.text_offset_table, sb.vector_base_offset};
+}
+
+std::vector<std::string> stop_docs() {
+    std::vector<std::string> docs;
+    for (int i = 0; i < 12; ++i) {
+        docs.push_back("document number " + std::to_string(i) +
+                       " about stopping an ingest run cleanly");
+    }
+    return docs;
+}
+
+std::unique_ptr<HyperArena> small_arena(const TempFile& f) {
+    ArenaOptions opts;
+    opts.path = f.path();
+    opts.size_mb = 8;
+    opts.entity_capacity = 1024;
+    return std::make_unique<HyperArena>(opts);
+}
+
+}  // namespace
+
+TEST(IngestStop, StopBeforeTheRunLeavesTheArenaUnchanged)
+{
+    TempFile f(".aprn");
+    auto arena = small_arena(f);
+    const SbFields before = fields(*arena);
+    std::stop_source src;
+    src.request_stop();
+    IngestConfig cfg;
+    cfg.hnsw.dim = 16;
+    cfg.control.stop = src.get_token();
+    IngestPipeline pipeline(*arena, std::make_unique<StubEmbeddingProvider>(16), cfg);
+    auto r = pipeline.ingest_documents(stop_docs());
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error().rfind("ingest stopped (cancelled) after chunking", 0), 0u) << r.error();
+    EXPECT_EQ(fields(*arena), before);
+}
+
+TEST(IngestStop, StopWhileEmbeddingRewindsTheVectorBlobs)
+{
+    TempFile f(".aprn");
+    auto arena = small_arena(f);
+    const SbFields before = fields(*arena);
+    std::stop_source src;
+    IngestConfig cfg;
+    cfg.hnsw.dim = 16;
+    cfg.control.stop = src.get_token();
+    auto emb = std::make_unique<StoppingEmbedder>(16, src, 5);
+    auto* raw = emb.get();
+    IngestPipeline pipeline(*arena, std::move(emb), cfg);
+    auto r = pipeline.ingest_documents(stop_docs());
+    ASSERT_FALSE(r.has_value());
+    EXPECT_NE(r.error().find("while embedding"), std::string::npos) << r.error();
+    EXPECT_NE(r.error().find("the arena is unchanged"), std::string::npos);
+    EXPECT_EQ(raw->calls_, 5u);  // the next embedding never started
+    EXPECT_EQ(fields(*arena), before);  // blob heap rewound, nothing published
+}
+
+TEST(IngestStop, PassedDeadlineIsReportedAsDeadline)
+{
+    TempFile f(".aprn");
+    auto arena = small_arena(f);
+    IngestConfig cfg;
+    cfg.hnsw.dim = 16;
+    cfg.control.deadline = OpControl::Clock::now() - std::chrono::milliseconds(1);
+    IngestPipeline pipeline(*arena, std::make_unique<StubEmbeddingProvider>(16), cfg);
+    auto r = pipeline.ingest_documents(stop_docs());
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error().rfind("ingest stopped (deadline)", 0), 0u) << r.error();
+}
+
+TEST(IngestStop, IndexBuildStopsOnlyForADisposableOutput)
+{
+    // The stop arrives during entity allocation (after publication): by
+    // default the run completes; with stop_in_index_build it stops at the
+    // first HNSW batch boundary.
+    for (const bool disposable : {false, true}) {
+        TempFile f(".aprn");
+        auto arena = small_arena(f);
+        std::stop_source src;
+        IngestConfig cfg;
+        cfg.hnsw.dim = 16;
+        cfg.control.stop = src.get_token();
+        cfg.stop_in_index_build = disposable;
+        IngestPipeline pipeline(*arena, std::make_unique<StubEmbeddingProvider>(16), cfg);
+        pipeline.set_progress_callback([&src](uint32_t, uint32_t) { src.request_stop(); });
+        auto r = pipeline.ingest_documents(stop_docs());
+        if (disposable) {
+            ASSERT_FALSE(r.has_value());
+            EXPECT_NE(r.error().find("during the index build after 0 of 12 inserts"),
+                      std::string::npos) << r.error();
+        } else {
+            ASSERT_TRUE(r.has_value()) << r.error();
+            EXPECT_EQ(r->hnsw_nodes, 12u);
         }
     }
 }

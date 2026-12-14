@@ -1396,8 +1396,9 @@ protected:
         ctx.load = [&session](const std::string& path,
                               const std::string& label,
                               const std::string& mapping_path, bool has_dim,
-                              uint32_t dim) -> ExecutorContext::MutationResult {
-            return session.load_file(path, label, mapping_path, has_dim, dim);
+                              uint32_t dim, const core::OpControl& control)
+            -> ExecutorContext::MutationResult {
+            return session.load_file(path, label, mapping_path, has_dim, dim, control);
         };
         ctx.set_metadata = [&session](EntityId id,
                                      const std::string& json) -> ExecutorContext::MutationResult {
@@ -1592,6 +1593,36 @@ TEST_F(CQLDmlTest, LoadCsvWithMapping) {
     EXPECT_NE(log.find("\"documents\":2"), std::string::npos);
     EXPECT_NE(log.find("\"chunks\":2"), std::string::npos);
     EXPECT_NE(log.find("\"entities\":2"), std::string::npos);
+}
+
+// ARC-03: LOAD gets the statement's stop token; a stop before the
+// pipeline publishes leaves the session and arena as they were.
+TEST_F(CQLDmlTest, LoadStoppedLeavesTheArenaUnchanged) {
+    TempFile csv(".csv");
+    {
+        std::ofstream out(csv.path());
+        out << "id,body\n"
+            << "1,first stopped load row\n"
+            << "2,second stopped load row\n";
+    }
+    auto session = open_writable();
+    ASSERT_TRUE(session.has_value());
+    std::stop_source src;
+    src.request_stop();
+    session->executor_context().stop = src.get_token();
+    Executor exec(session->executor_context());
+    auto result = exec.run("LOAD \"" + csv.string() + "\" DIM " + std::to_string(kDim));
+    EXPECT_FALSE(result.success);
+    EXPECT_NE(result.message.find("ingest stopped (cancelled)"), std::string::npos)
+        << result.message;
+    EXPECT_EQ(result.status, Status::Canceled);
+
+    session->executor_context().stop = {};
+    Executor fresh(session->executor_context());
+    auto count = fresh.run("SELECT COUNT(*) FROM nodes");
+    ASSERT_TRUE(count.success);
+    EXPECT_NE(count.message.find("2"), std::string::npos) << count.message;
+    EXPECT_EQ(provenance_log().find("\"op\":\"load\""), std::string::npos);
 }
 
 TEST_F(CQLDmlTest, LoadDimMismatchRejected) {
