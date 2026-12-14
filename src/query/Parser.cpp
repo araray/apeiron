@@ -306,7 +306,11 @@ std::string ParseError::format() const {
 
 // ---- Parser -----------------------------------------------------------------
 
-Parser::Parser(std::vector<Token> tokens) : tokens_(std::move(tokens)) {
+Parser::Parser(std::vector<Token> tokens, uint32_t max_depth)
+    : tokens_(std::move(tokens)),
+      max_depth_(max_depth == 0 || max_depth > kMaxConditionDepthCeiling
+                     ? kMaxConditionDepthCeiling
+                     : max_depth) {
     // Ensure we have at least an End token.
     if (tokens_.empty() || tokens_.back().type != TokenType::End) {
         tokens_.push_back(Token{.type = TokenType::End, .lexeme = ""});
@@ -1405,10 +1409,11 @@ std::expected<ConditionPtr, ParseError> Parser::parse_unary_cond() {
 std::expected<ConditionPtr, ParseError> Parser::parse_primary_cond() {
     // Parenthesized condition
     if (match(TokenType::Lparen)) {
-        if (condition_depth_ >= kMaxConditionDepth) {
+        if (condition_depth_ >= max_depth_) {
             ParseError e = error("conditions nest deeper than " +
-                                 std::to_string(kMaxConditionDepth) + " parentheses");
-            e.hint = "flatten the condition; AND and OR need no extra parentheses";
+                                 std::to_string(max_depth_) + " parentheses");
+            e.hint = "flatten the condition (AND and OR need no extra parentheses) "
+                     "or raise query.max_ast_depth";
             e.limit = true;
             return std::unexpected(e);
         }
@@ -1747,8 +1752,8 @@ ParseResult parse(std::string_view input) {
     return parse_tokens(tokens);
 }
 
-ParseResult parse_tokens(const std::vector<Token>& tokens) {
-    Parser parser(tokens);
+ParseResult parse_tokens(const std::vector<Token>& tokens, uint32_t max_depth) {
+    Parser parser(tokens, max_depth);
     auto stmt = parser.parse_statement();
     if (!stmt) return stmt;
     // Nothing may trail a statement: unconsumed tokens once silently

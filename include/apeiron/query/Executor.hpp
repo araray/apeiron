@@ -23,6 +23,7 @@
 
 #include "apeiron/core/OpControl.hpp"
 #include "apeiron/query/AST.hpp"
+#include "apeiron/query/Parser.hpp"
 #include "apeiron/query/Status.hpp"
 #include "apeiron/core/ComponentRegistry.hpp"
 #include "apeiron/core/EventLog.hpp"
@@ -256,13 +257,20 @@ struct QueryResult {
 
 /// Holds references to the subsystems that the executor dispatches to.
 /// The caller is responsible for keeping these alive during execution.
-/// Size limits checked before a statement is parsed or run (spec v1.1
-/// CQL-02). A statement over a limit is refused with status `limit` and a
-/// byte range; nothing runs. Zero disables a limit.
+/// Size limits (spec v1.1 CQL-02; the `query.*` keys of the same names).
+/// Bytes, tokens, AST depth and the rows a statement asks for (k, LIMIT)
+/// are checked before it runs: over a limit it is refused with status
+/// `limit` and a byte range, and nothing runs. Rows it returns are
+/// checked after: a row list over `max_rows` is cut to `max_rows` with
+/// status `partial` and the total in the message; a SUBGRAPH or LAYOUT
+/// over it, which cannot be cut without dangling edges, is refused with
+/// status `limit`. Zero disables a limit (AST depth then falls back to
+/// kMaxConditionDepthCeiling).
 struct QueryLimits {
     uint32_t max_statement_bytes = 1u << 20;  ///< 1 MiB of statement text
     uint32_t max_tokens = 100'000;            ///< Lexical tokens per statement
-    uint32_t max_rows = 1'000'000;            ///< Rows a statement may ask for (k, LIMIT)
+    uint32_t max_rows = 1'000'000;            ///< Rows a statement may ask for or return
+    uint32_t max_ast_depth = kMaxConditionDepth;  ///< Parenthesized WHERE nesting
 };
 
 struct ExecutorContext {
@@ -560,6 +568,9 @@ private:
     [[nodiscard]] QueryResult execute_admitted(const Statement& stmt);
     /// Status and error for a finished statement (S1-13).
     void classify(QueryResult& result, uint64_t operation) const;
+
+    /// CQL-02 returned-row limit (see QueryLimits).
+    void cap_returned_rows(QueryResult& result) const;
 
     /// The running statement's control (set by execute()).
     core::OpControl op_{};

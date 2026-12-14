@@ -383,6 +383,7 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
     session.exec_ctx_.graph_rerank_weight = options.graph_rerank_weight;
     session.exec_ctx_.graph_rerank_predicted_bonus = options.graph_rerank_predicted_bonus;
     session.exec_ctx_.deadline_ms = options.deadline_ms;
+    session.exec_ctx_.limits = options.limits;
     session.exec_ctx_.physarum = options.physarum;
 
     // Embedder for query-time text → vector conversion. An in-process

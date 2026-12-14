@@ -116,6 +116,10 @@ public:
         /// deadline for PREDICT, PATHFIND, HOMOLOGY and COMMUNITY; 0 = none.
         uint64_t deadline_ms = 0;
 
+        /// ExecutorContext::limits (query.max_rows, query.max_statement_bytes,
+        /// query.max_tokens, query.max_ast_depth; spec v1.1 CQL-02).
+        query::QueryLimits limits{};
+
         /// Base Physarum config for PATHFIND (physarum.* config keys).
         systems::PhysarumConfig physarum;
 

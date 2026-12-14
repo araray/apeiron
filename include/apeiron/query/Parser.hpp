@@ -99,10 +99,14 @@ namespace apeiron::query {
 // ---- Parse error -----------------------------------------------------------
 
 /// A parse error with location and message.
-/// Deepest parenthesized WHERE nesting the parser follows (spec v1.1
-/// CQL-02: AST depth is limited). The recursion stops here with a limit
-/// error instead of exhausting the stack.
+/// Default deepest parenthesized WHERE nesting the parser follows (spec
+/// v1.1 CQL-02: AST depth is limited; `query.max_ast_depth`). The
+/// recursion stops with a limit error instead of exhausting the stack.
 inline constexpr uint32_t kMaxConditionDepth = 64;
+
+/// Ceiling on any configured depth: a larger or zero setting means this
+/// (the recursion must stay bounded whatever the configuration).
+inline constexpr uint32_t kMaxConditionDepthCeiling = 1024;
 
 struct ParseError {
     std::string message;
@@ -133,7 +137,10 @@ using ParseResult = std::expected<Statement, ParseError>;
 ///
 /// @param tokens  Token vector (must end with TokenType::End).
 /// @returns       A Statement on success, or ParseError on failure.
-[[nodiscard]] ParseResult parse_tokens(const std::vector<Token>& tokens);
+/// @param max_depth  Deepest parenthesized condition nesting (0 or above
+///                   kMaxConditionDepthCeiling means the ceiling).
+[[nodiscard]] ParseResult parse_tokens(const std::vector<Token>& tokens,
+                                       uint32_t max_depth = kMaxConditionDepth);
 
 // ---- Parser class (for fine-grained control) --------------------------------
 
@@ -143,8 +150,8 @@ using ParseResult = std::expected<Statement, ParseError>;
 /// this directly.
 class Parser {
 public:
-    /// Construct from a token stream.
-    explicit Parser(std::vector<Token> tokens);
+    /// Construct from a token stream; see parse_tokens() for max_depth.
+    explicit Parser(std::vector<Token> tokens, uint32_t max_depth = kMaxConditionDepth);
 
     /// Parse the complete statement.
     [[nodiscard]] ParseResult parse_statement();
@@ -160,6 +167,7 @@ private:
     std::vector<Token> tokens_;
     std::size_t        pos_ = 0;
     uint32_t           condition_depth_ = 0;  ///< Open parentheses in a WHERE
+    uint32_t           max_depth_ = kMaxConditionDepth;
 
     // -- Token stream access -------------------------------------------------
 

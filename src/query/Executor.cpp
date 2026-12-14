@@ -1337,7 +1337,7 @@ QueryResult Executor::run(std::string_view query) {
                              "at most " + std::to_string(lim.max_tokens) + " tokens",
                              "split the work into smaller statements");
     }
-    auto result = parse_tokens(tokens);
+    auto result = parse_tokens(tokens, lim.max_ast_depth);
     if (result && lim.max_rows != 0) {
         if (const uint64_t rows = requested_rows(*result); rows > lim.max_rows) {
             return limit_refusal(query, 0, static_cast<uint32_t>(query.size()),
@@ -1380,8 +1380,53 @@ QueryResult Executor::execute(const Statement& stmt) {
     const uint64_t operation = ++operations_;
     QueryResult result = execute_admitted(stmt);
     result.generation = generation;
+    if (result.success) cap_returned_rows(result);
     classify(result, operation);
     return result;
+}
+
+void Executor::cap_returned_rows(QueryResult& result) const {
+    // CQL-02: returned rows are limited too, not only the rows asked for:
+    // an unbounded SELECT over a large graph would otherwise return all.
+    const uint32_t cap = ctx_.limits.max_rows;
+    if (cap == 0) return;
+    bool refuse = false;
+    std::visit([&](auto& d) {
+        using T = std::decay_t<decltype(d)>;
+        if constexpr (std::is_same_v<T, std::vector<NodeRow>> ||
+                      std::is_same_v<T, std::vector<EdgeRow>> ||
+                      std::is_same_v<T, std::vector<ClusterRow>>) {
+            if (d.size() <= cap) return;
+            const std::size_t total = d.size();
+            d.resize(cap);
+            result.status = Status::Partial;
+            result.message += (result.message.empty() ? "" : " ");
+            result.message += "(" + std::to_string(cap) + " of " + std::to_string(total) +
+                              " rows returned: query.max_rows; add LIMIT or narrow WHERE)";
+        } else if constexpr (std::is_same_v<T, SubgraphResult> ||
+                             std::is_same_v<T, LayoutResult>) {
+            std::size_t rows = 0;
+            if constexpr (std::is_same_v<T, SubgraphResult>) {
+                rows = std::max(d.nodes.size(), d.edges.size());
+            } else {
+                rows = d.positions.size();
+            }
+            if (rows <= cap) return;
+            refuse = true;
+            result.message = "result has " + std::to_string(rows) +
+                             " rows; the limit is " + std::to_string(cap) +
+                             " (query.max_rows), and a graph result cannot be cut";
+        }
+    }, result.data);
+    if (refuse) {  // outside the visit: the visited alternative is replaced
+        result.success = false;
+        result.status = Status::Limit;
+        result.error = QueryError{.stage = "execute",
+                                  .expected = "at most " + std::to_string(cap) + " rows",
+                                  .hint = "lower the hop count, restrict the scope or "
+                                          "raise query.max_rows"};
+        result.data = std::monostate{};
+    }
 }
 
 void Executor::classify(QueryResult& result, uint64_t operation) const {
