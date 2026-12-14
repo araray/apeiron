@@ -569,6 +569,7 @@ if(BUILD_TESTING)
         tests/test_snapshot_query.cpp
         # 9a: PersistencePanel §4.3/§5.4 model helpers (header-inline)
         tests/test_persistence_panel.cpp
+        tests/test_persistence_isolation.cpp
         # 9b: MapperPanel §4.5 model helpers (header-inline)
         tests/test_mapper_panel.cpp
         tests/test_ingest.cpp
