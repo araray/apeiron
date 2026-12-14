@@ -121,30 +121,48 @@ TEST_F(ShellTest, CqlStatementsRunThroughTheExecutor) {
 
 // ---- CQL-or-NL dispatch ------------------------------------------------------
 
-TEST_F(ShellTest, ParseErrorFallsThroughToNlPlaceholder) {
-    auto r = shell->handle_line("what lives in this graph?");
-    EXPECT_EQ(r.action, Action::Continue);
-    EXPECT_NE(r.output.find("parse error at offset"), std::string::npos);
-    EXPECT_NE(r.output.find("natural-language queries arrive with the NL agent "
-                            "(T2-10)"),
-              std::string::npos);
-    // The line was dispatched as a statement, so it is kept for :history.
-    ASSERT_EQ(shell->history().size(), 1u);
-    EXPECT_EQ(shell->history()[0], "what lives in this graph?");
-}
-
-TEST_F(ShellTest, NlHookIsReplaceable) {
+TEST_F(ShellTest, ParseErrorStaysAParseError) {
+    // CQL-03: a line that does not parse is never routed to the NL agent.
     std::vector<std::string> seen;
     shell->set_nl_dispatch([&seen](const std::string& line) -> std::string {
         seen.push_back(line);
         return "NL-HOOK: " + line;
     });
-    auto r = shell->handle_line("hello graph");
+    auto r = shell->handle_line("what lives in this graph?");
+    EXPECT_EQ(r.action, Action::Continue);
+    EXPECT_NE(r.output.find("parse error at offset"), std::string::npos);
+    EXPECT_NE(r.output.find(":ask what lives in this graph?"), std::string::npos);
+    EXPECT_EQ(r.output.find("NL-HOOK"), std::string::npos);
+    EXPECT_TRUE(seen.empty());
+    // The line was dispatched as a statement, so it is kept for :history.
+    ASSERT_EQ(shell->history().size(), 1u);
+    EXPECT_EQ(shell->history()[0], "what lives in this graph?");
+}
+
+TEST_F(ShellTest, AskEscapeIsTheOnlyNlRoute) {
+    std::vector<std::string> seen;
+    shell->set_nl_dispatch([&seen](const std::string& line) -> std::string {
+        seen.push_back(line);
+        return "NL-HOOK: " + line;
+    });
+    auto r = shell->handle_line(":ask hello graph");
     ASSERT_EQ(seen.size(), 1u);
     EXPECT_EQ(seen[0], "hello graph");
-    // The parse error is still printed ahead of the hook reply.
-    EXPECT_NE(r.output.find("parse error at offset"), std::string::npos);
     EXPECT_NE(r.output.find("NL-HOOK: hello graph"), std::string::npos);
+    EXPECT_EQ(r.output.find("parse error"), std::string::npos);
+    EXPECT_NE(shell->handle_line(":ask").output.find("usage: :ask"), std::string::npos);
+    EXPECT_EQ(seen.size(), 1u);
+    // The default hook is the honest placeholder.
+    auto plain = std::make_unique<Shell>(*executor);
+    EXPECT_NE(plain->handle_line(":ask anything").output.find("NL agent"), std::string::npos);
+}
+
+TEST_F(ShellTest, StatementsGetTheExecutorLimits) {
+    // The shell runs through Executor::run: a statement over a size limit
+    // is refused with the limit status like in every other client.
+    executor->context().limits.max_rows = 3;
+    auto r = shell->handle_line("SELECT * FROM nodes LIMIT 4");
+    EXPECT_NE(r.output.find("limit exceeded"), std::string::npos) << r.output;
 }
 
 // ---- Input hygiene ------------------------------------------------------------
