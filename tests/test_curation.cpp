@@ -37,6 +37,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <cmath>
 #include <iterator>
 #include <functional>
 #include <map>
@@ -392,6 +393,45 @@ TEST_F(CurationTest, UnlinkRelationRemovesOnlyTheManualOverlay) {
     std::ifstream in(systems::provenance_log_path(arena_file_.path()));
     const std::string log((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     EXPECT_NE(log.find("\"type\":\"Manual\",\"severed\":2"), std::string::npos) << log;
+}
+
+TEST_F(CurationTest, ReweightChangesOneRelationAndRefusesBeforeAnyChange) {
+    auto session = open_writable();
+    ASSERT_TRUE(session.has_value());
+    const auto physarum = static_cast<uint8_t>(core::EdgeType::Physarum);
+    const auto manual = static_cast<uint8_t>(core::EdgeType::Manual);
+    ASSERT_TRUE(systems::link_typed(*session, 0, 1, 0.4f, physarum).has_value());
+    ASSERT_TRUE(systems::link(*session, 0, 1, 0.9f).has_value());
+    const auto weight_of = [&](const core::Graph& g, uint8_t type) {
+        for (const auto& e : g.neighbors(0))
+            if (e.target == 1 && static_cast<uint8_t>(e.type) == type) return e.weight;
+        for (const auto& e : g.suppressed(0, 1))
+            if (static_cast<uint8_t>(e.type) == type) return e.weight;
+        return -1.0f;
+    };
+
+    // Reweighting the visible Manual link keeps the Physarum relation.
+    auto r = systems::set_relation_weight(*session, 0, 1, manual, 2.0f);
+    ASSERT_TRUE(r.has_value()) << r.error();
+    EXPECT_FLOAT_EQ(weight_of(session->graph(), manual), 2.0f);
+    EXPECT_FLOAT_EQ(weight_of(session->graph(), physarum), 0.4f);
+
+    // Zero, negative, non-finite or absent: refused, nothing changes.
+    const auto before = snapshot_edges(session->graph());
+    EXPECT_FALSE(systems::set_relation_weight(*session, 0, 1, manual, 0.0f).has_value());
+    EXPECT_FALSE(systems::set_relation_weight(*session, 0, 1, manual, -1.0f).has_value());
+    EXPECT_FALSE(systems::set_relation_weight(*session, 0, 1, manual, NAN).has_value());
+    EXPECT_FALSE(systems::set_relation_weight(
+                     *session, 0, 1, static_cast<uint8_t>(core::EdgeType::Hallucinated), 1.0f)
+                     .has_value());
+    EXPECT_TRUE(snapshots_equal(before, snapshot_edges(session->graph())));
+    EXPECT_FLOAT_EQ(weight_of(session->graph(), physarum), 0.4f);
+
+    session.reset();
+    auto reloaded = open_read_only();
+    ASSERT_TRUE(reloaded.has_value());
+    EXPECT_FLOAT_EQ(weight_of(reloaded->graph(), manual), 2.0f);
+    EXPECT_FLOAT_EQ(weight_of(reloaded->graph(), physarum), 0.4f);
 }
 
 TEST_F(CurationTest, UnlinkWithoutAnyEdgeReportsNothingChanged) {
