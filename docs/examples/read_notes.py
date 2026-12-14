@@ -17,5 +17,5 @@ with ap.Arena(path, size_mb=size_mb, create=False, read_only=True) as arena:
     print(arena.text_block().entity_text(0))
     with ap.Hnsw(arena, dim=arena.embedding_dim) as index:
         print("raw hits", index.search(vectors[0], k=3))
-        with ap.Graph(arena.entity_count) as graph:
+        with ap.ctypes_api.Graph(arena.entity_count) as graph:
             print(ap.cql("NEAREST 0 k=3", graph, index))

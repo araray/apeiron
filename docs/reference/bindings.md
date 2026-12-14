@@ -16,7 +16,7 @@ Use Python 3 with NumPy. Set `PYTHONPATH` to the package root. The package uses 
 PYTHONPATH=bindings/python python3 docs/examples/read_notes.py "$arena"
 ```
 
-[read_notes.py](../examples/read_notes.py) computes the mapping size from the file, opens read-only and prints the `(12, 8)` vector shape and first passage. It then compares raw HNSW results with CQL. Two rows have distance zero to the first vector. The CQL graph in this example has nodes and no links, so its degrees are zero.
+[read_notes.py](../examples/read_notes.py) computes the mapping size from the file, opens read-only and prints the `(12, 8)` vector shape and first passage. It then compares raw HNSW results with CQL. Two rows have distance zero to the first vector. The CQL graph in this example has nodes and no links, so its degrees are zero. It is the ctypes graph, `ap.ctypes_api.Graph`: when the nanobind extension is built, the top-level `ap.Graph` name is the nanobind class instead, which is not a context manager and is not accepted by the ctypes `ap.cql`.
 
 ### Array ownership
 
@@ -81,15 +81,15 @@ LD_LIBRARY_PATH="$PWD/build${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
 | Read only | `Arena(path, size_mb=mib, create=False, read_only=True)` | `Arena::open_read_only(path)?` |
 | Attach index | `Hnsw(a, dim=a.embedding_dim)` | `Hnsw::create(&a, a.embedding_dim(), 0, 0, 0)?` |
 | Search | `idx.search(row, k=3)` returns pairs | `idx.search(&row, 3)?` returns result records |
-| Create graph | `Graph(n)` | `Graph::create(n)?` |
+| Create graph | `ap.ctypes_api.Graph(n)` (a context manager) | `Graph::create(n)?` |
 | Build pipeline | `Pipeline.stub`, `.file`, `.external` | `Pipeline::create_stub`, `::create_file`, `::create_external` |
 | Ingest | `pipeline.ingest_file(path)` returns a pair | `pipeline.ingest_file(path)?` returns `IngestStats` |
-| Run CQL | `ap.cql("STATS", graph, idx)` | `cql::execute("STATS", Some(&graph), Some(&idx))?` |
+| Run CQL | `ap.cql("STATS", graph, idx)` with that ctypes graph | `cql::execute("STATS", Some(&graph), Some(&idx))?` |
 | Handle failures | `ApeironError`, argument errors | `Result` and `Option` |
 
 ## Why answers differ from the CLI
 
-- An `ArenaSession` reconstructs adjacency. A C-backed `Graph(n)` begins empty. Construct the edges you need before using graph statistics or analysis.
+- An `ArenaSession` loads the arena's stored edges. A C-backed `Graph(n)` begins empty. Construct the edges you need before using graph statistics or analysis.
 - Index-backed CLI `NEAREST` excludes the selected node. The C ABI callback can include it. To control this explicitly, request extra raw hits and filter by **entity ID**. Keep distinct entities at distance zero.
 - Both bindings return formatted CQL strings. A query error can arrive inside that string. `SEARCH` needs an encoder callback. Embed the query externally and pass the vector to the index instead.
 - Each CQL call uses a new executor. For retained Mapper results or writable topology fields use the [C++ API](cpp.md).
