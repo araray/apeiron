@@ -182,3 +182,20 @@ def test_a_closed_owner_refuses_work_and_pins_survive(ingested_path):
     backend.close()
     with pytest.raises(ap.ApeironError, match="closed"):
         backend.cql("STATS")
+
+
+def test_typed_status_through_ctypes(ingested_path):
+    """Spec v1.1 API-02 / CQL-02: the typed C call returns the status code
+    with the reply, which is present for refused statements too."""
+    path, _count = ingested_path
+    with ap.Session(path, effects=()) as c:
+        status, name, reply = c.cql_status("STATS")
+        assert (status, name) == (0, "ok")
+        assert "Nodes:" in reply
+        status, name, reply = c.cql_status("STATS trailing", json=True)
+        assert (status, name) == (-1, "invalid_input")
+        assert json.loads(reply)["error"]["stage"] == "parse"
+        status, name, reply = c.cql_status("SEARCH \"água\" k=5000000", json=True)
+        assert (status, name) == (-4, "limit")
+        err = json.loads(reply)["error"]
+        assert err["stage"] == "limits" and err["code"] == -4

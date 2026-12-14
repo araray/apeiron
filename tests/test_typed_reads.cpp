@@ -18,8 +18,10 @@
 // ============================================================================
 
 #include "apeiron/ConfigKeys.hpp"
+#include "apeiron/bindings/apeiron_c.h"
 #include "apeiron/core/Graph.hpp"
 #include "apeiron/query/Executor.hpp"
+#include "apeiron/query/Parser.hpp"
 #include "apeiron/query/Status.hpp"
 
 #include "test_helpers.hpp"
@@ -235,4 +237,114 @@ TEST(ConfigRegistry, RetiredKeysNameTheirReplacement)
     const auto msg = unknown_config_keys_message("c.toml", unknown);
     EXPECT_NE(msg.find("physarum.decay_rate (retired with fixed-pressure Physarum; use physarum.eta)"),
               std::string::npos) << msg;
+}
+
+// ---------------------------------------------------------------------------
+// CQL-02 limits: statement bytes, tokens, condition depth, requested rows
+// ---------------------------------------------------------------------------
+
+TEST(QueryLimits, OversizedStatementIsRefusedBeforeParsing)
+{
+    auto g = ring(6);
+    ExecutorContext ctx;
+    ctx.graph = &g;
+    ctx.limits.max_statement_bytes = 16;
+    Executor exec(std::move(ctx));
+    const std::string q = "SELECT * FROM nodes LIMIT 2";  // 27 bytes
+    const auto r = exec.run(q);
+    EXPECT_FALSE(r.success);
+    EXPECT_EQ(r.status, Status::Limit);
+    ASSERT_TRUE(r.error.has_value());
+    EXPECT_EQ(r.error->stage, "limits");
+    EXPECT_EQ(r.error->begin, 16u);
+    EXPECT_EQ(r.error->end, 27u);
+    EXPECT_NE(r.message.find("27 bytes"), std::string::npos) << r.message;
+    EXPECT_TRUE(exec.run("STATS").success);  // a short one still runs
+}
+
+TEST(QueryLimits, TokenCountIsLimitedAtTheFirstTokenOver)
+{
+    auto g = ring(6);
+    ExecutorContext ctx;
+    ctx.graph = &g;
+    ctx.limits.max_tokens = 4;
+    Executor exec(std::move(ctx));
+    const std::string q = "SELECT * FROM nodes LIMIT 2";
+    const auto r = exec.run(q);
+    EXPECT_EQ(r.status, Status::Limit);
+    ASSERT_TRUE(r.error.has_value());
+    EXPECT_EQ(q.substr(r.error->begin, 5), "LIMIT");  // the fifth token
+}
+
+TEST(QueryLimits, RequestedRowsAreLimitedBeforeWork)
+{
+    auto g = ring(6);
+    ExecutorContext ctx;
+    ctx.graph = &g;
+    ctx.limits.max_rows = 50;
+    Executor exec(std::move(ctx));
+    EXPECT_EQ(exec.run("NEAREST 0 k=51").status, Status::Limit);
+    EXPECT_EQ(exec.run("SELECT * FROM nodes LIMIT 51").status, Status::Limit);
+    EXPECT_NE(exec.run("SELECT * FROM nodes LIMIT 50").status, Status::Limit);
+    // LIMIT 0 means unlimited and asks for no particular count.
+    EXPECT_TRUE(exec.run("SELECT * FROM nodes LIMIT 0").success);
+}
+
+TEST(QueryLimits, ConditionDepthIsBoundedWithoutRecursingFurther)
+{
+    auto g = ring(6);
+    auto exec = make(&g);
+    const auto nested = [](uint32_t depth) {
+        return "SELECT * FROM nodes WHERE " + std::string(depth, '(') + "degree > 1" +
+               std::string(depth, ')');
+    };
+    EXPECT_NE(exec.run(nested(kMaxConditionDepth)).status, Status::Limit);
+    const auto r = exec.run(nested(kMaxConditionDepth + 1));
+    EXPECT_EQ(r.status, Status::Limit);
+    ASSERT_TRUE(r.error.has_value());
+    EXPECT_EQ(r.error->stage, "limits");
+    EXPECT_FALSE(r.error->hint.empty());
+    // Far past the bound (would exhaust the stack if it recursed): refused.
+    EXPECT_EQ(exec.run(nested(200'000)).status, Status::Limit);
+}
+
+TEST(QueryLimits, ZeroDisablesALimit)
+{
+    auto g = ring(6);
+    ExecutorContext ctx;
+    ctx.graph = &g;
+    ctx.limits = QueryLimits{0, 0, 0};
+    Executor exec(std::move(ctx));
+    EXPECT_TRUE(exec.run("SELECT * FROM nodes LIMIT 2000000").success);
+}
+
+// ---------------------------------------------------------------------------
+// The typed C call's argument contract (spec v1.1 API-02)
+// ---------------------------------------------------------------------------
+
+TEST(TypedCApi, OutIsClearedAndBadArgumentsAreInvalidInput)
+{
+    char sentinel = 'x';
+    char* out = &sentinel;  // garbage the call must overwrite
+    EXPECT_EQ(aprn_session_cql_status(nullptr, "STATS", 5, 0, 0, &out), APRN_E_INVALID_INPUT);
+    EXPECT_EQ(out, nullptr);
+    EXPECT_EQ(aprn_session_cql_status(nullptr, "STATS", 5, 0, 0, nullptr), APRN_E_INVALID_INPUT);
+    out = &sentinel;
+    EXPECT_EQ(aprn_session_cql_status(nullptr, nullptr, 3, 0, 0, &out), APRN_E_INVALID_INPUT);
+    EXPECT_EQ(out, nullptr);
+    const char with_nul[] = {'S', 'T', '\0', 'S'};
+    EXPECT_EQ(aprn_session_cql_status(nullptr, with_nul, sizeof(with_nul), 0, 0, &out),
+              APRN_E_INVALID_INPUT);
+    EXPECT_NE(std::string(aprn_last_error()).find("embedded NUL"), std::string::npos);
+    EXPECT_EQ(aprn_session_cql_status(nullptr, "STATS", 5, 0x100, 0, &out),
+              APRN_E_INVALID_INPUT);
+    EXPECT_NE(std::string(aprn_last_error()).find("effect bits"), std::string::npos);
+}
+
+TEST(TypedCApi, StatusNamesMatchTheEngine)
+{
+    for (int code = -9; code <= 2; ++code) {  // every defined status
+        EXPECT_STREQ(aprn_status_name(code), status_name(static_cast<Status>(code))) << code;
+    }
+    EXPECT_STREQ(aprn_status_name(42), "unknown");
 }
