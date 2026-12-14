@@ -57,7 +57,14 @@ SELECT * FROM nodes WHERE has_type(Hallucinated)
 SELECT * FROM nodes LIMIT 20 OFFSET 40
 ```
 
-Use `*` for full rows. The parser also accepts `nodes`, `edges` or `clusters` as targets. The **FROM source** controls the returned row type. `graph` behaves like `nodes`. An undirected edge is shown once with the lower endpoint first. This rule can hide directed edges in reverse order.
+Use `*` for full rows. The parser also accepts `nodes`, `edges` or `clusters` as targets. The **FROM source** controls the returned row type. `graph` behaves like `nodes`. A symmetric relation (both arcs carry the same type) is shown once with the lower endpoint first; a one-sided arc is always shown, from its own source.
+
+Edge rows carry seven columns: `source`, `target`, `weight`, `conductivity`, `type`, `key` and `suppressed`.
+
+- `key` is the relation's stable key, 16 hex digits. It is derived from the endpoints (entity ids when the graph maps them), the type and the direction, so it does not change between sessions or builds. Both arcs of a symmetric relation share it.
+- `suppressed` names the other relation types on the same arc, as in `HNSW+Hallucinated`.
+
+Relations of different types on one pair coexist. The analytic view, and every operator that walks the graph, sees one relation per arc, chosen by precedence: `Manual`, then `Original`, `Physarum`, `HNSW` and `Hallucinated`. A `LINK` over a derived kNN edge therefore keeps that edge underneath, and it persists with the store. A repeat of a relation already present changes nothing.
 
 `LIMIT n` caps the rows returned and `OFFSET m` skips the first `m` of them; `OFFSET` requires a `LIMIT`, `LIMIT 0` means unlimited, and both counts must be non-negative. `LIMIT` applies to plain rows and to aggregate groups alike.
 
@@ -214,7 +221,7 @@ MATCH (a)-[e]->(b) WHERE a.degree > 2 LIMIT 5
 MATCH (a)-[e:Hallucinated]-(b)
 ```
 
-A graph pattern over the open graph; rows reuse the edges table (`source`, `target`, `weight`, `type`). The **trailing** connector decides the direction: `->` lists every half-edge, so each edge appears in both directions, while a trailing `-` lists each pair once with the lower endpoint first — the `SELECT * FROM edges` rule. `:[TYPE]` keeps only edges of that type.
+A graph pattern over the open graph; rows reuse the edges table. The **trailing** connector decides the direction: `->` lists every half-edge, so each edge appears in both directions, while a trailing `-` follows the `SELECT * FROM edges` rule. `:[TYPE]` keeps only edges of that type. It also reaches relations of that type that a higher-precedence relation suppresses; their `suppressed` cell reads `by` and the visible type, as in `by Manual`.
 
 `WHERE` binds the pattern variables: a prefixed field resolves against that row's endpoint (`a.degree`, `b.community`), an edge-prefixed field against the row's edge (`r.weight`), a bare field against the source node, and `n.metadata["key"]` against either endpoint's metadata. The `has_edge` predicate takes one id against the prefixed node — `b.has_edge(5)` is the per-node adjacency alias of `connected_to` — or two constant ids (`has_edge(0, 5)`); a pattern variable inside the argument list does not resolve. `LIMIT n` caps the rows.
 
@@ -245,7 +252,7 @@ SUBGRAPH 3
 SUBGRAPH 0 depth=2
 ```
 
-Default `depth=1`. Breadth-first reachability from one node over the open graph: the result holds the nodes within `depth` hops and the edges among them. Node rows carry `degree` and the community label when one is attached; edge rows follow the `SELECT * FROM edges` rule — each undirected pair once, lower endpoint first. Text output prints a node table then an edge table, each capped at 50 rows. The structured result carries two columns, `nodes` and `edges`, one row holding the two nested arrays.
+Default `depth=1`. Breadth-first reachability from one node over the open graph: the result holds the nodes within `depth` hops and the edges among them. Node rows carry `degree` and the community label when one is attached; edge rows follow the `SELECT * FROM edges` rule — each symmetric pair once with the lower endpoint first, one-sided arcs from their source. Text output prints a node table then an edge table, each capped at 50 rows. The structured result carries two columns, `nodes` and `edges`, one row holding the two nested arrays.
 
 A node id outside the graph fails with the graph's node count; a context without a graph fails with `No graph loaded`. `depth` must be an integer of at least 1.
 
@@ -276,7 +283,7 @@ LINK 3 7
 LINK 3 7 WEIGHT 0.5 TYPE Hallucinated
 ```
 
-Adds an edge between two node ids — default `WEIGHT 1`, `TYPE Manual`. The type names are the `SELECT` edge types; an unknown name fails. The edge and its provenance line go through Curation.
+Adds an edge between two node ids — default `WEIGHT 1`, `TYPE Manual`. The type names are the `SELECT` edge types; an unknown name fails. The edge and its provenance line go through Curation. A relation of another type already on the pair is kept: the one with the higher precedence is visible (see [SELECT](#select)).
 
 ### UNLINK
 
@@ -284,7 +291,7 @@ Adds an edge between two node ids — default `WEIGHT 1`, `TYPE Manual`. The typ
 UNLINK 3 7
 ```
 
-Severs every half-edge between the two nodes — all types, both directions — and reports how many. Unlinking a pair with no edge changes nothing.
+Severs every relation between the two nodes, visible or suppressed, of all types and in both directions. It reports how many half-edges went. Unlinking a pair with no edge changes nothing.
 
 ### DELETE
 

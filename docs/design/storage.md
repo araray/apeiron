@@ -84,6 +84,8 @@ Every `EdgeStore::save_graph` sets bit 0 of `sb_flags` (`kSbFlagEdgeStoreCommitt
 
 A record is valid when both endpoints are below the live node count, weight, length and conductivity are finite, and the type is a known `EdgeType`. The header is consistent when the record size is 24, the store lies inside the graph region, and `edge_store_used` equals `edge_count × 24` within the capacity. `save_graph` cannot know the live count during a delete, so it bounds endpoints by `entity_capacity` only; the session and ingest-merge checks use the exact count.
 
+Each record is one directed relation. A pair can hold several, one per type (spec v1.1 GRA-01). On load the highest precedence is visible and the rest stay suppressed beside it. Within a pair, records are written in ascending precedence, so a reader built before suppressed relations existed, where the last record wins, still shows the relation this build shows.
+
 Curation commands also mutate this store: `EdgeType::Manual` (value 4) records manual links. A writable session keeps the committed relations separately from its working graph; link, unlink and delete apply their change to both and then rewrite the store in place from the committed relations alone, so predicted links and path conductivities never reach the file as a side effect. Notes, tags and metadata edits do not touch the store. Only an explicit `persist_edges()` call saves the whole working graph — deletions leave no tombstone rows behind, they are only recorded in the [provenance log](../guides/operations.md#curation-and-the-provenance-log).
 
 ## Vector and text addresses
