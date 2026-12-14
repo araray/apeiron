@@ -143,7 +143,7 @@ Defaults `threshold=0.1` and `max=1000`; `max_work` is unlimited unless given. T
 PATHFIND 0 TO 7 iterations=400 eta=0.2
 ```
 
-Defaults `iterations=200` (the cap on field updates) and `eta=0.2` (the update step, 0 < eta ≤ 1), from `physarum.iterations` and `physarum.eta`. The retired `decay=` argument is refused with a pointer to `eta=`. The solver pushes one unit of flow from the source to the sink, adapts conductivities until they stop changing, then extracts the route along the flow. The first line carries a status: `found`, `identical` (source equals sink), `no_path` (no route exists; still a successful query), or a failure — `not_converged` (the cap was reached; raise `iterations=` or `eta=`), `numerical_failure`, `invalid_input`, `route_disconnected` or `stopped` (cancelled or past `query.deadline_ms`; no route) — which makes the query fail with that reason. A found route shows `Path (N hops)` counting traversed edges, its total length, its bottleneck conductivity, the edges still above the conductivity threshold, the updates used and the flow-conservation error. `PATHFIND` reads the graph and never changes it: edge conductivities and tags stay as they were.
+Defaults `iterations=200` (the cap on field updates) and `eta=0.2` (the update step, 0 < eta ≤ 1), from `physarum.iterations` and `physarum.eta`. The retired `decay=` argument is refused with a pointer to `eta=`. The solver pushes one unit of flow from the source to the sink, adapts conductivities until they stop changing, then extracts the route along the flow. The first line carries a status: `found`, `identical` (source equals sink), `no_path` (no route exists; still a successful query), or a failure — `not_converged` (the cap was reached; raise `iterations=` or `eta=`), `numerical_failure`, `invalid_input`, `route_disconnected` or `stopped` (cancelled or past `query.deadline_ms`; no route) — which makes the query fail with that reason. A failed `PATHFIND` still carries its typed result: the solver status, the updates used and the last conservation error, with no route (an unverified route is never shown). Its status is `limit` for `not_converged`, `numerical` for `numerical_failure` and `route_disconnected`, `invalid_input` for `invalid_input`, and `canceled` or `limit` for `stopped`. A found route shows `Path (N hops)` counting traversed edges, its total length, its bottleneck conductivity, the edges still above the conductivity threshold, the updates used and the flow-conservation error. `PATHFIND` reads the graph and never changes it: edge conductivities and tags stay as they were.
 
 ### COMMUNITY
 
@@ -384,14 +384,14 @@ value         = integer | float | string | identifier
 
 Named options are checked against each command's list. An unknown name, a repeated option or a value of the wrong kind (`max=1.5`) is a parse error naming the accepted options; names are case-insensitive. Out-of-range values are refused when the statement runs, and `iterations=0` for `COMMUNITY` changes nothing.
 
-Every result has a status: `ok`, `degraded` (PATHFIND `not_converged`) or `partial` (truncated or refused HOMOLOGY, a PREDICT that hit its work cap, a row list cut at `query.max_rows`) on success. On failure the status is one of the following:
+Every result has a status: `ok`, `degraded` (reserved; no statement returns it today) or `partial` (truncated or refused HOMOLOGY, a PREDICT that hit its work cap, a row list cut at `query.max_rows`) on success. On failure the status is one of the following:
 
 - `invalid_input`: the statement or its arguments.
 - `unavailable`: the context lacks a graph, index, embedder or permission.
 - `io`: an export target.
-- `limit`: `query.deadline_ms`, a statement over a size limit, or a `SUBGRAPH` or `LAYOUT` result over `query.max_rows` (below).
+- `numerical`: a failed solve (PATHFIND `numerical_failure` or `route_disconnected`).
+- `limit`: `query.deadline_ms`, a PATHFIND that reached its iteration cap (`not_converged`: reachability undecided), a statement over a size limit, or a `SUBGRAPH` or `LAYOUT` result over `query.max_rows` (below).
 - `canceled`: stopped by the caller.
-- `numerical`: a failed solve.
 
 A failure also carries an error with the stage that refused it (`limits`, `parse`, `authorize` or `execute`) and the statement's number. For parse errors it adds the byte range `[begin, end)` of the offending text, its 1-based line and column (counted in characters), what was expected there and, for a near-miss option name, a hint:
 

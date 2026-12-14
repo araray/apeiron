@@ -65,7 +65,7 @@ The field has converged when the largest relative change in `D` stays below `cha
 
 1. Assign a value with `degree` (normalized degree), `density` (local neighbor connectivity), `eccentricity` (breadth-first distances) or `component` (normalized component ID). Eccentricity can require a traversal from every node.
 2. Cover the range with overlapping intervals. Greater overlap allows more shared points. A constant lens yields one interval.
-3. Run [DBSCAN](../../src/systems/DBSCAN.cpp) on each induced subset. A neighbor must have edge weight at least `eps`. The node itself counts toward `min_pts`. If an entire nonempty subset is noise, Mapper keeps it as one fallback group.
+3. Run [DBSCAN](../../src/systems/DBSCAN.cpp) on each induced subset. A neighbor must have edge weight at least `eps`. The node itself counts toward `min_pts`. Noise points join no Reeb node (spec STR-02): an all-noise subset produces no node, so an absence of connection never appears as a group. `MapperResult::noise_points` lists the nodes labeled noise in some subset and `unassigned` those in no node at all; `MAPPER` reports both counts. `MapperConfig::group_noise` restores the former fallback, which kept an all-noise subset as one group, for comparison.
 4. Build the summary graph. Each group becomes a Reeb node. Two groups connect when they share original members. Their edge weight counts those members.
 
 Point-mode DBSCAN instead uses a maximum distance and can estimate a radius from a percentile of k-neighbor distances. This has the opposite threshold direction from the graph subset test. A saved cluster ID loses overlapping memberships. Use the full Mapper result for overlap analysis.
