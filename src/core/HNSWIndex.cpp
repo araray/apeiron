@@ -588,6 +588,8 @@ std::optional<uint32_t> HNSWIndex::insert(EntityId eid) {
   meta->level = new_level;
   meta->layer0_count = 0;
   meta->upper_offset = 0;
+  meta->flags = 0;
+  meta->_pad = 0;
 
   // Allocate upper layer storage if needed
   if (new_level > 0) {
@@ -709,21 +711,69 @@ std::vector<SearchResult> HNSWIndex::search(const float *query, std::size_t k,
     }
   }
 
-  // Phase 2: Search layer 0 with beam width ef
-  std::vector<Candidate> ep_set = {{ep, ep_dist}};
-  auto candidates = search_layer(query, ep_set, ef, 0);
-
-  // Take top k
-  std::size_t result_count = std::min(k, candidates.size());
+  // Phase 2: Search layer 0 with beam width ef, emitting only eligible
+  // nodes, one per entity, before the top-k cut (RET-03). Widen the beam
+  // while it underfills and has not yet reached every node.
+  const std::vector<Candidate> ep_set = {{ep, ep_dist}};
+  const std::size_t total = header_->node_count;
   std::vector<SearchResult> results;
-  results.reserve(result_count);
-
-  for (std::size_t i = 0; i < result_count; ++i) {
-    results.push_back(
-        {node_meta(candidates[i].node_id)->entity_id, candidates[i].dist});
+  for (;;) {
+    auto candidates = search_layer(query, ep_set, ef, 0);
+    results.clear();
+    for (const auto &c : candidates) {
+      if (results.size() == k) {
+        break;
+      }
+      if (!node_eligible(c.node_id)) {
+        continue;
+      }
+      const EntityId eid = node_meta(c.node_id)->entity_id;
+      bool seen = false;
+      for (const auto &r : results) {
+        if (r.entity_id == eid) {
+          seen = true;
+          break;
+        }
+      }
+      if (!seen) {
+        results.push_back({eid, c.dist});
+      }
+    }
+    if (results.size() >= k || ef >= total || candidates.size() < ef) {
+      break;  // filled, or the beam already covers every reachable node
+    }
+    ef = std::min(total, ef * 2);
   }
-
   return results;
+}
+
+// ---- Retirement ---------------------------------------------------------------
+
+std::size_t HNSWIndex::retire_entity(EntityId eid) {
+  if (arena_ != nullptr && arena_->read_only()) {
+    return 0;
+  }
+  std::size_t retired = 0;
+  for (uint32_t i = 0; i < header_->node_count; ++i) {
+    auto *meta = node_meta(i);
+    if (meta->entity_id == eid && (meta->flags & kNodeRetired) == 0) {
+      meta->flags = static_cast<uint8_t>(meta->flags | kNodeRetired);
+      ++retired;
+    }
+  }
+  return retired;
+}
+
+bool HNSWIndex::node_retired(uint32_t node_id) const {
+  return (node_meta(node_id)->flags & kNodeRetired) != 0;
+}
+
+bool HNSWIndex::node_eligible(uint32_t node_id) const {
+  const auto *meta = node_meta(node_id);
+  if ((meta->flags & kNodeRetired) != 0) {
+    return false;
+  }
+  return arena_ == nullptr || arena_->entities().is_alive(meta->entity_id);
 }
 
 } // namespace apeiron::core

@@ -112,8 +112,17 @@ struct HNSWNodeMeta {
     uint32_t upper_offset;       ///< Byte offset into upper pool (0 if level==0)
     uint8_t  level;              ///< Highest layer this node is on
     uint8_t  layer0_count;       ///< Current number of layer-0 neighbors
-    uint8_t  _pad[2];
+    uint8_t  flags;              ///< kNodeRetired; 0 on every legacy node
+    uint8_t  _pad;
 };
+
+/// HNSWNodeMeta::flags bit: the node's entity was deleted (spec v1.1
+/// T15, RET-03). A retired node stays in the graph as a traversal
+/// waypoint — removing it would need neighbour rewiring — but search()
+/// never emits it, so a recycled EntityId can never be answered with its
+/// previous incarnation's node. The byte was always-zero padding, so
+/// legacy indexes read every node as live; older builds ignore the bit.
+inline constexpr uint8_t kNodeRetired = 0x01;
 
 static_assert(sizeof(HNSWNodeMeta) == 16, "HNSWNodeMeta must be 16 bytes");
 
@@ -178,6 +187,9 @@ public:
 
     /// Insert an entity into the HNSW index.
     ///
+    /// The entity must be allocated (alive) in the arena: search() emits
+    /// only live, unretired entities, so a row for an unallocated id is
+    /// never returned.
     /// The entity must already have a VectorComponent (the get_vector callback
     /// must return a valid pointer for it).
     ///
@@ -191,12 +203,32 @@ public:
 
     /// Find the k nearest neighbors to a query vector.
     ///
+    /// Only eligible nodes are emitted (spec v1.1 RET-03): not retired,
+    /// entity alive in the arena, one result per entity. Ineligible nodes
+    /// still guide the traversal. Eligibility is applied BEFORE the top-k
+    /// cut; when the beam yields fewer than k eligible hits the beam is
+    /// widened (doubling, up to node_count) so deletions do not underfill
+    /// the answer while live nodes remain reachable.
+    ///
     /// @param query Pointer to `dim` floats (the query embedding).
     /// @param k     Number of neighbors to return.
     /// @param ef    Search beam width (0 = use default ef_search).
     /// @returns Up to k results, sorted by ascending distance.
     [[nodiscard]] std::vector<SearchResult> search(
         const float* query, std::size_t k, std::size_t ef = 0) const;
+
+    // -- Retirement ---------------------------------------------------------
+
+    /// Retire every node that represents `eid` (normally one). Call when
+    /// the entity is deleted, before its id can be recycled. Requires a
+    /// writable arena; returns the number of nodes newly retired.
+    std::size_t retire_entity(EntityId eid);
+
+    /// True when the node carries kNodeRetired.
+    [[nodiscard]] bool node_retired(uint32_t node_id) const;
+
+    /// True when search() may emit the node (not retired, entity alive).
+    [[nodiscard]] bool node_eligible(uint32_t node_id) const;
 
     // -- Accessors ----------------------------------------------------------
 

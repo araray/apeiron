@@ -522,8 +522,11 @@ CurationResult delete_entity(ArenaSession& session, EntityId id) {
         }
     }
 
-    // 3. Destroy, 4. re-express the session in the new node indexing
+    // 3. Retire the entity's HNSW node(s) BEFORE the id can be recycled
+    //    (spec T15: search never answers with a previous incarnation),
+    //    then destroy; 4. re-express the session in the new node indexing
     //    (graph, entity index, communities, text-entry map).
+    (void)session.hnsw().retire_entity(id);
     if (!arena.entities().destroy(id)) {
         return std::unexpected("entity destroy failed for " +
                                std::to_string(id));

@@ -47,13 +47,13 @@
 // "timestamp". Key order is fixed by construction (hand-rolled, not a
 // library dump, which would sort keys alphabetically).
 //
-// HNSW staleness after delete (known limitation, by design): HNSWIndex
-// exposes no removal API, so a destroyed entity's index slot and blob
-// vector remain. Raw HNSW search (`aprn query`) can therefore still
-// return the dead id until the arena is re-indexed; session-level queries
-// (NEAREST/SEARCH through the executor) drop it because the entity→node
-// translation only holds live entities. Fixing this needs index surgery
-// (slot patching + neighbour rewiring) and is left as a limitation.
+// HNSW after delete (spec v1.1 T15, RET-03): the index has no removal API
+// (that would need neighbour rewiring), so delete RETIRES the entity's
+// node — a persistent flag in the node's former padding — before the id
+// is freed. The node keeps guiding traversal but HNSWIndex::search never
+// emits it, and search also skips any node whose entity is not alive, so
+// every adapter (aprn query, CQL, C, Python, Rust) excludes deleted rows
+// before its top-k cut. The blob vector stays until the arena is rebuilt.
 //
 // Thread safety: NOT thread-safe (writes into the shared mmap + heap graph).
 //
