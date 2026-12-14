@@ -92,6 +92,11 @@ public:
         /// without shelling out. Default (empty) keeps the old behaviour.
         std::function<bool(std::string_view, std::span<float>)> embed_fn;
 
+        /// Declared model identity for LOAD/INSERT runs (ING-04, see
+        /// IngestConfig::embed_model): lets the same model reached
+        /// through a callback and through the CLI extend one arena.
+        std::string embed_model;
+
         /// ExecutorContext::snippet_max_len override (query.snippet_max_len).
         std::size_t snippet_max_len = kDefaultSnippetMaxLen;
 

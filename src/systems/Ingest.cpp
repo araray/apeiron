@@ -1946,6 +1946,28 @@ void run_units(uint32_t threads, uint32_t units, Fn&& body) {
     for (auto& t : pool) t.join();
 }
 
+const char* metric_label(core::simd::Metric m) noexcept {
+    switch (m) {
+    case core::simd::Metric::L2:     return "l2";
+    case core::simd::Metric::Cosine: return "cosine";
+    case core::simd::Metric::IP:     return "ip";
+    }
+    return "unknown";
+}
+
+/// The profile this run's vectors are produced under (ING-04).
+RepresentationProfile run_profile(const EmbeddingProvider& embedder,
+                                  const IngestConfig& config) {
+    RepresentationProfile p;
+    p.producer = std::string(embedder.name());
+    p.model = config.embed_model.empty() ? embedder.model_identity() : config.embed_model;
+    p.dim = embedder.dim();
+    p.metric = metric_label(config.hnsw.metric);
+    p.normalization = std::string(embedder.normalization());
+    fill_profile_id(p);
+    return p;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -2026,6 +2048,30 @@ IngestPipeline::ingest_structured(
                 "Embedding dimension " + std::to_string(dim) +
                 " does not match arena embedding dimension " +
                 std::to_string(arena_dim));
+        }
+    }
+
+    // Representation profile (ING-04): equal widths are not enough. A
+    // populated arena is extended only under a profile compatible with
+    // its last recorded run; refused here, before any write. An arena
+    // without a companion (or one whose runs predate profiles and name
+    // the same provider) has nothing to compare and proceeds.
+    const RepresentationProfile profile = run_profile(*embedder_, config_);
+    if (arena_.superblock().entity_count > 0) {
+        if (const auto last = last_recorded_run(arena_.path())) {
+            std::optional<std::string> drift;
+            if (last->profile) {
+                drift = profile_drift(*last->profile, profile);
+            } else if (last->provider != profile.producer) {
+                drift = "producer " + last->provider + " vs " + profile.producer;
+            }
+            if (drift) {
+                return std::unexpected(
+                    "representation profile drift: this arena's last run and this one differ (" +
+                    *drift + "); vectors from different encoders are not comparable even at "
+                    "equal width (spec ING-04). Ingest into a new arena, or declare the same "
+                    "model on both runs (--emodel)");
+            }
         }
     }
 
@@ -2779,6 +2825,7 @@ IngestPipeline::ingest_structured(
             run.passages.push_back(std::move(p));
         }
         // ING-01: a partial run says so and lists what it left out.
+        run.profile = profile;
         run.partial = config_.partial;
         for (const auto& r : config_.rejections) {
             run.rejections.push_back(LineageRejection{r.source, r.key, r.stage, r.reason});

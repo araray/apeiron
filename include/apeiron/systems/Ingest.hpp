@@ -83,6 +83,16 @@ public:
     /// Human-readable name of this provider.
     [[nodiscard]] virtual std::string_view name() const noexcept = 0;
 
+    /// The model this provider runs, when it knows it (spec "Embedding
+    /// profile"); empty when undeclared. IngestConfig::embed_model, set
+    /// by the caller, takes precedence.
+    [[nodiscard]] virtual std::string model_identity() const { return {}; }
+
+    /// "l2" when every vector is unit length, else "as-produced".
+    [[nodiscard]] virtual std::string_view normalization() const noexcept {
+        return "as-produced";
+    }
+
     /// True when embed() may be called from several threads at once
     /// (stateless, deterministic implementations). When false — the
     /// default — the ingestion pipeline keeps every embed() call on its
@@ -113,6 +123,9 @@ public:
     [[nodiscard]] std::string_view name() const noexcept override {
         return "StubEmbeddingProvider";
     }
+    /// Seeded unit vectors; the producer name identifies them (the seed
+    /// is fixed by every caller), so no model is reported.
+    [[nodiscard]] std::string_view normalization() const noexcept override { return "l2"; }
     /// Pure function of the text (seeded hash) — safe to call from
     /// several threads at once.
     [[nodiscard]] bool concurrent_embed_safe() const noexcept override {
@@ -220,6 +233,8 @@ public:
     [[nodiscard]] std::string_view name() const noexcept override {
         return "ExternalEmbeddingProvider";
     }
+    /// The command line, as the model identity when none is declared.
+    [[nodiscard]] std::string model_identity() const override { return "cmd:" + command_; }
 
     /// Number of successful embeddings produced so far.
     [[nodiscard]] uint32_t count() const noexcept { return count_; }
@@ -556,6 +571,13 @@ struct IngestConfig {
     /// anything is written.
     bool partial = false;
     std::vector<IngestRejection> rejections{};
+
+    /// Declared model identity for the representation profile (ING-04),
+    /// e.g. "nomic-embed-text-v1.5". Overrides the provider's own; empty
+    /// uses the provider's. An arena is extended only by runs whose
+    /// profile is compatible with its last recorded run (see
+    /// profile_drift() in Lineage.hpp): the check runs before any write.
+    std::string embed_model{};
 };
 
 /// Prefix of the error a stopped ingest returns.

@@ -1054,6 +1054,7 @@ ArenaSession::load_file(const std::string& path,
     icfg.hnsw.dim = provider_dim;
     icfg.hnsw.seed = 42;  // deterministic layer assignment (CLI default)
     icfg.control = control;
+    icfg.embed_model = opts_.embed_model;
     systems::IngestPipeline pipeline(
         *arena_, make_embedder(provider_dim), icfg);
     auto result = pipeline.ingest_file(path, mapping);
@@ -1156,6 +1157,7 @@ ArenaSession::insert_node(const std::string& text,
     icfg.chunk.min_chunk_len = 0;
     icfg.hnsw.dim = provider_dim;
     icfg.hnsw.seed = 42;
+    icfg.embed_model = opts_.embed_model;
     systems::IngestPipeline pipeline(
         *arena_, make_embedder(provider_dim), icfg);
     auto result = pipeline.ingest_structured({doc});

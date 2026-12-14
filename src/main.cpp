@@ -184,6 +184,9 @@ void print_usage() {
       << "                    on stdout) — enables semantic SEARCH instead of "
          "the stub\n"
       << "                    embedder. Mirrors ingest's --embed-cmd.\n"
+      << "  --emodel <name>   Declared model for LOAD and INSERT runs (spec "
+         "ING-04).\n"
+      << "                    Mirrors ingest's --emodel.\n"
       << "  --automata        (tui only) Step Cannistraci-Hebb link prediction\n"
       << "                    scans on the dashboard's refresh tick.\n"
       << "  --write           (cql/shell/tui) Enable CQL DML statements "
@@ -202,8 +205,10 @@ void print_usage() {
       << "Embedding providers: stub (random), file (pre-computed), "
          "external (subprocess)\n"
       << "Ingest flags:\n"
-      << "  --emodel <name>    Record the embedding model name in the arena's\n"
-      << "                     provenance log (<arena>.log, op=emodel)\n"
+      << "  --emodel <name>    Declare the embedding model: recorded in the\n"
+      << "                     representation profile, which an arena is only\n"
+      << "                     extended under (ING-04), and in the provenance\n"
+      << "                     log (<arena>.log, op=emodel)\n"
       << "  --hnsw-params <k=v,...>\n"
       << "                     Override HNSW build/search parameters (M, ef,\n"
       << "                     ef_search, max_layers, seed; comma-separated)\n"
@@ -967,7 +972,7 @@ int cmd_query(const std::string &arena_path, const std::string &query_path,
 /// (session_options_from is defined further down; forward-declared here.)
 apeiron::ArenaSession::Options session_options_from(
     const confy::Config &cfg, const std::string &embed_cmd,
-    bool writable = false);
+    bool writable = false, const std::string &embed_model = "");
 
 /// `aprn doctor [ARENA] [--json]` (spec v1.1 OPS-02, UX-01, T22): what
 /// this build is, what the host permits, the effective configuration with
@@ -1490,7 +1495,8 @@ apeiron::core::Graph build_demo_graph(uint32_t n = 30) {
 /// Forward declaration — defined below next to the cql/shell commands that
 /// own it (cmd_ingest routes populated targets through a writable session).
 apeiron::ArenaSession::Options session_options_from(
-    const confy::Config &cfg, const std::string &embed_cmd, bool writable);
+    const confy::Config &cfg, const std::string &embed_cmd, bool writable,
+    const std::string &embed_model);
 
 /// Read-only inspection of the ingest target (mirrors cmd_ingest's
 /// existing-arena dimension check). Returns:
@@ -2025,6 +2031,7 @@ int cmd_ingest(int argc, char *argv[]) {
     if (!hnsw_config_ok(icfg.hnsw, apply_hnsw_selection(cfg, icfg.hnsw))) return 1;
     icfg.threads = threads;
     icfg.partial = partial;
+    icfg.embed_model = emodel_name;  // ING-04 representation profile
     icfg.rejections = rejections;
 
     // ARC-03: Ctrl-C asks the run to stop (a second press kills). A stop
@@ -2443,6 +2450,7 @@ void pipeline_step_ingest(const confy::Value &t,
     throw std::runtime_error(why);
   }
   icfg.threads = threads;
+  icfg.embed_model = emodel;  // ING-04: the declared model joins the profile
 
   if (inspect && inspect->populated_hnsw) {
     // §18 re-ingest route: the same writable-session merge cmd_ingest
@@ -2868,7 +2876,7 @@ apeiron::systems::LouvainConfig community_from_config(
 /// `writable` is set only by `cql --write` / `shell --write` (T2-15).
 apeiron::ArenaSession::Options session_options_from(
     const confy::Config &cfg, const std::string &embed_cmd,
-    bool writable) {
+    bool writable, const std::string &embed_model) {
   apeiron::ArenaSession::Options opts;
   // Query sessions never mutate the arena file (PREDICT and the automata
   // runner mutate the in-memory graph only), so open read-only — read-only
@@ -2878,6 +2886,7 @@ apeiron::ArenaSession::Options session_options_from(
   opts.read_only = !writable;
   opts.graph_k = static_cast<uint32_t>(cfg.get<int>("ingest.graph_k", 10));
   opts.embed_cmd = embed_cmd;
+  opts.embed_model = embed_model;  // ING-04 declared model for LOAD/INSERT
   opts.snippet_max_len =
       static_cast<std::size_t>(cfg.get<int>("query.snippet_max_len", 120));
   opts.homology_sample_cap = static_cast<std::size_t>(
@@ -2984,6 +2993,7 @@ int cmd_cql(int argc, char *argv[], const std::string &config_path) {
   std::string arena_path;
   std::string query_str;
   std::string embed_cmd;
+  std::string embed_model;  // ING-04: declared model for LOAD/INSERT runs
   bool json_out = false;
   bool write_mode = false;  // T2-15: --write enables DML statements
   bool introspect = false;  // API-03: print the session's introspection
@@ -2995,6 +3005,8 @@ int cmd_cql(int argc, char *argv[], const std::string &config_path) {
       arena_path = argv[++i];
     } else if (arg == "--embed-cmd" && i + 1 < argc) {
       embed_cmd = argv[++i];
+    } else if (arg == "--emodel" && i + 1 < argc) {
+      embed_model = argv[++i];
     } else if (arg == "--json") {
       json_out = true;
     } else if (arg == "--write") {
@@ -3026,7 +3038,7 @@ int cmd_cql(int argc, char *argv[], const std::string &config_path) {
     try {
       auto cfg = load_config(config_path);
       auto session = apeiron::ArenaSession::open(
-          arena_path, session_options_from(cfg, embed_cmd, write_mode));
+          arena_path, session_options_from(cfg, embed_cmd, write_mode, embed_model));
       if (session) {
         if (write_mode) {
           wire_mutation_hooks(session->executor_context(), *session);
@@ -3521,6 +3533,7 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
   // Parse flags
   std::string arena_path;
   std::string embed_cmd;
+  std::string embed_model;  // ING-04: declared model for LOAD/INSERT runs
   bool use_automata = false;
   bool write_mode = false;  // T2-17: --write enables inspector editing
   for (int i = 2; i < argc; ++i) {
@@ -3529,6 +3542,8 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
       arena_path = argv[++i];
     } else if (arg == "--embed-cmd" && i + 1 < argc) {
       embed_cmd = argv[++i];
+    } else if (arg == "--emodel" && i + 1 < argc) {
+      embed_model = argv[++i];
     } else if (arg == "--automata") {
       use_automata = true;
     } else if (arg == "--write") {
@@ -3548,7 +3563,7 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
   if (!arena_path.empty() && std::filesystem::exists(arena_path)) {
     try {
       session_opt = apeiron::ArenaSession::open(
-          arena_path, session_options_from(cfg, embed_cmd, write_mode));
+          arena_path, session_options_from(cfg, embed_cmd, write_mode, embed_model));
     } catch (const std::exception &e) {
       std::cerr << "Warning: " << e.what() << " — falling back to demo.\n";
     }
@@ -3943,6 +3958,7 @@ int cmd_shell(int argc, char *argv[], const std::string &config_path) {
   // globally in main().
   std::string arena_path;
   std::string embed_cmd;
+  std::string embed_model;  // ING-04: declared model for LOAD/INSERT runs
   bool write_mode = false;  // T2-15: --write enables DML statements
   for (int i = 2; i < argc; ++i) {
     std::string arg = argv[i];
@@ -3950,6 +3966,8 @@ int cmd_shell(int argc, char *argv[], const std::string &config_path) {
       arena_path = argv[++i];
     } else if (arg == "--embed-cmd" && i + 1 < argc) {
       embed_cmd = argv[++i];
+    } else if (arg == "--emodel" && i + 1 < argc) {
+      embed_model = argv[++i];
     } else if (arg == "--write") {
       write_mode = true;
     } else if (arg == "--config") {
@@ -3972,7 +3990,7 @@ int cmd_shell(int argc, char *argv[], const std::string &config_path) {
     }
     try {
       session_opt = apeiron::ArenaSession::open(
-          arena_path, session_options_from(cfg, embed_cmd, write_mode));
+          arena_path, session_options_from(cfg, embed_cmd, write_mode, embed_model));
     } catch (const std::exception &e) {
       std::cerr << "Error loading arena: " << e.what() << "\n";
       return 1;

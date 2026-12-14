@@ -95,8 +95,92 @@ void make_run_key(LineageRun& run)
         d.bytes("partial").u64(run.rejections.size());
         for (const auto& r : run.rejections) d.bytes(r.source).bytes(r.key);
     }
+    if (run.profile && !run.profile->model.empty()) {  // undeclared: key unchanged
+        d.bytes("model").bytes(run.profile->model);
+    }
     run.run = core::to_hex(d.finish());
     for (auto& p : run.passages) p.run = run.run;
+}
+
+void fill_profile_id(RepresentationProfile& profile)
+{
+    core::FramedDigest d(kProfileTag);
+    d.bytes(profile.producer).bytes(profile.model).u64(profile.dim);
+    d.bytes(profile.scalar).bytes(profile.metric).bytes(profile.normalization);
+    profile.id = core::to_hex(d.finish());
+}
+
+std::optional<std::string> profile_drift(const RepresentationProfile& recorded,
+                                         const RepresentationProfile& current)
+{
+    if (recorded.dim != current.dim) {
+        return "dimension " + std::to_string(recorded.dim) + " vs " +
+               std::to_string(current.dim);
+    }
+    if (recorded.scalar != current.scalar) {
+        return "scalar format " + recorded.scalar + " vs " + current.scalar;
+    }
+    if (recorded.metric != current.metric) {
+        return "metric " + recorded.metric + " vs " + current.metric;
+    }
+    // "as-produced" says nothing (a callback cannot know): compare only
+    // two known normalizations.
+    if (recorded.normalization != kNormalizationUnknown &&
+        current.normalization != kNormalizationUnknown &&
+        recorded.normalization != current.normalization) {
+        return "normalization " + recorded.normalization + " vs " + current.normalization;
+    }
+    if (!recorded.model.empty() && !current.model.empty()) {
+        if (recorded.model != current.model) {
+            return "model \"" + recorded.model + "\" vs \"" + current.model + "\"";
+        }
+        return std::nullopt;
+    }
+    if (recorded.producer != current.producer) {
+        return "producer " + recorded.producer + " vs " + current.producer;
+    }
+    if (recorded.model != current.model) {
+        // One side declared a model and the other did not: same producer,
+        // but nothing says it is the same model.
+        return "model \"" + (recorded.model.empty() ? std::string("(undeclared)") : recorded.model) +
+               "\" vs \"" + (current.model.empty() ? std::string("(undeclared)") : current.model) +
+               "\"";
+    }
+    return std::nullopt;
+}
+
+std::optional<RecordedRun> last_recorded_run(const std::filesystem::path& arena_path)
+{
+    std::ifstream in(lineage_path(arena_path), std::ios::binary);
+    if (!in) return std::nullopt;
+    std::optional<RecordedRun> last;
+    std::string line;
+    while (std::getline(in, line)) {
+        // Run heads only: passage and source lines are not parsed.
+        if (line.rfind("{\"kind\":\"run\"", 0) != 0) continue;
+        try {
+            const auto v = confy::Value::parse(line);
+            RecordedRun r;
+            r.provider = v.at("provider").get<std::string>();
+            r.dim = v.at("dim").get<uint32_t>();
+            if (v.contains("profile")) {
+                const auto& p = v.at("profile");
+                RepresentationProfile pr;
+                pr.id = p.at("id").get<std::string>();
+                pr.producer = p.at("producer").get<std::string>();
+                pr.model = p.at("model").get<std::string>();
+                pr.dim = p.at("dim").get<uint32_t>();
+                pr.scalar = p.at("scalar").get<std::string>();
+                pr.metric = p.at("metric").get<std::string>();
+                pr.normalization = p.at("normalization").get<std::string>();
+                r.profile = std::move(pr);
+            }
+            last = std::move(r);
+        } catch (const std::exception&) {
+            // A malformed head is not evidence of a profile: skip it.
+        }
+    }
+    return last;
 }
 
 bool append_lineage(const std::filesystem::path& arena_path, const LineageRun& run,
@@ -122,6 +206,19 @@ bool append_lineage(const std::filesystem::path& arena_path, const LineageRun& r
     if (run.partial) {
         head.key("partial");  head.value(true);
         head.key("rejected"); head.value(static_cast<uint64_t>(run.rejections.size()));
+    }
+    if (run.profile) {
+        const RepresentationProfile& pr = *run.profile;
+        head.key("profile");
+        head.begin_object();
+        head.key("id");            head.value(pr.id);
+        head.key("producer");      head.value(pr.producer);
+        head.key("model");         head.value(pr.model);
+        head.key("dim");           head.value(pr.dim);
+        head.key("scalar");        head.value(pr.scalar);
+        head.key("metric");        head.value(pr.metric);
+        head.key("normalization"); head.value(pr.normalization);
+        head.end_object();
     }
     head.end_object();
 
@@ -166,6 +263,8 @@ LineageIndex LineageIndex::load(const std::filesystem::path& arena_path)
             const std::string kind = v.at("kind").get<std::string>();
             if (kind == "run") {
                 ++index.runs_;
+            } else if (kind == "rejection") {
+                // ING-01 ledger rows: well-formed, nothing to index.
             } else if (kind == "source") {
                 LineageSource s;
                 s.index = v.at("index").get<uint32_t>();

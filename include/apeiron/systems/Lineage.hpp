@@ -8,7 +8,9 @@
 //
 //   {"kind":"run","schema":"aprn/lineage/1","run":R,"normalization":N,
 //    "chunker":{"policy":P,"size":S,"overlap":O,"min":M},
-//    "provider":"stub","dim":D,"sources":K,"passages":C}
+//    "provider":"stub","dim":D,"sources":K,"passages":C,
+//    "profile":{"id":I,"producer":P,"model":M,"dim":D,"scalar":"f32",
+//               "metric":X,"normalization":Z}}
 //   {"kind":"source","run":R,"index":i,"label":L,"format":F,
 //    "sha256":H,"bytes":B}
 //   {"kind":"passage","run":R,"entity":E,"source":i,"chunk":c,
@@ -54,6 +56,9 @@ inline constexpr std::string_view kLineageSchema = "aprn/lineage/1";
 inline constexpr std::string_view kNormalizationPolicy = "aprn/norm/verbatim/1";
 inline constexpr std::string_view kPassageTag = "aprn/passage/1";
 inline constexpr std::string_view kRunTag = "aprn/ingest-run/1";
+inline constexpr std::string_view kProfileTag = "aprn/repr-profile/1";
+/// RepresentationProfile::normalization when the producer cannot tell.
+inline constexpr std::string_view kNormalizationUnknown = "as-produced";
 
 /// `<arena>.lineage.jsonl`.
 [[nodiscard]] std::filesystem::path lineage_path(const std::filesystem::path& arena_path);
@@ -79,7 +84,45 @@ struct LineagePassage {
     std::string run;
 };
 
-/// Everything a run records (see the banner).
+/// The representation profile a run's vectors were produced under (spec
+/// "Embedding profile", ING-04). Equal dimensions are insufficient: two
+/// encoders of the same width give incomparable vectors, so an arena is
+/// extended only under a compatible profile (see profile_drift()).
+struct RepresentationProfile {
+    std::string producer;       ///< Provider class (EmbeddingProvider::name())
+    std::string model;          ///< Declared or provider-reported model identity; empty = undeclared
+    uint32_t dim = 0;
+    std::string scalar = "f32"; ///< Stored scalar format
+    std::string metric;         ///< Index distance: "cosine", "l2" or "ip"
+    std::string normalization;  ///< "l2" (unit vectors) or "as-produced"
+    std::string id;             ///< Filled by fill_profile_id()
+};
+
+/// Fill profile.id: the framed digest of every field under kProfileTag.
+void fill_profile_id(RepresentationProfile& profile);
+
+/// Why vectors produced under `current` cannot join an arena whose last
+/// run used `recorded`; nullopt when they can. Dimension, metric and
+/// normalization must agree (an unknown normalization matches any). When
+/// both sides declare a model the models must agree (the producer may
+/// differ: the same model served by the CLI and by a Python callback);
+/// otherwise the producers must agree.
+[[nodiscard]] std::optional<std::string> profile_drift(const RepresentationProfile& recorded,
+                                                       const RepresentationProfile& current);
+
+/// The last run recorded in an arena's companion: its provider and, for
+/// runs written since the profile was recorded, its full profile.
+struct RecordedRun {
+    std::string provider;
+    uint32_t dim = 0;
+    std::optional<RepresentationProfile> profile;
+};
+
+/// Read only the run records of `<arena>.lineage.jsonl` and return the
+/// last one; nullopt when the companion is absent or records no run.
+[[nodiscard]] std::optional<RecordedRun> last_recorded_run(
+    const std::filesystem::path& arena_path);
+
 /// One rejected input row of a partial run (ING-01).
 struct LineageRejection {
     std::string source;
@@ -88,6 +131,7 @@ struct LineageRejection {
     std::string reason;
 };
 
+/// Everything a run records (see the banner).
 struct LineageRun {
     std::string run;  ///< Filled by make_run_key()
     std::string provider;
@@ -101,6 +145,9 @@ struct LineageRun {
     /// partial run's key covers the flag and the rejected row keys.
     bool partial = false;
     std::vector<LineageRejection> rejections;
+    /// The representation profile (ING-04). A declared model joins the
+    /// run key; runs without one keep their earlier keys.
+    std::optional<RepresentationProfile> profile;
 };
 
 /// The passage key for a byte range of a stream (hex).
