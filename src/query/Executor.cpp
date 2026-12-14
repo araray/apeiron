@@ -1884,6 +1884,16 @@ QueryResult Executor::exec_search(const SearchStmt& stmt) {
         return QueryResult{.success = false,
                            .message = "No HNSW index available. Load data first.", .data = {}, .status = Status::Unavailable};
     }
+    if (!ctx_.embed_text && !ctx_.embed_unavailable.empty()) {
+        QueryResult r{.success = false,
+                      .message = "encoder_unavailable: " + ctx_.embed_unavailable,
+                      .data = {}, .status = Status::Unavailable};
+        r.error = QueryError{.stage = "execute",
+                             .expected = "the query encoder the arena's vectors were produced with",
+                             .hint = "pass the ingest encoder (--embed-cmd, and --emodel if "
+                                     "the ingest declared one); NEAREST <id> needs no encoder"};
+        return r;
+    }
     if (!ctx_.embed_text || ctx_.embed_dim == 0) {
         return QueryResult{.success = false,
                            .message = "No embedding provider available.", .data = {}, .status = Status::Unavailable};

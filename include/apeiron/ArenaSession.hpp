@@ -149,6 +149,12 @@ public:
     [[nodiscard]] static std::optional<ArenaSession> open(
         const std::string& path, const Options& options);
 
+    /// As open(path, options), and on failure `why` names the cause
+    /// ("arena not found", "arena has no entities", ...), so a caller that
+    /// named a file can refuse with it instead of substituting other data.
+    [[nodiscard]] static std::optional<ArenaSession> open(
+        const std::string& path, const Options& options, std::string& why);
+
     // Move-only (unique_ptr members).
     ArenaSession(ArenaSession&&) noexcept = default;
     ArenaSession& operator=(ArenaSession&&) noexcept = default;

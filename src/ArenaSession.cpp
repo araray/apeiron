@@ -11,6 +11,7 @@
 #include "apeiron/ArenaSession.hpp"
 #include "apeiron/core/EdgeStore.hpp"
 #include "apeiron/systems/Curation.hpp"
+#include "apeiron/systems/Lineage.hpp"
 #include "apeiron/systems/PluginManager.hpp"
 #include "apeiron/util/Json.hpp"
 
@@ -36,8 +37,17 @@ namespace apeiron {
 
 std::optional<ArenaSession> ArenaSession::open(const std::string& path,
                                                const Options& options) {
+    std::string why;
+    return open(path, options, why);
+}
+
+std::optional<ArenaSession> ArenaSession::open(const std::string& path,
+                                               const Options& options,
+                                               std::string& why) {
+    why.clear();
     if (!std::filesystem::exists(path)) {
-        std::cerr << "Error: arena not found: " << path << "\n";
+        why = "arena not found: " + path;
+        std::cerr << "Error: " << why << "\n";
         return std::nullopt;
     }
 
@@ -57,12 +67,14 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
         };
         session.arena_ = std::make_shared<core::HyperArena>(opts);
     } catch (const std::exception& e) {
+        why = std::string("cannot open arena: ") + e.what();
         std::cerr << "Error opening arena: " << e.what() << "\n";
         return std::nullopt;
     }
 
     const auto& sb = session.arena_->superblock();
     if (sb.entity_count == 0) {
+        why = "arena has no entities";
         std::cerr << "Warning: arena has no entities.\n";
         return std::nullopt;
     }
@@ -144,6 +156,7 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
         session.hnsw_ = std::make_unique<core::HNSWIndex>(
             *session.arena_, hnsw_cfg, get_vec_fn);
     } catch (const std::exception& e) {
+        why = std::string("cannot load the HNSW index: ") + e.what();
         std::cerr << "Error loading HNSW: " << e.what() << "\n";
         return std::nullopt;
     }
@@ -156,6 +169,7 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
 
     session.node_count_ = session.hnsw_->node_count();
     if (session.node_count_ == 0) {
+        why = "arena has no indexed entities (the HNSW index is empty)";
         std::cerr << "Warning: HNSW has no nodes.\n";
         return std::nullopt;
     }
@@ -406,6 +420,46 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
             [emb_ptr](std::string_view text, std::span<float> out) -> bool {
                 return emb_ptr->embed(text, out);
             };
+    }
+
+    // ING-04 / RET-01: query text must be embedded under the profile the
+    // stored vectors were produced with. When the arena's last recorded run
+    // names another encoder, text search is refused (encoder_unavailable)
+    // rather than ranked across incomparable representations. A callback
+    // without a declared model, or an arena without a ledger, cannot be
+    // checked here and is used as given.
+    {
+        std::optional<systems::RepresentationProfile> query_profile;
+        if (options.embed_fn) {
+            if (!options.embed_model.empty()) {
+                systems::RepresentationProfile p;
+                p.producer = "callback";
+                p.model = options.embed_model;
+                p.dim = session.embed_dim_;
+                p.normalization = std::string(systems::kNormalizationUnknown);
+                query_profile = std::move(p);
+            }
+        } else if (session.embedder_) {
+            systems::IngestConfig qc;
+            qc.embed_model = options.embed_model;
+            query_profile = systems::representation_profile(*session.embedder_, qc);
+        }
+        const auto recorded =
+            query_profile ? systems::last_recorded_run(path) : std::nullopt;
+        if (recorded) {
+            std::optional<std::string> drift;
+            if (recorded->profile) {
+                query_profile->metric = recorded->profile->metric;  // an index property
+                drift = systems::profile_drift(*recorded->profile, *query_profile);
+            } else if (recorded->provider != query_profile->producer) {
+                drift = "producer " + recorded->provider + " vs " + query_profile->producer;
+            }
+            if (drift) {
+                session.exec_ctx_.embed_text = nullptr;
+                session.exec_ctx_.embed_unavailable =
+                    "the stored vectors were produced under another profile (" + *drift + ")";
+            }
+        }
     }
 
     // Vector accessor (graph node → entity → blob).

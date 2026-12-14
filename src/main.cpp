@@ -1522,6 +1522,30 @@ int cmd_export(int argc, char *argv[], const std::string &config_path) {
 
 /// Build a demo graph for `tui` / `render` when no arena is provided.
 /// Creates a small-world-ish graph for demonstration purposes.
+/// A named arena that could not be opened (spec UX-01, OPS-01). The caller
+/// asked for that file, so no other data stands in for it: the result is a
+/// typed `unavailable` failure carrying the cause, on stdout as JSON when
+/// --json was asked and on stderr otherwise, and the exit status is 1.
+int refuse_unopened_arena(const std::string &path, const std::string &why, bool json_out) {
+  apeiron::query::QueryResult r;
+  r.success = false;
+  r.status = apeiron::query::Status::Unavailable;
+  r.message = "cannot use arena " + path + ": " + (why.empty() ? "it could not be opened" : why);
+  r.error = apeiron::query::QueryError{
+      .stage = "open",
+      .expected = "an arena with indexed entities",
+      .hint = why.find("no entities") != std::string::npos ||
+                      why.find("no indexed") != std::string::npos
+                  ? "ingest into it first (aprn ingest ... -o " + path + ")"
+                  : "check the path, or run aprn info / aprn doctor on it"};
+  if (json_out) {
+    std::cout << r.format_json() << "\n";
+  } else {
+    std::cerr << "Error: " << r.message << "\n";
+  }
+  return 1;
+}
+
 apeiron::core::Graph build_demo_graph(uint32_t n = 30) {
   apeiron::core::Graph g(n);
   // Ring backbone
@@ -3149,8 +3173,9 @@ int cmd_cql(int argc, char *argv[], const std::string &config_path) {
     }
     try {
       auto cfg = load_config(config_path);
+      std::string why;
       auto session = apeiron::ArenaSession::open(
-          arena_path, session_options_from(cfg, embed_cmd, write_mode, embed_model));
+          arena_path, session_options_from(cfg, embed_cmd, write_mode, embed_model), why);
       if (session) {
         if (write_mode) {
           wire_mutation_hooks(session->executor_context(), *session);
@@ -3168,20 +3193,15 @@ int cmd_cql(int argc, char *argv[], const std::string &config_path) {
                   << "\n";
         return result.success ? 0 : 1;
       }
-      // Session unavailable (empty arena / no HNSW nodes): fall through to
-      // the demo graph below, matching the pre-session behaviour.
-      if (introspect) {
-        std::cerr << "Error: --introspect: no session could be opened on "
-                  << arena_path << " (empty arena or no index)\n";
-        return 1;
-      }
+      // A named file never falls back to the demo graph.
+      return refuse_unopened_arena(arena_path, why, json_out);
     } catch (const std::exception &e) {
       std::cerr << "Error loading arena: " << e.what() << "\n";
       return 1;
     }
   }
 
-  // Fallback: demo graph
+  // No arena named: the demo graph, by choice.
   auto graph = build_demo_graph(30);
   std::vector<uint32_t> communities;
   communities.reserve(graph.num_nodes());
@@ -3197,6 +3217,10 @@ int cmd_cql(int argc, char *argv[], const std::string &config_path) {
   apeiron::query::Executor executor(ctx);
 
   auto result = executor.run(query_str);
+  // The demo is a deliberate choice; its results say where they came from.
+  result.message += " [demo graph: no arena named with -f]";
+  std::cerr << "Note: no arena named (-f FILE); querying the built-in "
+            << graph.num_nodes() << "-node demo graph.\n";
   std::cout << (json_out ? result.format_json() : result.format()) << "\n";
   return result.success ? 0 : 1;
 }
@@ -3669,16 +3693,19 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
 
   std::cout << "Launching Apeiron TUI...\n";
 
-  // Arena-loaded session (heap resources live inside the session); demo
-  // graph fallback keeps the pre-session behaviour for empty/missing arenas.
+  // Arena-loaded session (heap resources live inside the session). The
+  // demo graph is used only when no arena is named; a named file that
+  // cannot be opened is refused.
   std::optional<apeiron::ArenaSession> session_opt;
-  if (!arena_path.empty() && std::filesystem::exists(arena_path)) {
+  if (!arena_path.empty()) {
+    std::string why;
     try {
       session_opt = apeiron::ArenaSession::open(
-          arena_path, session_options_from(cfg, embed_cmd, write_mode, embed_model));
+          arena_path, session_options_from(cfg, embed_cmd, write_mode, embed_model), why);
     } catch (const std::exception &e) {
-      std::cerr << "Warning: " << e.what() << " — falling back to demo.\n";
+      why = e.what();
     }
+    if (!session_opt) return refuse_unopened_arena(arena_path, why, false);
   }
 
   // T2-17: DML hooks only for --write sessions that actually opened an
@@ -4100,13 +4127,14 @@ int cmd_shell(int argc, char *argv[], const std::string &config_path) {
       std::cerr << "Error: arena not found: " << arena_path << "\n";
       return 1;
     }
+    std::string why;
     try {
       session_opt = apeiron::ArenaSession::open(
-          arena_path, session_options_from(cfg, embed_cmd, write_mode, embed_model));
+          arena_path, session_options_from(cfg, embed_cmd, write_mode, embed_model), why);
     } catch (const std::exception &e) {
-      std::cerr << "Error loading arena: " << e.what() << "\n";
-      return 1;
+      why = e.what();
     }
+    if (!session_opt) return refuse_unopened_arena(arena_path, why, false);
   }
 
   // T2-15: DML hooks only for --write sessions that actually opened an
@@ -4249,17 +4277,16 @@ int cmd_render(int argc, char *argv[]) {
       std::cerr << "Error: arena not found: " << arena_path << "\n";
       return 1;
     }
+    std::string why;
     try {
       // Rendering only reads the graph; open the arena read-only.
       apeiron::ArenaSession::Options ropts;
       ropts.read_only = true;
-      session_opt = apeiron::ArenaSession::open(arena_path, ropts);
+      session_opt = apeiron::ArenaSession::open(arena_path, ropts, why);
     } catch (const std::exception &e) {
-      std::cerr << "Warning: " << e.what() << " — falling back to demo.\n";
+      why = e.what();
     }
-    if (!session_opt) {
-      std::cerr << "Warning: using demo graph.\n";
-    }
+    if (!session_opt) return refuse_unopened_arena(arena_path, why, false);
   }
 
   if (!session_opt) {

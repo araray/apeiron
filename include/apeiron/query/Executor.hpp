@@ -306,6 +306,13 @@ struct ExecutorContext {
     using EmbedCallback = std::function<bool(std::string_view text, std::span<float> out)>;
     EmbedCallback embed_text;
 
+    /// Why text cannot be embedded for this context when embed_text is
+    /// unset on purpose (spec ING-04, RET-01): the query encoder does not
+    /// match the profile the stored vectors were produced under. SEARCH
+    /// reports it as `encoder_unavailable` instead of ranking with another
+    /// representation.
+    std::string embed_unavailable;
+
     /// Optional: embedding dimension (needed to allocate temp vector for SEARCH).
     uint32_t embed_dim = 0;
 
