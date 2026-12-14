@@ -143,6 +143,15 @@ unlink(ArenaSession& session, EntityId a, EntityId b);
 [[nodiscard]] CurationResult
 unlink_relation(ArenaSession& session, EntityId a, EntityId b, uint8_t type);
 
+/// Set the weight of the `type` relation between `a` and `b` (both
+/// directions; length 1/(1+weight)), leaving every other relation on the
+/// pair alone. Refused before any change when the weight is not positive
+/// and finite or the relation is not present in both directions.
+/// Persisted and logged as op "reweight". The TUI edge editor uses it.
+[[nodiscard]] CurationResult
+set_relation_weight(ArenaSession& session, EntityId a, EntityId b, uint8_t type,
+                    float weight);
+
 // ---- Entity deletion --------------------------------------------------------
 
 /// Destroy entity `id`: sever every half-edge that touches it, clear its

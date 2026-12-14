@@ -3581,9 +3581,8 @@ apeiron::ui::ExitMode run_tui_dashboard(
                 std::string("node " + std::to_string(edit.edge_target) +
                              " has no arena entity"));
           }
-          // unlink() severs every half-edge between the two endpoints,
-          // so an asymmetric or type-mixed pair would not round-trip
-          // through link_typed() — refuse those.
+          // Only the visible relation's weight changes; relations under it
+          // stay (spec GRA-04). An asymmetric pair is refused.
           auto half_type = [&graph](uint32_t u, uint32_t v) -> int {
             for (const auto &e : graph.neighbors(u)) {
               if (e.target == v) return static_cast<int>(e.type);
@@ -3599,20 +3598,14 @@ apeiron::ui::ExitMode run_tui_dashboard(
           }
           char *end = nullptr;
           const float weight = std::strtof(edit.value.c_str(), &end);
-          if (end == edit.value.c_str() || *end != '\0' ||
-              !(weight >= 0.0f)) {
+          if (end == edit.value.c_str() || *end != '\0') {
             return std::unexpected(std::string(
-                "weight must be a number >= 0, got \"" + edit.value +
+                "weight must be a positive number, got \"" + edit.value +
                 "\""));
           }
-          auto cut = apeiron::systems::unlink(session, entity, other);
-          if (!cut) return std::unexpected(cut.error());
-          auto relink = apeiron::systems::link_typed(
-              session, entity, other, weight, static_cast<uint8_t>(ab));
-          if (!relink) {
-            return std::unexpected("edge severed but re-link failed: " +
-                                   relink.error());
-          }
+          auto set = apeiron::systems::set_relation_weight(
+              session, entity, other, static_cast<uint8_t>(ab), weight);
+          if (!set) return std::unexpected(set.error());
           return "weight set: " + std::to_string(edit.node_id) + " → " +
                  std::to_string(edit.edge_target) + " = " + edit.value;
         }

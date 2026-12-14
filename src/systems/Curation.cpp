@@ -487,6 +487,56 @@ CurationResult unlink_relation(ArenaSession& session, EntityId a, EntityId b,
     return done;
 }
 
+CurationResult set_relation_weight(ArenaSession& session, EntityId a, EntityId b,
+                                   uint8_t type, float weight) {
+    if (type > static_cast<uint8_t>(core::EdgeType::Manual)) {
+        return std::unexpected("unknown edge type");
+    }
+    if (!std::isfinite(weight) || weight <= 0.0f) {
+        return std::unexpected("weight must be a positive finite number");
+    }
+    if (auto ok = require_relations(session); !ok) {
+        return std::unexpected(ok.error());
+    }
+    auto nodes = resolve_pair(session, a, b);
+    if (!nodes) {
+        return std::unexpected(nodes.error());
+    }
+    const auto t = static_cast<core::EdgeType>(type);
+    const std::string tname = util::edge_type_name(type);
+    // Check first, change nothing on a refusal.
+    const core::Graph& probe =
+        session.committed_graph() ? *session.committed_graph() : session.graph();
+    const auto holds = [&](uint32_t u, uint32_t v) {
+        for (const auto& e : probe.neighbors(u))
+            if (e.target == v && e.type == t) return true;
+        for (const auto& e : probe.suppressed(u, v))
+            if (e.type == t) return true;
+        return false;
+    };
+    if (!holds(nodes->a, nodes->b) || !holds(nodes->b, nodes->a)) {
+        return std::unexpected("no " + tname + " relation in both directions between " +
+                               std::to_string(a) + " and " + std::to_string(b) +
+                               "; nothing changed");
+    }
+    const float length = 1.0f / (1.0f + weight);
+    session.apply_relation_delta([&](core::Graph& g, bool) {
+        g.remove_relation(nodes->a, nodes->b, t);
+        g.remove_relation(nodes->b, nodes->a, t);
+        g.add_edge(nodes->a, nodes->b, weight, length, t);
+    });
+    auto done = finish_relations(
+        session, "weight set: " + std::to_string(a) + " <-> " + std::to_string(b) + " (" +
+                     tname + ") = " + json_number(weight));
+    if (!done) {
+        return done;
+    }
+    log_op(session, "reweight", a,
+          "{\"a\":" + std::to_string(a) + ",\"b\":" + std::to_string(b) +
+              ",\"weight\":" + json_number(weight) + ",\"type\":\"" + tname + "\"}");
+    return done;
+}
+
 // ---- Entity deletion --------------------------------------------------------
 
 CurationResult delete_entity(ArenaSession& session, EntityId id) {
