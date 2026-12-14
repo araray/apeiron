@@ -73,7 +73,7 @@ The `op` field names the command, `entity` is the target entity ID, `args` carri
 
 Each mutation commits only what it names. Notes, tags and metadata edits write their own field and leave the edge store alone. Links, unlinks and deletes apply their change to the arena's committed relations and rewrite the edge store in place (no tombstones, no stale rows). Links that `PREDICT` or the automata added in the same session, and conductivities `PATHFIND` changed, stay in that session's working graph: a later curation command does not save them. Reopening the arena returns the committed relations exactly. Entity IDs of survivors never change; deleting an entity severs its edges, drops its tags, notes and metadata, and shifts the graph node IDs of later entities down by one.
 
-Keep the `.log` file with the arena when copying or backing up a curated dataset; the arena itself does not record provenance.
+Keep the `.log` file with the arena when copying or backing up a curated dataset; the arena itself does not record provenance. Keep `PATH.lineage.jsonl` as well: it holds each passage's source and byte range ([lineage](ingestion.md#trace-passages-to-their-sources)), and citations become `unknown` without it.
 
 ## Tune retrieval
 

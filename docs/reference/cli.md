@@ -10,6 +10,7 @@ Use `./build/bin/aprn` from the project root or put `build/bin` on `PATH`. Run `
 | `ingest FILE\|DIR\|-` | Write | Chunk counts, text, vectors, HNSW, persisted edges |
 | `index PATH MATRIX` | Write | Allocated entities and an index over binary rows |
 | `info PATH` | Read | Header, capacities and persisted index statistics |
+| `cite PATH ENTITY...` | Read | Source stream, byte range and passage key per entity |
 | `resize PATH SIZE_MIB` | Write | Grown, or safely refused, blob heap in place |
 | `query PATH MATRIX` | Read | IDs and distances per query row; `--json` for NDJSON |
 | `cql -f PATH STATEMENT` | Read; write with `--write` | One formatted result; `--json` for machine output |
@@ -102,6 +103,14 @@ aprn info PATH
 Check the file version, entity and component counts, allocated region sizes, blob usage, vector base and dimension. For an index, inspect node occupancy, highest layer, `M`, `M0`, search widths and metric. `HNSW index: none` is normal immediately after `init`. The file version is distinct from the executable version.
 
 Two further sections summarize the persisted layout. `Component registry` lists every registered component column by name, element size and element count (`empty` when nothing is registered). `Edge store` reports the persisted [edge store](../design/storage.md#edge-store) record count and its byte usage, or `none` for arenas written before the store existed.
+
+## cite
+
+```text
+aprn cite PATH ENTITY... [--json] [--check-source]
+```
+
+Resolve each entity's citation from the [lineage companion](../guides/ingestion.md#trace-passages-to-their-sources): source label and format, stream digest and length, byte range, chunk index and passage key. The status is `verified` (the arena text matches the recorded digest), `stale` (it does not) or `unknown` (no lineage). `--check-source` re-reads plain-text sources and adds `matches`, `changed` or `missing`. `--json` prints one object per entity. Exit status: 0 when every citation is verified, 2 when any is not, 1 on errors.
 
 ## index and query
 

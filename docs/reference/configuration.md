@@ -32,7 +32,7 @@ Look for `Iterations: 37`. Adding `iterations=12` to the statement should produc
 | `ingest.embedding_file` | `""` | Matrix path for `file` or shell command for `external`. Empty or unrecognized provider configurations can select the stub. |
 | `ingest.chunk_size` | 512 | Positive target width in bytes |
 | `ingest.chunk_overlap` | 64 | Prefer a value smaller than the shortest typical chunk |
-| `ingest.min_chunk_len` | 32 | Minimum for intermediate chunks. A nonempty final piece is retained. |
+| `ingest.min_chunk_len` | 32 | Shortest chunk a whitespace break may produce. No chunk is ever dropped. |
 | `ingest.graph_k` | 10 | Index hits per passage when `ingest` builds the stored graph. Sessions (`cql`, `shell`, `tui`) load the stored edges and use this only to rebuild the graph of an arena without an edge store. |
 | `ingest.threads` | 1 | Worker threads for the parallel ingest stages. Values above 1 keep the arena content identical to a sequential run; clamped to hardware concurrency (16 at most). |
 

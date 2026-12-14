@@ -43,9 +43,9 @@ The mapped embedding column flows through the same contiguous vector block as pr
 
 ## Tune chunking
 
-The default target is 512 **bytes**, with 64 bytes of overlap. On intermediate chunks the splitter searches backward for whitespace above the 32-byte minimum. When the overlap would consume the entire chunk, it advances by the chunk length. A nonempty final piece survives even when shorter than the minimum.
+The default target is 512 **bytes**, with 64 bytes of overlap. On intermediate chunks the splitter searches backward for whitespace above the 32-byte minimum. Without whitespace, for example in CJK text, it backs up to the nearest character boundary instead. Chunks never split a UTF-8 character, a base letter from its combining marks, an emoji joined with zero-width joiners or a flag. A single such cluster longer than the target is kept whole. When the overlap would consume the entire chunk, the next chunk starts where this one ends. Every byte of the input lands in some chunk: the minimum only steers the whitespace search, and no piece is dropped, however short.
 
-Byte boundaries can split a UTF-8 sequence. For precise sentence boundaries or multilingual text, pre-split into complete records, set the target larger than the longest record and use zero overlap. Verify with [Python text views](../reference/bindings.md#inspect-the-walkthrough-from-python).
+Every chunk is an exact byte range of its source stream, which is what the [lineage companion](#trace-passages-to-their-sources) records. The boundary policy is versioned as `aprn/chunk/2` in each run record. For sentence boundaries, pre-split into complete records, set the target larger than the longest record and use zero overlap. Verify with [Python text views](../reference/bindings.md#inspect-the-walkthrough-from-python).
 
 ```sh
 work=$(mktemp -d)
@@ -55,6 +55,22 @@ work=$(mktemp -d)
 ```
 
 This tests the reader with deterministic stub vectors. A stub checks mechanics. It cannot establish semantic relevance.
+
+## Trace passages to their sources
+
+Every ingest appends one run to a companion file beside the arena, `PATH.lineage.jsonl`. That includes `aprn ingest`, `LOAD`, `INSERT`, session ingest and the C pipeline. A run records:
+
+- the chunker settings, the provider and the normalization policy, `aprn/norm/verbatim/1`. A passage's text is exactly its source bytes; nothing is rewritten.
+- each source stream: the file path and format, its SHA-256 and its length. For plain text the stream is the file itself. For CSV and JSONL it is one record's text, for Markdown, HTML and JSON the extracted text, and for PDF the `pdftotext` output. Offsets refer to that stream, never to the compressed file.
+- each passage: its entity, the half-open byte range `[begin, end)` in its stream, the SHA-256 of its text, and a passage key. The key digests the stream digest, the range and the text digest under the tag `aprn/passage/1`. It depends on content alone, so it is the same whichever order or batch the sources arrived in.
+
+```sh
+./build/bin/aprn cite "$work/chunks.aprn" 0 3 --check-source
+```
+
+`aprn cite` reports, per entity, `verified` when the arena text still matches the recorded digest. It reports `stale` when it does not, for example after the entity was deleted and its id reused, and `unknown` when no lineage exists. `--check-source` re-reads a plain-text source and reports `matches`, `changed` or `missing`. `--json` prints one object per entity. The exit status is 0 only when every citation is verified.
+
+The companion is optional: without it the arena reads as before, and citations are `unknown`. Copy it with the arena. Arenas ingested before lineage existed have none; re-ingest their sources to obtain citations.
 
 ## Connect a text encoder
 
