@@ -25,7 +25,15 @@
 
 #include <gtest/gtest.h>
 
+#include <sys/wait.h>
+
+#include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <iterator>
+#include <span>
+#include <string_view>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -100,6 +108,127 @@ TEST_F(ArenaSessionTest, OpenMissingFile) {
 TEST_F(ArenaSessionTest, FreshArenaHasNoEntities) {
     auto session = ArenaSession::open(arena_file_.string());
     EXPECT_FALSE(session.has_value());
+    std::string why;
+    EXPECT_FALSE(ArenaSession::open(arena_file_.string(), {}, why).has_value());
+    EXPECT_EQ(why, "arena has no entities");
+    EXPECT_FALSE(ArenaSession::open("/nonexistent/arena.aprn", {}, why).has_value());
+    EXPECT_NE(why.find("arena not found"), std::string::npos) << why;
+}
+
+// ---------------------------------------------------------------------------
+// The query encoder must match the stored vectors (spec ING-04, RET-01)
+// ---------------------------------------------------------------------------
+
+TEST_F(ArenaSessionTest, TextSearchRefusedUnderAnotherEncoder) {
+    ingest_document(sample_document());  // stub encoder, recorded in the ledger
+    const auto search = [](ArenaSession& s) {
+        query::Executor exec(s.executor_context());
+        return exec.run("SEARCH \"sentence number\" k=2");
+    };
+    {   // The ingest encoder: searches.
+        auto s = ArenaSession::open(arena_file_.string());
+        ASSERT_TRUE(s.has_value());
+        EXPECT_TRUE(search(*s).success);
+    }
+    {   // Another encoder of the same width: refused, never ranked.
+        ArenaSession::Options o;
+        o.embed_cmd = "cat";
+        auto s = ArenaSession::open(arena_file_.string(), o);
+        ASSERT_TRUE(s.has_value());
+        const auto r = search(*s);
+        EXPECT_FALSE(r.success);
+        EXPECT_EQ(r.status, query::Status::Unavailable);
+        EXPECT_NE(r.message.find("encoder_unavailable"), std::string::npos) << r.message;
+        EXPECT_NE(r.message.find("StubEmbeddingProvider"), std::string::npos) << r.message;
+        ASSERT_TRUE(r.error.has_value());
+        EXPECT_FALSE(r.error->hint.empty());
+        // A stored-vector query needs no encoder and still runs.
+        query::Executor exec(s->executor_context());
+        EXPECT_TRUE(exec.run("NEAREST 0 k=2").success);
+    }
+    {   // A callback declaring a model the ingest did not: refused.
+        ArenaSession::Options o;
+        o.embed_fn = [](std::string_view, std::span<float> out) {
+            std::fill(out.begin(), out.end(), 0.25f);
+            return true;
+        };
+        o.embed_model = "other-model";
+        auto s = ArenaSession::open(arena_file_.string(), o);
+        ASSERT_TRUE(s.has_value());
+        EXPECT_EQ(search(*s).status, query::Status::Unavailable);
+        // Undeclared, it cannot be checked and is used as given.
+        o.embed_model.clear();
+        auto s2 = ArenaSession::open(arena_file_.string(), o);
+        ASSERT_TRUE(s2.has_value());
+        EXPECT_TRUE(search(*s2).success);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A named arena never resolves to the demo graph (spec UX-01, T12)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::filesystem::path aprn_binary() {
+    std::error_code ec;
+    const auto self = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (ec) return {};
+    const auto bin = self.parent_path() / "bin" / "aprn";
+    return std::filesystem::exists(bin) ? bin : std::filesystem::path{};
+}
+
+/// `aprn <args>`: exit code, stdout, and stderr (kept apart).
+struct CliRun {
+    int rc = -1;
+    std::string out;
+    std::string err;
+};
+
+CliRun run_cli(const std::string& args) {
+    CliRun r;
+    const auto bin = aprn_binary();
+    if (bin.empty()) return r;
+    TempFile err(".err");
+    const std::string cmd = "\"" + bin.string() + "\" " + args + " 2>\"" + err.string() + "\"";
+    FILE* pipe = popen(cmd.c_str(), "r");
+    if (pipe == nullptr) return r;
+    char buf[4096];
+    std::size_t n = 0;
+    while ((n = std::fread(buf, 1, sizeof(buf), pipe)) > 0) r.out.append(buf, n);
+    const int status = pclose(pipe);
+    r.rc = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    std::ifstream in(err.path());
+    r.err.assign(std::istreambuf_iterator<char>(in), {});
+    return r;
+}
+
+}  // namespace
+
+TEST_F(ArenaSessionTest, NamedArenaNeverFallsBackToTheDemo) {
+    if (aprn_binary().empty()) GTEST_SKIP() << "build/bin/aprn not found";
+    const std::string empty = "\"" + arena_file_.string() + "\"";  // initialized, no entities
+    {
+        const auto r = run_cli("cql -f " + empty + " --json STATS");
+        EXPECT_EQ(r.rc, 1);
+        EXPECT_NE(r.out.find("\"success\":false"), std::string::npos) << r.out;
+        EXPECT_NE(r.out.find("\"status\":\"unavailable\""), std::string::npos) << r.out;
+        EXPECT_NE(r.out.find("\"stage\":\"open\""), std::string::npos) << r.out;
+        EXPECT_NE(r.out.find("no entities"), std::string::npos) << r.out;
+        EXPECT_EQ(r.out.find("Nodes:"), std::string::npos) << r.out;  // no demo statistics
+    }
+    for (const char* cmd : {"shell -f", "render --describe"}) {
+        const auto r = run_cli(std::string(cmd) + " " + empty + " </dev/null");
+        EXPECT_EQ(r.rc, 1) << cmd << ": " << r.out << r.err;
+        EXPECT_EQ(r.out.find("demo"), std::string::npos) << cmd << ": " << r.out;
+    }
+    const auto missing = run_cli("cql -f /nonexistent/a.aprn --json STATS");
+    EXPECT_EQ(missing.rc, 1);
+    // Without -f the demo is a choice, and the result says so.
+    const auto demo = run_cli("cql --json STATS");
+    EXPECT_EQ(demo.rc, 0);
+    EXPECT_NE(demo.out.find("demo graph"), std::string::npos) << demo.out;
+    EXPECT_NE(demo.err.find("demo graph"), std::string::npos) << demo.err;
 }
 
 // ---------------------------------------------------------------------------
