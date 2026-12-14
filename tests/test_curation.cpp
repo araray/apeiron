@@ -250,7 +250,7 @@ TEST_F(CurationTest, LinkCreatesPersistedManualPair) {
     EXPECT_EQ(snap.at({1, 0}).type, core::EdgeType::Manual);
     EXPECT_FLOAT_EQ(snap.at({1, 0}).weight, 0.75f);
 
-    // Persisted store records carry the Manual type byte (offset 20 == 4).
+    // The persisted pair is one symmetric Manual record (GRA-01).
     auto store = core::EdgeStore::attach(session->arena());
     ASSERT_TRUE(store.has_value());
     uint32_t manual_pair_records = 0;
@@ -259,11 +259,12 @@ TEST_F(CurationTest, LinkCreatesPersistedManualPair) {
                           (rec.src == 1 && rec.dst == 0);
         if (pair) {
             ++manual_pair_records;
-            EXPECT_EQ(rec.type, core::EdgeType::Manual);
+            EXPECT_EQ(core::EdgeStore::record_type(rec), core::EdgeType::Manual);
+            EXPECT_TRUE(core::EdgeStore::record_symmetric(rec));
             EXPECT_FLOAT_EQ(rec.weight, 0.75f);
         }
     }
-    EXPECT_EQ(manual_pair_records, 2u);
+    EXPECT_EQ(manual_pair_records, 1u);
 
     // Reopen read-only: byte-exact round-trip.
     const auto expected = snapshot_edges(session->graph());

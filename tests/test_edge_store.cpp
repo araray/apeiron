@@ -404,17 +404,19 @@ TEST_F(EdgeStoreTest, SaveLoadRoundtripsMixedGraphExactly) {
 
     auto saved = core::EdgeStore::save_graph(*arena_, g);
     ASSERT_TRUE(saved.ok) << saved.error;
-    EXPECT_EQ(saved.stored, static_cast<uint64_t>(before));
+    // Four symmetric pairs are one record each (GRA-01); the one-sided
+    // arc and the self-loop are directed records.
+    EXPECT_EQ(saved.stored, 6u);
+    EXPECT_EQ(saved.arcs, static_cast<uint64_t>(before));
     EXPECT_EQ(saved.duplicates, 0u);
 
     auto store = core::EdgeStore::attach(*arena_);
     ASSERT_TRUE(store.has_value());
-    EXPECT_EQ(store->count(), static_cast<uint64_t>(before));
+    EXPECT_EQ(store->count(), 6u);
 
     core::Graph reloaded(6);
     auto loaded = store->load_into(reloaded);
-    EXPECT_EQ(loaded.applied + loaded.duplicates,
-              static_cast<uint64_t>(before));
+    EXPECT_EQ(loaded.applied + loaded.duplicates, 6u);
     EXPECT_EQ(loaded.skipped, 0u);
     EXPECT_EQ(reloaded.num_edges(), before);
 
@@ -439,19 +441,21 @@ TEST_F(EdgeStoreTest, SuppressedRelationsPersistVisibleLast) {
 
     auto saved = core::EdgeStore::save_graph(*arena_, g);
     ASSERT_TRUE(saved.ok) << saved.error;
-    EXPECT_EQ(saved.stored, 6u);
+    EXPECT_EQ(saved.stored, 3u);  // three symmetric relations, one record each
+    EXPECT_EQ(saved.arcs, 6u);
 
     auto store = core::EdgeStore::attach(*arena_);
     ASSERT_TRUE(store.has_value());
     const auto recs = store->records();
-    ASSERT_EQ(recs.size(), 6u);
+    ASSERT_EQ(recs.size(), 3u);
     for (std::size_t i = 0; i + 1 < recs.size(); ++i) {
         if (recs[i].src == recs[i + 1].src && recs[i].dst == recs[i + 1].dst) {
-            EXPECT_LT(core::relation_precedence(recs[i].type),
-                      core::relation_precedence(recs[i + 1].type));
+            EXPECT_LT(core::relation_precedence(core::EdgeStore::record_type(recs[i])),
+                      core::relation_precedence(core::EdgeStore::record_type(recs[i + 1])));
         }
     }
-    EXPECT_EQ(recs[2].type, core::EdgeType::Manual);  // last record of (0, 1)
+    // Last record of (0, 1).
+    EXPECT_EQ(core::EdgeStore::record_type(recs[2]), core::EdgeType::Manual);
 
     core::Graph reloaded(3);
     (void)store->load_into(reloaded);
@@ -463,6 +467,72 @@ TEST_F(EdgeStoreTest, SuppressedRelationsPersistVisibleLast) {
     ASSERT_TRUE(reloaded.remove_relation(0, 1, core::EdgeType::Manual));
     EXPECT_EQ(reloaded.neighbors(0).front().type, core::EdgeType::HNSW);
     EXPECT_FLOAT_EQ(reloaded.neighbors(0).front().weight, 0.4f);
+}
+
+TEST_F(EdgeStoreTest, SymmetricPairIsOneLogicalRecord) {
+    // GRA-01: "store a single logical symmetric relation and two traversal
+    // arcs". A pair whose arcs agree is one record; anything else stays a
+    // directed record per arc.
+    core::Graph g(5);
+    ASSERT_TRUE(g.add_edge(0, 1, 0.5f, 2.0f, core::EdgeType::HNSW, 1.0f));
+    ASSERT_TRUE(g.add_edge(1, 2, 0.25f, 4.0f, core::EdgeType::Physarum, 1.0f));
+    for (auto& e : g.neighbors_mut(2)) {
+        if (e.target == 1) e.conductivity = 3.0f;  // a flow solve diverged one arc
+    }
+    ASSERT_TRUE(g.add_directed_edge(3, 4, 0.75f, 1.0f, core::EdgeType::Manual, 1.0f));
+    ASSERT_TRUE(g.add_edge(4, 4, 0.9f, 9.0f, core::EdgeType::Original, 0.1f));
+    const auto expected = snapshot_edges(g);
+
+    auto saved = core::EdgeStore::save_graph(*arena_, g);
+    ASSERT_TRUE(saved.ok) << saved.error;
+    EXPECT_EQ(saved.arcs, g.num_edges());
+    EXPECT_EQ(saved.arcs, 6u);
+    EXPECT_EQ(saved.stored, 5u);  // (0,1) once; (1,2) and (2,1); 3->4; 4->4
+
+    auto store = core::EdgeStore::attach(*arena_);
+    ASSERT_TRUE(store.has_value());
+    EXPECT_TRUE(store->verify(5).ok);
+    std::size_t symmetric = 0;
+    for (const auto& r : store->records()) {
+        if (!core::EdgeStore::record_symmetric(r)) continue;
+        ++symmetric;
+        EXPECT_EQ(r.src, 0u);
+        EXPECT_EQ(r.dst, 1u);
+        EXPECT_EQ(core::EdgeStore::record_type(r), core::EdgeType::HNSW);
+        // A build before the symmetric bit reads a type above Manual and
+        // reports the store invalid instead of loading one arc.
+        EXPECT_GT(static_cast<uint8_t>(r.type), static_cast<uint8_t>(core::EdgeType::Manual));
+    }
+    EXPECT_EQ(symmetric, 1u);
+
+    core::Graph reloaded(5);
+    const auto loaded = store->load_into(reloaded);
+    EXPECT_EQ(loaded.applied, 5u);
+    EXPECT_TRUE(snapshots_equal(expected, snapshot_edges(reloaded)));
+    EXPECT_TRUE(reloaded.has_edge(1, 0));
+    EXPECT_FALSE(reloaded.has_edge(4, 3));
+}
+
+TEST_F(EdgeStoreTest, VerifyRejectsMalformedSymmetricRecords) {
+    auto store = core::EdgeStore::attach(*arena_);
+    ASSERT_TRUE(store.has_value());
+    using R = core::EdgeStore::Record;
+    const auto sym = static_cast<core::EdgeType>(
+        static_cast<uint8_t>(core::EdgeType::HNSW) | core::EdgeStore::kSymmetricBit);
+    ASSERT_TRUE(store->append(R{.src = 2, .dst = 1, .weight = 1.0f, .conductivity = 1.0f,
+                                .length = 1.0f, .type = sym, ._pad = {}}));
+    auto v = store->verify(4);
+    EXPECT_FALSE(v.ok);
+    EXPECT_EQ(v.reason, "symmetric record without src < dst");
+
+    store->clear();
+    R padded{.src = 0, .dst = 1, .weight = 1.0f, .conductivity = 1.0f, .length = 1.0f,
+             .type = core::EdgeType::HNSW, ._pad = {}};
+    padded._pad[1] = 7;
+    ASSERT_TRUE(store->append(padded));
+    v = store->verify(4);
+    EXPECT_FALSE(v.ok);
+    EXPECT_EQ(v.reason, "nonzero reserved bytes");
 }
 
 TEST_F(EdgeStoreTest, LoadSkipsOutOfRangeAndDedupsExactRecords) {
@@ -553,7 +623,8 @@ TEST_F(EdgeStoreTest, SaveGraphMigratesLegacyArenaOnce) {
 
     auto saved = core::EdgeStore::save_graph(*arena_, g);
     ASSERT_TRUE(saved.ok) << saved.error;
-    EXPECT_EQ(saved.stored, 4u); // Two undirected pairs → four half-edges
+    EXPECT_EQ(saved.stored, 2u); // Two undirected pairs → two symmetric records
+    EXPECT_EQ(saved.arcs, 4u);
 
     // Migration set every superblock field, store placed at the tail.
     const auto graph_size = static_cast<std::size_t>(sb().graph_size);
@@ -565,16 +636,16 @@ TEST_F(EdgeStoreTest, SaveGraphMigratesLegacyArenaOnce) {
     EXPECT_EQ(sb().edge_store_offset,
               sb().graph_offset +
                   static_cast<uint64_t>(graph_size - capacity));
-    EXPECT_EQ(sb().edge_count, 4u);
+    EXPECT_EQ(sb().edge_count, 2u);
     EXPECT_EQ(sb().edge_store_used,
-              static_cast<uint64_t>(4 * core::EdgeStore::kRecordSize));
+              static_cast<uint64_t>(2 * core::EdgeStore::kRecordSize));
 
     // Idempotent: a second save replaces in place, no re-carve, same fields.
     const uint64_t offset_before = sb().edge_store_offset;
     auto again = core::EdgeStore::save_graph(*arena_, g);
     ASSERT_TRUE(again.ok) << again.error;
     EXPECT_EQ(sb().edge_store_offset, offset_before);
-    EXPECT_EQ(again.stored, 4u);
+    EXPECT_EQ(again.stored, 2u);
 }
 
 // ---------------------------------------------------------------------------
@@ -669,7 +740,10 @@ TEST_F(EdgeStoreTest, IngestSaveReloadUsesStoreNotHnswRebuild) {
     const uint64_t stored = sb().edge_count;
     const uint64_t offset_before = sb().edge_store_offset;
     const uint64_t capacity_before = sb().edge_store_capacity;
-    EXPECT_EQ(stored, static_cast<uint64_t>(expected.size()));
+    // One record per symmetric pair (GRA-01): a kNN graph's mutual
+    // neighbors fold, one-sided arcs do not.
+    EXPECT_LT(stored, static_cast<uint64_t>(expected.size()));
+    EXPECT_GE(2 * stored, static_cast<uint64_t>(expected.size()));
     arena_->flush();
     arena_.reset();
 
@@ -735,8 +809,9 @@ TEST_F(EdgeStoreTest, WritableSessionMigratesAndPersistEdges) {
     EXPECT_TRUE(core::EdgeStore::present(s));
     EXPECT_EQ(s.edge_record_size,
               static_cast<uint32_t>(core::EdgeStore::kRecordSize));
-    EXPECT_EQ(s.edge_count,
-              static_cast<uint64_t>(session->graph().num_edges()));
+    // One record per symmetric pair (GRA-01).
+    EXPECT_LT(s.edge_count, static_cast<uint64_t>(session->graph().num_edges()));
+    EXPECT_GE(2 * s.edge_count, static_cast<uint64_t>(session->graph().num_edges()));
     EXPECT_GT(s.edge_count, 0u);
 
     // Mutate the graph, persist through the session hook, reload read-only.

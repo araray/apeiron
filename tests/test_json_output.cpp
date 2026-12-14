@@ -1045,13 +1045,13 @@ TEST(ArenaComponentListing, RegisteredComponentsAndEdgeStore) {
     EXPECT_NE(listing.find("16 bytes"), std::string::npos);
     EXPECT_NE(listing.find("1024 elements"), std::string::npos);
 
-    // A two-node graph persists as 2 directed half-edges.
+    // A two-node pair persists as one symmetric record (GRA-01).
     core::Graph g(2);
     ASSERT_TRUE(g.add_edge(0, 1));
     auto saved = core::EdgeStore::save_graph(arena, g);
     ASSERT_TRUE(saved.ok) << saved.error;
 
     const std::string with_store = arena_component_listing(arena);
-    EXPECT_NE(with_store.find("Edge store:      2 records, "), std::string::npos);
+    EXPECT_NE(with_store.find("Edge store:      1 records, "), std::string::npos);
     EXPECT_NE(with_store.find(" bytes"), std::string::npos);
 }
