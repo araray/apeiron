@@ -223,6 +223,27 @@ public:
     // committed copy (committed_graph() is nullptr there).
     // -----------------------------------------------------------------------
 
+    /// Where the session's graph came from at open (spec v1.1 T14 / OPS-02).
+    enum class GraphSource : uint8_t {
+        Loaded,          ///< Verified records from a populated edge store
+        CommittedEmpty,  ///< A committed empty store: zero arcs, no rebuild
+        Derived,         ///< No committed store (absent or unsaved): k-NN
+                         ///< rebuilt from the HNSW index
+        Withheld,        ///< The store failed verification: zero arcs shown,
+                         ///< every write that would overwrite it refused
+    };
+
+    [[nodiscard]] GraphSource graph_source() const noexcept { return graph_source_; }
+
+    /// One-line explanation of graph_source() (store state, counts, and
+    /// for Withheld the first failing record and why).
+    [[nodiscard]] const std::string& graph_source_detail() const noexcept {
+        return graph_source_detail_;
+    }
+
+    /// Short name of a GraphSource ("loaded", "committed-empty", ...).
+    [[nodiscard]] static const char* graph_source_name(GraphSource s) noexcept;
+
     /// The committed relation set, or nullptr on a read-only session.
     [[nodiscard]] const core::Graph* committed_graph() const noexcept {
         return committed_.get();
@@ -423,6 +444,9 @@ private:
     // Committed relation set (see "Committed relations vs the working
     // graph" above); null on read-only sessions.
     std::unique_ptr<core::Graph>            committed_;
+
+    GraphSource graph_source_ = GraphSource::Derived;
+    std::string graph_source_detail_;
 
     // Heap-indirected like graph_ so the executor context's raw
     // event_log pointer survives open()'s return-by-value move.

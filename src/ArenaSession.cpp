@@ -179,15 +179,61 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
         session.graph_->set_entity_map(i, ix->live[i]);
     }
 
-    bool loaded_from_store = false;
-    if (core::EdgeStore::present(sb) && sb.edge_count > 0) {
-        if (auto store = core::EdgeStore::attach(*session.arena_)) {
-            auto loaded = store->load_into(*session.graph_);
-            loaded_from_store = loaded.applied > 0 || loaded.duplicates > 0;
+    // Store state decides the source (spec v1.1 T14 / STO-04). Nothing
+    // reconstructs over a committed or unreadable store: only an absent
+    // or never-committed ("unsaved") store derives k-NN edges from HNSW.
+    const auto store_state = core::EdgeStore::classify(sb);
+    bool derive = false;
+    switch (store_state) {
+    case core::EdgeStore::State::Populated: {
+        auto store = core::EdgeStore::attach(*session.arena_);
+        const auto check = store ? store->verify(n)
+                                 : core::EdgeStore::Verification{
+                                       false, 0, 0, "store cannot be attached"};
+        if (!check.ok) {
+            session.graph_source_ = GraphSource::Withheld;
+            session.graph_source_detail_ =
+                "edge store failed verification: " +
+                std::to_string(check.bad_records) + " of " +
+                std::to_string(sb.edge_count) + " records invalid (first #" +
+                std::to_string(check.first_bad) + ": " + check.reason + ")";
+        } else {
+            (void)store->load_into(*session.graph_);
+            session.graph_source_ = GraphSource::Loaded;
+            session.graph_source_detail_ =
+                "edge store: " + std::to_string(sb.edge_count) +
+                " records loaded";
         }
+        break;
+    }
+    case core::EdgeStore::State::CommittedEmpty:
+        session.graph_source_ = GraphSource::CommittedEmpty;
+        session.graph_source_detail_ = "edge store: committed empty";
+        break;
+    case core::EdgeStore::State::Invalid:
+        session.graph_source_ = GraphSource::Withheld;
+        session.graph_source_detail_ =
+            "edge store header is inconsistent (record size, bounds or "
+            "counters)";
+        break;
+    case core::EdgeStore::State::Absent:
+    case core::EdgeStore::State::Unsaved:
+        derive = true;
+        session.graph_source_ = GraphSource::Derived;
+        session.graph_source_detail_ =
+            std::string("edge store ") +
+            core::EdgeStore::state_name(store_state) +
+            ": k-NN derived from the HNSW index (graph_k=" +
+            std::to_string(options.graph_k) + ")";
+        break;
+    }
+    if (session.graph_source_ == GraphSource::Withheld) {
+        std::cerr << "Warning: " << session.graph_source_detail_
+                  << "; the graph is withheld (zero edges shown) and writes "
+                     "that would overwrite the store are refused\n";
     }
 
-    if (!loaded_from_store) {
+    if (derive) {
         // Historical path: rebuild the k-NN graph from HNSW search.
         for (uint32_t i = 0; i < n; ++i) {
             const float* vec = get_vec_fn(ix->live[i]);
@@ -219,6 +265,16 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
             if (!saved.ok) {
                 std::cerr << "Warning: edge store migration skipped: "
                           << saved.error << "\n";
+            } else {
+                // The migration is a write: flush so the superblock
+                // checksum covers it (without this the next reader finds
+                // a stale primary), and say so (spec v1.1 STO-01: "show
+                // legacy migration as a write effect").
+                session.arena_->flush();
+                std::cerr << "Note: legacy arena migrated: " << saved.stored
+                          << " derived k-NN edge records committed to a new "
+                             "edge store\n";
+                session.graph_source_detail_ += "; committed by migration";
             }
         }
     }
@@ -226,7 +282,8 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
     // starts from exactly the adjacency it just loaded or reconstructed,
     // and from here on only declared relation changes reach it. The
     // working graph above is free to diverge (PREDICT, PATHFIND, automata).
-    if (!session.arena_->read_only()) {
+    if (!session.arena_->read_only() &&
+        session.graph_source_ != GraphSource::Withheld) {
         session.committed_ =
             std::make_unique<core::Graph>(*session.graph_);
     }
@@ -516,8 +573,25 @@ std::string ArenaSession::get_text(uint32_t node_id) const {
     return std::string(sv);
 }
 
+const char* ArenaSession::graph_source_name(GraphSource s) noexcept {
+    switch (s) {
+    case GraphSource::Loaded:         return "loaded";
+    case GraphSource::CommittedEmpty: return "committed-empty";
+    case GraphSource::Derived:        return "derived";
+    case GraphSource::Withheld:       return "withheld";
+    }
+    return "unknown";
+}
+
 bool ArenaSession::persist_edges() {
     if (!arena_ || !graph_) return false;
+    if (graph_source_ == GraphSource::Withheld) {
+        // Never overwrite records that failed verification: they may hold
+        // curated relations someone has to recover (spec Part 05).
+        std::cerr << "Warning: edge persistence refused: "
+                  << graph_source_detail_ << "\n";
+        return false;
+    }
     auto saved = core::EdgeStore::save_graph(*arena_, *graph_);
     if (!saved.ok) {
         std::cerr << "Warning: edge persistence failed: " << saved.error
@@ -810,6 +884,9 @@ ArenaSession::load_file(const std::string& path,
     if (arena_->read_only()) {
         return std::unexpected(std::string{"arena is open read-only"});
     }
+    if (graph_source_ == GraphSource::Withheld) {
+        return std::unexpected("edge store withheld: " + graph_source_detail_);
+    }
     std::error_code ec;
     if (!std::filesystem::is_regular_file(path, ec)) {
         return std::unexpected("not a readable file: " + path);
@@ -897,6 +974,9 @@ ArenaSession::insert_node(const std::string& text,
     if (arena_->read_only()) {
         return std::unexpected(std::string{"arena is open read-only"});
     }
+    if (graph_source_ == GraphSource::Withheld) {
+        return std::unexpected("edge store withheld: " + graph_source_detail_);
+    }
     if (text.empty()) {
         return std::unexpected(
             "INSERT NODE text must not be empty");
@@ -983,6 +1063,9 @@ ArenaSession::ingest_documents(
     if (arena_->read_only()) {
         return std::unexpected(std::string{"arena is open read-only"});
     }
+    if (graph_source_ == GraphSource::Withheld) {
+        return std::unexpected("edge store withheld: " + graph_source_detail_);
+    }
     if (!embedder) {
         return std::unexpected(
             std::string{"no embedding provider given"});
@@ -1034,6 +1117,9 @@ ArenaSession::adopt_ingest(systems::IngestPipeline& pipeline,
     }
     if (arena_->read_only()) {
         return std::unexpected(std::string{"arena is open read-only"});
+    }
+    if (graph_source_ == GraphSource::Withheld) {
+        return std::unexpected("edge store withheld: " + graph_source_detail_);
     }
 
     auto& arena = *arena_;

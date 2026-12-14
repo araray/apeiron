@@ -98,7 +98,7 @@ struct alignas(64) Superblock {
     uint64_t backup_sb_offset;       ///< File-absolute offset of the backup superblock page (0 = none)
 
     uint32_t edge_record_size;       ///< Bytes per persisted edge record (24 when a store exists, else 0)
-    uint32_t sb_flags;                ///< Reserved superblock flags (0)
+    uint32_t sb_flags;                ///< Superblock flags (kSbFlag*; legacy files: 0)
 
     // ---- Reserved (padding to fill 4096 bytes) ----------------------------
     // 16 + 24 + 96 + 16 + 8 + 32 + 24 + 8 = 224
@@ -121,6 +121,20 @@ static_assert(offsetof(Superblock, edge_record_size) == 216,
               "edge_record_size must live at byte offset 216");
 static_assert(offsetof(Superblock, sb_flags) == 220,
               "sb_flags must live at byte offset 220");
+
+// ---- Superblock flags (sb_flags) --------------------------------------------
+//
+// kSbFlagEdgeStoreCommitted (spec v1.1 STO-04, wave 16): the edge store's
+// counters were last written by a writer that treats the store as the
+// authoritative committed relation set. With the flag, edge_count == 0
+// means "committed empty" and must load as zero arcs. Without it, a zero
+// count is the legacy ambiguous state (every pre-wave-16 writer, and a
+// store carved but never saved): readers keep the historical behaviour of
+// deriving the graph from the HNSW index and label it as derived. A
+// version gate rather than a reinterpretation: old files keep their old
+// meaning, and old binaries copy the superblock whole, so the bit survives
+// their flushes.
+inline constexpr uint32_t kSbFlagEdgeStoreCommitted = 1u << 0;
 
 // ---- Superblock utility functions -----------------------------------------
 

@@ -129,6 +129,17 @@ ensure_list_component(core::HyperArena& arena, std::string_view name) {
 
 // ---- Op plumbing -----------------------------------------------------------
 
+/// Relation ops refuse a withheld store before any change: its records
+/// failed verification and must stay recoverable (spec v1.1 T14). Field
+/// ops (tags, notes, metadata) never touch the store and stay allowed.
+std::expected<void, std::string> require_relations(ArenaSession& session) {
+    if (session.graph_source() == ArenaSession::GraphSource::Withheld) {
+        return std::unexpected("edge store withheld: " +
+                               session.graph_source_detail());
+    }
+    return {};
+}
+
 /// Shared guard for two-entity ops: writable session + both entities live.
 struct NodePair {
     uint32_t a;
@@ -304,6 +315,9 @@ CurationResult link(ArenaSession& session, EntityId a, EntityId b,
     if (!std::isfinite(weight) || weight <= 0.0f) {
         return std::unexpected("weight must be a positive finite number");
     }
+    if (auto ok = require_relations(session); !ok) {
+        return std::unexpected(ok.error());
+    }
     auto nodes = resolve_pair(session, a, b);
     if (!nodes) {
         return std::unexpected(nodes.error());
@@ -349,6 +363,9 @@ CurationResult link_typed(ArenaSession& session, EntityId a, EntityId b,
     if (!std::isfinite(weight) || weight <= 0.0f) {
         return std::unexpected("weight must be a positive finite number");
     }
+    if (auto ok = require_relations(session); !ok) {
+        return std::unexpected(ok.error());
+    }
     auto nodes = resolve_pair(session, a, b);
     if (!nodes) {
         return std::unexpected(nodes.error());
@@ -381,6 +398,9 @@ CurationResult link_typed(ArenaSession& session, EntityId a, EntityId b,
 }
 
 CurationResult unlink(ArenaSession& session, EntityId a, EntityId b) {
+    if (auto ok = require_relations(session); !ok) {
+        return std::unexpected(ok.error());
+    }
     auto nodes = resolve_pair(session, a, b);
     if (!nodes) {
         return std::unexpected(nodes.error());
@@ -428,6 +448,10 @@ CurationResult delete_entity(ArenaSession& session, EntityId id) {
     auto& arena = session.arena();
     if (arena.read_only()) {
         return std::unexpected("arena is open read-only");
+    }
+    if (session.graph_source() == ArenaSession::GraphSource::Withheld) {
+        return std::unexpected("edge store withheld: " +
+                               session.graph_source_detail());
     }
     if (!arena.entities().is_alive(id)) {
         return std::unexpected("entity " + std::to_string(id) +

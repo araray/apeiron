@@ -89,6 +89,26 @@ public:
         std::string error;             ///< Human-readable failure reason
     };
 
+    /// What the superblock says about the persisted store (counters and
+    /// flags only; no record bytes are read). See kSbFlagEdgeStoreCommitted.
+    enum class State : uint8_t {
+        Absent,          ///< No store carved (legacy arena)
+        Unsaved,         ///< Carved, zero records, never committed (legacy-ambiguous)
+        CommittedEmpty,  ///< Zero records, committed: zero arcs by declaration
+        Populated,       ///< One or more records (verify before use)
+        Invalid,         ///< Counters, record size or bounds are inconsistent
+    };
+
+    /// Outcome of EdgeStore::verify(): every record checked before a graph
+    /// built from them is made visible (spec v1.1 Part 05, "verify the
+    /// whole store before making a partially loaded graph visible").
+    struct Verification {
+        bool        ok = true;
+        uint64_t    bad_records = 0;   ///< Records failing any check
+        uint64_t    first_bad = 0;     ///< Index of the first failing record
+        std::string reason;            ///< Why the first failing record failed
+    };
+
     /// Outcome of EdgeStore::load_into().
     struct LoadResult {
         uint64_t applied = 0;     ///< Records that inserted/updated edges
@@ -97,6 +117,12 @@ public:
     };
 
     // -- Superblock-level operations (no arena binding needed) ---------------
+
+    /// Classify the store from the superblock alone.
+    [[nodiscard]] static State classify(const Superblock& sb) noexcept;
+
+    /// Short human-readable name of a State ("absent", "unsaved", ...).
+    [[nodiscard]] static const char* state_name(State s) noexcept;
 
     /// True when the superblock describes a present edge store.
     /// All-zero fields (the legacy state) mean "absent".
@@ -172,6 +198,12 @@ public:
     /// Records whose node ids are out of range for `graph` are skipped
     /// and counted.
     [[nodiscard]] LoadResult load_into(Graph& graph) const;
+
+    /// Check every record against a graph of `num_nodes` nodes: endpoints
+    /// in range, finite weight / length / conductivity, a known EdgeType.
+    /// load_into() stays tolerant (it skips bad records); a session must
+    /// call this first and withhold the view when it fails.
+    [[nodiscard]] Verification verify(uint32_t num_nodes) const;
 
 private:
     EdgeStore() = default;

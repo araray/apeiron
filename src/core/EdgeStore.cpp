@@ -6,6 +6,7 @@
 #include "apeiron/core/EdgeStore.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <vector>
 
@@ -35,6 +36,70 @@ bool EdgeStore::carve(Superblock& sb) noexcept {
     sb.edge_count = 0;
     sb.edge_record_size = static_cast<uint32_t>(kRecordSize);
     return true;
+}
+
+// ---- Store state ------------------------------------------------------------
+
+EdgeStore::State EdgeStore::classify(const Superblock& sb) noexcept {
+    if (!present(sb)) {
+        return State::Absent;
+    }
+    const bool bounds_ok =
+        sb.edge_record_size == kRecordSize &&
+        sb.edge_store_offset >= sb.graph_offset &&
+        sb.edge_store_capacity <= sb.graph_size &&
+        sb.edge_store_offset - sb.graph_offset <=
+            sb.graph_size - sb.edge_store_capacity &&
+        sb.edge_store_used <= sb.edge_store_capacity &&
+        sb.edge_count <= sb.edge_store_capacity / kRecordSize &&
+        sb.edge_store_used == sb.edge_count * kRecordSize;
+    if (!bounds_ok) {
+        return State::Invalid;
+    }
+    if (sb.edge_count > 0) {
+        return State::Populated;
+    }
+    return (sb.sb_flags & kSbFlagEdgeStoreCommitted) != 0
+               ? State::CommittedEmpty
+               : State::Unsaved;
+}
+
+const char* EdgeStore::state_name(State s) noexcept {
+    switch (s) {
+    case State::Absent:         return "absent";
+    case State::Unsaved:        return "unsaved";
+    case State::CommittedEmpty: return "committed-empty";
+    case State::Populated:      return "populated";
+    case State::Invalid:        return "invalid";
+    }
+    return "unknown";
+}
+
+EdgeStore::Verification EdgeStore::verify(uint32_t num_nodes) const {
+    Verification v;
+    const auto recs = records();
+    for (std::size_t i = 0; i < recs.size(); ++i) {
+        const Record& r = recs[i];
+        const char* why = nullptr;
+        if (r.src >= num_nodes || r.dst >= num_nodes) {
+            why = "endpoint beyond the live node count";
+        } else if (!std::isfinite(r.weight) || !std::isfinite(r.length) ||
+                   !std::isfinite(r.conductivity)) {
+            why = "non-finite weight, length or conductivity";
+        } else if (static_cast<uint8_t>(r.type) >
+                   static_cast<uint8_t>(EdgeType::Manual)) {
+            why = "unknown edge type";
+        }
+        if (why != nullptr) {
+            if (v.ok) {
+                v.ok = false;
+                v.first_bad = static_cast<uint64_t>(i);
+                v.reason = why;
+            }
+            ++v.bad_records;
+        }
+    }
+    return v;
 }
 
 // ---- Arena binding ---------------------------------------------------------
@@ -196,6 +261,35 @@ EdgeStore::SaveResult EdgeStore::save_graph(HyperArena& arena,
         return res;
     }
 
+    // 2b. Never overwrite a store that fails verification (spec v1.1 T14,
+    //     Part 05): its records may be curated relations awaiting
+    //     recovery. This is a backstop bounded by entity_capacity: a
+    //     delete retires its entity BEFORE the rewrite, so the old records
+    //     may legitimately reach one node past the new live count. The
+    //     exact live-count check runs where the pre-write node count is
+    //     known (ArenaSession::open, the ingest merge).
+    if (!freshly_carved) {
+        const auto state = classify(sb);
+        if (state == State::Invalid) {
+            res.error = "existing edge store header is inconsistent — "
+                        "refusing to overwrite it";
+            return res;
+        }
+        if (state == State::Populated) {
+            if (auto existing = attach(arena)) {
+                const auto check = existing->verify(
+                    static_cast<uint32_t>(std::min<uint64_t>(
+                        sb.entity_capacity, UINT32_MAX)));
+                if (!check.ok) {
+                    res.error = "existing edge store failed verification (" +
+                                check.reason +
+                                ") — refusing to overwrite it";
+                    return res;
+                }
+            }
+        }
+    }
+
     // 3. Overflow check BEFORE any byte is written: when the edges do not
     //    fit, the previous store (bytes and counters) stays fully intact.
     const auto needed = recs.size() * kRecordSize;
@@ -227,6 +321,9 @@ EdgeStore::SaveResult EdgeStore::save_graph(HyperArena& arena,
     }
     sb.edge_store_used = static_cast<uint64_t>(needed);
     sb.edge_count = static_cast<uint64_t>(recs.size());
+    // Every save is a commitment: a zero count now means committed empty
+    // (kSbFlagEdgeStoreCommitted, spec STO-04).
+    sb.sb_flags |= kSbFlagEdgeStoreCommitted;
 
     res.ok = true;
     res.stored = static_cast<uint64_t>(recs.size());

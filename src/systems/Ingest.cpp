@@ -2010,8 +2010,35 @@ IngestPipeline::ingest_structured(
             // still-attached run-earlier HNSW index), then open()'s
             // historical k-NN rebuild over the old nodes (only wanted
             // when graph building is on at all).
+            //
+            // Store state gates the fallbacks (spec v1.1 T14): a committed
+            // empty store keeps zero arcs — nothing is derived over it —
+            // and a store that fails verification is refused here, before
+            // any write, so its records stay recoverable.
             bool have_old_edges = false;
-            if (core::EdgeStore::present(sb0) && sb0.edge_count > 0) {
+            const auto old_state = core::EdgeStore::classify(sb0);
+            if (old_state == core::EdgeStore::State::Invalid) {
+                return std::unexpected(std::string{
+                    "edge store header is inconsistent — refusing to "
+                    "merge over it"});
+            }
+            if (old_state == core::EdgeStore::State::Populated) {
+                auto store = core::EdgeStore::attach(arena_);
+                const auto check =
+                    store ? store->verify(
+                                static_cast<uint32_t>(old_live.size()))
+                          : core::EdgeStore::Verification{
+                                false, 0, 0, "store cannot be attached"};
+                if (!check.ok) {
+                    return std::unexpected(
+                        "edge store failed verification (record #" +
+                        std::to_string(check.first_bad) + ": " +
+                        check.reason + ") — refusing to merge over it");
+                }
+            }
+            const bool committed_empty =
+                old_state == core::EdgeStore::State::CommittedEmpty;
+            if (old_state == core::EdgeStore::State::Populated) {
                 if (auto store = core::EdgeStore::attach(arena_)) {
                     core::Graph stored(
                         static_cast<uint32_t>(old_live.size()));
@@ -2029,6 +2056,9 @@ IngestPipeline::ingest_structured(
                     have_old_edges = loaded.applied > 0 &&
                                      !old_edges.empty();
                 }
+            }
+            if (committed_empty) {
+                have_old_edges = true;  // zero arcs by declaration
             }
             if (!have_old_edges && graph_.num_edges() > 0) {
                 graph_.for_each_edge(
