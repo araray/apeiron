@@ -125,6 +125,7 @@ aprn index PATH MATRIX [--config FILE]
 aprn query PATH MATRIX [-k N | --k N] [--exact] [--json] [--config FILE]
 aprn recall PATH [-k N] [--ef A,B,...] [--samples N] [--seed S] [--json]
 aprn graph-quality PATH [-k N] [--samples N] [--seed S] [--json]
+                   [--graph-k N] [--top N] [--compare-max N]
 ```
 
 Both expect an existing arena and the [binary matrix format](../guides/ingestion.md#binary-matrices). `index` allocates one entity per row, appends contiguous vector bytes and publishes a new canonical base and dimension. It creates no text. Compare the reported inserted count with the input row count. Allocation and capacity warnings can accompany partial success.
@@ -151,7 +152,14 @@ The row part compares each sampled node's geometric row with its exact `-k` near
 - `low_density`: the top tenth by the row's longest geometric edge;
 - `newly_ingested`: the top tenth by entity ID.
 
-`multilingual` is reported as unavailable because the arena records no language per row. Resampling by document family is reported as unavailable because no family IDs are stored. Comparing derived communities and bridge candidates against the exact graph is not part of the report yet. `--json` prints one object.
+`multilingual` is reported as unavailable because the arena records no language per row. Resampling by document family is reported as unavailable because no family IDs are stored.
+
+The comparison part rebuilds the geometric graph the way ingestion builds it, each node's `--graph-k` nearest with the node itself counted (default `ingest.graph_k`, 10), but from exact search, on the same nodes. It then compares what an analysis would conclude from each graph:
+
+- communities: Louvain on both with `--seed`, the counts and modularities, and the normalized mutual information of the two partitions (1 means the same partition);
+- bridge candidates: the top `--top` link proposals of each graph (default 20, `legacy_cn_v1`, the `PREDICT` scorer), the number shared, their Jaccard, and up to five entity pairs proposed only on the derived graph.
+
+Only geometric relations take part; declared and curated links have no exact counterpart. Exact search over every row costs O(n²·d), so above `--compare-max` rows (default 2000) the comparison is reported as unavailable with the reason; 0 turns it off. `--json` prints one object with the comparison under `comparison`.
 
 ## graph
 
