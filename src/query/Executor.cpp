@@ -1436,9 +1436,7 @@ void Executor::classify(QueryResult& result, uint64_t operation) const {
         if (result.status == Status::Ok) {
             std::visit([&](const auto& d) {
                 using T = std::decay_t<decltype(d)>;
-                if constexpr (std::is_same_v<T, PathResult>) {
-                    if (d.status == "not_converged") result.status = Status::Degraded;
-                } else if constexpr (std::is_same_v<T, HomologyResult>) {
+                if constexpr (std::is_same_v<T, HomologyResult>) {
                     if (d.status == "truncated" || d.status == "h1_refused") {
                         result.status = Status::Partial;
                     }
@@ -1732,8 +1730,41 @@ QueryResult Executor::exec_pathfind(const PathfindStmt& stmt) {
                              std::to_string(stmt.target) + " [" +
                              systems::path_status_name(result.status) + "]";
     if (!result.ok() && result.status != systems::PathStatus::NoPath) {
-        return QueryResult{.success = false,
-                           .message = head + ": " + result.detail, .data = {}};
+        // Review 7fea3c6 finding 10 (PTH-01, API-02): the failure keeps its
+        // typed diagnostic (solver status, updates used, last conservation
+        // error) so every client can tell the cases apart without parsing
+        // the message, and carries no route: an unverified path is never
+        // presented. Budget exhaustion leaves reachability undecided, which
+        // PTH-01 reports as LIMIT.
+        QueryResult r{.success = false,
+                      .message = head + ": " + result.detail,
+                      .data = PathResult{.path = {},
+                                         .total_conductivity = 0.0f,
+                                         .alive_edges = static_cast<uint32_t>(result.alive_edges),
+                                         .iterations = result.iterations_done,
+                                         .status = systems::path_status_name(result.status),
+                                         .hops = 0,
+                                         .length = 0.0f,
+                                         .conservation_error = result.conservation_error}};
+        switch (result.status) {
+        case systems::PathStatus::NotConverged:
+            r.status = Status::Limit;
+            r.error = QueryError{.stage = "execute",
+                                 .expected = "a converged flow field",
+                                 .hint = "raise iterations= (now " +
+                                         std::to_string(cfg.iterations) + ") or eta="};
+            break;
+        case systems::PathStatus::NumericalFailure:
+        case systems::PathStatus::RouteDisconnected:
+            r.status = Status::Numerical;
+            break;
+        case systems::PathStatus::InvalidInput:
+            r.status = Status::InvalidInput;
+            break;
+        default:  // Stopped: classify() reads the stop reason (canceled / limit)
+            break;
+        }
+        return r;
     }
     return QueryResult{.success = true,
                        .message = result.detail.empty() ? head
@@ -1874,7 +1905,9 @@ QueryResult Executor::exec_mapper(const MapperStmt& stmt) {
                                   .center_value = rn.interval_center, .members = rn.members});
     return QueryResult{.success = true,
                        .message = "Mapper: " + std::to_string(owned->nodes.size()) + " Reeb nodes, " +
-                                  std::to_string(owned->reeb_graph.num_edges() / 2) + " Reeb edges",
+                                  std::to_string(owned->reeb_graph.num_edges() / 2) + " Reeb edges, " +
+                                  std::to_string(owned->noise_points.size()) + " noise, " +
+                                  std::to_string(owned->unassigned.size()) + " unassigned",
                        .data = std::move(rows)};
 }
 

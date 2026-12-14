@@ -25,7 +25,7 @@ namespace apeiron::query {
 
 enum class Status : int8_t {
     Ok = 0,             ///< Complete answer
-    Degraded = 1,       ///< Answer with a caveat (e.g. PATHFIND not_converged)
+    Degraded = 1,       ///< Answer with a caveat (reserved: no statement returns it today)
     Partial = 2,        ///< Bounded part of the answer (e.g. HOMOLOGY truncated)
     InvalidInput = -1,  ///< The statement or its arguments are wrong
     Unavailable = -2,   ///< The context lacks a capability or permission

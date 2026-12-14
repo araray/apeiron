@@ -66,6 +66,13 @@ struct MapperConfig {
     /// DBSCAN configuration for clustering within each cover interval.
     DBSCANConfig dbscan = {.epsilon = 0.0f, .min_points = 2};
 
+    /// Legacy behavior: a cover cell whose members are all noise becomes one
+    /// Reeb node holding all of them. Off by default (spec STR-02;
+    /// conformance review 7fea3c6, finding 11): an absence of connection
+    /// must not appear as a discovered group, so noise stays unassigned and
+    /// is counted in MapperResult::noise_points.
+    bool group_noise = false;
+
     /// Stop token and deadline (spec ARC-03), checked before each cover
     /// interval. A stopped run returns an empty result with stop_reason set.
     core::OpControl control{};
@@ -130,6 +137,14 @@ struct MapperResult {
 
     /// Cover interval boundaries: intervals[i] = {low, high}.
     std::vector<std::pair<float, float>> intervals;
+
+    /// Graph nodes DBSCAN labeled noise in some cover cell and that were
+    /// left out of that cell's Reeb nodes (once per node, ascending). A
+    /// node can be noise in one cell and a member in an overlapping one.
+    std::vector<uint32_t> noise_points;
+
+    /// Graph nodes in no Reeb node at all (ascending): unassigned.
+    std::vector<uint32_t> unassigned;
 
     /// Why the run stopped early (None when it finished). A stopped result
     /// holds nothing else.

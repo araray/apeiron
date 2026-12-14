@@ -291,6 +291,7 @@ MapperResult Mapper::compute(const core::Graph &graph,
   // Track which Reeb nodes each original node belongs to (for nerve
   // construction) original_node -> {reeb_node_id_0, reeb_node_id_1, ...}
   std::unordered_map<uint32_t, std::vector<uint32_t>> node_reeb_map;
+  std::vector<uint8_t> was_noise(n, 0);
 
   for (uint32_t interval_idx = 0;
        interval_idx < static_cast<uint32_t>(result.intervals.size());
@@ -317,20 +318,25 @@ MapperResult Mapper::compute(const core::Graph &graph,
     // Create Reeb nodes from clusters
     // Gather members per cluster (skip noise points: label == -1)
     std::unordered_map<int32_t, std::vector<uint32_t>> clusters_map;
+    std::vector<uint32_t> cell_noise;
     for (uint32_t li = 0; li < static_cast<uint32_t>(preimage_nodes.size());
          ++li) {
       int32_t label = clustering.labels[li];
       if (label >= 0) {
         clusters_map[label].push_back(preimage_nodes[li]);
+      } else {
+        cell_noise.push_back(preimage_nodes[li]);
       }
     }
 
-    // If no clusters were formed (all noise), treat all preimage nodes
-    // as a single cluster to avoid losing data.
-    if (clusters_map.empty() && !preimage_nodes.empty()) {
+    // Noise is not a group (STR-02). Only the explicit legacy option turns
+    // an all-noise cell into one Reeb node.
+    if (config_.group_noise && clusters_map.empty() && !preimage_nodes.empty()) {
       clusters_map[0] =
           std::vector<uint32_t>(preimage_nodes.begin(), preimage_nodes.end());
+      cell_noise.clear();
     }
+    for (uint32_t v : cell_noise) was_noise[v] = 1;
 
     for (auto &[cluster_label, members] : clusters_map) {
       uint32_t reeb_id = reeb_node_counter++;
@@ -419,6 +425,10 @@ MapperResult Mapper::compute(const core::Graph &graph,
     }
   }
 
+  for (uint32_t v = 0; v < n; ++v) {
+    if (was_noise[v]) result.noise_points.push_back(v);
+    if (result.node_to_reeb[v].empty()) result.unassigned.push_back(v);
+  }
   return result;
 }
 
