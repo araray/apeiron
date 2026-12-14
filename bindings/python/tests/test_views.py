@@ -66,7 +66,7 @@ def test_zero_copy_mutation_proof(ingested_path):
     NumPy view — the engine's search sees it live, flush persists it, a
     read-only reopen reads it back, and the raw bytes on disk changed."""
     path, chunks = ingested_path
-    session = ap.ArenaSession.open(path)
+    session = ap.ArenaSession.open(path, read_only=False)
     eid = 1
     view = session.vector_view(eid)
     assert view.flags.writeable is True  # writable mapping, writable view

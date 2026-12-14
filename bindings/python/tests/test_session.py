@@ -35,6 +35,27 @@ def test_open_reports_arena_geometry(ingested_path):
     del session
 
 
+def test_default_open_is_read_only_and_never_repairs(ingested_path):
+    """Spec STO-01: inspection never repairs. A plain open is read-only:
+    a legacy arena's graph is derived in memory, nothing is committed and
+    the file's bytes are unchanged. Writing asks for read_only=False."""
+    path, _ = ingested_path
+    with open(path, "rb") as fh:
+        before = fh.read()
+    session = ap.ArenaSession.open(path)
+    info = session.introspect()
+    assert info["read_only"] is True
+    assert info["graph_source"] == "derived"
+    assert session.persist_edges() is False
+    session.close()
+    with open(path, "rb") as fh:
+        assert fh.read() == before
+
+    writer = ap.ArenaSession.open(path, read_only=False)
+    assert writer.introspect()["read_only"] is False
+    writer.close()
+
+
 def test_facets_expose_the_full_stack(ingested_path):
     """arena() / hnsw() / graph() / executor() hand out usable
     handles bound to the one session context."""
@@ -83,7 +104,7 @@ def test_node_entity_text_mapping(ingested_path):
 
 def test_edge_persistence_and_forget_entity(ingested_path):
     path, chunks = ingested_path
-    session = ap.ArenaSession.open(path)
+    session = ap.ArenaSession.open(path, read_only=False)
     assert session.persist_edges() is True
     # forget_entity() is the post-destroy re-index hook: while the
     # entity is still alive it must refuse and change nothing.
@@ -131,7 +152,7 @@ def test_pinned_executor_reads_one_generation(ingested_path):
     pinned executor keeps answering from its copy while the session
     changes, and refuses every effect."""
     path, chunks = ingested_path
-    session = ap.ArenaSession.open(path)
+    session = ap.ArenaSession.open(path, read_only=False)
     g0 = session.identity()["generation"]
     assert g0 > 0 and session.identity()["live_rows"] == chunks
     assert session.run("STATS").generation == g0

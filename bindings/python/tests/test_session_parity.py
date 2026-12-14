@@ -33,7 +33,7 @@ _EDGE_STORE_OFFSET_AT = 160
 
 def _save_store(path):
     """Commit a legacy arena's derived graph as its edge store."""
-    session = ap.ArenaSession.open(path)
+    session = ap.ArenaSession.open(path, read_only=False)
     assert session.introspect()["graph_source"] == "derived"
     assert session.persist_edges()
     session.arena().flush()               # seal the superblock, as the CLI does
