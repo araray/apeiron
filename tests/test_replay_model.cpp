@@ -783,3 +783,58 @@ TEST(ReplayPlayhead, AdvanceMovesHeadAndStopsAtEnd)
     EXPECT_FLOAT_EQ(rewind.t_normalized, 0.5f);
     EXPECT_TRUE(rewind.playing);
 }
+
+// ---------------------------------------------------------------------------
+// Backward playback (spec v1.1 replay contract item 4): rewind the live
+// state to the window start; steps without an earlier value are counted.
+// ---------------------------------------------------------------------------
+
+TEST(ReplayRewind, EdgeHistoryRewindsExactly)
+{
+    const Snapshot start = bare_snapshot();
+    const std::vector<GraphEvent> events = {
+        ev(EventType::EdgeAdded, 10, 0, 1, 0.5f, 2),
+        ev(EventType::EdgeAdded, 20, 1, 2, 0.7f, 2),
+        ev(EventType::EdgeRemoved, 30, 1, 2, 0.0f, 2),
+        ev(EventType::EdgeAdded, 40, 0, 1, 0.8f, 3),  // an update of (0,1)
+        ev(EventType::PhysarumSolveCompleted, 50, 0, 0, 0.0f),
+    };
+    Snapshot live = start;
+    for (const auto& e : events) apeiron::viz::apply_graph_event(live, e);
+    ASSERT_EQ(live.edges.size(), 1u);
+    EXPECT_FLOAT_EQ(live.edges[0].weight, 0.8f);
+
+    const auto rewound = apeiron::viz::rewind_to_window_start(live, events);
+    EXPECT_EQ(rewound.inferred, 0u);
+    EXPECT_EQ(image_of(rewound.start), image_of(start));
+
+    // Scrubbing back to the middle: start + the first two events.
+    Snapshot mid = rewound.start;
+    apeiron::viz::apply_graph_event(mid, events[0]);
+    apeiron::viz::apply_graph_event(mid, events[1]);
+    EXPECT_EQ(mid.edges.size(), 2u);
+    EXPECT_EQ(mid.nodes[1].degree, 2u);
+    EXPECT_FLOAT_EQ(find_edge(mid, 0, 1)->weight, 0.5f);
+}
+
+TEST(ReplayRewind, UnknownEarlierValuesAreCountedNotInvented)
+{
+    Snapshot live = base_snapshot();  // edge (0,1), node 2 score 0.2
+    const std::vector<GraphEvent> events = {
+        ev(EventType::EdgeRemoved, 10, 2, 3, 0.0f, 1),     // no earlier add
+        ev(EventType::NodeScoreUpdated, 20, 2, 0, 0.9f),  // no earlier score
+        ev(EventType::NodeScoreUpdated, 30, 2, 0, 0.2f),  // previous: 0.9
+        ev(EventType::CommunityChanged, 40, 3, 0, 1.0f),  // no earlier label
+    };
+    const auto rewound = apeiron::viz::rewind_to_window_start(live, events);
+    EXPECT_EQ(rewound.inferred, 3u);
+    // The removed edge is back with an unknown (zero) weight.
+    const auto restored = find_edge(rewound.start, 2, 3);
+    ASSERT_NE(restored, rewound.start.edges.end());
+    EXPECT_FLOAT_EQ(restored->weight, 0.0f);
+    // Node 2's score before #30 is 0.9; before #20 it is unknown, so the
+    // rewind stops at 0.9 rather than inventing a value.
+    EXPECT_FLOAT_EQ(rewound.start.nodes[2].sheaf_score, 0.9f);
+    EXPECT_EQ(rewound.start.nodes[3].community, 3u);  // live label kept
+    EXPECT_EQ(rewound.start.edges.size(), 2u);
+}
