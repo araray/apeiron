@@ -384,12 +384,12 @@ value         = integer | float | string | identifier
 
 Named options are checked against each command's list. An unknown name, a repeated option or a value of the wrong kind (`max=1.5`) is a parse error naming the accepted options; names are case-insensitive. Out-of-range values are refused when the statement runs, and `iterations=0` for `COMMUNITY` changes nothing.
 
-Every result has a status: `ok`, `degraded` (PATHFIND `not_converged`) or `partial` (truncated or refused HOMOLOGY, a PREDICT that hit its work cap) on success. On failure the status is one of the following:
+Every result has a status: `ok`, `degraded` (PATHFIND `not_converged`) or `partial` (truncated or refused HOMOLOGY, a PREDICT that hit its work cap, a row list cut at `query.max_rows`) on success. On failure the status is one of the following:
 
 - `invalid_input`: the statement or its arguments.
 - `unavailable`: the context lacks a graph, index, embedder or permission.
 - `io`: an export target.
-- `limit`: `query.deadline_ms`, or a statement over a size limit (below).
+- `limit`: `query.deadline_ms`, a statement over a size limit, or a `SUBGRAPH` or `LAYOUT` result over `query.max_rows` (below).
 - `canceled`: stopped by the caller.
 - `numerical`: a failed solve.
 
@@ -401,12 +401,14 @@ PREDICT treshold=0.5    →  invalid_input, bytes 8–20 "treshold=0.5",
                            hint "did you mean threshold?"
 ```
 
-Size limits are checked before a statement is parsed or run, and nothing runs when one is exceeded. The status is `limit`, the stage is `limits`, and the byte range points at the excess:
+Size limits are checked before a statement is parsed or run, and nothing runs when one is exceeded. The status is `limit`, the stage is `limits`, and the byte range points at the excess. The [configuration](reference/configuration.md) keys and their CLI defaults (a library `ExecutorContext` without configuration uses the second value):
 
-- statement text above 1 MiB;
-- more than 100,000 tokens;
-- more than 1,000,000 rows asked for with `k=` or `LIMIT` (`LIMIT 0` still means no limit);
-- a `WHERE` condition nested more than 64 parentheses deep.
+- statement text above `query.max_statement_bytes` (65,536; 1 MiB);
+- more than `query.max_tokens` tokens (100,000);
+- more rows asked for with `k=` or `LIMIT` than `query.max_rows` (10,000; 1,000,000) (`LIMIT 0` still means no limit);
+- a `WHERE` condition nested deeper than `query.max_ast_depth` parentheses (64; at most 1,024).
+
+Returned rows are limited too. A row list longer than `query.max_rows`, such as `SELECT * FROM nodes` on a large graph, comes back cut to that many with status `partial` and the total in the message. A `SUBGRAPH` or `LAYOUT` result over it is refused with status `limit` at stage `execute`, since cutting it would leave edges without their nodes. A setting of 0 turns a limit off.
 
 Embedders change the first three through `ExecutorContext::limits` (0 disables one). The depth bound is fixed: it protects the parser's stack.
 

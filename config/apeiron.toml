@@ -52,6 +52,10 @@ homology_sample_cap = 500     # Default max sample size for HOMOLOGY command
 graph_rerank_weight = 0.15    # NEAREST graph-rerank strength; 0 disables (T1B-11 CH→HNSW loop)
 graph_rerank_predicted_bonus = 0.0  # Rank a predicted (CH) link earns; 0 per RET-02, 1.0 = legacy
 deadline_ms = 0               # Per-statement deadline for PREDICT/PATHFIND/HOMOLOGY/COMMUNITY; 0 = none
+max_rows = 10000              # Rows a statement may ask for or return (CQL-02); 0 = none
+max_statement_bytes = 65536   # Statement text size (CQL-02); 0 = none
+max_tokens = 100000           # Lexical tokens per statement (CQL-02); 0 = none
+max_ast_depth = 64            # Parenthesized WHERE nesting (CQL-02); 0 = the 1024 ceiling
 
 [ingest]
 chunk_size = 512              # Target chunk size in bytes
