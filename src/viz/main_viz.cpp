@@ -624,7 +624,8 @@ struct AppState {
     // Phase 10, item 1 (§5.5): the replay seam — the frozen timeline
     // (rebuilt whenever the drained log grew), the app-owned transport
     // state, and the reconstruction pair: replay_base is the live
-    // snapshot captured ONCE on engage, replay_working is base + the
+    // snapshot rewound to the window's start, captured ONCE on engage
+    // (rewind_to_window_start), replay_working is base + the
     // applied event prefix. replay_showing gates the canvas and picking
     // to the reconstruction; app.snap itself is never mutated.
     apeiron::viz::ReplayPanel replay_panel;
@@ -1144,7 +1145,13 @@ bool frame(AppState& app, apeiron::viz::VizEngine& engine,
         (app.replay_state.playing ||
          app.replay_state.t_normalized != app.replay_last_t);
     if (replay_engaged && !app.replay_showing) {
-        app.replay_base = app.snap;
+        // The live state is the END of the window; rewind it to the
+        // window's start so scrubbing back shows earlier states, and mark
+        // the steps whose old values the events do not carry.
+        auto rewound = apeiron::viz::rewind_to_window_start(
+            app.snap, app.replay_timeline->events());
+        app.replay_base = std::move(rewound.start);
+        app.replay_state.inferred_steps = rewound.inferred;
         app.replay_showing = true;
     }
     if (app.replay_showing && replay_engaged) {

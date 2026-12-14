@@ -292,6 +292,130 @@ inline void apply_graph_event(core::GraphSnapshot& snap,
     }
 }
 
+/// The state at the start of the event window, rewound from the live
+/// state (spec v1.1 "A replay contract", item 4: backward playback needs
+/// reversible deltas or a checkpoint at or before the selected time).
+/// Events carry only their new value, so a step is reversible when an
+/// earlier event in the window gives the old one:
+///   - EdgeAdded: the pair's previous add gives its old weight; a
+///     previous removal or no earlier event means it was absent, so the
+///     rewind removes it;
+///   - EdgeRemoved: the pair's previous add restores it exactly; with no
+///     earlier add the edge is restored with weight 0 and counted;
+///   - NodeScoreUpdated, CommunityChanged: the node's previous update of
+///     the same kind gives the old value; with none the live value is
+///     kept and counted.
+/// `inferred` counts the steps whose earlier value is unknown: the
+/// replay is then a partial reconstruction and says so.
+struct ReplayRewind {
+    core::GraphSnapshot start;
+    std::size_t inferred = 0;
+};
+
+[[nodiscard]] inline ReplayRewind rewind_to_window_start(
+    const core::GraphSnapshot& live, std::span<const core::GraphEvent> events)
+{
+    // prev[i]: the latest earlier event with the same key (edge pair for
+    // edge events, node and kind for node events), or SIZE_MAX.
+    constexpr std::size_t kNone = static_cast<std::size_t>(-1);
+    const auto key_of = [](const core::GraphEvent& e) -> uint64_t {
+        switch (e.type) {
+        case core::EventType::EdgeAdded:
+        case core::EventType::EdgeRemoved:
+            return (uint64_t{1} << 63) | (uint64_t{e.source} << 32) | e.target;
+        case core::EventType::NodeScoreUpdated:
+            return (uint64_t{2} << 61) | e.source;
+        case core::EventType::CommunityChanged:
+            return (uint64_t{1} << 61) | e.source;
+        default:
+            return 0;  // markers: nothing to reverse
+        }
+    };
+    std::vector<std::size_t> prev(events.size(), kNone);
+    std::unordered_map<uint64_t, std::size_t> last;
+    for (std::size_t i = 0; i < events.size(); ++i) {
+        const uint64_t k = key_of(events[i]);
+        if (k == 0) continue;
+        if (const auto it = last.find(k); it != last.end()) prev[i] = it->second;
+        last[k] = i;
+    }
+
+    ReplayRewind out{live, 0};
+    auto& snap = out.start;
+    const auto find_edge = [&snap](uint32_t s, uint32_t t) {
+        return std::find_if(snap.edges.begin(), snap.edges.end(),
+                            [s, t](const core::GraphSnapshot::Edge& e) {
+                                return e.source == s && e.target == t;
+                            });
+    };
+    const auto bump = [&snap](uint32_t id, bool up) {
+        uint32_t& degree = snap.nodes[id].degree;
+        if (up) {
+            degree += 1u;
+        } else if (degree > 0u) {
+            degree -= 1u;
+        }
+    };
+    for (std::size_t i = events.size(); i-- > 0;) {
+        const core::GraphEvent& e = events[i];
+        const std::size_t p = prev[i];
+        switch (e.type) {
+        case core::EventType::EdgeAdded:
+        case core::EventType::EdgeRemoved: {
+            if (e.source >= snap.nodes.size() || e.target >= snap.nodes.size()) break;
+            const auto found = find_edge(e.source, e.target);
+            const bool existed_before =
+                p != kNone && events[p].type == core::EventType::EdgeAdded;
+            if (existed_before) {
+                // Before this step the pair held the previous add's row.
+                if (found == snap.edges.end()) {
+                    snap.edges.push_back(core::GraphSnapshot::Edge{
+                        e.source, e.target, events[p].value, 0.0f, 0.0f, events[p].edge_type});
+                    bump(e.source, true);
+                    bump(e.target, true);
+                } else {
+                    found->weight = events[p].value;
+                    found->type = events[p].edge_type;
+                }
+            } else if (e.type == core::EventType::EdgeAdded) {
+                if (found != snap.edges.end()) {  // absent before the add
+                    snap.edges.erase(found);
+                    bump(e.source, false);
+                    bump(e.target, false);
+                }
+            } else if (p == kNone && found == snap.edges.end()) {
+                // Removed with no earlier add in the window: it existed,
+                // but its weight is unknown.
+                snap.edges.push_back(core::GraphSnapshot::Edge{
+                    e.source, e.target, 0.0f, 0.0f, 0.0f, e.edge_type});
+                bump(e.source, true);
+                bump(e.target, true);
+                ++out.inferred;
+            }
+            break;
+        }
+        case core::EventType::NodeScoreUpdated:
+        case core::EventType::CommunityChanged: {
+            if (e.source >= snap.nodes.size()) break;
+            if (p == kNone) {
+                ++out.inferred;  // the value before the window is unknown
+                break;
+            }
+            if (e.type == core::EventType::NodeScoreUpdated) {
+                snap.nodes[e.source].sheaf_score = events[p].value;
+            } else {
+                const float label = events[p].value >= 0.0f ? events[p].value : 0.0f;
+                snap.nodes[e.source].community = static_cast<uint32_t>(label);
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
+    return out;
+}
+
 /// One event-inserted link the reconstruction is showing — the
 /// phase-10 score channel the renderer fades on: `score` is the CH
 /// link score the EdgeAdded event carried (the recorder's value slot,
@@ -369,6 +493,10 @@ struct ReplayPanelState {
     /// set by the app each frame from LiveSequencer::history_label: a
     /// partial history never reads as the beginning of the timeline.
     std::string history_note;
+
+    /// Steps the rewind could not reverse (ReplayRewind::inferred): when
+    /// nonzero the pane marks the replay as a partial reconstruction.
+    std::size_t inferred_steps = 0;
 };
 
 /// The replay pane. Stateless — every per-frame value lives in the

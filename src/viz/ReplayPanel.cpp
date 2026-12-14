@@ -131,6 +131,12 @@ void ReplayPanel::render(const ReplayTimeline& timeline,
     ImGui::Text("t = %llu us  |  %zu / %zu events applied",
                 static_cast<unsigned long long>(now), applied,
                 timeline.event_count());
+    if (state.inferred_steps > 0) {
+        ImGui::TextWrapped(
+            "Partial reconstruction: %zu earlier value(s) are not in the window; "
+            "those scores, labels and edge weights are shown as of the end (inferred).",
+            state.inferred_steps);
+    }
 
     ImGui::End();
 }
