@@ -364,3 +364,113 @@ TEST_F(LineageTest, UnknownStaleAndChangedSourcesAreReported)
     opts.read_only = true;
     EXPECT_TRUE(ArenaSession::open(arena_a_.string(), opts).has_value());
 }
+
+// ---------------------------------------------------------------------------
+// ING-01: all-or-nothing by default; partial mode keeps a rejection ledger
+// ---------------------------------------------------------------------------
+
+namespace {
+
+void write_jsonl_with_bad_line(const std::filesystem::path& p)
+{
+    std::ofstream(p, std::ios::binary)
+        << "{\"text\":\"the first record has plenty of text in it\"}\n"
+        << "{\"title\":\"no text here\"}\n"
+        << "\n"
+        << "{\"text\":\"the third record also has plenty of text\"}\n";
+}
+
+std::vector<std::string> lineage_lines(const std::filesystem::path& arena_path)
+{
+    std::vector<std::string> out;
+    std::ifstream in(systems::lineage_path(arena_path));
+    for (std::string line; std::getline(in, line);) out.push_back(line);
+    return out;
+}
+
+}  // namespace
+
+TEST(IngestRejections, ReaderIsAllOrNothingByDefault)
+{
+    TempFile input(".jsonl");
+    write_jsonl_with_bad_line(input.path());
+    auto all = systems::read_structured_documents(input.path(), systems::InputFormat::JSONL);
+    ASSERT_FALSE(all.has_value());
+    EXPECT_NE(all.error().find("line 2: not a JSON record with a text field"), std::string::npos)
+        << all.error();
+    EXPECT_NE(all.error().find("nothing was ingested"), std::string::npos);
+
+    std::vector<systems::IngestRejection> rejected;
+    auto some = systems::read_structured_documents(input.path(), systems::InputFormat::JSONL, {},
+                                                   &rejected);
+    ASSERT_TRUE(some.has_value()) << some.error();
+    EXPECT_EQ(some->size(), 2u);  // the blank line is not a row
+    ASSERT_EQ(rejected.size(), 1u);
+    EXPECT_EQ(rejected[0].key, "line 2");
+    EXPECT_EQ(rejected[0].stage, "read");
+    EXPECT_EQ(rejected[0].source, input.path().string());
+}
+
+TEST(IngestRejections, DefaultRunWritesNothingPartialRunRecordsTheLedger)
+{
+    TempFile input(".jsonl");
+    write_jsonl_with_bad_line(input.path());
+    TempFile arena_file(".aprn");
+    core::ArenaOptions opts;
+    opts.path = arena_file.path();
+    opts.size_mb = 8;
+    opts.entity_capacity = 1024;
+    core::HyperArena arena(opts);
+
+    systems::IngestConfig cfg;
+    cfg.hnsw.dim = kDim;
+    {
+        systems::IngestPipeline pipeline(
+            arena, std::make_unique<systems::StubEmbeddingProvider>(kDim, 1), cfg);
+        auto r = pipeline.ingest_file(input.path());
+        ASSERT_FALSE(r.has_value());
+        EXPECT_EQ(arena.entities().count(), 0u);
+        EXPECT_TRUE(lineage_lines(arena_file.path()).empty());
+    }
+
+    cfg.partial = true;
+    systems::IngestPipeline pipeline(
+        arena, std::make_unique<systems::StubEmbeddingProvider>(kDim, 1), cfg);
+    auto r = pipeline.ingest_file(input.path());
+    ASSERT_TRUE(r.has_value()) << r.error();
+    EXPECT_EQ(r->documents_read, 2u);
+
+    const auto lines = lineage_lines(arena_file.path());
+    ASSERT_FALSE(lines.empty());
+    EXPECT_EQ(json_field(lines.front(), "kind"), "run");
+    EXPECT_EQ(json_field(lines.front(), "partial"), "true");
+    EXPECT_EQ(json_field(lines.front(), "rejected"), "1");
+    std::size_t rejections = 0;
+    for (const auto& line : lines) {
+        if (json_field(line, "kind") != "rejection") continue;
+        ++rejections;
+        EXPECT_EQ(json_field(line, "run"), r->lineage_run);
+        EXPECT_EQ(json_field(line, "key"), "line 2");
+        EXPECT_EQ(json_field(line, "stage"), "read");
+    }
+    EXPECT_EQ(rejections, 1u);
+}
+
+TEST(IngestRejections, PartialRunKeyDiffersAndCompleteKeysAreUnchanged)
+{
+    systems::LineageRun a;
+    a.provider = "stub";
+    a.dim = 8;
+    a.sources.push_back(systems::LineageSource{.index = 0, .label = "f", .format = "jsonl",
+                                               .sha256 = "ab", .bytes = 2});
+    systems::LineageRun b = a;
+    systems::make_run_key(a);
+    b.partial = true;
+    b.rejections.push_back(systems::LineageRejection{"f", "line 2", "read", "x"});
+    systems::make_run_key(b);
+    EXPECT_NE(a.run, b.run);
+    systems::LineageRun c = a;
+    c.run.clear();
+    systems::make_run_key(c);
+    EXPECT_EQ(a.run, c.run);  // deterministic; the partial fields add nothing when off
+}
