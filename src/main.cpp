@@ -8,6 +8,7 @@
 //
 // ============================================================================
 
+#include "apeiron/core/SearchHarness.hpp"
 #include "apeiron/systems/Lineage.hpp"
 #include "apeiron/Apeiron.hpp"
 // T2-06: schema discovery for `aprn analyze`
@@ -107,6 +108,7 @@ void print_usage() {
       << "  aprn init   <path>                    Create a new arena file\n"
       << "  aprn info   <path>                    Show arena metadata (+ HNSW stats)\n"
       << "  aprn cite   <path> <entity>...        Source, byte range and passage key\n"
+      << "  aprn recall <path> [-k N] [--ef A,B]  Index recall vs exact search\n"
       << "                                        [--json] [--check-source]\n"
       << "  aprn resize <path> <size-mib>          Grow/shrink an arena "
          "(blob heap only)\n"
@@ -644,8 +646,89 @@ int cmd_index(int argc, char *argv[]) {
   }
 }
 
+/// `aprn recall ARENA [-k N] [--ef A,B,...] [--samples N] [--seed S]
+/// [--json]` (spec S1-11 / T08): recall@k of the stored index against the
+/// exact reference on sampled in-corpus queries, self excluded; recall and
+/// work first, wall-clock latency reported separately.
+int cmd_recall(int argc, char *argv[]) {
+  std::string arena_path;
+  std::size_t k = 10, samples = 200;
+  uint64_t seed = 1;
+  std::vector<std::size_t> efs = {16, 32, 64, 128};
+  bool json_out = false;
+  try {
+    for (int i = 2; i < argc; ++i) {
+      const std::string arg = argv[i];
+      if ((arg == "-k" || arg == "--k") && i + 1 < argc) {
+        k = std::stoul(argv[++i]);
+      } else if (arg == "--samples" && i + 1 < argc) {
+        samples = std::stoul(argv[++i]);
+      } else if (arg == "--seed" && i + 1 < argc) {
+        seed = std::stoull(argv[++i]);
+      } else if (arg == "--ef" && i + 1 < argc) {
+        efs.clear();
+        std::stringstream list(argv[++i]);
+        for (std::string item; std::getline(list, item, ',');) efs.push_back(std::stoul(item));
+      } else if (arg == "--json") {
+        json_out = true;
+      } else if (arg == "--config") {
+        ++i;
+      } else if (arena_path.empty()) {
+        arena_path = arg;
+      } else {
+        throw std::invalid_argument(arg);
+      }
+    }
+  } catch (const std::exception &e) {
+    std::cerr << "Error: bad argument (" << e.what() << ")\n";
+    return 1;
+  }
+  if (arena_path.empty() || k == 0 || efs.empty()) {
+    std::cerr << "Usage: aprn recall ARENA [-k N] [--ef A,B,...] [--samples N] "
+                 "[--seed S] [--json]\n";
+    return 1;
+  }
+  apeiron::ArenaSession::Options opts;
+  opts.read_only = true;
+  auto session = apeiron::ArenaSession::open(arena_path, opts);
+  if (!session) {
+    std::cerr << "Error: cannot open " << arena_path << "\n";
+    return 1;
+  }
+  const auto report = apeiron::core::recall_curve(session->hnsw(), k, efs, samples, seed);
+  if (json_out) {
+    std::cout << apeiron::core::recall_report_json(report) << "\n";
+    return 0;
+  }
+  std::cout << "Recall@" << report.k << " against exact search, " << report.queries
+            << " in-corpus queries (seed " << report.seed << ", metric " << report.metric
+            << ", self excluded)\n"
+            << "  exact: " << report.exact_mean_evaluations << " distances/query\n"
+            << "      ef   recall  min_recall  distances/query  underfilled\n";
+  for (const auto &p : report.curve) {
+    std::printf("  %6zu  %7.4f  %10.4f  %15.1f  %11zu\n", p.ef, p.recall, p.min_recall,
+                p.mean_evaluations, p.underfilled);
+  }
+  for (const auto &p : report.curve) {
+    if (p.min_recall < 1.0) {
+      std::cout << "  ef " << p.ef << " worst miss: query " << p.witness.query
+                << " lost entity " << p.witness.missing << " (exact rank "
+                << p.witness.exact_rank << ", distance " << p.witness.distance << ")\n";
+    }
+  }
+  std::cout << "Latency (wall clock, this host): exact " << report.exact_mean_latency_us
+            << " us/query";
+  for (const auto &p : report.curve) {
+    std::cout << "; ef " << p.ef << " mean " << p.mean_latency_us << " us, p95 "
+              << p.p95_latency_us << " us";
+  }
+  std::cout << "\n";
+  return 0;
+}
+
 int cmd_query(const std::string &arena_path, const std::string &query_path,
-              int k, const std::string &config_path, bool json_out = false) {
+              int k, const std::string &config_path, bool json_out = false,
+              bool exact = false) {
   if (!std::filesystem::exists(arena_path)) {
     std::cerr << "Error: arena not found: " << arena_path << "\n";
     return 1;
@@ -704,8 +787,10 @@ int cmd_query(const std::string &arena_path, const std::string &query_path,
       const float *qvec = vf.data.data() + static_cast<std::size_t>(q) * vf.dim;
 
       auto t0 = std::chrono::steady_clock::now();
+      // --exact: the brute-force reference (spec T08), same stable order.
       auto results =
-          idx.search(qvec, static_cast<std::size_t>(k), ef);
+          exact ? idx.exact_search(qvec, static_cast<std::size_t>(k))
+                : idx.search(qvec, static_cast<std::size_t>(k), ef);
       auto t1 = std::chrono::steady_clock::now();
       double us = std::chrono::duration<double, std::micro>(t1 - t0).count();
 
@@ -1934,7 +2019,8 @@ void pipeline_step_edges(const confy::Value &t,
       if (!node || *node == i || *node >= n) {
         continue;
       }
-      if (graph.add_edge(i, *node, 1.0f / (1.0f + r.distance), r.distance,
+      const float len = hnsw.analysis_length(vec, r.entity_id, r.distance);
+      if (graph.add_edge(i, *node, 1.0f / (1.0f + len), len,
                         apeiron::core::EdgeType::HNSW)) {
         ++added;
       }
@@ -3845,6 +3931,7 @@ int main(int argc, char *argv[]) {  if (argc < 2) {
     std::vector<std::string> positional;
     int k = 10; // Default
     bool json_out = false;
+    bool exact = false;
     for (int i = 2; i < argc; ++i) {
       std::string arg = argv[i];
       if (arg == "--config") {
@@ -3853,6 +3940,8 @@ int main(int argc, char *argv[]) {  if (argc < 2) {
         k = std::atoi(argv[++i]);
       } else if (arg == "--json") {
         json_out = true;
+      } else if (arg == "--exact") {
+        exact = true;
       } else if (!arg.empty() && arg[0] == '-') {
         std::cerr << "Warning: ignoring unknown option: " << arg << "\n";
       } else {
@@ -3860,11 +3949,14 @@ int main(int argc, char *argv[]) {  if (argc < 2) {
       }
     }
     if (positional.size() < 2) {
-      std::cerr << "Error: usage: aprn query <arena> <vector.bin> [-k N] [--json]\n";
+      std::cerr << "Error: usage: aprn query <arena> <vector.bin> [-k N] [--exact] [--json]\n";
       return 1;
     }
     return cmd_query(positional[0], positional[1], k, global_config_path,
-                    json_out);
+                    json_out, exact);
+  }
+  if (cmd == "recall") {
+    return cmd_recall(argc, argv);
   }
   if (cmd == "tui") {
     return cmd_tui(argc, argv, global_config_path);

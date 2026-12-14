@@ -324,6 +324,7 @@ add_library(apeiron_core_obj OBJECT
     src/core/ComponentRegistry.cpp
     src/core/SimdVec.cpp
     src/core/HNSWIndex.cpp
+    src/core/SearchHarness.cpp
     src/core/Graph.cpp
     src/core/Digest.cpp
     # T2-01: persisted graph-edge store

@@ -129,12 +129,23 @@ static_assert(sizeof(HNSWNodeMeta) == 16, "HNSWNodeMeta must be 16 bytes");
 // ---- Search result --------------------------------------------------------
 
 /// A single search result: entity ID + distance to query.
+/// Work done by one search (spec RET-01 / T08: report visited work and
+/// underfill).
+struct SearchStats {
+    uint64_t distance_evaluations = 0;  ///< Vector distance computations
+    std::size_t final_ef = 0;           ///< Beam width after any widening (0 = exact)
+    bool underfilled = false;           ///< Fewer than k results came back
+};
+
 struct SearchResult {
     EntityId entity_id;
     float    distance;
 
+    /// Stable order (spec T08): ascending distance, ties by entity id, so
+    /// equal distances always rank the same way.
     bool operator<(const SearchResult& rhs) const noexcept {
-        return distance < rhs.distance;
+        return distance < rhs.distance ||
+               (distance == rhs.distance && entity_id < rhs.entity_id);
     }
 };
 
@@ -212,10 +223,32 @@ public:
     ///
     /// @param query Pointer to `dim` floats (the query embedding).
     /// @param k     Number of neighbors to return.
-    /// @param ef    Search beam width (0 = use default ef_search).
-    /// @returns Up to k results, sorted by ascending distance.
+    /// @param ef    Search beam width (0 = use default ef_search). A beam of
+    ///              node_count() or more — asked for, or reached while
+    ///              widening against underfill — answers exhaustively with
+    ///              exact_search(): the graph walk alone cannot reach every
+    ///              node under IP.
+    /// @param stats Optional work report (distance evaluations, final beam,
+    ///              underfill).
+    /// @returns Up to k results in SearchResult order (distance, then
+    ///          entity id), one per entity.
     [[nodiscard]] std::vector<SearchResult> search(
-        const float* query, std::size_t k, std::size_t ef = 0) const;
+        const float* query, std::size_t k, std::size_t ef = 0,
+        SearchStats* stats = nullptr) const;
+
+    /// Exact reference search (spec T08): every eligible node is scored,
+    /// one result per entity at its best distance, in SearchResult order.
+    /// The ground truth for recall; O(nodes x dim).
+    [[nodiscard]] std::vector<SearchResult> exact_search(
+        const float* query, std::size_t k, SearchStats* stats = nullptr) const;
+
+    /// Nonnegative analysis length for a kNN edge between `query` and the
+    /// hit `other` at search distance `distance` (spec GRA-02): the
+    /// distance itself for L2 (squared) and cosine, clamped at 0; under
+    /// IP, whose distances are negative dot products, the cosine distance
+    /// of the two vectors, recomputed. Edge affinity is 1 / (1 + length).
+    [[nodiscard]] float analysis_length(const float* query, EntityId other,
+                                        float distance) const;
 
     // -- Retirement ---------------------------------------------------------
 
@@ -249,6 +282,10 @@ public:
 
     /// Get the EntityId for an internal node ID.
     [[nodiscard]] EntityId node_entity(uint32_t node_id) const;
+
+    /// The vector of an entity through the index's accessor (nullptr when
+    /// it has none).
+    [[nodiscard]] const float* vector_of(EntityId eid) const { return get_vector_(eid); }
 
     /// Get the entry point node ID (kInvalidNode if empty).
     [[nodiscard]] uint32_t entry_point() const noexcept;
@@ -341,6 +378,9 @@ private:
 
     /// Search a single layer for nearest neighbors (greedy beam search).
     /// Returns up to `ef` nearest candidates.
+    /// Dedupe by entity (best distance), stable-sort, cut to k.
+    static void finish_results(std::vector<SearchResult>& results, std::size_t k);
+
     [[nodiscard]] std::vector<Candidate> search_layer(
         const float* query,
         const std::vector<Candidate>& entry_points,

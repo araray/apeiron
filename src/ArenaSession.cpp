@@ -248,10 +248,11 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
                 if (it == ix->to_node.end()) continue;
                 uint32_t target = it->second;
                 if (target == i || target >= n) continue;
+                const float len = session.hnsw_->analysis_length(vec, r.entity_id, r.distance);
                 session.graph_->add_edge(
                     i, target,
-                    1.0f / (1.0f + r.distance),
-                    r.distance,
+                    1.0f / (1.0f + len),
+                    len,
                     core::EdgeType::HNSW);
             }
         }
@@ -1433,8 +1434,9 @@ ArenaSession::adopt_ingest(systems::IngestPipeline& pipeline,
             if (it == ix->to_node.end() || it->second == src_node) {
                 continue;
             }
+            const float len = hnsw_->analysis_length(vec, r.entity_id, r.distance);
             graph_->add_edge(src_node, it->second,
-                             1.0f / (1.0f + r.distance), r.distance,
+                             1.0f / (1.0f + len), len,
                              core::EdgeType::HNSW);
         }
     }

@@ -365,6 +365,7 @@ struct SearchScratch {
     std::vector<SearchCandidate> result;      ///< Best-so-far (max-heap)
     std::vector<uint32_t> stamps;             ///< Visited marks (per node)
     uint32_t stamp_gen = 0;                   ///< Current generation
+    uint64_t evaluations = 0;                 ///< Distances this search (SearchStats)
 };
 
 SearchScratch &search_scratch() {
@@ -426,6 +427,7 @@ HNSWIndex::search_layer(const float *query,
       sc.stamps[nbr_id] = sc.stamp_gen;
 
       float d = compute_distance(query, nbr_id);
+      ++sc.evaluations;
 
       if (d < result.front().dist || result.size() < ef) {
         candidates.push_back({nbr_id, d});
@@ -677,20 +679,34 @@ std::optional<uint32_t> HNSWIndex::insert(EntityId eid) {
 // ============================================================================
 
 std::vector<SearchResult> HNSWIndex::search(const float *query, std::size_t k,
-                                            std::size_t ef) const {
+                                            std::size_t ef,
+                                            SearchStats *stats) const {
+  if (stats) *stats = SearchStats{};
   if (header_->node_count == 0) {
+    if (stats) stats->underfilled = k > 0;
     return {};
   }
+  search_scratch().evaluations = 0;
 
   if (ef == 0) {
     ef = header_->ef_search;
   }
   // ef must be at least k
   ef = std::max(ef, k);
+  // A beam that covers every node asks for an exhaustive answer: score
+  // them all (T08). The graph walk cannot promise it — under IP, whose
+  // "distance" is not a metric, high-norm nodes can be unreachable.
+  if (ef >= header_->node_count) {
+    auto exact = exact_search(query, k, stats);
+    if (stats) stats->final_ef = header_->node_count;
+    return exact;
+  }
 
   // Start at the entry point
   uint32_t ep = header_->entry_point;
   float ep_dist = compute_distance(query, ep);
+  uint64_t &evaluations = search_scratch().evaluations;
+  ++evaluations;
 
   // Phase 1: Greedy search from top layer down to layer 1
   for (int lc = static_cast<int>(header_->current_max_layer); lc > 0; --lc) {
@@ -702,6 +718,7 @@ std::vector<SearchResult> HNSWIndex::search(const float *query, std::size_t k,
         if (nbr_id == kInvalidNode)
           continue;
         float d = compute_distance(query, nbr_id);
+        ++evaluations;
         if (d < ep_dist) {
           ep = nbr_id;
           ep_dist = d;
@@ -719,32 +736,81 @@ std::vector<SearchResult> HNSWIndex::search(const float *query, std::size_t k,
   std::vector<SearchResult> results;
   for (;;) {
     auto candidates = search_layer(query, ep_set, ef, 0);
+    // Every eligible candidate in the beam, one per entity at its best
+    // distance, then the stable (distance, entity id) order and the cut:
+    // equal distances at the k boundary resolve the same way every time.
     results.clear();
     for (const auto &c : candidates) {
-      if (results.size() == k) {
-        break;
-      }
-      if (!node_eligible(c.node_id)) {
-        continue;
-      }
-      const EntityId eid = node_meta(c.node_id)->entity_id;
-      bool seen = false;
-      for (const auto &r : results) {
-        if (r.entity_id == eid) {
-          seen = true;
-          break;
-        }
-      }
-      if (!seen) {
-        results.push_back({eid, c.dist});
+      if (node_eligible(c.node_id)) {
+        results.push_back({node_meta(c.node_id)->entity_id, c.dist});
       }
     }
-    if (results.size() >= k || ef >= total || candidates.size() < ef) {
-      break;  // filled, or the beam already covers every reachable node
+    if (results.size() >= k || candidates.size() < ef) {
+      break;  // filled, or the beam already holds every reachable node
     }
     ef = std::min(total, ef * 2);
+    if (ef >= total) {
+      // Widened to the whole index and still short: answer exhaustively.
+      auto exact = exact_search(query, k, stats);
+      if (stats) {
+        stats->distance_evaluations += search_scratch().evaluations;
+        stats->final_ef = total;
+      }
+      return exact;
+    }
+  }
+  finish_results(results, k);
+  if (stats) {
+    stats->distance_evaluations = search_scratch().evaluations;
+    stats->final_ef = ef;
+    stats->underfilled = results.size() < k;
   }
   return results;
+}
+
+void HNSWIndex::finish_results(std::vector<SearchResult> &results, std::size_t k) {
+  // One result per entity at its best distance, in SearchResult order.
+  std::sort(results.begin(), results.end(),
+            [](const SearchResult &a, const SearchResult &b) {
+              return a.entity_id < b.entity_id ||
+                     (a.entity_id == b.entity_id && a.distance < b.distance);
+            });
+  results.erase(std::unique(results.begin(), results.end(),
+                            [](const SearchResult &a, const SearchResult &b) {
+                              return a.entity_id == b.entity_id;
+                            }),
+                results.end());
+  std::sort(results.begin(), results.end());
+  if (results.size() > k) results.resize(k);
+}
+
+std::vector<SearchResult> HNSWIndex::exact_search(const float *query, std::size_t k,
+                                                  SearchStats *stats) const {
+  std::vector<SearchResult> results;
+  uint64_t evaluations = 0;
+  for (uint32_t node = 0; node < header_->node_count; ++node) {
+    if (!node_eligible(node)) continue;
+    // compute_distance's convention: a node whose vector cannot be read
+    // scores FLT_MAX and still ranks (last), exactly as in the graph walk.
+    ++evaluations;
+    results.push_back({node_meta(node)->entity_id, compute_distance(query, node)});
+  }
+  finish_results(results, k);
+  if (stats) {
+    stats->distance_evaluations = evaluations;
+    stats->final_ef = 0;
+    stats->underfilled = results.size() < k;
+  }
+  return results;
+}
+
+float HNSWIndex::analysis_length(const float *query, EntityId other, float distance) const {
+  if (metric() != simd::Metric::IP) {
+    return std::max(0.0f, distance);
+  }
+  const float *vec = get_vector_(other);
+  if (!vec) return 2.0f;  // no vector: the largest cosine distance
+  return std::clamp(simd::distance_cosine(query, vec, header_->dim), 0.0f, 2.0f);
 }
 
 // ---- Retirement ---------------------------------------------------------------

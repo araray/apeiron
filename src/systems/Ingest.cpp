@@ -2189,9 +2189,11 @@ IngestPipeline::ingest_structured(
                             continue;  // dead or non-live target
                         }
                         if (r.entity_id == e) continue;
+                        const float len =
+                            old_hnsw.analysis_length(vec, r.entity_id, r.distance);
                         old_edges.push_back(OldEdge{
                             e, r.entity_id,
-                            1.0f / (1.0f + r.distance), r.distance,
+                            1.0f / (1.0f + len), len,
                             core::EdgeType::HNSW, 0.0f});
                     }
                 }
@@ -2659,9 +2661,11 @@ IngestPipeline::ingest_structured(
                     if (it == to_node.end() || it->second == src_node) {
                         continue;
                     }
+                    const float len =
+                        hnsw_->analysis_length(vec, r.entity_id, r.distance);
                     graph_.add_edge(src_node, it->second,
-                                    1.0f / (1.0f + r.distance),
-                                    r.distance, core::EdgeType::HNSW);
+                                    1.0f / (1.0f + len),
+                                    len, core::EdgeType::HNSW);
                 }
             }
             result.graph_nodes = graph_.num_nodes();
@@ -2816,8 +2820,8 @@ void IngestPipeline::build_graph_from_hnsw() {
             if (target_node == i) continue;  // Skip self
             if (target_node >= n) continue;
 
-            proposals[i].push_back(
-                {target_node, 1.0f / (1.0f + r.distance), r.distance});
+            const float len = hnsw_->analysis_length(vec, r.entity_id, r.distance);
+            proposals[i].push_back({target_node, 1.0f / (1.0f + len), len});
         }
     });
 
