@@ -1355,10 +1355,15 @@ protected:
             std::make_unique<systems::StubEmbeddingProvider>(kDim, 7);
         systems::IngestConfig cfg;
         cfg.graph_k = 4;
+        // The seeding stub and the LOAD callback below stand in for one
+        // model: declared on both runs, or ING-04 refuses the mix.
+        cfg.embed_model = kFixtureModel;
         systems::IngestPipeline pipeline(*arena_, std::move(embedder), cfg);
         ASSERT_TRUE(pipeline.ingest_file(doc.path()).has_value());
         arena_->flush();
     }
+
+    static constexpr const char* kFixtureModel = "test/fixture-model";
 
     /// Deterministic in-process embeddings for LOAD / INSERT-without-VECTOR.
     static bool fill_vector(std::string_view text, std::span<float> out) {
@@ -1420,6 +1425,7 @@ protected:
         ArenaSession::Options opts;
         opts.read_only = false;
         opts.embed_fn = &fill_vector;
+        opts.embed_model = kFixtureModel;
         auto session = ArenaSession::open(arena_file_.string(), opts);
         if (session) {
             wire_hooks(session->executor_context(), *session);

@@ -34,6 +34,7 @@
 #include <memory>
 #include <random>
 #include <set>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -473,4 +474,211 @@ TEST(IngestRejections, PartialRunKeyDiffersAndCompleteKeysAreUnchanged)
     c.run.clear();
     systems::make_run_key(c);
     EXPECT_EQ(a.run, c.run);  // deterministic; the partial fields add nothing when off
+}
+
+// ---- Representation profiles (spec "Embedding profile", ING-04) -----------
+
+namespace {
+
+/// Same width as the stub, another encoder.
+class OtherEncoder final : public systems::EmbeddingProvider {
+public:
+    bool embed(std::string_view text, std::span<float> out) override
+    {
+        for (std::size_t i = 0; i < out.size(); ++i) {
+            out[i] = 0.1f * static_cast<float>((text.size() + i) % 9 + 1);
+        }
+        return true;
+    }
+    uint32_t dim() const noexcept override { return kDim; }
+    std::string_view name() const noexcept override { return "OtherEncoder"; }
+};
+
+systems::RepresentationProfile profile_of(std::string producer, std::string model,
+                                          std::string normalization = "l2")
+{
+    systems::RepresentationProfile p;
+    p.producer = std::move(producer);
+    p.model = std::move(model);
+    p.dim = kDim;
+    p.metric = "cosine";
+    p.normalization = std::move(normalization);
+    systems::fill_profile_id(p);
+    return p;
+}
+
+void write_text(const std::filesystem::path& p, const std::string& text)
+{
+    std::ofstream(p, std::ios::binary) << text;
+}
+
+}  // namespace
+
+TEST(RepresentationProfile, DriftRules)
+{
+    using systems::profile_drift;
+    const auto stub = profile_of("StubEmbeddingProvider", "");
+    EXPECT_FALSE(profile_drift(stub, stub));
+
+    // Equal width, another encoder: refused (ING-04).
+    EXPECT_TRUE(profile_drift(stub, profile_of("OtherEncoder", "", "as-produced")));
+
+    auto wider = stub;
+    wider.dim = kDim * 2;
+    EXPECT_TRUE(profile_drift(stub, wider));
+    auto l2 = stub;
+    l2.metric = "l2";
+    EXPECT_TRUE(profile_drift(stub, l2));
+    // An unknown normalization matches.
+    EXPECT_FALSE(profile_drift(stub, profile_of("StubEmbeddingProvider", "", "as-produced")));
+    EXPECT_TRUE(profile_drift(profile_of("A", "", "l2"), profile_of("A", "", "none")));
+
+    // The same declared model through another producer (CLI command vs a
+    // Python callback) may extend the arena; another model may not.
+    const auto cli = profile_of("ExternalEmbeddingProvider", "nomic-v1.5", "as-produced");
+    const auto py = profile_of("CallbackEmbeddingProvider", "nomic-v1.5", "as-produced");
+    EXPECT_FALSE(profile_drift(cli, py));
+    EXPECT_TRUE(profile_drift(cli, profile_of("CallbackEmbeddingProvider", "bge-m3", "as-produced")));
+
+    // A model declared on one side only is not evidence of the same model.
+    EXPECT_TRUE(profile_drift(profile_of("ExternalEmbeddingProvider", "cmd:embed.py"),
+                              profile_of("ExternalEmbeddingProvider", "")));
+
+    // The id covers every field.
+    EXPECT_NE(cli.id, py.id);
+    EXPECT_EQ(cli.id, profile_of("ExternalEmbeddingProvider", "nomic-v1.5", "as-produced").id);
+}
+
+TEST(RepresentationProfile, AppendUnderAnotherEncoderIsRefusedBeforeAnyWrite)
+{
+    TempFile first(".txt");
+    TempFile second(".txt");
+    write_text(first.path(), "the first file talks about rivers and the sea for a while");
+    write_text(second.path(), "the second file talks about mountains and snow for a while");
+    TempFile arena_file(".aprn");
+    core::ArenaOptions opts;
+    opts.path = arena_file.path();
+    opts.size_mb = 8;
+    opts.entity_capacity = 1024;
+    core::HyperArena arena(opts);
+
+    systems::IngestConfig cfg;
+    cfg.hnsw.dim = kDim;
+    {
+        systems::IngestPipeline pipeline(
+            arena, std::make_unique<systems::StubEmbeddingProvider>(kDim, 1), cfg);
+        ASSERT_TRUE(pipeline.ingest_file(first.path()).has_value());
+    }
+    const auto recorded = systems::last_recorded_run(arena_file.path());
+    ASSERT_TRUE(recorded.has_value());
+    ASSERT_TRUE(recorded->profile.has_value());
+    EXPECT_EQ(recorded->profile->producer, "StubEmbeddingProvider");
+    EXPECT_EQ(recorded->profile->metric, "cosine");
+    EXPECT_EQ(recorded->profile->normalization, "l2");
+    EXPECT_EQ(recorded->profile->dim, kDim);
+    EXPECT_EQ(recorded->profile->id.size(), 64u);
+
+    const auto entities = arena.entities().count();
+    const auto blob_used = arena.superblock().blob_heap_used;
+    const auto lines = lineage_lines(arena_file.path()).size();
+    {
+        systems::IngestPipeline pipeline(arena, std::make_unique<OtherEncoder>(), cfg);
+        auto r = pipeline.ingest_file(second.path());
+        ASSERT_FALSE(r.has_value());
+        EXPECT_NE(r.error().find("representation profile drift"), std::string::npos) << r.error();
+        EXPECT_NE(r.error().find("producer StubEmbeddingProvider vs OtherEncoder"),
+                  std::string::npos)
+            << r.error();
+    }
+    EXPECT_EQ(arena.entities().count(), entities);
+    EXPECT_EQ(arena.superblock().blob_heap_used, blob_used);
+    EXPECT_EQ(lineage_lines(arena_file.path()).size(), lines);
+
+    // The same encoder extends it.
+    systems::IngestPipeline same(
+        arena, std::make_unique<systems::StubEmbeddingProvider>(kDim, 1), cfg);
+    auto r = same.ingest_file(second.path());
+    ASSERT_TRUE(r.has_value()) << r.error();
+    EXPECT_GT(arena.entities().count(), entities);
+}
+
+TEST(RepresentationProfile, ADeclaredModelLetsAnotherProducerExtendTheArena)
+{
+    TempFile first(".txt");
+    TempFile second(".txt");
+    write_text(first.path(), "the first file talks about rivers and the sea for a while");
+    write_text(second.path(), "the second file talks about mountains and snow for a while");
+    TempFile arena_file(".aprn");
+    core::ArenaOptions opts;
+    opts.path = arena_file.path();
+    opts.size_mb = 8;
+    opts.entity_capacity = 1024;
+    core::HyperArena arena(opts);
+
+    systems::IngestConfig cfg;
+    cfg.hnsw.dim = kDim;
+    cfg.embed_model = "test/shared-model";
+    {
+        systems::IngestPipeline pipeline(
+            arena, std::make_unique<systems::StubEmbeddingProvider>(kDim, 1), cfg);
+        ASSERT_TRUE(pipeline.ingest_file(first.path()).has_value());
+    }
+    {
+        auto other = cfg;
+        other.embed_model = "test/another-model";
+        systems::IngestPipeline pipeline(arena, std::make_unique<OtherEncoder>(), other);
+        auto r = pipeline.ingest_file(second.path());
+        ASSERT_FALSE(r.has_value());
+        EXPECT_NE(r.error().find("model \"test/shared-model\" vs \"test/another-model\""),
+                  std::string::npos)
+            << r.error();
+    }
+    systems::IngestPipeline pipeline(arena, std::make_unique<OtherEncoder>(), cfg);
+    auto r = pipeline.ingest_file(second.path());
+    ASSERT_TRUE(r.has_value()) << r.error();
+    const auto last = systems::last_recorded_run(arena_file.path());
+    ASSERT_TRUE(last && last->profile);
+    EXPECT_EQ(last->profile->producer, "OtherEncoder");
+    EXPECT_EQ(last->profile->model, "test/shared-model");
+}
+
+TEST(RepresentationProfile, ADeclaredModelJoinsTheRunKeyAndUndeclaredKeysAreUnchanged)
+{
+    systems::LineageRun a;
+    a.provider = "StubEmbeddingProvider";
+    a.dim = 8;
+    a.sources.push_back(systems::LineageSource{.index = 0, .label = "f", .format = "plain",
+                                               .sha256 = "ab", .bytes = 2});
+    systems::LineageRun undeclared = a;
+    undeclared.profile = profile_of("StubEmbeddingProvider", "");
+    systems::LineageRun declared = a;
+    declared.profile = profile_of("StubEmbeddingProvider", "m1");
+    systems::make_run_key(a);
+    systems::make_run_key(undeclared);
+    systems::make_run_key(declared);
+    EXPECT_EQ(a.run, undeclared.run);
+    EXPECT_NE(a.run, declared.run);
+}
+
+TEST(RepresentationProfile, RejectionRowsAreNotCountedAsMalformed)
+{
+    TempFile input(".jsonl");
+    write_jsonl_with_bad_line(input.path());
+    TempFile arena_file(".aprn");
+    core::ArenaOptions opts;
+    opts.path = arena_file.path();
+    opts.size_mb = 8;
+    opts.entity_capacity = 1024;
+    {
+        core::HyperArena arena(opts);
+        systems::IngestConfig cfg;
+        cfg.hnsw.dim = kDim;
+        cfg.partial = true;
+        systems::IngestPipeline pipeline(
+            arena, std::make_unique<systems::StubEmbeddingProvider>(kDim, 1), cfg);
+        ASSERT_TRUE(pipeline.ingest_file(input.path()).has_value());
+    }
+    const auto index = systems::LineageIndex::load(arena_file.path());
+    EXPECT_EQ(index.runs(), 1u);
+    EXPECT_EQ(index.skipped_lines(), 0u);
 }
