@@ -33,7 +33,7 @@ graph_k = 10
 
 ## Verify a build
 
-1. Record the input revision, order, model, exact provider command, TOML, CLI options and `aprn --version`.
+1. Record the input revision, order, model, exact provider command, TOML, CLI options and `aprn doctor --json` (build revision, SIMD backend, configuration sources).
 2. Compare documents and chunks against the source. More chunks than documents can be normal. Check that entities and indexed rows match the intended chunk count.
 3. Run `aprn info FILE`. Check the index, dimension, region usage and vector base. A nonzero base is valid.
 4. Reopen in a separate process with `aprn cql -f FILE --config CONFIG STATS`. Confirm the node count. Inspect stderr for demo fallback.
@@ -101,5 +101,6 @@ Change one variable at a time. Start with `hnsw.ef_search` on `query`. Larger be
 | Layout appears as boxes | Font or terminal lacks Braille | Try a UTF-8 terminal with a Braille-capable font and `--no-color`. |
 | Wrong library or missing symbol | Multiple builds or stale bindings | Set `APRN_LIB` to an absolute path. Rebuild the library and consumer together. |
 | Different numbers in `STATS` and a binding | Different graphs or edge units | C-backed graph handles start empty. Raw graph counts use directed half-edges. |
+| The live view never connects | IPC disabled in the configuration, or the host denies local sockets | Run `aprn doctor`: the Live IPC section tells "disabled" from "denied". Snapshots and every file command work either way. |
 | `aprn ask` exits 1 with `no LLM provider is configured` | llmcore has no usable provider | Configure llmcore, or set `APRN_AGENT_CQL` to a canned statement for an offline check. |
 | `ModuleNotFoundError` from `aprn ask` | The `apeiron` package is not importable | Run the binary from its build tree (it prepends `bindings/python` itself) or set `PYTHONPATH` to the repository's `bindings/python`. |

@@ -15,6 +15,7 @@ Use `./build/bin/aprn` from the project root or put `build/bin` on `PATH`. Run `
 | `query PATH MATRIX` | Read | IDs and distances per query row; `--json` for NDJSON |
 | `recall PATH` | Read | Index recall@k against exact search, per beam |
 | `graph info PATH` / `graph build PATH` | Read / Write | The stored graph's source and counts; a derived k-NN graph committed on request |
+| `doctor [PATH]` | Read | Build, host IPC permission, effective configuration with sources, and arena facts |
 | `cql -f PATH STATEMENT` | Read; write with `--write` | One formatted result; `--json` for machine output |
 | `shell [-f PATH]` | Read; write with `--write` | A persistent CQL loop; `:tui`, `:render`, `:stats`, `:history` escapes |
 | `ask PATH QUESTION` | Read | One natural-language answer through the Python NL agent |
@@ -126,6 +127,8 @@ Both expect an existing arena and the [binary matrix format](../guides/ingestion
 
 `query` accepts multiple rows. Each list contains up to `k` results (default 10) in ascending distance order, with **entity IDs**. The CLI uses the matrix width to address vector bytes. Verify it matches `info` before querying. `hnsw.ef_search` overrides the beam for this invocation. No session graph is constructed. `--exact` scores every live entry instead of walking the index: the reference that recall is measured against. Equal distances rank by entity ID in both modes, so repeated queries return the same order.
 
+With `--json`, the index preamble is suppressed and each query row prints one compact JSON object on standard output (NDJSON when the matrix holds several rows), using the same `columns`/`rows`/`message` schema as [`cql --json`](#cql). Rows carry **entity IDs** and distances.
+
 `recall` measures the stored index against exact search. Queries are `--samples` live entities (default 200; 0 means all) drawn with `--seed` (default 1). Each query excludes itself on both sides, so a duplicate still counts as a neighbor. For each beam in `--ef` (default 16,32,64,128) it prints recall@k, the worst query's recall, distance evaluations per query and underfilled queries. These are reproducible. Wall-clock latency is printed separately because it depends on the host. A missed neighbor is shown as a witness: the query, the lost entity, its exact rank and distance. `--json` prints the same report as one object.
 
 ## graph
@@ -139,7 +142,20 @@ aprn graph build PATH [--neighbors K] [--config FILE]
 
 `graph build` is the explicit way to commit a derived graph. It opens the arena for writing, derives the k-NN graph with `--neighbors` (default `ingest.graph_k`) and commits it to the edge store. An arena whose store already holds committed edges is left as it is (exit 0). A store that failed verification is never overwritten (exit 1). See [store states](../design/storage.md#store-states).
 
-With `--json`, the index preamble is suppressed and each query row prints one compact JSON object on standard output (NDJSON when the matrix holds several rows), using the same `columns`/`rows`/`message` schema as [`cql --json`](#cql). Rows carry **entity IDs** and distances.
+## doctor
+
+```text
+aprn doctor [PATH] [--json] [--config FILE]
+```
+
+`doctor` describes this build and host, and optionally one arena. It writes nothing and derives nothing.
+
+- **Build:** version, Git revision at configure time (`+dirty` marks uncommitted changes), build type, compiler, architecture, the SIMD backends compiled in and the one selected on this CPU, the optional parts (TUI, `aprn-viz`, example plugins), the arena format and the CQL dialect.
+- **Live IPC:** three separate statements. The transport is compiled in. `ipc.enabled` is configured or not. The host permits a local socket or denies one: doctor binds a throwaway socket in the temporary directory and reports the error. A denied socket only affects the live view; file analysis works the same.
+- **Configuration:** the file in use and, for every registered key, its value and source: `file`, `env APRN_…`, `default` or `unset`. Text output lists the environment overrides and the unset keys and counts the rest. `--json` lists every key.
+- **Arena (with PATH):** format version, superblock epoch, dimension, live entities and capacity, index nodes and retired nodes, graph source (as in [`graph info`](#graph), `none` for an arena without indexed entities) and whether it is built, the lineage companion and the provenance log line count.
+
+The exit status is 1 for a missing or unreadable arena or an unknown option, else 0.
 
 ## cql
 
