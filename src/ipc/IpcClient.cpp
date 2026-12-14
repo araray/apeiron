@@ -43,13 +43,24 @@ namespace {
 /// frame — a corrupt payload never takes down the render loop, and its
 /// bytes were already consumed by the framer, so the stream
 /// resynchronizes on the next frame boundary.
+///
+/// Watermark (spec ARC-04 / T18): a FullSnapshot reflects every event up
+/// to its watermark; deltas and replay events at or below it are already
+/// in the snapshot (or in its event-log image) and are dropped, so a
+/// heartbeat answer racing a broadcast never applies an event twice.
 void dispatch_frame(const IncomingFrame& frame, core::GraphSnapshot& snap,
-                    core::EventLog& replay, const CommandResultSink& sink)
+                    core::EventLog& replay, const CommandResultSink& sink,
+                    uint64_t& watermark)
 {
+    const auto stale = [&watermark](uint64_t seq) {
+        return seq != 0 && seq <= watermark;
+    };
     switch (frame.type) {
     case MessageType::FullSnapshot: {
-        const auto full = decode_full_snapshot(frame.payload);
-        if (full) {
+        const auto decoded = decode_snapshot_frame(frame.payload);
+        if (decoded) {
+            const core::GraphSnapshot* full = &decoded->snapshot;
+            watermark = decoded->watermark;
             apply_snapshot(snap, *full);
             // Wave 13 (viz spec §5.5/§6.4): the snapshot carries the
             // engine's event history image, so a viz attaching after
@@ -68,12 +79,12 @@ void dispatch_frame(const IncomingFrame& frame, core::GraphSnapshot& snap,
     }
     case MessageType::EdgeDelta: {
         const auto delta = decode_edge_delta(frame.payload);
-        if (delta) apply_edge_delta(snap, *delta);
+        if (delta && !stale(delta->seq)) apply_edge_delta(snap, *delta);
         break;
     }
     case MessageType::NodeDelta: {
         const auto delta = decode_node_delta(frame.payload);
-        if (delta) apply_node_delta(snap, *delta);
+        if (delta && !stale(delta->seq)) apply_node_delta(snap, *delta);
         break;
     }
     case MessageType::LayoutUpdate: {
@@ -82,8 +93,19 @@ void dispatch_frame(const IncomingFrame& frame, core::GraphSnapshot& snap,
         break;
     }
     case MessageType::EventBatch: {
-        const auto events = decode_event_batch(frame.payload);
-        if (events) append_event_batch(replay, *events);
+        const auto batch = decode_event_batch_frame(frame.payload);
+        if (batch) {
+            if (batch->first_seq == 0) {
+                append_event_batch(replay, batch->events);
+            } else {
+                // Contiguous batch: skip the prefix the snapshot holds.
+                std::vector<core::GraphEvent> fresh;
+                for (std::size_t i = 0; i < batch->events.size(); ++i) {
+                    if (!stale(batch->first_seq + i)) fresh.push_back(batch->events[i]);
+                }
+                append_event_batch(replay, fresh);
+            }
+        }
         break;
     }
     case MessageType::CommandResult: {
@@ -110,6 +132,7 @@ bool IpcClient::connect()
     if (connection_ && connection_->is_connected()) return true;
     connection_.reset();
     buffered_.clear();
+    watermark_ = 0;  // a new connection starts from its own snapshot
     try {
         connection_ = make_client_connection(path_);
     } catch (const std::exception&) {
@@ -123,6 +146,7 @@ void IpcClient::disconnect()
 {
     connection_.reset();
     buffered_.clear();
+    watermark_ = 0;
 }
 
 bool IpcClient::is_connected() const
@@ -140,6 +164,7 @@ void IpcClient::poll(uint32_t budget_ms, core::GraphSnapshot& snap,
 {
     if (!connection_ || !connection_->is_connected()) {
         buffered_.clear();
+        watermark_ = 0;
         // §6.4 step 4, viz side: the down path is also the recovery
         // path — one factory-built connect() + heartbeat probe per
         // interval (reconnect_if_due), so the loop calling this every
@@ -183,7 +208,7 @@ void IpcClient::poll(uint32_t budget_ms, core::GraphSnapshot& snap,
             return;
         }
 
-        dispatch_frame(frame, snap, replay, result_sink);
+        dispatch_frame(frame, snap, replay, result_sink, watermark_);
         if (std::chrono::steady_clock::now() >= deadline) {
             return;  // budget spent: the rest drains next render frame
         }

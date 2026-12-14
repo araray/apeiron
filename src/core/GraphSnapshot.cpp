@@ -1027,8 +1027,8 @@ GraphSnapshot GraphSnapshot::from_session(
             // Each undirected edge once — the draw_map convention
             // (src/ui/GraphRender.cpp): only half-edges pointing up.
             if (e.target <= u) continue;
-            snap.edges.push_back(Edge{u, e.target, e.weight, 0.0f, 0.0f,
-                                     static_cast<uint8_t>(e.type)});
+            snap.edges.push_back(Edge{u, e.target, e.weight, e.conductivity,
+                                     e.length, static_cast<uint8_t>(e.type)});
         }
     }
 
@@ -1042,6 +1042,27 @@ GraphSnapshot GraphSnapshot::from_session(
     session.event_log().write_recent_to(snap.event_log_image,
                                       kSnapshotEventBudgetBytes);
     return snap;
+}
+
+void GraphSnapshot::apply_force_layout() {
+    const auto count = static_cast<uint32_t>(nodes.size());
+    if (count == 0) return;
+    core::Graph graph(count);
+    for (const Edge& e : edges) {
+        if (e.source >= count || e.target >= count) continue;
+        graph.add_edge(e.source, e.target, e.weight, e.length,
+                       static_cast<core::EdgeType>(e.type), e.conductivity);
+    }
+    ui::ForceLayoutParams params;
+    params.width = static_cast<float>(kSnapCanvasW);
+    params.height = static_cast<float>(kSnapCanvasH);
+    ui::ForceLayout layout(params);
+    layout.compute(graph);
+    const auto pixels = layout.to_pixels(kSnapCanvasW, kSnapCanvasH, kSnapCanvasMargin);
+    for (uint32_t i = 0; i < count && i < pixels.size(); ++i) {
+        nodes[i].pos_x = static_cast<float>(pixels[i].first);
+        nodes[i].pos_y = static_cast<float>(pixels[i].second);
+    }
 }
 
 // ===========================================================================

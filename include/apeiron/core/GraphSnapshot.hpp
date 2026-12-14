@@ -152,11 +152,11 @@ struct GraphSnapshot {
     // context today is ArenaSession, so the factory reads the session
     // (graph, communities, texts, layout state) read-only.
     //
-    // Honest scope (Tier-3 wave 1):
+    // Honest scope:
     //  - sheaf_score is 0 for every node — SheafConsistency runs on demand
     //    by callers, never inside the factory.
-    //  - edge conductivity/length are 0 — per-edge live values are not
-    //    tracked meaningfully on sessions yet.
+    //  - edges carry the graph's own weight, conductivity and length
+    //    (wave 20, review gap G5; before, the latter two were 0).
     //  - include_persistence / include_mapper are accepted plumbing but the
     //    corresponding vectors stay EMPTY: ArenaSession does not expose
     //    live PH barcodes or Mapper skeletons yet.
@@ -176,6 +176,14 @@ struct GraphSnapshot {
         bool include_persistence = false,
         bool include_mapper      = false,
         bool include_layout      = true);
+
+    /// Recompute pos_x/pos_y from this snapshot's own nodes and edges
+    /// (the same deterministic ForceLayout pass from_session runs). Lets a
+    /// caller capture with include_layout = false under its owner lane and
+    /// lay the copy out after releasing it (spec ARC-04: release owner
+    /// access before expensive layout). Edges with an endpoint outside the
+    /// node list are skipped.
+    void apply_force_layout();
 };
 
 } // namespace apeiron::core

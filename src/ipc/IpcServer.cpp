@@ -135,7 +135,7 @@ void IpcServer::stop()
 
 // ---- Event intake (the EventLog hook target) ----------------------------------
 
-void IpcServer::enqueue(const core::GraphEvent& event)
+void IpcServer::enqueue(const core::GraphEvent& event, uint64_t seq)
 {
     // Hook contract: mutex + push + notify only, never an EventLog call.
     // A recorder that raced past the host's hook-clearing gets its event
@@ -143,7 +143,7 @@ void IpcServer::enqueue(const core::GraphEvent& event)
     if (stopping_.load(std::memory_order_relaxed)) return;
     {
         std::lock_guard<std::mutex> lock(events_mutex_);
-        events_.push_back(event);
+        events_.emplace_back(event, seq);
     }
     events_cv_.notify_one();
 }
@@ -174,17 +174,27 @@ void IpcServer::accept_loop()
             continue;
         }
 
-        // Build the connect snapshot BEFORE the client becomes visible to
-        // the broadcast thread, and place it as the queue's first
-        // entry: per-client FIFO then guarantees §6.4's
-        // snapshot-before-deltas ordering with no cross-thread handshake.
+        // Register the client for broadcasts FIRST, then capture: every
+        // event either precedes the capture (it is in the snapshot, and
+        // any queued copy is dropped by send_snapshot) or follows it (it
+        // is queued behind the snapshot). Building the snapshot before
+        // registering would lose the events recorded in between. The
+        // service thread starts only after the snapshot is placed, so
+        // nothing is sent ahead of it.
         auto client = std::make_shared<Client>(std::move(accepted));
-        enqueue_outbound(*client, snapshot_payload());
+        {
+            std::lock_guard<std::mutex> lock(clients_mutex_);
+            clients_.push_back(client);
+        }
+        if (!send_snapshot(*client)) {
+            client->conn.reset();
+            client->dead.store(true);
+            continue;  // the reaper removes it
+        }
         {
             std::lock_guard<std::mutex> lock(clients_mutex_);
             client->service =
                 std::thread([this, client] { service_loop(client); });
-            clients_.push_back(client);
         }
     }
 }
@@ -231,21 +241,34 @@ void IpcServer::broadcast_loop()
         }
         if (stopping_.load(std::memory_order_relaxed)) break;
 
-        std::vector<core::GraphEvent> batch;
+        std::vector<std::pair<core::GraphEvent, uint64_t>> queued;
         {
             std::lock_guard<std::mutex> lock(events_mutex_);
             if (events_.empty()) continue;
-            batch.swap(events_);
+            queued.swap(events_);
+        }
+        std::vector<core::GraphEvent> batch;
+        batch.reserve(queued.size());
+        uint64_t first_seq = queued.front().second;
+        uint64_t last_seq = 0;
+        bool sequenced = true;
+        for (std::size_t i = 0; i < queued.size(); ++i) {
+            batch.push_back(queued[i].first);
+            const uint64_t seq = queued[i].second;
+            // A batch is sequenced only if contiguous (one hook source).
+            if (seq == 0 || seq != first_seq + i) sequenced = false;
+            last_seq = std::max(last_seq, seq);
         }
 
         // Convert once: per-event deltas first (the live-graph view),
         // then one EventBatch with the raw events (the replay timeline).
-        std::vector<std::vector<std::byte>> frames;
-        for (const core::GraphEvent& event : batch) {
+        std::vector<Outbound> frames;
+        for (const auto& [event, seq] : queued) {
             switch (event.type) {
             case core::EventType::EdgeAdded:
             case core::EventType::EdgeRemoved: {
                 EdgeDelta delta{};
+                delta.seq = seq;
                 delta.kind = event.type == core::EventType::EdgeAdded
                                  ? EdgeDeltaKind::Add
                                  : EdgeDeltaKind::Remove;
@@ -253,28 +276,35 @@ void IpcServer::broadcast_loop()
                 delta.target = event.target;
                 delta.weight = event.value;
                 delta.edge_type = event.edge_type;
-                frames.push_back(encode_edge_delta(delta));
+                frames.push_back({encode_edge_delta(delta), seq});
                 break;
             }
-            case core::EventType::NodeScoreUpdated:
-            case core::EventType::ConsistencyComputed:
-            case core::EventType::CommunityChanged: {
-                // The event carries no community label, so the delta
-                // reports the score only; the next FullSnapshot carries
-                // the label.
+            case core::EventType::NodeScoreUpdated: {
+                // source = the node, value = its sheaf score. The event
+                // carries no community, so the delta carries none: the
+                // node keeps its label (review gap G4).
                 NodeDelta delta{};
+                delta.seq = seq;
                 delta.id = event.source;
-                delta.community = 0;
+                delta.has_community = false;
                 delta.sheaf_score = event.value;
-                frames.push_back(encode_node_delta(delta));
+                frames.push_back({encode_node_delta(delta), seq});
                 break;
             }
+            case core::EventType::CommunityChanged:
+            case core::EventType::ConsistencyComputed:
             case core::EventType::PhysarumSolveCompleted:
-                // Replay-only (§5.5): rides the batch below.
+                // Replay-only (§5.5), riding the batch below. In
+                // particular ConsistencyComputed's `source` is the
+                // flagged-node COUNT, not a node id: turning it into a
+                // NodeDelta overwrote an unrelated node (review gap G4).
+                // CommunityChanged has no recorder that fixes its value's
+                // meaning; the next FullSnapshot carries labels.
                 break;
             }
         }
-        frames.push_back(encode_event_batch(batch));
+        frames.push_back({encode_event_batch(batch, sequenced ? first_seq : 0),
+                          sequenced ? last_seq : 0});
 
         // Fan the same encoded bytes out to every client queue.
         std::vector<std::shared_ptr<Client>> targets;
@@ -332,6 +362,15 @@ void IpcServer::service_loop(const std::shared_ptr<Client>& client)
         if (!drain_outbound(*client)) break;
     }
 
+    // Shutdown: one reply per request (spec ARC-04). Requests that arrived
+    // but were never handled are answered "cancelled", and replies already
+    // queued are flushed (best effort: the peer may already be gone).
+    if (stopping_.load(std::memory_order_relaxed) && client->conn &&
+        client->conn->is_connected()) {
+        cancel_pending_requests(*client);
+        (void)drain_outbound(*client);
+    }
+
     // Single owner: this thread alone closes the connection (the
     // wrapper's destructor does it — Connection has no disconnect
     // face), then flags itself for the accept thread's reaper.
@@ -344,9 +383,10 @@ void IpcServer::handle_inbound(Client& client, const IncomingFrame& frame)
     switch (frame.type) {
     case MessageType::Heartbeat: {
         // §6.4 step 2: every Heartbeat answers with a fresh
-        // FullSnapshot, built here on the service thread (the delegate
-        // runs a force layout — never under the event hook).
-        enqueue_outbound(client, snapshot_payload());
+        // FullSnapshot, captured here on the service thread (the delegate
+        // runs a force layout — never under the event hook) and placed by
+        // its watermark.
+        if (!send_snapshot(client)) client.dead.store(true);
         break;
     }
     case MessageType::CommandRequest: {
@@ -397,42 +437,100 @@ void IpcServer::handle_inbound(Client& client, const IncomingFrame& frame)
 
 bool IpcServer::drain_outbound(Client& client)
 {
-    std::deque<std::vector<std::byte>> out;
+    std::deque<Outbound> out;
     {
         std::lock_guard<std::mutex> lock(client.out_mutex);
         out.swap(client.out_queue);
     }
     for (const auto& payload : out) {
-        if (!send_frame(*client.conn, payload)) return false;
+        if (!send_frame(*client.conn, payload.bytes)) return false;
     }
     return true;
 }
 
-void IpcServer::enqueue_outbound(Client& client,
-                                std::vector<std::byte> payload)
+void IpcServer::enqueue_outbound(Client& client, std::vector<std::byte> payload,
+                                 uint64_t max_seq)
 {
     std::lock_guard<std::mutex> lock(client.out_mutex);
-    client.out_queue.push_back(std::move(payload));
+    client.out_queue.push_back(Outbound{std::move(payload), max_seq});
 }
 
-std::vector<std::byte> IpcServer::snapshot_payload() const
+IpcServer::SnapshotCapture IpcServer::capture_snapshot() const
 {
     try {
-        return encode_full_snapshot(delegates_.snapshot
-                                       ? delegates_.snapshot()
-                                       : core::GraphSnapshot{});
+        if (delegates_.capture) return delegates_.capture();
+        if (delegates_.snapshot) return SnapshotCapture{delegates_.snapshot(), 0};
+        return SnapshotCapture{};
     } catch (const std::exception& e) {
-        std::fprintf(stderr,
-                     "aprn: ipc: snapshot delegate failed: %s\n",
-                     e.what());
+        std::fprintf(stderr, "aprn: ipc: snapshot delegate failed: %s\n", e.what());
     } catch (...) {
-        std::fprintf(stderr,
-                     "aprn: ipc: snapshot delegate failed: unknown "
-                     "error\n");
+        std::fprintf(stderr, "aprn: ipc: snapshot delegate failed: unknown error\n");
     }
     // No-crash fallback: an empty snapshot is decodable on the viz side
     // and visibly wrong, which is the honest outcome.
-    return encode_full_snapshot(core::GraphSnapshot{});
+    return SnapshotCapture{};
+}
+
+bool IpcServer::send_snapshot(Client& client)
+{
+    SnapshotCapture cap = capture_snapshot();
+    std::vector<std::byte> bytes = encode_full_snapshot(cap.snapshot, cap.watermark);
+    if (bytes.size() > max_payload_bytes_) {
+        // G3: embeddings dominate the image; drop them before giving up.
+        const std::size_t full_size = bytes.size();
+        for (auto& node : cap.snapshot.nodes) node.embedding.clear();
+        cap.snapshot.embed_dim = 0;
+        bytes = encode_full_snapshot(cap.snapshot, cap.watermark);
+        if (bytes.size() > max_payload_bytes_) {
+            std::fprintf(stderr,
+                         "aprn: ipc: snapshot of %zu bytes (%zu without embeddings) "
+                         "exceeds the %zu-byte frame cap; client dropped — raise "
+                         "[ipc] buffer_size_kb on both sides\n",
+                         full_size, bytes.size(), max_payload_bytes_);
+            return false;
+        }
+        std::fprintf(stderr,
+                     "aprn: ipc: snapshot of %zu bytes exceeds the %zu-byte frame "
+                     "cap; sent without node embeddings (%zu bytes)\n",
+                     full_size, max_payload_bytes_, bytes.size());
+    }
+
+    std::lock_guard<std::mutex> lock(client.out_mutex);
+    auto& q = client.out_queue;
+    if (cap.watermark == 0) {
+        q.push_back(Outbound{std::move(bytes), 0});
+        return true;
+    }
+    // Ahead of the first frame carrying events past the watermark; queued
+    // event frames the snapshot fully covers are dropped (replies stay).
+    auto at = std::find_if(q.begin(), q.end(), [&cap](const Outbound& o) {
+        return o.max_seq > cap.watermark;
+    });
+    at = q.insert(at, Outbound{std::move(bytes), 0});
+    q.erase(std::remove_if(q.begin(), at,
+                           [&cap](const Outbound& o) {
+                               return o.max_seq != 0 && o.max_seq <= cap.watermark;
+                           }),
+            at);
+    return true;
+}
+
+void IpcServer::cancel_pending_requests(Client& client)
+{
+    // Whole frames already buffered or waiting on the socket (timeout 0:
+    // a peer still mid-send is not waited for).
+    IncomingFrame frame{};
+    while (receive_frame(*client.conn, client.recv_buffer, 0, frame,
+                         max_payload_bytes_)) {
+        if (frame.type != MessageType::CommandRequest) continue;
+        const auto request = decode_command_request(frame.payload);
+        if (!request) continue;  // not a request (or undecodable): nothing owed
+        CommandResult result{};
+        result.id = request->id;
+        result.ok = false;
+        result.message = "cancelled: server shutting down before it ran";
+        enqueue_outbound(client, encode_command_result(result));
+    }
 }
 
 } // namespace apeiron::ipc

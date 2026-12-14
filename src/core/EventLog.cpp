@@ -57,6 +57,9 @@ uint64_t EventLog::timestamp_us() const {
 void EventLog::record(const GraphEvent& event) {
     std::lock_guard<std::mutex> lock(mutex_);
     events_.push_back(event);
+    // Bumped before the hook under the same lock, so the hook reads
+    // this event's own sequence number.
+    recorded_total_.fetch_add(1, std::memory_order_acq_rel);
     if (hook_) hook_(event);
 }
 

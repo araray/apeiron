@@ -21,6 +21,7 @@
 // ============================================================================
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -94,6 +95,16 @@ public:
     void set_event_hook(EventHook hook);
     [[nodiscard]] const EventHook& event_hook() const noexcept;
 
+    /// Events recorded since construction — the sequence number of the
+    /// latest event (the first event is 1). Monotonic: clear() does not
+    /// reset it. Lock-free, so a hook may read it to learn the sequence
+    /// number of the event it is observing (spec ARC-04 / T18: the IPC
+    /// server stamps deltas with it, and a snapshot captured under the
+    /// owner lane carries it as its watermark).
+    [[nodiscard]] uint64_t recorded_total() const noexcept {
+        return recorded_total_.load(std::memory_order_acquire);
+    }
+
     // Serialization (part of GraphSnapshot extended data).
     //
     // Fixed-layout binary image, host-endian (the log is local-file /
@@ -137,6 +148,7 @@ private:
     std::vector<GraphEvent> events_;
     std::chrono::steady_clock::time_point origin_;
     EventHook hook_;
+    std::atomic<uint64_t> recorded_total_{0};
 };
 
 } // namespace apeiron::core

@@ -138,14 +138,16 @@ inline void apply_edge_delta(core::GraphSnapshot& snap, const EdgeDelta& d)
     }
 }
 
-/// Upsert one node's community + sheaf score. An out-of-range id is
-/// ignored (the header's ID convention): the engine may legitimately
-/// race a NodeDelta ahead of the snapshot that carries the node.
+/// Upsert the fields a NodeDelta carries (community and/or sheaf score);
+/// an absent field leaves the node's value alone (review gap G4). An
+/// out-of-range id is ignored (the header's ID convention): the engine
+/// may legitimately race a NodeDelta ahead of the snapshot that carries
+/// the node.
 inline void apply_node_delta(core::GraphSnapshot& snap, const NodeDelta& d)
 {
     if (d.id >= snap.nodes.size()) return;
-    snap.nodes[d.id].community = d.community;
-    snap.nodes[d.id].sheaf_score = d.sheaf_score;
+    if (d.has_community) snap.nodes[d.id].community = d.community;
+    if (d.has_sheaf_score) snap.nodes[d.id].sheaf_score = d.sheaf_score;
 }
 
 /// Position upsert by id (in-range only): each entry rewrites one
@@ -262,6 +264,10 @@ private:
     /// §6.2 partial frames stitched across receive calls; one buffer
     /// per connection, cleared on (re)connect and on disconnect.
     std::vector<std::byte> buffered_;
+    /// Watermark of the last FullSnapshot applied (spec ARC-04): deltas
+    /// and replay events with a sequence at or below it are dropped.
+    /// Reset with the connection.
+    uint64_t watermark_ = 0;
     /// §6.4 step 4 auto-reconnect: enabled by default for the
     /// path-constructed client; see set_auto_reconnect().
     bool auto_reconnect_ = true;

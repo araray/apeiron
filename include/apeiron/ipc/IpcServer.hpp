@@ -43,13 +43,31 @@
 //     disconnect and may retry; dead clients are reaped within a tick, so
 //     a freed slot serves the reconnect with a fresh FullSnapshot.
 //
-// Honest limitation: Delegates::command runs the host's CQL engine,
-// which is itself NOT thread-safe. The server serializes IPC-side
-// executions against each other (command_mutex_), but an interactive
-// thread's own executor run may still execute concurrently with an IPC
-// one. The headless path — one host thread plus the server — is the
-// verified arrangement; live dashboards accept the race as a known 9c
-// limitation.
+// Joint access (spec v1.1 ARC-04, wave 20): the host's CQL engine is not
+// thread-safe, so the host binds `command` and `capture` through its
+// session's core::OwnerLane — the same lane its dashboard holds while it
+// handles input and renders. The server itself serializes IPC-side
+// executions (command_mutex_) and adds the ordering guarantees:
+//   - Event sequence: enqueue(event, seq) takes the event's sequence number
+//     (EventLog::recorded_total); every delta and batch frame carries it.
+//   - Snapshot placement: `capture` returns a snapshot with its watermark
+//     (the last event it reflects), read under the owner lane in one
+//     operation; the lane is released before layout and encoding. The
+//     server puts the FullSnapshot ahead of the first queued frame with
+//     events past the watermark and drops queued frames it fully covers.
+//     A client therefore sees every event exactly once: in the snapshot or
+//     after it. On connect the client is registered for broadcasts before
+//     the capture, so no event falls between the two.
+//   - One reply per request: every decoded CommandRequest gets exactly one
+//     CommandResult — the command's outcome, a refusal from the owner lane
+//     (busy / shutting down), or "cancelled: server shutting down" for a
+//     request that arrived but never ran. Replies already queued are
+//     flushed on shutdown. A client that disconnects does not cancel a
+//     command already admitted; nothing is ever retried.
+//   - Frame size (review gap G3): a snapshot larger than the frame cap is
+//     re-encoded without node embeddings; if it still does not fit, the
+//     client is dropped with a stderr line naming the sizes, never sent a
+//     frame its peer must refuse.
 //
 // ============================================================================
 
@@ -82,11 +100,21 @@ public:
     /// FullSnapshot (connect + Heartbeat reply); `command` runs one
     /// CommandRequest and answers (ok, message) — the server echoes the
     /// request id itself.
+    /// A captured snapshot and the last event sequence it reflects.
+    struct SnapshotCapture {
+        core::GraphSnapshot snapshot;
+        uint64_t watermark = 0;  ///< 0 = unsequenced
+    };
+
     struct Delegates {
-        std::function<core::GraphSnapshot()> snapshot;
+        /// Legacy capture without a watermark (used when `capture` is unset).
+        std::function<core::GraphSnapshot()> snapshot{};
         std::function<std::pair<bool, std::string>(uint32_t id,
                                                    const std::string& cql)>
-            command;
+            command{};
+        /// Preferred: snapshot + watermark read as one operation under the
+        /// host's owner lane (see the class banner).
+        std::function<SnapshotCapture()> capture{};
     };
 
     /// Binds the listener at cfg.resolved_socket_path() and spawns the
@@ -99,8 +127,10 @@ public:
     /// EventLog hook target (phase 9c): the cheap fan-out entry point.
     /// Called once per recorded event on the recording thread, under the
     /// log's own lock — see the class banner for the guarantees this
-    /// relies on. Events recorded after stop() are dropped.
-    void enqueue(const core::GraphEvent& event);
+    /// relies on. Events recorded after stop() are dropped. `seq` is the
+    /// event's sequence number (EventLog::recorded_total() read in the
+    /// hook); 0 means unsequenced.
+    void enqueue(const core::GraphEvent& event, uint64_t seq = 0);
 
     /// Joins every thread, closes all clients and unlinks the socket
     /// file (the listener destructor's job on POSIX; on Windows the
@@ -121,6 +151,13 @@ private:
     /// entries (joining their threads), which frees the slot. The
     /// connection is held behind the portable Connection face — the
     /// accept() handoff picks the concrete platform wrapper.
+    /// One queued outbound payload and the highest event sequence it
+    /// carries (0 for replies and unsequenced frames).
+    struct Outbound {
+        std::vector<std::byte> bytes;
+        uint64_t max_seq = 0;
+    };
+
     struct Client {
         explicit Client(std::unique_ptr<Connection> connection)
             : conn(std::move(connection)) {}
@@ -128,7 +165,7 @@ private:
         std::unique_ptr<Connection> conn;
         std::vector<std::byte> recv_buffer;  ///< partial-frame stitching
         std::mutex out_mutex;                 ///< guards out_queue
-        std::deque<std::vector<std::byte>> out_queue;  ///< framed payloads
+        std::deque<Outbound> out_queue;       ///< framed payloads, FIFO
         std::thread service;
         std::atomic<bool> dead{false};
     };
@@ -165,11 +202,22 @@ private:
     [[nodiscard]] bool drain_outbound(Client& client);
 
     /// Appends one payload to the client's outbound queue.
-    void enqueue_outbound(Client& client, std::vector<std::byte> payload);
+    void enqueue_outbound(Client& client, std::vector<std::byte> payload,
+                          uint64_t max_seq = 0);
 
-    /// Delegates_.snapshot() behind the no-crash fallback: a throwing
-    /// or unset delegate still yields a decodable (empty) snapshot.
-    [[nodiscard]] std::vector<std::byte> snapshot_payload() const;
+    /// Captures, encodes (within the frame cap) and places one
+    /// FullSnapshot in the client's queue by its watermark. Returns false
+    /// when the snapshot cannot fit a frame (the caller drops the client).
+    [[nodiscard]] bool send_snapshot(Client& client);
+
+    /// The capture delegate behind the no-crash fallback: a throwing or
+    /// unset delegate still yields a decodable (empty) snapshot.
+    [[nodiscard]] SnapshotCapture capture_snapshot() const;
+
+    /// Answers every complete CommandRequest left in the client's receive
+    /// buffer with "cancelled: server shutting down" (exactly one reply
+    /// per request, even for those that never ran).
+    void cancel_pending_requests(Client& client);
 
     /// Derived from [ipc].heartbeat_interval_ms, clamped so broadcast
     /// latency stays viz-smooth even when the config is coarse.
@@ -193,7 +241,7 @@ private:
 
     std::mutex events_mutex_;
     std::condition_variable events_cv_;
-    std::vector<core::GraphEvent> events_;
+    std::vector<std::pair<core::GraphEvent, uint64_t>> events_;  ///< (event, seq)
 
     /// Serializes IPC-side command executions against each other (the
     /// honest-limitation note in the class banner explains what it does

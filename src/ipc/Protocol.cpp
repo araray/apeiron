@@ -169,19 +169,43 @@ decode_fields(std::span<const std::byte> payload, MessageType type,
 // ---- FullSnapshot ------------------------------------------------------------
 
 std::vector<std::byte>
-encode_full_snapshot(const core::GraphSnapshot& snap)
+encode_full_snapshot(const core::GraphSnapshot& snap, uint64_t watermark)
 {
     std::vector<std::byte> image;
     snap.write_msgpack_bytes(image);
 
     msgpack::sbuffer buf;
     msgpack::packer<msgpack::sbuffer> pk(buf);
-    pk.pack_map(2);
+    pk.pack_map(3);
     pk.pack("type");
     pk.pack(static_cast<uint8_t>(MessageType::FullSnapshot));
     pk.pack("snapshot");
     pack_bin(pk, image);
+    pk.pack("watermark");
+    pk.pack(watermark);
     return to_bytes(buf);
+}
+
+std::expected<SnapshotFrame, std::string>
+decode_snapshot_frame(std::span<const std::byte> payload)
+{
+    auto snap = decode_full_snapshot(payload);
+    if (!snap) return std::unexpected(snap.error());
+    SnapshotFrame frame;
+    frame.snapshot = std::move(*snap);
+    auto unpacked = expect_type(payload, MessageType::FullSnapshot,
+                                "ipc::decode_snapshot_frame");
+    if (unpacked) {
+        if (const msgpack::object* w = find_field(unpacked->root, "watermark")) {
+            try {
+                frame.watermark = w->as<uint64_t>();
+            } catch (const std::exception& e) {
+                return std::unexpected(std::string("ipc::decode_snapshot_frame: bad "
+                                                   "field 'watermark': ") + e.what());
+            }
+        }
+    }
+    return frame;
 }
 
 std::expected<core::GraphSnapshot, std::string>
@@ -207,9 +231,11 @@ std::vector<std::byte> encode_edge_delta(const EdgeDelta& delta)
 {
     msgpack::sbuffer buf;
     msgpack::packer<msgpack::sbuffer> pk(buf);
-    pk.pack_map(8);
+    pk.pack_map(9);
     pk.pack("type");
     pk.pack(static_cast<uint8_t>(MessageType::EdgeDelta));
+    pk.pack("seq");
+    pk.pack(delta.seq);
     pk.pack("kind");
     pk.pack(static_cast<uint8_t>(delta.kind));
     pk.pack("source");
@@ -262,6 +288,10 @@ decode_edge_delta(std::span<const std::byte> payload)
                                                 required_field<uint64_t>(
                                                     root, "edge_type",
                                                     kWhat));
+                                        if (find_field(root, "seq")) {
+                                            d.seq = required_field<uint64_t>(
+                                                root, "seq", kWhat);
+                                        }
                                     });
 }
 
@@ -271,15 +301,23 @@ std::vector<std::byte> encode_node_delta(const NodeDelta& delta)
 {
     msgpack::sbuffer buf;
     msgpack::packer<msgpack::sbuffer> pk(buf);
-    pk.pack_map(4);
+    pk.pack_map(3u + (delta.has_community ? 1u : 0u) +
+                (delta.has_sheaf_score ? 1u : 0u));
     pk.pack("type");
     pk.pack(static_cast<uint8_t>(MessageType::NodeDelta));
+    pk.pack("seq");
+    pk.pack(delta.seq);
     pk.pack("id");
     pk.pack(delta.id);
-    pk.pack("community");
-    pk.pack(delta.community);
-    pk.pack("sheaf_score");
-    pk.pack(delta.sheaf_score);
+    // Absent fields are omitted, never sent as zero (review gap G4).
+    if (delta.has_community) {
+        pk.pack("community");
+        pk.pack(delta.community);
+    }
+    if (delta.has_sheaf_score) {
+        pk.pack("sheaf_score");
+        pk.pack(delta.sheaf_score);
+    }
     return to_bytes(buf);
 }
 
@@ -292,12 +330,22 @@ decode_node_delta(std::span<const std::byte> payload)
                                         NodeDelta& d) {
                                         d.id = required_field<uint32_t>(
                                             root, "id", kWhat);
-                                        d.community =
-                                            required_field<uint32_t>(
+                                        d.has_community =
+                                            find_field(root, "community") != nullptr;
+                                        if (d.has_community) {
+                                            d.community = required_field<uint32_t>(
                                                 root, "community", kWhat);
-                                        d.sheaf_score =
-                                            required_field<float>(
+                                        }
+                                        d.has_sheaf_score =
+                                            find_field(root, "sheaf_score") != nullptr;
+                                        if (d.has_sheaf_score) {
+                                            d.sheaf_score = required_field<float>(
                                                 root, "sheaf_score", kWhat);
+                                        }
+                                        if (find_field(root, "seq")) {
+                                            d.seq = required_field<uint64_t>(
+                                                root, "seq", kWhat);
+                                        }
                                     });
 }
 
@@ -412,7 +460,7 @@ decode_command_request(std::span<const std::byte> payload)
 // ---- EventBatch --------------------------------------------------------------
 
 std::vector<std::byte>
-encode_event_batch(std::span<const core::GraphEvent> events)
+encode_event_batch(std::span<const core::GraphEvent> events, uint64_t first_seq)
 {
     // The batch image is exactly what EventLog::write_to produces: fill a
     // scratch log (hook unset, so recording is a plain append), serialize
@@ -426,12 +474,36 @@ encode_event_batch(std::span<const core::GraphEvent> events)
 
     msgpack::sbuffer buf;
     msgpack::packer<msgpack::sbuffer> pk(buf);
-    pk.pack_map(2);
+    pk.pack_map(3);
     pk.pack("type");
     pk.pack(static_cast<uint8_t>(MessageType::EventBatch));
     pk.pack("events");
     pack_bin(pk, image);
+    pk.pack("first_seq");
+    pk.pack(first_seq);
     return to_bytes(buf);
+}
+
+std::expected<EventBatchFrame, std::string>
+decode_event_batch_frame(std::span<const std::byte> payload)
+{
+    auto events = decode_event_batch(payload);
+    if (!events) return std::unexpected(events.error());
+    EventBatchFrame frame;
+    frame.events = std::move(*events);
+    auto unpacked = expect_type(payload, MessageType::EventBatch,
+                                "ipc::decode_event_batch_frame");
+    if (unpacked) {
+        if (const msgpack::object* f = find_field(unpacked->root, "first_seq")) {
+            try {
+                frame.first_seq = f->as<uint64_t>();
+            } catch (const std::exception& e) {
+                return std::unexpected(std::string("ipc::decode_event_batch_frame: bad "
+                                                   "field 'first_seq': ") + e.what());
+            }
+        }
+    }
+    return frame;
 }
 
 std::expected<std::vector<core::GraphEvent>, std::string>

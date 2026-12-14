@@ -874,7 +874,8 @@ TEST_F(GraphSnapshotFromSessionTest, MirrorsLiveSession) {
     }
 
     // Edges: each undirected edge once (draw_map convention), no duplicates,
-    // mirrored weight/type from the graph, zeroed conductivity/length.
+    // mirrored weight, type, conductivity and length from the graph (wave
+    // 20, review gap G5: conductivity/length used to be zeroed).
     std::set<std::pair<uint32_t, uint32_t>> pairs;
     for (const auto& edge : snap.edges) {
         SCOPED_TRACE("edge " + std::to_string(edge.source) + "->" +
@@ -888,8 +889,8 @@ TEST_F(GraphSnapshotFromSessionTest, MirrorsLiveSession) {
         ASSERT_NE(it, nbrs.end());
         EXPECT_EQ(edge.weight, it->weight);
         EXPECT_EQ(edge.type, static_cast<uint8_t>(it->type));
-        EXPECT_FLOAT_EQ(edge.conductivity, 0.0f);  // not tracked per-edge yet
-        EXPECT_FLOAT_EQ(edge.length, 0.0f);       // not tracked per-edge yet
+        EXPECT_EQ(edge.conductivity, it->conductivity);
+        EXPECT_EQ(edge.length, it->length);
         const auto [_, inserted] = pairs.emplace(edge.source, edge.target);
         EXPECT_TRUE(inserted);
     }

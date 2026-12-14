@@ -13,11 +13,22 @@
 // heavy payloads reuse the existing core serializers instead of defining
 // a second schema:
 //
-//   FullSnapshot -> {"type":0x01, "snapshot": BIN(GraphSnapshot image)}
-//   EventBatch   -> {"type":0x06, "events":  BIN(EventLog image)}
+//   FullSnapshot -> {"type":0x01, "snapshot": BIN(GraphSnapshot image),
+//                    "watermark": u64}
+//   EventBatch   -> {"type":0x06, "events":  BIN(EventLog image),
+//                    "first_seq": u64}
 //
 // where the BIN blobs are exactly what GraphSnapshot::write_msgpack_bytes
-// and EventLog::write_to produce. This header is msgpack-free (the
+// and EventLog::write_to produce.
+//
+// Event sequence (spec v1.1 ARC-04 / T18): every event the engine records
+// has a sequence number (EventLog::recorded_total at record time, from 1).
+// EdgeDelta/NodeDelta carry their event's "seq", an EventBatch the seq of
+// its first event (the batch is contiguous), and a FullSnapshot the
+// watermark of the state it captured: every event with seq <= watermark is
+// already reflected in it. A client drops deltas and replay events at or
+// below the last watermark. Sequence 0 means "unsequenced" and is never
+// dropped. All three keys are optional on decode (older peers omit them). This header is msgpack-free (the
 // ImGui-free precedent): consumers see plain structs and byte buffers.
 //
 // ============================================================================
@@ -70,12 +81,32 @@ struct EdgeDelta {
     float length = 0.0f;       ///< viz-side use (e.g. Physarum length)
     float conductivity = 0.0f; ///< viz-side use (Physarum conductivity)
     uint8_t edge_type = 0;    ///< core::EdgeType
+    uint64_t seq = 0;          ///< Event sequence (0 = unsequenced); last so
+                               ///< positional initializers stay valid
 };
 
+/// A node change. Only the fields flagged present are carried and applied:
+/// an event that knows a score but not a community must not reset the
+/// node's community (review gap G4).
 struct NodeDelta {
     uint32_t id = 0;
     uint32_t community = 0;
     float sheaf_score = 0.0f;
+    bool has_community = true;
+    bool has_sheaf_score = true;
+    uint64_t seq = 0;          ///< Event sequence (0 = unsequenced)
+};
+
+/// A decoded FullSnapshot with its watermark.
+struct SnapshotFrame {
+    core::GraphSnapshot snapshot;
+    uint64_t watermark = 0;  ///< 0 = unsequenced (older engines)
+};
+
+/// A decoded EventBatch with the sequence of its first event.
+struct EventBatchFrame {
+    std::vector<core::GraphEvent> events;
+    uint64_t first_seq = 0;  ///< 0 = unsequenced
 };
 
 struct LayoutUpdate {
@@ -115,7 +146,11 @@ struct Heartbeat {};
 // fields are missing/wrongly typed — malformed input is an error result,
 // never a crash.
 
-std::vector<std::byte> encode_full_snapshot(const core::GraphSnapshot& snap);
+std::vector<std::byte> encode_full_snapshot(const core::GraphSnapshot& snap,
+                                            uint64_t watermark = 0);
+/// FullSnapshot with its watermark (decode_full_snapshot drops it).
+std::expected<SnapshotFrame, std::string>
+decode_snapshot_frame(std::span<const std::byte> payload);
 std::expected<core::GraphSnapshot, std::string>
 decode_full_snapshot(std::span<const std::byte> payload);
 
@@ -135,7 +170,11 @@ std::vector<std::byte> encode_command_result(const CommandResult& result);
 std::expected<CommandResult, std::string>
 decode_command_result(std::span<const std::byte> payload);
 
-std::vector<std::byte> encode_event_batch(std::span<const core::GraphEvent> events);
+std::vector<std::byte> encode_event_batch(std::span<const core::GraphEvent> events,
+                                          uint64_t first_seq = 0);
+/// EventBatch with its first sequence (decode_event_batch drops it).
+std::expected<EventBatchFrame, std::string>
+decode_event_batch_frame(std::span<const std::byte> payload);
 
 /// Decodes into a fresh vector (read_from semantics on a scratch log).
 std::expected<std::vector<core::GraphEvent>, std::string>
