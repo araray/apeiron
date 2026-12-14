@@ -133,10 +133,10 @@ Defaults `threshold=0.1` and `max=1000`. Inserts Cannistraci-Hebb proposals into
 ### PATHFIND
 
 ```sql
-PATHFIND 0 TO 7 iterations=40 decay=0.05
+PATHFIND 0 TO 7 iterations=400 eta=0.2
 ```
 
-The CLI defaults to `iterations=100` and `decay=0.5`. A default C++ context uses 0.1 for decay. The Physarum solver updates conductivities, then returns a pressure-guided path and its minimum conductivity. Verify the final node is the requested destination. The formatter counts nodes in its “hops” label and directed half-edges under “Alive edges”. Existing HNSW and predicted edge tags are preserved.
+Defaults `iterations=200` (the cap on field updates) and `eta=0.2` (the update step, 0 < eta ≤ 1), from `physarum.iterations` and `physarum.eta`. The retired `decay=` argument is refused with a pointer to `eta=`. The solver pushes one unit of flow from the source to the sink, adapts conductivities until they stop changing, then extracts the route along the flow. The first line carries a status: `found`, `identical` (source equals sink), `no_path` (no route exists; still a successful query), or a failure — `not_converged` (the cap was reached; raise `iterations=` or `eta=`), `numerical_failure`, `invalid_input` or `route_disconnected` — which makes the query fail with that reason. A found route shows `Path (N hops)` counting traversed edges, its total length, its bottleneck conductivity, the edges still above the conductivity threshold, the updates used and the flow-conservation error. `PATHFIND` reads the graph and never changes it: edge conductivities and tags stay as they were.
 
 ### COMMUNITY
 
@@ -170,7 +170,7 @@ A cluster row contains an ID, member count, interval center and members in the s
 HOMOLOGY max_dim=1 threshold=-1 sample=100
 ```
 
-`max_dim` (alias `dim`) clamps to 0 or 1, default 1. `threshold=-1` selects the automatic filtration bound. `sample=0` uses the smaller of the node count and `query.homology_sample_cap` (500). A positive explicit sample clamps to 2–5000, then to the node count. The sample takes the first nodes. Vectors use Euclidean distances. The graph fallback uses direct edge lengths and a fixed distance of 100 for missing pairs. See [interpretation and limits](design/algorithms.md#persistent-homology).
+`max_dim` (alias `dim`) clamps to 0 or 1, default 1. `threshold=-1` selects the automatic filtration bound. `sample=0` uses the smaller of the node count and `query.homology_sample_cap` (500). A positive explicit sample clamps to 2–5000, then to the node count. The sample takes the first nodes, and the message says so (`the first 12 of 40`). Vectors use Euclidean distances; a sampled node with no vector makes the query fail rather than being read as the origin. Without vectors the graph is a flag complex: an edge enters at its length and a missing edge stays missing. The first line reports a status — `complete`, `truncated` (the edge cap stopped the filtration; it is exact through the reported completed radius), `h1_refused` (more triangles than `max_triangles`; H₀ is still exact and the detail suggests a threshold that fits) or, for NaN or negative distances, a failed query. The second line gives the completed radius, edge and triangle counts and the field (Z/2). See [interpretation and limits](design/algorithms.md#persistent-homology).
 
 ### CONSISTENCY
 

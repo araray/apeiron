@@ -65,21 +65,21 @@ Look for “Ice on the ocean traps pockets of salt” and “Salt leaves the ice
 "$aprn" cql -f "$arena" --config "$cfg" STATS
 "$aprn" cql -f "$arena" --config "$cfg" 'NEAREST 0 k=3'
 "$aprn" cql -f "$arena" --config "$cfg" 'SELECT * FROM nodes WHERE connected_to(0)'
-"$aprn" cql -f "$arena" --config "$cfg" 'PATHFIND 0 TO 7 iterations=40 decay=0.05'
+"$aprn" cql -f "$arena" --config "$cfg" 'PATHFIND 0 TO 7'
 ```
 
-`NEAREST` uses a stored vector and can promote graph neighbors. `connected_to` lists existing links. `PATHFIND` adapts the conductivities of links to trace a route. Here is one measured run with 12 nodes and 22 undirected edges.
+`NEAREST` uses a stored vector and can promote graph neighbors. `connected_to` lists existing links. `PATHFIND` grows a flow network between the two nodes and reports the route it settles on. Here is one measured run with 12 nodes and 22 undirected edges.
 
-![Gold path from node 0 through 3 and 11 to 7 on the 22-edge sample graph.](docs/assets/fieldnotes.svg)
+![Gold path from node 0 through 2 and 11 to 7 on the 22-edge sample graph.](docs/assets/fieldnotes.svg)
 
 | Node | What connects it to the next note |
 | --- | --- |
 | 0 | Ice on the ocean also appears as melting ice at the start of a river. |
-| 3 | River water carries the story from melting ice to an evaporating stream. |
-| 11 | Soil where salt collects shares a term with soil held by roots. |
+| 2 | Ocean spray carries the salt from the sea ice to the coast. |
+| 11 | Salt builds up in dry soil, which shares a term with soil held by roots. |
 | 7 | The forest floor is the destination. |
 
-The displayed “4 hops” counts the four entries in `0 → 3 → 11 → 7`. That is three traversed edges. The route is a hypothesis about the data. Inspect the passages before drawing a conclusion. Search ties and randomized HNSW layers can change the exact graph. Another run gave `0 → 10 → 8 → 6 → 7`, linking ice crystals to clouds, rainfall and a forest canopy. Both routes end at the same note.
+The output reads `[found]`, `Path (3 hops): 0 -> 2 -> 11 -> 7`, a route length of 1.367 and the number of field updates (275 here). The example configuration raises `physarum.iterations` to 400 because two routes of equal length split the flow on this graph and the field settles slowly. Under the default cap of 200 the same query stops with `[not_converged]` and names the iterations it used, so you can raise `iterations=` or `eta=`. A route that does not settle is never returned as if it had. `PATHFIND` reads the graph and never changes it. The route is a hypothesis about the data. Inspect the passages before drawing a conclusion. Search ties and randomized HNSW layers can change the exact graph, and with it the route.
 
 ## 5. Keep a conversation with the graph
 

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg role="img" aria-labelledby="title desc" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1120" height="566" viewBox="0 0 1120 566">
   <title id="title">From sea ice to the forest floor</title>
-  <desc id="desc">The 22 undirected edges from a field notes run. The highlighted path visits nodes 0, 3, 11 and 7.</desc>
+  <desc id="desc">The 22 undirected edges from a field notes run. The highlighted path visits nodes 0, 2, 11 and 7.</desc>
   <g id="Layer_1" data-name="Layer 1">
     <rect x="0" y="0" width="1120" height="566" fill="#0c2333"/>
     <text transform="matrix(1 0 0 1 44 46)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="16" font-weight="bold" fill="#61dec5"><tspan x="0" y="0">APEIRON / 02 / FIELD NOTES</tspan></text>
@@ -27,7 +27,7 @@
     <line x1="1076" y1="42" x2="1076" y2="36" fill="none" stroke="#355161" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
     <line x1="77" y1="211" x2="177" y2="165" fill="none" stroke="#588290" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
     <line x1="77" y1="211" x2="139" y2="343" fill="none" stroke="#588290" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-    <line x1="77" y1="211" x2="245" y2="251" fill="none" stroke="#588290" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="77" y1="211" x2="343" y2="181" fill="none" stroke="#588290" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
     <line x1="177" y1="165" x2="139" y2="343" fill="none" stroke="#588290" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
     <line x1="177" y1="165" x2="245" y2="251" fill="none" stroke="#588290" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
     <line x1="177" y1="165" x2="343" y2="181" fill="none" stroke="#588290" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
@@ -35,20 +35,20 @@
     <line x1="139" y1="343" x2="242" y2="437" fill="none" stroke="#588290" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
     <line x1="245" y1="251" x2="343" y2="181" fill="none" stroke="#588290" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
     <line x1="245" y1="251" x2="352" y2="351" fill="none" stroke="#588290" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-    <line x1="492" y1="367" x2="352" y2="351" fill="none" stroke="#588290" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-    <line x1="492" y1="367" x2="483" y2="295" fill="none" stroke="#588290" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-    <line x1="492" y1="367" x2="610" y2="453" fill="none" stroke="#588290" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="430" y1="440" x2="352" y2="351" fill="none" stroke="#588290" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="430" y1="440" x2="483" y2="295" fill="none" stroke="#588290" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="430" y1="440" x2="610" y2="453" fill="none" stroke="#588290" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
     <line x1="483" y1="295" x2="352" y2="351" fill="none" stroke="#588290" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
     <line x1="483" y1="295" x2="620" y2="265" fill="none" stroke="#588290" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-    <line x1="483" y1="295" x2="610" y2="453" fill="none" stroke="#588290" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="139" y1="343" x2="430" y2="440" fill="none" stroke="#588290" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
     <line x1="620" y1="265" x2="610" y2="453" fill="none" stroke="#588290" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
     <line x1="620" y1="265" x2="447" y2="196" fill="none" stroke="#588290" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
     <line x1="610" y1="453" x2="352" y2="351" fill="none" stroke="#588290" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
     <line x1="447" y1="196" x2="242" y2="437" fill="none" stroke="#588290" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-    <line x1="447" y1="196" x2="343" y2="181" fill="none" stroke="#588290" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="610" y1="453" x2="447" y2="196" fill="none" stroke="#588290" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
     <line x1="242" y1="437" x2="343" y2="181" fill="none" stroke="#588290" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-    <line x1="77" y1="211" x2="245" y2="251" fill="none" stroke="#ffbd6a" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
-    <line x1="245" y1="251" x2="352" y2="351" fill="none" stroke="#ffbd6a" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="77" y1="211" x2="139" y2="343" fill="none" stroke="#ffbd6a" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="139" y1="343" x2="352" y2="351" fill="none" stroke="#ffbd6a" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
     <line x1="352" y1="351" x2="610" y2="453" fill="none" stroke="#ffbd6a" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
     <circle cx="77" cy="211" r="20" fill="#0c2333"/>
     <circle cx="77" cy="211" r="16" fill="#ffbd6a" stroke="#ffbd6a" stroke-width="2.5"/>
@@ -57,14 +57,14 @@
     <circle cx="177" cy="165" r="16" fill="#143243" stroke="#61dec5" stroke-width="2.5"/>
     <text transform="matrix(1 0 0 1 177 171)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="17" font-weight="bold" fill="#61dec5" text-anchor="middle"><tspan x="0" y="0">1</tspan></text>
     <circle cx="139" cy="343" r="20" fill="#0c2333"/>
-    <circle cx="139" cy="343" r="16" fill="#143243" stroke="#61dec5" stroke-width="2.5"/>
-    <text transform="matrix(1 0 0 1 139 349)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="17" font-weight="bold" fill="#61dec5" text-anchor="middle"><tspan x="0" y="0">2</tspan></text>
+    <circle cx="139" cy="343" r="16" fill="#ffbd6a" stroke="#ffbd6a" stroke-width="2.5"/>
+    <text transform="matrix(1 0 0 1 139 349)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="17" font-weight="bold" fill="#0c2333" text-anchor="middle"><tspan x="0" y="0">2</tspan></text>
     <circle cx="245" cy="251" r="20" fill="#0c2333"/>
-    <circle cx="245" cy="251" r="16" fill="#ffbd6a" stroke="#ffbd6a" stroke-width="2.5"/>
-    <text transform="matrix(1 0 0 1 245 257)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="17" font-weight="bold" fill="#0c2333" text-anchor="middle"><tspan x="0" y="0">3</tspan></text>
-    <circle cx="492" cy="367" r="20" fill="#0c2333"/>
-    <circle cx="492" cy="367" r="16" fill="#143243" stroke="#61dec5" stroke-width="2.5"/>
-    <text transform="matrix(1 0 0 1 492 373)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="17" font-weight="bold" fill="#61dec5" text-anchor="middle"><tspan x="0" y="0">4</tspan></text>
+    <circle cx="245" cy="251" r="16" fill="#143243" stroke="#61dec5" stroke-width="2.5"/>
+    <text transform="matrix(1 0 0 1 245 257)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="17" font-weight="bold" fill="#61dec5" text-anchor="middle"><tspan x="0" y="0">3</tspan></text>
+    <circle cx="430" cy="440" r="20" fill="#0c2333"/>
+    <circle cx="430" cy="440" r="16" fill="#143243" stroke="#61dec5" stroke-width="2.5"/>
+    <text transform="matrix(1 0 0 1 430 446)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="17" font-weight="bold" fill="#61dec5" text-anchor="middle"><tspan x="0" y="0">4</tspan></text>
     <circle cx="483" cy="295" r="20" fill="#0c2333"/>
     <circle cx="483" cy="295" r="16" fill="#143243" stroke="#61dec5" stroke-width="2.5"/>
     <text transform="matrix(1 0 0 1 483 301)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="17" font-weight="bold" fill="#61dec5" text-anchor="middle"><tspan x="0" y="0">5</tspan></text>
@@ -94,8 +94,8 @@
     <text transform="matrix(1 0 0 1 795 240)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="22" font-weight="bold" fill="#faf3dd"><tspan x="0" y="0">Ice traps salt</tspan></text>
     <line x1="760" y1="303" x2="760" y2="363" fill="none" stroke="#ffbd6a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
     <circle cx="760" cy="297" r="17" fill="#ffbd6a"/>
-    <text transform="matrix(1 0 0 1 760 303)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="17" font-weight="bold" fill="#0c2333" text-anchor="middle"><tspan x="0" y="0">3</tspan></text>
-    <text transform="matrix(1 0 0 1 795 303)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="22" font-weight="bold" fill="#faf3dd"><tspan x="0" y="0">Meltwater feeds a river</tspan></text>
+    <text transform="matrix(1 0 0 1 760 303)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="17" font-weight="bold" fill="#0c2333" text-anchor="middle"><tspan x="0" y="0">2</tspan></text>
+    <text transform="matrix(1 0 0 1 795 303)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="22" font-weight="bold" fill="#faf3dd"><tspan x="0" y="0">Spray carries salt</tspan></text>
     <line x1="760" y1="366" x2="760" y2="426" fill="none" stroke="#ffbd6a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
     <circle cx="760" cy="360" r="17" fill="#ffbd6a"/>
     <text transform="matrix(1 0 0 1 760 366)" x="0" y="0" xml:space="preserve" font-family="Lato, Arial, sans-serif" font-size="17" font-weight="bold" fill="#0c2333" text-anchor="middle"><tspan x="0" y="0">11</tspan></text>

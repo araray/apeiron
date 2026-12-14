@@ -27,7 +27,7 @@ embed="python3 docs/examples/terms.py"
 | List current neighbors | `SELECT * FROM nodes WHERE connected_to(0)` |
 | Find hubs | `SELECT * FROM nodes WHERE hub()` |
 | Find strong links | `SELECT * FROM edges WHERE weight >= 0.8` |
-| Trace a route | `PATHFIND 0 TO 7 iterations=40 decay=0.05` |
+| Trace a route | `PATHFIND 0 TO 7 iterations=400 eta=0.2` |
 | Add proposals | `PREDICT threshold=0.2 max=3` |
 | Review them | `SELECT * FROM edges WHERE type = "Hallucinated"` |
 | Compute a partition | `COMMUNITY seed=7` |

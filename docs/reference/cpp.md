@@ -168,7 +168,8 @@ int main() {
     std::cout << proposals.proposals.size() << " proposals\n";
     systems::PhysarumSolver flow;
     auto result = flow.solve(graph, 0, 3);
-    for (auto node : result.primary_path) std::cout << node << ' ';
+    std::cout << systems::path_status_name(result.status) << ':';
+    for (auto node : result.primary_path) std::cout << ' ' << node;
     std::cout << '\n' << ui::render_graph(graph, 80, 32, {}, false) << '\n';
 }
 ```
@@ -176,16 +177,16 @@ int main() {
 | Need | Entry points |
 | --- | --- |
 | Distance kernels | [SimdVec](../../include/apeiron/core/SimdVec.hpp) exposes `distance_l2`, `distance_l2_sq`, `distance_cosine`, `distance_ip`, `dot_product`, `norm_sq`, `normalize` and `active_backend`. Pass matching float arrays and the element count. Kernels dispatch at runtime to the best SIMD tier the host CPU offers (scalar, AVX2, AVX-512 on x86-64; NEON on ARM64); `active_backend()` names the tier in use. |
-| Proposals and routes | [CannistraciHebbSystem](../../include/apeiron/systems/CannistraciHebb.hpp) separates `predict` and `predict_and_insert`. [PhysarumSolver](../../include/apeiron/systems/PhysarumSolver.hpp) mutates conductivity during `solve`. |
+| Proposals and routes | [CannistraciHebbSystem](../../include/apeiron/systems/CannistraciHebb.hpp) separates `predict` and `predict_and_insert`. [PhysarumSolver](../../include/apeiron/systems/PhysarumSolver.hpp) `solve` takes the graph by const reference and never changes it; check `result.status` (`ok()` is true for `Found` and `Identical`) before reading `primary_path`. |
 | Background scans | [AutomataRunner](../../include/apeiron/systems/AutomataRunner.hpp) borrows the graph. Use `run_once` or `start`, `last_result`, `scan_count` and `stop`. Coordinate all other graph access. |
 | Communities | [louvain](../../include/apeiron/systems/Louvain.hpp) returns labels and modularity. Use [topology writers](../../include/apeiron/systems/TopologyPersistence.hpp) to save reductions with node-to-entity translation. |
 | Clustering | [DBSCAN](../../include/apeiron/systems/DBSCAN.hpp) provides point, graph and subset modes. [Mapper](../../include/apeiron/systems/Mapper.hpp) takes a graph and scalar lens. |
-| Topology | [PersistentHomology](../../include/apeiron/systems/PersistentHomology.hpp) accepts vectors or distances. [SheafConsistency](../../include/apeiron/systems/SheafConsistency.hpp) accepts vector and neighbor callbacks. |
+| Topology | [PersistentHomology](../../include/apeiron/systems/PersistentHomology.hpp) accepts vectors or distances; `compute_persistence_report` adds the status (`Complete`, `Truncated`, `H1Refused`, `InvalidInput`), completed radius, counts and a suggested radius. Return `+inf` for a pair with no edge. [SheafConsistency](../../include/apeiron/systems/SheafConsistency.hpp) accepts vector and neighbor callbacks. |
 | Terminal | [BrailleCanvas](../../include/apeiron/ui/BrailleCanvas.hpp) draws dots and lines. [ForceLayout](../../include/apeiron/ui/ForceLayout.hpp) computes positions. [TuiApp](../../include/apeiron/ui/TuiApp.hpp), in the `apeiron_tui` target, binds graph, labels, node resolver and command handler. Keep their owners alive through `run`. |
 
 ## Persisted edges, durability and resize
 
-A writable session keeps two adjacency images: `graph()`, the working copy that `PREDICT`, `PATHFIND` and the automata change, and `committed_graph()`, what the edge store holds. Curation saves only the committed relations. To make the working graph durable, call `persist_edges()` explicitly; it returns true when the records were stored and the working graph becomes the committed relations. [EdgeStore::save_graph](../../include/apeiron/core/EdgeStore.hpp) is the lower-level entry point and also reports stored and duplicate-skipped counts. On open, a populated store is loaded into the graph directly and the k-NN rebuild stays a fallback for legacy arenas.
+A writable session keeps two adjacency images: `graph()`, the working copy that `PREDICT` and the automata change, and `committed_graph()`, what the edge store holds. Curation saves only the committed relations. To make the working graph durable, call `persist_edges()` explicitly; it returns true when the records were stored and the working graph becomes the committed relations. [EdgeStore::save_graph](../../include/apeiron/core/EdgeStore.hpp) is the lower-level entry point and also reports stored and duplicate-skipped counts. On open, a populated store is loaded into the graph directly and the k-NN rebuild stays a fallback for legacy arenas.
 
 ```cpp
 if (session.persist_edges())

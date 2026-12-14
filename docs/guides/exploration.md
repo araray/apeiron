@@ -70,7 +70,7 @@ Try `MAPPER lens=density intervals=4 overlap=0.6 eps=0.5 min_pts=2`. The lens ch
 ```sql
 CONSISTENCY threshold=1.0
 HOMOLOGY max_dim=1 sample=12
-PATHFIND 0 TO 7 iterations=40 decay=0.05
+PATHFIND 0 TO 7 iterations=400
 ```
 
 On the sample run, two nodes exceeded the consistency threshold. Inspect their passages and ask whether the vocabulary misses a synonym, merges unrelated senses or captures a genuine shift of topic. Homology describes components and loops across distances. The route describes a walk on the weighted graph. Neither output establishes factual agreement between the documents.

@@ -54,9 +54,8 @@ An attached HNSW index uses the persisted header. Rebuild into a fresh arena to 
 
 | Key | Default | Use |
 | --- | ---: | --- |
-| `physarum.iterations` | 100 | Relaxation and update rounds in `PATHFIND` |
-| `physarum.decay_rate` | 0.5 | CLI conductivity decay. A bare C++ `PhysarumConfig` starts at 0.1. |
-| `physarum.adaptation_step` | 0.1 | Maps to `adapt_rate` |
+| `physarum.iterations` | 200 | Cap on conductivity updates in `PATHFIND`; reaching it reports `not_converged` |
+| `physarum.eta` | 0.2 | Update step, 0 < eta ≤ 1. The retired `decay_rate` and `adaptation_step` keys are ignored with a warning. |
 | `community.max_iterations` | 20 | Louvain passes and level bound |
 | `community.convergence_theta` | 1e-7 | Minimum gain for continuing aggregation |
 | `community.seed` | 0 | Node visit order seed |

@@ -45,15 +45,15 @@ This applies to `NEAREST`. Text `SEARCH` and binary `query` use the index direct
 
 ## Pathfinding
 
-[PhysarumSolver](../../src/systems/PhysarumSolver.cpp) treats endpoints as fixed-pressure boundaries, by default 1 and 0. Internal nodes update their pressure from adjacent conductances using Gauss-Seidel sweeps. For length `L`, conductivity `D` and pressures `p`, each directed half-edge follows
+[PhysarumSolver](../../src/systems/PhysarumSolver.cpp) solves a fixed-throughput flow problem on a private copy of the edge data; the graph itself is never modified. Parallel links collapse to the shortest one, links of length zero merge their endpoints, and lengths are scaled by their median. The source injects one unit of flow, the sink removes it, and each iteration solves the grounded Laplacian for pressures in double precision (Jacobi-preconditioned conjugate gradient), checks flow conservation, then updates every conductivity:
 
 ```text
-G = D / max(L, 1e-9)
-Q = G × (p_source - p_target)
-D_next = max(min_conductivity, D + adapt_rate × (abs(Q) - decay_rate × D))
+G = D / L                         conductance of a link of length L
+Q = G × (p_u − p_v)               flow, with Σ Q = +1 at the source and −1 at the sink
+D_next = clip((1 − eta) × D + eta × |Q|, d_min, d_max)
 ```
 
-The extractor walks toward the lowest-pressure unvisited conductive neighbor, breaking pressure ties by higher conductivity. If it cannot reach the sink, it returns an empty path. This is a flow-based heuristic. It does not guarantee minimum total distance. The path score is the smallest conductivity on the route. Repeated solves can start from previous conductivities. Only eligible `Original` links on the selected path change their tag to `Physarum`.
+The field has converged when the largest relative change in `D` stays below `change_tol` for three consecutive updates. The route is then extracted with Dijkstra over links that carry flow from source to sink, and verified against the original graph. A result always carries a status: `found`, `identical`, `no_path`, `not_converged` (the iteration cap was reached; nothing is extracted), `numerical_failure`, `invalid_input` or `route_disconnected`. When several routes have equal length the flow splits between them and the field settles slowly, so the cap may need raising. The path score is the smallest conductivity on the route. Each solve starts afresh; no conductivity carries over between queries and no edge tag changes.
 
 ## Communities and overlapping clusters
 
@@ -76,7 +76,7 @@ Point-mode DBSCAN instead uses a maximum distance and can estimate a radius from
 
 For the field notes, `HOMOLOGY sample=12` produced one remaining component, no surviving loops and four finite dimension-one intervals in the reference run. This says no loop survived the full computed range. It does not imply every intermediate graph was acyclic.
 
-The executor measures Euclidean distances on available vectors. Without vectors it substitutes an edge length for directly adjacent nodes and 100 for other pairs. The algorithm examines pairs of the first sampled nodes, with default limits of 500,000 retained edges and 200,000 triangles. It keeps the smallest eligible distances when capped. Automatic threshold uses the largest retained distance. Sampling, caps and the threshold can all change which bars survive. Start small and vary one bound at a time.
+The executor measures Euclidean distances between the sampled vectors and refuses the query when a sampled node has no vector. Without vectors it builds a flag complex: an edge enters at its length, and a pair with no edge never enters. Distances must be finite or absent; NaN or negative values are refused. The computation is grade-complete. The default limits are 500,000 edges and 200,000 triangles. When the edge cap is reached, the whole grade at the cutoff is dropped and the report says `truncated`, with the radius through which the result is exact. Triangles are counted before any are built; if they exceed the cap, H₁ is refused (`h1_refused`), H₀ is still returned exactly, and the report suggests the largest threshold whose triangles fit. Ties are broken by vertex indices, so the barcode does not depend on input order. Sampling and the threshold still change which bars appear. Start small and vary one bound at a time.
 
 ## Sheaf consistency
 

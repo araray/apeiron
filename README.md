@@ -30,10 +30,10 @@ embed="python3 docs/examples/terms.py"
 "$aprn" ingest docs/examples/fieldnotes.jsonl -o "$arena" --config "$cfg" --embed-cmd "$embed"
 "$aprn" info "$arena"
 "$aprn" cql -f "$arena" --config "$cfg" --embed-cmd "$embed" 'SEARCH "ice ocean salt" k=3'
-"$aprn" cql -f "$arena" --config "$cfg" 'PATHFIND 0 TO 7 iterations=40 decay=0.05'
+"$aprn" cql -f "$arena" --config "$cfg" 'PATHFIND 0 TO 7'
 ```
 
-The two sea-ice notes share all three search terms. One run reached the forest through notes about meltwater and salt in soil. Another crossed a cloud and a forest canopy. The index uses randomized layers, and equally close passages can change the route. The [walkthrough](USAGE.md) explains how to read the route, change the graph and reproduce the run.
+The two sea-ice notes share all three search terms. The measured route reached the forest through ocean spray and salt in dry soil. The index uses randomized layers, and equally close passages can change the route. The [walkthrough](USAGE.md) explains how to read the route, change the graph and reproduce the run.
 
 ![A field note becomes a vector and an indexed entity. The session reconstructs its links.](docs/assets/workflow.svg)
 

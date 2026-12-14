@@ -8,3 +8,8 @@ graph_k = 4
 
 [community]
 seed = 7
+
+[physarum]
+# Two equal-length routes split the flow on this graph; the field needs
+# about 275 updates to settle, above the default cap of 200.
+iterations = 400
