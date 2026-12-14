@@ -276,6 +276,8 @@ LOAD "rows.csv" AS extra MAPPING "map.toml"
 
 Reads a document file and ingests it into the open arena through the session's embedding provider: texts are chunked (512-byte chunks with 64-byte overlap by default), embedded, adopted as entities and joined with kNN edges. `AS name` labels the load in the status message and the provenance line. `MAPPING "toml"` — an `aprn analyze`-shaped file — names the CSV text column, the metadata columns and optionally a float-array vector column. `DIM n` pins the embedding dimension: it must match the arena's, and it is required when neither the arena nor the provider carries one. A missing file or a dimension mismatch fails the statement, as does a `LOAD` after a mid-range `DELETE` (see [writable sessions](#writable-sessions)).
 
+`LOAD` takes the statement's stop request (Ctrl-C in the shell, an IPC cancel) and `query.deadline_ms`. They are checked after chunking and before each embedding, up to the point where the load publishes. A stopped `LOAD` fails with status `canceled` (or `limit` for the deadline) and a message starting `ingest stopped`. The arena and session are unchanged and no provenance line is written. Once the load has published, it runs to the end.
+
 ### LINK
 
 ```sql

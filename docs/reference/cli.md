@@ -78,6 +78,8 @@ The input is a file, a directory, or `-` for standard input. A file is read by i
 
 A successful run writes the built graph's edges to the persisted [edge store](../design/storage.md#edge-store) and reports the record count under `Edges persisted`. Reopening such an arena loads the edges directly instead of rebuilding the graph from HNSW.
 
+Ctrl-C asks the run to stop. A second Ctrl-C ends the process. The stop is checked after chunking and before each embedding, and the run stops before it publishes anything. Into an existing arena, a stop after that point waits for the run to finish, because the run extends the arena's index in place. A stopped run into an existing arena leaves it unchanged. A run that created its output file also stops during the index build and deletes the incomplete file. Either way the exit status is 130.
+
 ### Parallel ingestion
 
 `--threads N` (or `ingest.threads` in TOML) parallelizes the CPU-heavy ingestion stages — chunking, embedding and the HNSW searches that build the kNN graph — across N worker threads with per-thread buffers, while every arena write (blob appends, entity allocation, HNSW insertion, graph edges) stays on one serialized merge thread. A parallel run therefore writes the same arena content as a `--threads 1` run of the same input; between any two separately created arenas only the superblock creation timestamp and its checksum differ. Providers that spawn external processes (`--embed-cmd`) or read a matrix file (`--embeddings`) are not parallelized and keep every embed call serialized. N is clamped to hardware concurrency, 16 at most.
