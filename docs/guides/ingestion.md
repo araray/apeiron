@@ -63,6 +63,7 @@ Every ingest appends one run to a companion file beside the arena, `PATH.lineage
 - the chunker settings, the provider and the normalization policy, `aprn/norm/verbatim/1`. A passage's text is exactly its source bytes; nothing is rewritten.
 - each source stream: the file path and format, its SHA-256 and its length. For plain text the stream is the file itself. For CSV and JSONL it is one record's text, for Markdown, HTML and JSON the extracted text, and for PDF the `pdftotext` output. Offsets refer to that stream, never to the compressed file.
 - each passage: its entity, the half-open byte range `[begin, end)` in its stream, the SHA-256 of its text, and a passage key. The key digests the stream digest, the range and the text digest under the tag `aprn/passage/1`. It depends on content alone, so it is the same whichever order or batch the sources arrived in.
+- for a partial run (`aprn ingest --partial`, or `IngestConfig::partial`): `"partial": true` and a `rejected` count on the run line, then one `{"kind":"rejection"}` line per input row left out, with its source, row key (`line N`), stage and reason. A partial run's key covers the flag and the rejected rows. Without partial mode a rejected row fails the ingest and nothing is written.
 
 ```sh
 ./build/bin/aprn cite "$work/chunks.aprn" 0 3 --check-source

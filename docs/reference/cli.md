@@ -61,6 +61,7 @@ aprn ingest FILE|DIR|- [-o PATH] [--dim N] [--mapping FILE] [--text-col NAME]
 | `--text-col` | mapping, else `"text"` | Text column override (flag beats mapping beats default) |
 | `--ext` | unset | Comma-separated extension filter for directory ingestion |
 | `--dry-run` | off | Validate and summarize without writing |
+| `--partial` | off | Ingest the rows that can be read and record the rest. By default a JSONL line that is not a record with a text field fails the whole ingest before anything is written, naming the line. With `--partial` such rows are skipped, a warning names the first, and the lineage run is marked `"partial": true` with one `rejection` line per row (source, `line N`, stage, reason). Refused with `--embeddings`, whose rows would shift onto the wrong text |
 | `--chunk-size` | 512 | Target bytes per chunk |
 | `--chunk-overlap` | 64 | Reuse bytes from the preceding chunk |
 | `--graph-k` | 10 | HNSW hits requested per node when constructing the ingestion graph |
