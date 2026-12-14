@@ -183,6 +183,100 @@ std::optional<RecordedRun> last_recorded_run(const std::filesystem::path& arena_
     return last;
 }
 
+std::vector<RecordedRunSources> recorded_runs(const std::filesystem::path& arena_path)
+{
+    std::vector<RecordedRunSources> runs;
+    std::ifstream in(lineage_path(arena_path), std::ios::binary);
+    if (!in) return runs;
+    std::unordered_map<std::string, std::size_t> at;
+    std::string line;
+    while (std::getline(in, line)) {
+        const bool head = line.rfind("{\"kind\":\"run\"", 0) == 0;
+        const bool source = line.rfind("{\"kind\":\"source\"", 0) == 0;
+        if (!head && !source) continue;
+        try {
+            const auto v = confy::Value::parse(line);
+            const std::string run = v.at("run").get<std::string>();
+            if (head) {
+                RecordedRunSources r;
+                r.run = run;
+                r.provider = v.at("provider").get<std::string>();
+                const auto& c = v.at("chunker");
+                r.chunk_size = c.at("size").get<uint32_t>();
+                r.chunk_overlap = c.at("overlap").get<uint32_t>();
+                r.min_chunk_len = c.at("min").get<uint32_t>();
+                if (v.contains("profile")) {
+                    const auto& p = v.at("profile");
+                    RepresentationProfile pr;
+                    pr.id = p.at("id").get<std::string>();
+                    pr.producer = p.at("producer").get<std::string>();
+                    pr.model = p.at("model").get<std::string>();
+                    pr.dim = p.at("dim").get<uint32_t>();
+                    pr.scalar = p.at("scalar").get<std::string>();
+                    pr.metric = p.at("metric").get<std::string>();
+                    pr.normalization = p.at("normalization").get<std::string>();
+                    r.profile = std::move(pr);
+                }
+                // A repeated key (the same run replayed) keeps one entry.
+                if (at.emplace(run, runs.size()).second) runs.push_back(std::move(r));
+            } else if (const auto it = at.find(run); it != at.end()) {
+                runs[it->second].source_digests.push_back(v.at("sha256").get<std::string>());
+            }
+        } catch (const std::exception&) {
+            // A malformed line is no evidence of a published source.
+        }
+    }
+    return runs;
+}
+
+ResumePlan plan_resume(const std::vector<RecordedRunSources>& runs, uint32_t chunk_size,
+                       uint32_t chunk_overlap, uint32_t min_chunk_len,
+                       const RepresentationProfile& profile,
+                       const std::vector<std::string>& source_digests)
+{
+    ResumePlan plan;
+    plan.skip.assign(source_digests.size(), false);
+    if (runs.empty()) return plan;
+
+    const auto difference = [&](const RecordedRunSources& r) -> std::optional<std::string> {
+        if (r.chunk_size != chunk_size || r.chunk_overlap != chunk_overlap ||
+            r.min_chunk_len != min_chunk_len) {
+            return "chunker size/overlap/min " + std::to_string(r.chunk_size) + "/" +
+                   std::to_string(r.chunk_overlap) + "/" + std::to_string(r.min_chunk_len) +
+                   " vs " + std::to_string(chunk_size) + "/" + std::to_string(chunk_overlap) +
+                   "/" + std::to_string(min_chunk_len);
+        }
+        if (r.profile) return profile_drift(*r.profile, profile);
+        if (r.provider != profile.producer) {
+            return "producer " + r.provider + " vs " + profile.producer;
+        }
+        return std::nullopt;
+    };
+    if (const auto diff = difference(runs.back())) {
+        plan.refusal = "resume refused: this run differs from the arena's last run (" + *diff +
+                       "); its recorded sources were not produced the same way (spec ING-03). "
+                       "Ingest without --resume into a new arena";
+        return plan;
+    }
+    std::unordered_map<std::string, std::size_t> recorded;  // digest -> run index
+    for (std::size_t i = 0; i < runs.size(); ++i) {
+        if (difference(runs[i])) continue;
+        for (const auto& d : runs[i].source_digests) recorded.emplace(d, i);
+    }
+    std::vector<bool> receipt(runs.size(), false);
+    for (std::size_t i = 0; i < source_digests.size(); ++i) {
+        const auto it = recorded.find(source_digests[i]);
+        if (it == recorded.end()) continue;
+        plan.skip[i] = true;
+        ++plan.skipped;
+        receipt[it->second] = true;
+    }
+    for (std::size_t i = 0; i < runs.size(); ++i) {
+        if (receipt[i]) plan.receipts.push_back(runs[i].run);
+    }
+    return plan;
+}
+
 bool append_lineage(const std::filesystem::path& arena_path, const LineageRun& run,
                     std::string* error)
 {

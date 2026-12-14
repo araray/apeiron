@@ -16,6 +16,7 @@
 #include "apeiron/core/Interrupt.hpp"
 #include "apeiron/core/SearchHarness.hpp"
 #include "apeiron/systems/Lineage.hpp"
+#include "apeiron/core/Digest.hpp"
 #include "apeiron/Apeiron.hpp"
 // T2-06: schema discovery for `aprn analyze`
 #include "apeiron/systems/SchemaDiscoverer.hpp"
@@ -1651,7 +1652,7 @@ int cmd_ingest(int argc, char *argv[]) {
   if (argc < 3) {
     std::cerr << "Error: usage: aprn ingest <file|dir|-> [-o arena.aprn] "
                  "[--dim N] [--mapping map.toml] [--text-col NAME] "
-                 "[--ext .json,.csv] [--dry-run] [--partial] [--chunk-size N] "
+                 "[--ext .json,.csv] [--dry-run] [--partial] [--resume] [--chunk-size N] "
                  "[--threads N] [--config path]\n";
     return 1;
   }
@@ -1690,6 +1691,7 @@ int cmd_ingest(int argc, char *argv[]) {
   bool dim_explicit = false;
   bool dry_run = false;
   bool partial = false;  // ING-01: --partial records rejected rows instead of failing
+  bool resume = false;   // ING-03: --resume skips sources already published
   std::vector<apeiron::systems::IngestRejection> rejections;
   std::string mapping_path;
   std::string text_col_override;
@@ -1803,6 +1805,8 @@ int cmd_ingest(int argc, char *argv[]) {
       while (std::getline(exts, token, ',')) {
         ext_filter.push_back(token);
       }
+    } else if (arg == "--resume") {
+      resume = true;
     } else if (arg == "--partial") {
       partial = true;
     } else if (arg == "--dry-run") {
@@ -1838,6 +1842,12 @@ int cmd_ingest(int argc, char *argv[]) {
     std::cerr << "Error: --partial cannot be combined with --embeddings: the matrix "
                  "rows are served in order, and a rejected input row would shift "
                  "every later vector\n";
+    return 1;
+  }
+  if (resume && embed_provider == "file") {
+    std::cerr << "Error: --resume cannot be combined with --embeddings: the matrix "
+                 "rows are served in order, and a skipped source would shift every "
+                 "later vector\n";
     return 1;
   }
   if (input_path == "-") {
@@ -2083,6 +2093,47 @@ int cmd_ingest(int argc, char *argv[]) {
     icfg.partial = partial;
     icfg.embed_model = emodel_name;  // ING-04 representation profile
     icfg.rejections = rejections;
+
+    // ING-03: --resume treats the lineage ledger as the checkpoint. Sources
+    // a compatible earlier run published are skipped; a changed chunker or
+    // representation profile refuses; an input already fully recorded is a
+    // receipt and writes nothing. Decided before any write.
+    if (resume && arena_exists) {
+      std::vector<std::string> digests;
+      digests.reserve(documents.size());
+      for (const auto &d : documents) {
+        digests.push_back(apeiron::core::to_hex(apeiron::core::Sha256::of(d.text)));
+      }
+      const auto plan = apeiron::systems::plan_resume(
+          apeiron::systems::recorded_runs(output_path), chunk_size, chunk_overlap,
+          min_chunk_len, apeiron::systems::representation_profile(*embedder, icfg), digests);
+      if (!plan.refusal.empty()) {
+        std::cerr << "Error: " << plan.refusal << "\n";
+        return 1;
+      }
+      const auto receipts = [&plan]() {
+        std::string out;
+        for (const auto &r : plan.receipts) out += (out.empty() ? "" : ", ") + r.substr(0, 16);
+        return out;
+      };
+      if (plan.skipped == documents.size()) {
+        std::cout << "Nothing to ingest: all " << documents.size()
+                  << " source(s) are already recorded (run " << receipts()
+                  << "); the arena is unchanged.\n";
+        return 0;
+      }
+      if (plan.skipped > 0) {
+        std::vector<apeiron::systems::StructuredDocument> rest;
+        rest.reserve(documents.size() - plan.skipped);
+        for (std::size_t i = 0; i < documents.size(); ++i) {
+          if (!plan.skip[i]) rest.push_back(std::move(documents[i]));
+        }
+        std::cout << "  Resume:       " << plan.skipped << " of " << documents.size()
+                  << " source(s) already recorded (run " << receipts() << "); ingesting "
+                  << rest.size() << "\n";
+        documents = std::move(rest);
+      }
+    }
 
     // ARC-03: Ctrl-C asks the run to stop (a second press kills). A stop
     // before the pipeline publishes leaves an existing arena unchanged; a

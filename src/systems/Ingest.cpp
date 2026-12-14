@@ -1955,9 +1955,11 @@ const char* metric_label(core::simd::Metric m) noexcept {
     return "unknown";
 }
 
+}  // namespace
+
 /// The profile this run's vectors are produced under (ING-04).
-RepresentationProfile run_profile(const EmbeddingProvider& embedder,
-                                  const IngestConfig& config) {
+RepresentationProfile representation_profile(const EmbeddingProvider& embedder,
+                                             const IngestConfig& config) {
     RepresentationProfile p;
     p.producer = std::string(embedder.name());
     p.model = config.embed_model.empty() ? embedder.model_identity() : config.embed_model;
@@ -1967,8 +1969,6 @@ RepresentationProfile run_profile(const EmbeddingProvider& embedder,
     fill_profile_id(p);
     return p;
 }
-
-}  // namespace
 
 // ============================================================================
 // IngestPipeline
@@ -2056,7 +2056,7 @@ IngestPipeline::ingest_structured(
     // its last recorded run; refused here, before any write. An arena
     // without a companion (or one whose runs predate profiles and name
     // the same provider) has nothing to compare and proceeds.
-    const RepresentationProfile profile = run_profile(*embedder_, config_);
+    const RepresentationProfile profile = representation_profile(*embedder_, config_);
     if (arena_.superblock().entity_count > 0) {
         if (const auto last = last_recorded_run(arena_.path())) {
             std::optional<std::string> drift;

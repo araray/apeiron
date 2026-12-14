@@ -42,6 +42,7 @@
 #include "apeiron/core/HyperArena.hpp"
 #include "apeiron/core/OpControl.hpp"
 #include "apeiron/core/Types.hpp"
+#include "apeiron/systems/Lineage.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -579,6 +580,11 @@ struct IngestConfig {
     /// profile_drift() in Lineage.hpp): the check runs before any write.
     std::string embed_model{};
 };
+
+/// The representation profile a run with `embedder` under `config`
+/// records and is checked against (ING-04; see Lineage.hpp).
+[[nodiscard]] RepresentationProfile representation_profile(const EmbeddingProvider& embedder,
+                                                           const IngestConfig& config);
 
 /// Prefix of the error a stopped ingest returns.
 inline constexpr std::string_view kIngestStoppedPrefix = "ingest stopped";

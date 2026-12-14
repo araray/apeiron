@@ -123,6 +123,46 @@ struct RecordedRun {
 [[nodiscard]] std::optional<RecordedRun> last_recorded_run(
     const std::filesystem::path& arena_path);
 
+/// What a resume needs from one recorded run (ING-03).
+struct RecordedRunSources {
+    std::string run;
+    std::string provider;
+    uint32_t chunk_size = 0;
+    uint32_t chunk_overlap = 0;
+    uint32_t min_chunk_len = 0;
+    std::optional<RepresentationProfile> profile;
+    std::vector<std::string> source_digests;  ///< In source order
+};
+
+/// Every run in `<arena>.lineage.jsonl` with its configuration and source
+/// digests, in file order; empty when the companion is absent.
+[[nodiscard]] std::vector<RecordedRunSources> recorded_runs(
+    const std::filesystem::path& arena_path);
+
+/// The checkpoint decision for `aprn ingest --resume` (spec ING-03, and
+/// ING-04's replay rule). The lineage ledger is the checkpoint: a published
+/// run recorded its configuration and the digest of every source stream.
+///   - A source whose digest a compatible run recorded is skipped.
+///   - A run is compatible when its chunker settings are this run's and
+///     its profile does not drift from this one (profile_drift; runs
+///     before profiles compare provider names).
+///   - When the arena's last run is not compatible, the input or provider
+///     identity changed: resume is refused, naming the difference.
+/// When every source is skipped the replay is a receipt: nothing is
+/// written, and `receipts` names the runs that hold them.
+struct ResumePlan {
+    std::string refusal;            ///< Non-empty: do not run
+    std::vector<bool> skip;         ///< Per input source
+    std::size_t skipped = 0;
+    std::vector<std::string> receipts;  ///< Runs that recorded a skipped source, in file order
+};
+
+[[nodiscard]] ResumePlan plan_resume(const std::vector<RecordedRunSources>& runs,
+                                     uint32_t chunk_size, uint32_t chunk_overlap,
+                                     uint32_t min_chunk_len,
+                                     const RepresentationProfile& profile,
+                                     const std::vector<std::string>& source_digests);
+
 /// One rejected input row of a partial run (ING-01).
 struct LineageRejection {
     std::string source;
