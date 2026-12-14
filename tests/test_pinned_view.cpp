@@ -189,6 +189,30 @@ TEST_F(PinnedViewTest, PinnedReadsSurviveEveryKindOfChange)
     EXPECT_EQ(ex.run("STATS").generation, pinned_gen);
 }
 
+TEST_F(PinnedViewTest, PinnedMetadataKeepsThePinnedValues)
+{
+    // Review 7fea3c6 finding 05: a selection over a metadata field must
+    // answer from the pinned generation's values.
+    ASSERT_TRUE(systems::edit_meta(*session_, session_->entity_of(1), R"({"year":2019})")
+                    .has_value());
+    auto view = session_->pin();
+    const std::string q = "SELECT * FROM nodes WHERE metadata[\"year\"] > 2020";
+    const std::string before = run_pinned(*view, q);
+    EXPECT_NE(before.find("0 node"), std::string::npos) << before;
+    EXPECT_NE(run_pinned(*view, "SELECT * FROM nodes WHERE metadata[\"year\"] = 2019").find("1 node"),
+              std::string::npos);
+
+    ASSERT_TRUE(systems::edit_meta(*session_, session_->entity_of(1), R"({"year":2026})")
+                    .has_value());
+    // The live session sees the edit and a new generation ...
+    query::Executor owner(session_->executor_context());
+    EXPECT_NE(owner.run(q).format().find("1 node"), std::string::npos);
+    EXPECT_GT(session_->identity().generation, view->generation());
+    // ... the old pin answers exactly as before, and a new pin sees it.
+    EXPECT_EQ(run_pinned(*view, q), before);
+    EXPECT_NE(run_pinned(*session_->pin(), q).find("1 node"), std::string::npos);
+}
+
 TEST_F(PinnedViewTest, PinnedExecutorRefusesEveryEffect)
 {
     auto view = session_->pin();
