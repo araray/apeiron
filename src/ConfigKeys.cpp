@@ -65,7 +65,7 @@ const std::vector<std::string_view>& known_config_keys()
             "viz.max_visible_edges", "viz.edge_width_base", "viz.edge_width_physarum_scale",
             "viz.edge_dash_length", "viz.edge_dash_gap", "viz.node_radius_base",
             "viz.node_radius_degree_scale", "viz.node_border_width",
-            "viz.node_border_width_selected", "viz.export_format",
+            "viz.node_border_width_selected", "viz.export_format", "viz.reduce_motion",
         };
         std::sort(k.begin(), k.end());
         return k;

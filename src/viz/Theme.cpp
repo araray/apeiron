@@ -129,10 +129,37 @@ Theme solarized_theme() {
     return t;
 }
 
+Theme high_contrast_theme() {
+    Theme t;
+    t.name = "high-contrast";
+    t.background = rgb(0x000000);
+    t.panel_bg   = rgb(0x000000, 1.0f);
+    t.text      = rgb(0xFFFFFF);
+    t.text_dim  = rgb(0xE0E0E0);
+    t.border   = rgb(0xFFFFFF);
+    t.node_default     = rgb(0xFFFFFF);
+    t.node_selected   = rgb(0xFFFF00);
+    t.node_hovered    = rgb(0xFFFFFF, 0.5f);
+    t.edge_original     = rgb(0xFFFFFF);
+    t.edge_hnsw         = rgb(0x00FFFF);
+    t.edge_hallucinated = rgb(0xFF00FF);
+    t.edge_physarum     = rgb(0xFFFF00);
+    t.sheaf_consistent = rgb(0x00FF00);
+    t.sheaf_warning    = rgb(0xFFFF00);
+    t.sheaf_flagged    = rgb(0xFF3030);
+    t.pers_dim0 = rgb(0x00FFFF);
+    t.pers_dim1 = rgb(0xFF00FF);
+    t.plot_bg   = rgb(0x000000);
+    t.plot_grid = rgb(0x808080);
+    return t;
+}
+
 const Theme& theme_by_name(std::string_view name) {
     static const Theme dark = dark_theme();
     static const Theme light = light_theme();
     static const Theme solarized = solarized_theme();
+    static const Theme high_contrast = high_contrast_theme();
+    if (name == "high-contrast") return high_contrast;
     if (name == "light") return light;
     if (name == "solarized") return solarized;
     return dark;

@@ -193,11 +193,14 @@ struct Theme {
 };
 
 /// Built-in theme names, in cycle order (§4.7: "selectable at runtime").
-inline constexpr const char* kThemeNames[] = {"dark", "light", "solarized"};
-inline constexpr int kThemeCount = 3;
+inline constexpr const char* kThemeNames[] = {"dark", "light", "solarized", "high-contrast"};
+inline constexpr int kThemeCount = 4;
 
 [[nodiscard]] Theme dark_theme();    // Default (§4.7: #0A0E1A canvas)
 [[nodiscard]] Theme light_theme();
+/// Black canvas, white text and fully saturated, mutually distinct edge and
+/// status colors (spec v1.1 "Offer high contrast").
+[[nodiscard]] Theme high_contrast_theme();
 [[nodiscard]] Theme solarized_theme();
 
 /// Palette lookup by [viz] theme key; unknown names fall back to dark.

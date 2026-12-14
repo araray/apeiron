@@ -111,6 +111,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <cstddef>
 #include <cstdio>
 #include <expected>
@@ -147,6 +148,9 @@ struct VizConfig {
     double layout_theta = 0.0;
 
     int layout_steps_per_frame = 1;  // clamped to ≥ 1 on load
+    // No-motion mode: the layout settles before it is shown and camera
+    // moves jump instead of easing (spec v1.1 "Visual language").
+    bool reduce_motion = false;
 
     // §4.1.4 semantic zoom + LOD caps (renderer seam — see below).
     double zoom_threshold_overview = 0.1;
@@ -216,6 +220,7 @@ VizConfig load_viz_config(const std::string& config_path_arg) {
           {"default_layout", "fruchterman_reingold"},
           {"layout_theta", 0.0},
           {"layout_steps_per_frame", 1},
+          {"reduce_motion", false},
           {"zoom_threshold_overview", 0.1},
           {"zoom_threshold_labels", 2.0},
           {"zoom_threshold_detail", 10.0},
@@ -258,6 +263,9 @@ VizConfig load_viz_config(const std::string& config_path_arg) {
     v.layout_theta = conf_double(cfg, "viz.layout_theta", v.layout_theta);
     v.layout_steps_per_frame =
         conf_int(cfg, "viz.layout_steps_per_frame", v.layout_steps_per_frame);
+    if (const auto rm = cfg.get_optional("viz.reduce_motion"); rm && rm->is_boolean()) {
+        v.reduce_motion = rm->get<bool>();
+    }
     v.zoom_threshold_overview =
         conf_double(cfg, "viz.zoom_threshold_overview", v.zoom_threshold_overview);
     v.zoom_threshold_labels =
@@ -488,12 +496,17 @@ void step_layout(GraphSnapshot& snap, LayoutRunner& lr,
             .count();
     };
 
-    const int wanted = single_frame ? 1 : cfg.layout_steps_per_frame;
+    // No-motion mode settles the layout in one go (no frame budget), so
+    // nodes never drift on screen; --check keeps its single step.
+    const bool settle = cfg.reduce_motion && !single_frame;
+    const int wanted = single_frame ? 1
+                     : settle      ? std::numeric_limits<int>::max()
+                                   : cfg.layout_steps_per_frame;
     int steps = 0;
     while (steps < wanted) {
         // At least one step per frame while converging (§3.2); after
         // that, stop mid-batch when the budget is exhausted.
-        if (steps > 0 && spent_ms() >= kBudgetMs) break;
+        if (!settle && steps > 0 && spent_ms() >= kBudgetMs) break;
         lr.layout.step();
         ++steps;
         lr.iteration = lr.layout.iteration();
@@ -1505,6 +1518,8 @@ int main(int argc, char* argv[]) {
     bool check_only = false;
     bool have_width = false;
     bool have_height = false;
+    bool cli_reduce_motion = false;
+    bool cli_high_contrast = false;
     int cli_width = 0;
     int cli_height = 0;
     for (int i = 1; i < argc; ++i) {
@@ -1521,9 +1536,14 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--height" && i + 1 < argc) {
             cli_height = std::atoi(argv[++i]);
             have_height = true;
+        } else if (arg == "--reduce-motion") {
+            cli_reduce_motion = true;
+        } else if (arg == "--high-contrast") {
+            cli_high_contrast = true;
         } else if (arg == "--help" || arg == "-h") {
             std::puts("usage: aprn-viz [snapshot.aprn-snap] [--config PATH] "
-                      "[--connect PATH] [--width N --height N] [--check]");
+                      "[--connect PATH] [--width N --height N] [--reduce-motion] "
+                      "[--high-contrast] [--check]");
             return 0;
         } else {
             snapshot_path = arg;
@@ -1539,7 +1559,8 @@ int main(int argc, char* argv[]) {
             return 1;
         }
     }
-    const VizConfig cfg = load_viz_config(config_path_arg);
+    VizConfig cfg = load_viz_config(config_path_arg);
+    if (cli_reduce_motion) cfg.reduce_motion = true;
 
     AppState app;
     // §4.7 theme persistence: the sidecar next to the loaded config
@@ -1558,7 +1579,10 @@ int main(int argc, char* argv[]) {
             }
         }
     }
+    // Accessibility flags win over the config and the remembered theme.
+    if (cli_high_contrast) theme_name = "high-contrast";
     app.theme_index = theme_index_of(theme_name);
+    app.camera.reduce_motion = cfg.reduce_motion;
     if (!snapshot_path.empty()) {
         auto snap = load_snapshot(snapshot_path);
         if (!snap) {

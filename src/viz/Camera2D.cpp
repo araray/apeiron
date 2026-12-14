@@ -91,6 +91,13 @@ void Camera2D::zoom_at(float factor, float anchor_sx, float anchor_sy,
 
 void Camera2D::animate_to(float target_x, float target_y, float target_zoom,
                           uint32_t frames) noexcept {
+    if (reduce_motion) {
+        center_x = target_x;
+        center_y = target_y;
+        zoom = clamp_zoom(target_zoom);
+        anim_frames_ = 0;
+        return;
+    }
     anim_start_x_ = center_x;
     anim_start_y_ = center_y;
     anim_start_zoom_ = zoom;

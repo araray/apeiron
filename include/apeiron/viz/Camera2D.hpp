@@ -46,6 +46,9 @@ public:
     float min_zoom   = 0.01f;  ///< Minimum zoom (overview)
     float max_zoom   = 100.0f; ///< Maximum zoom (single-node)
     float zoom_speed  = 0.15f;  ///< Per-scroll-tick zoom factor (app-side)
+    /// No-motion mode (spec v1.1 "Visual language"): animate_to() jumps to
+    /// its target at once instead of easing over frames.
+    bool  reduce_motion = false;
 
     // -- Transforms ----------------------------------------------------------
     //
