@@ -2233,6 +2233,19 @@ IngestPipeline::ingest_structured(
         return std::unexpected("No text chunks produced from input");
     }
 
+    // ARC-03 stop checks. Until the text table publishes (Step 3b) the
+    // only arena writes are this run's vector blobs, which a stop rewinds.
+    const uint64_t blob_used_at_start = arena_.superblock().blob_heap_used;
+    const auto stopped = [&](const char* where) -> std::optional<std::string> {
+        const core::StopReason why = config_.control.check();
+        if (why == core::StopReason::None) return std::nullopt;
+        arena_.blob_rewind(blob_used_at_start);
+        return std::string(kIngestStoppedPrefix) + " (" +
+               (why == core::StopReason::Cancelled ? "cancelled" : "deadline") +
+               ") " + where + "; the arena is unchanged";
+    };
+    if (auto s = stopped("after chunking")) return std::unexpected(*s);
+
     const std::size_t vec_bytes =
         static_cast<std::size_t>(dim) * sizeof(float);
     auto total_chunks = static_cast<uint32_t>(all_chunks.size());
@@ -2263,6 +2276,7 @@ IngestPipeline::ingest_structured(
         std::atomic<uint32_t> failed_chunk{
             std::numeric_limits<uint32_t>::max()};
         run_units(threads, total_chunks, [&](uint32_t i) {
+            if (config_.control.check() != core::StopReason::None) return;
             float* out =
                 embeddings.data() + static_cast<std::size_t>(i) * dim;
             if (from_input[i]) {
@@ -2282,6 +2296,7 @@ IngestPipeline::ingest_structured(
         });
         const uint32_t failed =
             failed_chunk.load(std::memory_order_relaxed);
+        if (auto s = stopped("while embedding")) return std::unexpected(*s);
         if (failed != std::numeric_limits<uint32_t>::max()) {
             return std::unexpected("Embedding failed at chunk " +
                                    std::to_string(failed));
@@ -2308,6 +2323,7 @@ IngestPipeline::ingest_structured(
         prior_vector_base_ = arena_.superblock().vector_base_offset;
         vec_blob_base_ = arena_.superblock().blob_heap_used;
         for (uint32_t i = 0; i < total_chunks; ++i) {
+            if (auto s = stopped("while embedding")) return std::unexpected(*s);
             const StructuredDocument& doc =
                 documents[all_chunks[i].source_index];
             if (!doc.embedding.empty()) {
@@ -2330,6 +2346,9 @@ IngestPipeline::ingest_structured(
             }
         }
     }
+
+    // Last stop point before anything publishes.
+    if (auto s = stopped("before the text table")) return std::unexpected(*s);
 
     // Step 3: Store all text chunks AFTER the vector block.
     text_blob_base_ = arena_.superblock().blob_heap_used;
@@ -2465,7 +2484,18 @@ IngestPipeline::ingest_structured(
         arena_, config_.hnsw, get_vec);
 
     // Insert all entities into the HNSW index (keyed by arena entity id)
+    constexpr uint32_t kInsertBatch = 64;  // ARC-03: check between HNSW batches
     for (uint32_t i = 0; i < result.entities_stored; ++i) {
+        if (config_.stop_in_index_build && i % kInsertBatch == 0) {
+            if (const auto why = config_.control.check(); why != core::StopReason::None) {
+                return std::unexpected(
+                    std::string(kIngestStoppedPrefix) + " (" +
+                    (why == core::StopReason::Cancelled ? "cancelled" : "deadline") +
+                    ") during the index build after " + std::to_string(i) + " of " +
+                    std::to_string(result.entities_stored) +
+                    " inserts; the output is incomplete");
+            }
+        }
         auto node = hnsw_->insert(entity_ids_[i]);
         if (!node) {
             // Index full — stop inserting

@@ -453,11 +453,13 @@ struct ExecutorContext {
     AddNoteHook add_note = nullptr;
 
     /// LOAD "path" [AS label] [MAPPING "toml"] [DIM n] — ingests a file
-    /// into the session's arena through the ingest pipeline.
+    /// into the session's arena through the ingest pipeline. `control` is
+    /// the statement's stop token and deadline (ARC-03): a stop before the
+    /// pipeline publishes leaves the arena unchanged.
     using LoadHook = std::function<
         MutationResult(const std::string& path, const std::string& label,
                          const std::string& mapping_path, bool has_dim,
-                         uint32_t dim)>;
+                         uint32_t dim, const core::OpControl& control)>;
     LoadHook load = nullptr;
 
     // -- Session hook (Apeiron-Viz interchange surface) ----------------------

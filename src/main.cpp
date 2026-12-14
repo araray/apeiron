@@ -2005,6 +2005,20 @@ int cmd_ingest(int argc, char *argv[]) {
     if (!hnsw_config_ok(icfg.hnsw, apply_hnsw_selection(cfg, icfg.hnsw))) return 1;
     icfg.threads = threads;
 
+    // ARC-03: Ctrl-C asks the run to stop (a second press kills). A stop
+    // before the pipeline publishes leaves an existing arena unchanged; a
+    // fresh output file this run created also stops during the index
+    // build and is deleted.
+    apeiron::core::InterruptScope interrupt;
+    icfg.control.stop = interrupt.token();
+    icfg.stop_in_index_build = !arena_exists;
+    const auto report_stop = [&]() {
+      std::cerr << "\nIngest stopped (interrupted); "
+                << (arena_exists ? "the arena is unchanged"
+                                 : "the incomplete output was removed")
+                << ".\n";
+      return 130;
+    };
     if (populated_target) {
       // §18 re-ingest route: merge into the populated arena through a
       // writable session — the adopt repacks the canonical vector block,
@@ -2041,6 +2055,7 @@ int cmd_ingest(int argc, char *argv[]) {
                       << " entities" << std::flush;
           });
       if (!result) {
+        if (interrupt.interrupted()) return report_stop();
         std::cerr << "\nError: " << result.error() << "\n";
         return 1;
       }
@@ -2074,6 +2089,16 @@ int cmd_ingest(int argc, char *argv[]) {
           .size_mb = arena_size,
           .entity_capacity = arena_cap,
       };
+      // Declared before the arena so it runs after the arena unmaps.
+      struct RemoveOnExit {
+        std::string path;
+        bool armed = false;
+        ~RemoveOnExit() {
+          if (!armed) return;
+          std::error_code ec;
+          std::filesystem::remove(path, ec);
+        }
+      } discard{output_path};
       apeiron::core::HyperArena arena(arena_opts);
 
       apeiron::systems::IngestPipeline pipeline(arena, std::move(embedder),
@@ -2085,6 +2110,10 @@ int cmd_ingest(int argc, char *argv[]) {
 
       auto result = pipeline.ingest_structured(documents);
       if (!result) {
+        if (interrupt.interrupted()) {
+          discard.armed = !arena_exists;
+          return report_stop();
+        }
         std::cerr << "\nError: " << result.error() << "\n";
         return 1;
       }
@@ -2873,8 +2902,10 @@ void wire_mutation_hooks(apeiron::query::ExecutorContext &ctx,
   };
   ctx.load = [&session](const std::string &path, const std::string &label,
                        const std::string &mapping_path, bool has_dim,
-                       uint32_t dim) -> ExecutorContext::MutationResult {
-    return session.load_file(path, label, mapping_path, has_dim, dim);
+                       uint32_t dim,
+                       const apeiron::core::OpControl &control)
+      -> ExecutorContext::MutationResult {
+    return session.load_file(path, label, mapping_path, has_dim, dim, control);
   };
   ctx.set_metadata = [&session](
       apeiron::EntityId id,

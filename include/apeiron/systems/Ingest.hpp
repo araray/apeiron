@@ -40,6 +40,7 @@
 #include "apeiron/core/Graph.hpp"
 #include "apeiron/core/HNSWIndex.hpp"
 #include "apeiron/core/HyperArena.hpp"
+#include "apeiron/core/OpControl.hpp"
 #include "apeiron/core/Types.hpp"
 
 #include <cstddef>
@@ -516,7 +517,24 @@ struct IngestConfig {
     /// writes — when the live entity ids are not a hole-free 0..N-1
     /// range, which the repack's eid-indexed layout requires.
     bool merge_populated = true;
+
+    /// Stop token and deadline (spec ARC-03). The run checks them after
+    /// chunking, before each embedding and before the first write that
+    /// publishes anything (the text table and superblock bases). A stop
+    /// there rewinds this run's vector blobs and returns an error that
+    /// starts with "ingest stopped": the arena is as it was. After that
+    /// point the run completes, because it extends the published HNSW
+    /// index in place, unless `stop_in_index_build` is set.
+    core::OpControl control{};
+
+    /// Also honor a stop between HNSW insert batches. Only for an output
+    /// the caller will discard on a stop (a fresh file `aprn ingest`
+    /// created): the arena is left incomplete.
+    bool stop_in_index_build = false;
 };
+
+/// Prefix of the error a stopped ingest returns.
+inline constexpr std::string_view kIngestStoppedPrefix = "ingest stopped";
 
 /// Result of an ingestion run.
 struct IngestResult {

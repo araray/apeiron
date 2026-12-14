@@ -1000,7 +1000,7 @@ query::ExecutorContext::MutationResult
 ArenaSession::load_file(const std::string& path,
                         const std::string& label,
                         const std::string& mapping_path, bool has_dim,
-                        uint32_t dim) {
+                        uint32_t dim, const core::OpControl& control) {
     if (!arena_) {
         return std::unexpected(std::string{"session is not initialized"});
     }
@@ -1053,6 +1053,7 @@ ArenaSession::load_file(const std::string& path,
     icfg.merge_populated = false;  // adopt_ingest merges after the run
     icfg.hnsw.dim = provider_dim;
     icfg.hnsw.seed = 42;  // deterministic layer assignment (CLI default)
+    icfg.control = control;
     systems::IngestPipeline pipeline(
         *arena_, make_embedder(provider_dim), icfg);
     auto result = pipeline.ingest_file(path, mapping);

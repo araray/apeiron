@@ -2713,7 +2713,7 @@ QueryResult Executor::exec_load(const LoadStmt& stmt) {
     auto r = ctx_.load(stmt.path,
                           stmt.has_label ? stmt.label : std::string{},
                           stmt.has_mapping ? stmt.mapping_path : std::string{},
-                          stmt.has_dim, stmt.dim);
+                          stmt.has_dim, stmt.dim, op_);
     if (!r) {
         return QueryResult{.success = false, .message = r.error(), .data = {}};
     }

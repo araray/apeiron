@@ -350,9 +350,14 @@ public:
     /// not contiguous: the canonical vector block cannot be laid out for
     /// them, so the session stays un-re-indexed and the arena should be
     /// reopened.
+    ///
+    /// `control` stops the run (ARC-03) up to the point where the pipeline
+    /// publishes; a stopped LOAD fails with "ingest stopped ..." and the
+    /// arena and session are unchanged.
     [[nodiscard]] query::ExecutorContext::MutationResult load_file(
         const std::string& path, const std::string& label,
-        const std::string& mapping_path, bool has_dim, uint32_t dim);
+        const std::string& mapping_path, bool has_dim, uint32_t dim,
+        const core::OpControl& control = {});
 
     /// INSERT NODE "text" [VECTOR [..]] [METADATA "json"] on a writable
     /// session: one new entity from `text` through the real pipeline

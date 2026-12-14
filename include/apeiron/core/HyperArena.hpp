@@ -87,6 +87,13 @@ public:
     /// Convenience overload for string data.
     [[nodiscard]] std::optional<uint64_t> blob_append(std::string_view text);
 
+    /// Take back appends made since the heap stood at `used` bytes (a
+    /// stopped writer's unpublished blobs). Only shrinks; a larger value
+    /// is ignored. Nothing may reference the released bytes.
+    void blob_rewind(uint64_t used) noexcept {
+        if (used < sb_->blob_heap_used) sb_->blob_heap_used = used;
+    }
+
     /// Read data from the blob heap.
     /// @returns Span of bytes at the given offset and length.
     [[nodiscard]] std::span<const std::byte> blob_read(uint64_t offset, uint32_t length) const;
