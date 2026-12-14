@@ -372,6 +372,109 @@ TEST(LiveViewClient, ConflictingRepeatResynchronizes)
     EXPECT_TRUE(heartbeat_arrives(*engine, inbound));
 }
 
+// UX-03 "Paused for inspection": pinned frames wait; resume catches up
+// through the same checks; a hole found on resume still resyncs.
+TEST(LiveSequencer, PinnedViewBuffersWithinBudget)
+{
+    LiveSequencer seq;
+    EXPECT_FALSE(seq.pause(4));  // nothing live to pin
+    seq.install(frame_snapshot(kStream, 1, 10, false), 10);
+    ASSERT_TRUE(seq.pause(2));
+    EXPECT_EQ(seq.state(), LiveState::Pinned);
+    EXPECT_FALSE(seq.edits_allowed());
+    EXPECT_TRUE(seq.note_buffered());
+    EXPECT_TRUE(seq.note_buffered());
+    EXPECT_EQ(seq.origin_label(), "Pinned at #10 · 2 later changes buffered; resume to catch up");
+    ASSERT_TRUE(seq.resume());
+    EXPECT_EQ(seq.state(), LiveState::Live);
+    EXPECT_EQ(seq.pending_changes(), 0u);
+
+    // Over budget: the buffer is dropped and the view resyncs.
+    ASSERT_TRUE(seq.pause(1));
+    EXPECT_TRUE(seq.note_buffered());
+    EXPECT_FALSE(seq.note_buffered());
+    EXPECT_EQ(seq.state(), LiveState::Resync);
+    EXPECT_NE(seq.origin_label().find("pause buffer filled (2 changes)"), std::string::npos)
+        << seq.origin_label();
+    EXPECT_TRUE(seq.take_resync_request());
+    EXPECT_FALSE(seq.resume());
+}
+
+TEST(LiveViewClient, PausedViewCatchesUpOnResume)
+{
+    const auto path = socket_path("pinned");
+    apeiron::ipc::UnixSocketServer server(path);
+    apeiron::ipc::IpcClient client(path);
+    client.set_auto_reconnect(false);
+    ASSERT_TRUE(client.connect());
+    auto engine = server.accept_connection(2000);
+    ASSERT_NE(engine, nullptr);
+
+    Snapshot view;
+    EventLog replay;
+    std::vector<std::byte> inbound;
+    ASSERT_TRUE(apeiron::ipc::send_frame(
+        *engine, apeiron::ipc::encode_full_snapshot(frame_with_tail(kStream, 1, 5), 5)));
+    client.poll(500, view, replay, {});
+    ASSERT_EQ(client.sequencer().state(), LiveState::Live);
+
+    ASSERT_TRUE(client.pause(8));
+    send_batch(*engine, 6, 7);
+    send_batch(*engine, 8, 8);
+    client.poll(500, view, replay, {});
+    EXPECT_EQ(replay.events().size(), 5u);  // nothing applied while pinned
+    EXPECT_EQ(client.sequencer().pending_changes(), 2u);
+    EXPECT_EQ(client.sequencer().applied_through(), 5u);
+
+    ASSERT_TRUE(client.resume(view, replay, {}));
+    EXPECT_EQ(client.sequencer().state(), LiveState::Live);
+    EXPECT_EQ(client.sequencer().applied_through(), 8u);
+    ASSERT_EQ(replay.events().size(), 8u);  // 1..8, each once, in order
+    for (std::size_t i = 0; i < replay.events().size(); ++i) {
+        EXPECT_EQ(replay.events()[i].timestamp, (1 + i) * 10) << i;
+    }
+
+    // A hole inside the buffer is found on resume and asks for a frame.
+    ASSERT_TRUE(client.pause(8));
+    send_batch(*engine, 10, 10);
+    client.poll(500, view, replay, {});
+    ASSERT_TRUE(client.resume(view, replay, {}));
+    EXPECT_EQ(client.sequencer().state(), LiveState::Resync);
+    EXPECT_EQ(replay.events().size(), 8u);
+    EXPECT_TRUE(heartbeat_arrives(*engine, inbound));
+}
+
+TEST(LiveViewClient, PauseBufferOverBudgetResyncs)
+{
+    const auto path = socket_path("pinfull");
+    apeiron::ipc::UnixSocketServer server(path);
+    apeiron::ipc::IpcClient client(path);
+    client.set_auto_reconnect(false);
+    ASSERT_TRUE(client.connect());
+    auto engine = server.accept_connection(2000);
+    ASSERT_NE(engine, nullptr);
+
+    Snapshot view;
+    EventLog replay;
+    std::vector<std::byte> inbound;
+    ASSERT_TRUE(apeiron::ipc::send_frame(
+        *engine, apeiron::ipc::encode_full_snapshot(frame_with_tail(kStream, 1, 5), 5)));
+    client.poll(500, view, replay, {});
+    ASSERT_TRUE(client.pause(2));
+    for (uint64_t s = 6; s <= 8; ++s) send_batch(*engine, s, s);
+    client.poll(500, view, replay, {});
+    EXPECT_EQ(client.sequencer().state(), LiveState::Resync);
+    EXPECT_EQ(replay.events().size(), 5u);
+    EXPECT_TRUE(heartbeat_arrives(*engine, inbound));  // a fresh frame is requested
+
+    // The fresh frame ends the episode: live again, nothing replayed twice.
+    ASSERT_TRUE(apeiron::ipc::send_frame(
+        *engine, apeiron::ipc::encode_full_snapshot(frame_with_tail(kStream, 1, 8), 8)));
+    client.poll(500, view, replay, {});
+    EXPECT_EQ(client.sequencer().state(), LiveState::Live);
+    EXPECT_EQ(replay.events().size(), 8u);
+}
+
 // ---------------------------------------------------------------------------
 // A real IpcServer: slow subscriber and restart
 // ---------------------------------------------------------------------------
