@@ -75,7 +75,7 @@ confy::Config load_config(const std::string& config_path = {}) {
       {"community", {{"algorithm", "louvain"}, {"max_iterations", 20}, {"convergence_theta", 1e-7}, {"seed", 0}}},
       {"tui", {{"braille_enabled", true}, {"color_mode", "truecolor"}, {"refresh_rate_ms", 16},
                {"command_history_lines", 4}}},
-      {"query", {{"snippet_max_len", 120}, {"homology_sample_cap", 500}, {"graph_rerank_weight", 0.15}, {"deadline_ms", 0}}},
+      {"query", {{"snippet_max_len", 120}, {"homology_sample_cap", 500}, {"graph_rerank_weight", 0.15}, {"graph_rerank_predicted_bonus", 0.0}, {"deadline_ms", 0}}},
       {"ingest", {{"chunk_size", 512}, {"chunk_overlap", 64}, {"min_chunk_len", 32},
                   {"embedding_provider", "stub"}, {"embedding_file", ""},
                   {"embedding_dim", 128}, {"graph_k", 10}, {"threads", 1}}},
@@ -2288,6 +2288,8 @@ apeiron::ArenaSession::Options session_options_from(
       cfg.get<int>("query.homology_sample_cap", 500));
   opts.graph_rerank_weight =
       static_cast<float>(cfg.get<double>("query.graph_rerank_weight", 0.15));
+  opts.graph_rerank_predicted_bonus = static_cast<float>(
+      cfg.get<double>("query.graph_rerank_predicted_bonus", 0.0));
   opts.deadline_ms = static_cast<uint64_t>(
       std::max<int64_t>(0, cfg.get<int64_t>("query.deadline_ms", 0)));
   opts.physarum = physarum_from_config(cfg);

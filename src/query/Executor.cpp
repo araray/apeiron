@@ -1588,8 +1588,9 @@ QueryResult Executor::exec_nearest(const NearestStmt& stmt) {
                 .distance = dist});
 
         if (w > 0.0f) {
-            const core::GraphReranker reranker(
-                core::GraphRerankConfig{.weight = w});
+            const core::GraphReranker reranker(core::GraphRerankConfig{
+                .weight = w,
+                .hallucinated_bonus = ctx_.graph_rerank_predicted_bonus});
             cands = reranker.rerank(stmt.node_id, std::move(cands), &g);
         }
         if (cands.size() > static_cast<std::size_t>(stmt.k))

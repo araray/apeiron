@@ -48,6 +48,7 @@ const std::vector<std::string_view>& known_config_keys()
             "tui.braille_enabled", "tui.color_mode", "tui.refresh_rate_ms",
             "tui.command_history_lines",
             "query.snippet_max_len", "query.homology_sample_cap", "query.graph_rerank_weight",
+            "query.graph_rerank_predicted_bonus",
             "query.deadline_ms",
             "ingest.chunk_size", "ingest.chunk_overlap", "ingest.min_chunk_len",
             "ingest.embedding_provider", "ingest.embedding_file", "ingest.embedding_dim",

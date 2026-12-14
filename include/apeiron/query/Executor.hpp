@@ -350,11 +350,16 @@ struct ExecutorContext {
 
     /// Graph-structure rerank weight for NEAREST (T1B-11 CH→HNSW feedback
     /// loop): adjusted score = distance − weight·bonus(edge type from
-    /// the query node), Hallucinated links weighted highest. Wired from
+    /// the query node), observed links only by default. Wired from
     /// the [query] graph_rerank_weight config key by the caller;
     /// ≤ 0 disables rerank. HNSW itself is never modified — reranking
     /// influences result order only, never the index's edges.
     float graph_rerank_weight = core::kDefaultGraphRerankWeight;
+
+    /// Rerank multiplier for a predicted (Hallucinated) link, [query]
+    /// graph_rerank_predicted_bonus. 0 (spec RET-02): predicted links
+    /// earn no rank; core::kLegacyPredictedBonus reproduces v1.0.
+    float graph_rerank_predicted_bonus = 0.0f;
 
     // -- Mutation hooks (--write sessions) ----------------------------------
     //

@@ -47,6 +47,7 @@ command_history_lines = 4     # Lines of command history shown in bottom pane
 snippet_max_len = 120         # Max character length for SEARCH result text snippets
 homology_sample_cap = 500     # Default max sample size for HOMOLOGY command
 graph_rerank_weight = 0.15    # NEAREST graph-rerank strength; 0 disables (T1B-11 CH→HNSW loop)
+graph_rerank_predicted_bonus = 0.0  # Rank a predicted (CH) link earns; 0 per RET-02, 1.0 = legacy
 deadline_ms = 0               # Per-statement deadline for PREDICT/PATHFIND/HOMOLOGY/COMMUNITY; 0 = none
 
 [ingest]

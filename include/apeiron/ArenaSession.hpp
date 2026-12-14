@@ -103,6 +103,10 @@ public:
         /// (query.graph_rerank_weight; 0 disables NEAREST rerank).
         float graph_rerank_weight = core::kDefaultGraphRerankWeight;
 
+        /// ExecutorContext::graph_rerank_predicted_bonus override
+        /// (query.graph_rerank_predicted_bonus; 0 = RET-02 default).
+        float graph_rerank_predicted_bonus = 0.0f;
+
         /// ExecutorContext::deadline_ms (query.deadline_ms): per-statement
         /// deadline for PREDICT, PATHFIND, HOMOLOGY and COMMUNITY; 0 = none.
         uint64_t deadline_ms = 0;

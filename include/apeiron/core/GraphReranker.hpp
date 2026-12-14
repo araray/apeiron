@@ -18,10 +18,14 @@
 //
 //   adjusted(c) = distance(c) − weight · bonus(edge type, query ↔ c)
 //
-//   Bonus multipliers: Hallucinated 1.0 (CH proposals carry the strongest
-//   evidence), every other linked type 0.5 (Original / HNSW / Physarum),
-//   scaled by the configured weight ([query] graph_rerank_weight, default
-//   0.15; 0 disables rerank).
+//   Bonus multipliers: every observed link type 0.5 (Original / HNSW /
+//   Physarum / Manual); a predicted link (Hallucinated, a CH proposal)
+//   0 by default — spec v1.1 RET-02 disables the blanket predicted-edge
+//   advantage: a hypothesis is not evidence for the answer it would
+//   promote. Legacy reproduction sets it back to kLegacyPredictedBonus
+//   (1.0) by explicit request ([query] graph_rerank_predicted_bonus).
+//   Everything is scaled by the weight ([query] graph_rerank_weight,
+//   default 0.15; 0 disables rerank).
 //
 // Guarantees (tested in tests/test_search_rerank.cpp):
 //   - Deterministic: a pure function of its inputs; candidates with
@@ -67,9 +71,9 @@ struct GraphRerankConfig {
     float weight = 0.15f;
 
     /// Bonus multiplier for a Hallucinated link (Cannistraci-Hebb
-    /// proposal). Highest by design: hallucinated links carry the
-    /// strongest missing-link evidence.
-    float hallucinated_bonus = 1.0f;
+    /// proposal). 0 by default (RET-02): a predicted link earns no rank.
+    /// kLegacyPredictedBonus reproduces the pre-v1.1 behaviour.
+    float hallucinated_bonus = 0.0f;
 
     /// Bonus multiplier for any other link type (Original / HNSW /
     /// Physarum).
@@ -78,6 +82,10 @@ struct GraphRerankConfig {
 
 /// Default for [query] graph_rerank_weight.
 inline constexpr float kDefaultGraphRerankWeight = 0.15f;
+
+/// The pre-v1.1 predicted-link multiplier ([query]
+/// graph_rerank_predicted_bonus = 1.0): legacy reproduction only.
+inline constexpr float kLegacyPredictedBonus = 1.0f;
 
 /// Candidate-set floor used when NEAREST fetches a wider set for rerank in
 /// executor contexts without an attached HNSW index (mirrors the default
