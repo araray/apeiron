@@ -7,9 +7,9 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cmath>
+#include <cstdint>
+#include <iterator>
 #include <thread>
-#include <unordered_set>
 #include <vector>
 
 namespace apeiron::systems {
@@ -22,327 +22,277 @@ constexpr uint32_t kMaxPredictThreads = 16;
 /// Source nodes are handed to workers in blocks of this many nodes.
 constexpr uint32_t kPredictBlockNodes = 64;
 
-/// Below this node count the scan always takes the sequential path: thread
-/// spawn overhead would dominate. Results are identical either way.
+/// Below this node count one worker scans everything: thread spawn
+/// overhead would dominate. Results are identical either way.
 constexpr uint32_t kParallelPredictMinNodes = 128;
 
-/// One source node's scan record. Captures everything the sequential scan
-/// would have produced for that node so the merge can replay the exact
-/// sequential behaviour (including the mid-scan early exit).
-struct NodeScan {
-    /// Candidates evaluated for this node (its 2-hop candidate count).
-    uint32_t candidates_total = 0;
+/// The unweighted, undirected simple projection (spec Part 9): sorted
+/// distinct neighbors, no self-loops, in CSR form. Built once per scan;
+/// read concurrently by workers.
+struct Projection {
+    std::vector<uint32_t> offsets;  ///< n + 1 entries
+    std::vector<uint32_t> adj;
 
-    /// Proposals in candidate-evaluation order.
-    std::vector<ProposedLink> proposals;
-
-    /// For each proposal: the 1-based candidate index (within this node)
-    /// at which it was pushed.
-    std::vector<uint32_t> proposal_at;
+    [[nodiscard]] uint32_t degree(uint32_t z) const noexcept {
+        return offsets[z + 1] - offsets[z];
+    }
+    [[nodiscard]] const uint32_t* begin(uint32_t z) const noexcept {
+        return adj.data() + offsets[z];
+    }
+    [[nodiscard]] const uint32_t* end(uint32_t z) const noexcept {
+        return adj.data() + offsets[z + 1];
+    }
 };
 
-/// CH3-L3 score with thread-local scratch, replicating the exact operation
-/// sequence of CannistraciHebbSystem::score() so both produce the same
-/// bits.
-///
-/// Graph::common_neighbors() keeps mutable scratch on the Graph object, so it
-/// cannot be called concurrently by scan workers. This replica reproduces
-/// its intersection order precisely (stamp the larger adjacency list, scan
-/// the smaller one in adjacency order, ties keep u's list) using a
-/// per-thread stamp array, then applies the identical score loop.
-float ch_score_scratch(const core::Graph &graph, uint32_t u, uint32_t v,
-                       std::vector<uint32_t> &stamp, uint32_t &stamp_seq,
-                       std::vector<uint32_t> &cn) {
-  if (u >= graph.num_nodes() || v >= graph.num_nodes() || u == v) {
-    return 0.0f;
-  }
-
-  auto nbrs_u = graph.neighbors(u);
-  auto nbrs_v = graph.neighbors(v);
-
-  const auto *probe = &nbrs_u;
-  const auto *lookup = &nbrs_v;
-  if (probe->size() > lookup->size()) {
-    std::swap(probe, lookup);
-  }
-
-  if (stamp.size() < graph.num_nodes()) {
-    stamp.assign(graph.num_nodes(), 0);
-    stamp_seq = 0;
-  }
-  if (++stamp_seq == 0) {
-    std::fill(stamp.begin(), stamp.end(), 0);
-    stamp_seq = 1;
-  }
-  const uint32_t cur = stamp_seq;
-  for (const auto &e : *lookup) {
-    stamp[e.target] = cur;
-  }
-
-  cn.clear();
-  for (const auto &e : *probe) {
-    if (stamp[e.target] == cur) {
-      cn.push_back(e.target);
+/// Collapse every node's adjacency (both stored orientations count: an
+/// edge u→v makes u and v neighbors) into sorted distinct neighbor sets.
+Projection build_projection(const core::Graph& graph) {
+    const uint32_t n = graph.num_nodes();
+    std::vector<std::vector<uint32_t>> sets(n);
+    for (uint32_t u = 0; u < n; ++u) {
+        for (const auto& e : graph.neighbors(u)) {
+            const uint32_t v = e.target;
+            if (v == u || v >= n) continue;  // self-loop / corrupt
+            sets[u].push_back(v);
+            sets[v].push_back(u);
+        }
     }
-  }
-  if (cn.empty()) {
-    return 0.0f;
-  }
+    Projection proj;
+    proj.offsets.assign(static_cast<std::size_t>(n) + 1, 0);
+    for (uint32_t u = 0; u < n; ++u) {
+        auto& s = sets[u];
+        std::sort(s.begin(), s.end());
+        s.erase(std::unique(s.begin(), s.end()), s.end());
+        proj.offsets[u + 1] = proj.offsets[u] + static_cast<uint32_t>(s.size());
+    }
+    proj.adj.reserve(proj.offsets[n]);
+    for (auto& s : sets) proj.adj.insert(proj.adj.end(), s.begin(), s.end());
+    return proj;
+}
 
-  const auto cn_size = static_cast<int>(cn.size());
+/// legacy_cn_v1 for one pair over sorted neighbor ranges, summed in
+/// float64 in ascending z order (the shared definition for predict() and
+/// score(), so both give the same bits).
+template <class DegreeFn>
+float legacy_cn_score(const uint32_t* a, const uint32_t* a_end,
+                      const uint32_t* b, const uint32_t* b_end,
+                      DegreeFn&& degree, std::vector<uint32_t>& cn) {
+    cn.clear();
+    std::set_intersection(a, a_end, b, b_end, std::back_inserter(cn));
+    if (cn.empty()) return 0.0f;
+    const auto c2 = static_cast<int64_t>(cn.size());
+    double sum = 0.0;
+    for (const uint32_t z : cn) {
+        const int64_t ext = std::max<int64_t>(0, static_cast<int64_t>(degree(z)) - c2);
+        sum += 1.0 / (1.0 + static_cast<double>(ext));
+    }
+    return static_cast<float>(sum);
+}
 
-  float ch_score = 0.0f;
-  for (uint32_t k : cn) {
-    // External degree: total degree of k minus the number of common
-    // neighbors (i.e., links k has outside the local i-j community).
-    int deg_k = static_cast<int>(graph.degree(k));
-    int ext_deg = std::max(0, deg_k - cn_size);
-    ch_score += 1.0f / (1.0f + static_cast<float>(ext_deg));
-  }
+/// Strict total order: better proposals first.
+bool better(const ProposedLink& a, const ProposedLink& b) noexcept {
+    if (a.ch_score != b.ch_score) return a.ch_score > b.ch_score;
+    if (a.source != b.source) return a.source < b.source;
+    return a.target < b.target;
+}
 
-  return ch_score;
+/// Keep the best `k` items seen (a max-heap on "worse").
+void push_bounded(std::vector<ProposedLink>& heap, std::size_t k,
+                  const ProposedLink& link) {
+    if (heap.size() < k) {
+        heap.push_back(link);
+        std::push_heap(heap.begin(), heap.end(), better);
+    } else if (better(link, heap.front())) {
+        std::pop_heap(heap.begin(), heap.end(), better);
+        heap.back() = link;
+        std::push_heap(heap.begin(), heap.end(), better);
+    }
+}
+
+/// One source node's scan record.
+struct NodeScan {
+    uint32_t candidates = 0;            ///< Candidate pairs (i, j>i)
+    uint32_t above = 0;                 ///< Of those, at or above threshold
+    std::vector<ProposedLink> best;     ///< Its own top-k (heap order)
+};
+
+/// Per-worker scratch.
+struct Scratch {
+    std::vector<uint32_t> stamp;
+    uint32_t seq = 0;
+    std::vector<uint32_t> candidates;
+    std::vector<uint32_t> cn;
+
+    /// Two fresh, distinct stamp values (wrap handled before either is
+    /// handed out, so marks from the pair can never be wiped between them).
+    uint32_t next_pair(std::size_t n) {
+        if (stamp.size() < n) {
+            stamp.assign(n, 0);
+            seq = 0;
+        }
+        if (seq > UINT32_MAX - 2) {
+            std::fill(stamp.begin(), stamp.end(), 0);
+            seq = 0;
+        }
+        seq += 2;
+        return seq - 1;
+    }
+};
+
+/// Scan source i: candidates are j > i joined to i by a 2-path and not
+/// adjacent to i, visited in ascending j.
+NodeScan scan_source(const Projection& proj, uint32_t i, float threshold,
+                     std::size_t k, Scratch& sc) {
+    NodeScan rec;
+    const uint32_t n = static_cast<uint32_t>(proj.offsets.size() - 1);
+    const uint32_t adjacent = sc.next_pair(n);
+    const uint32_t seen = adjacent + 1;
+    for (const uint32_t* z = proj.begin(i); z != proj.end(i); ++z) sc.stamp[*z] = adjacent;
+    sc.stamp[i] = adjacent;
+    sc.candidates.clear();
+    for (const uint32_t* z = proj.begin(i); z != proj.end(i); ++z) {
+        for (const uint32_t* j = proj.begin(*z); j != proj.end(*z); ++j) {
+            if (*j <= i || sc.stamp[*j] == adjacent || sc.stamp[*j] == seen) continue;
+            sc.stamp[*j] = seen;
+            sc.candidates.push_back(*j);
+        }
+    }
+    std::sort(sc.candidates.begin(), sc.candidates.end());
+    rec.candidates = static_cast<uint32_t>(sc.candidates.size());
+    auto degree = [&proj](uint32_t z) { return proj.degree(z); };
+    for (const uint32_t j : sc.candidates) {
+        const float s = legacy_cn_score(proj.begin(i), proj.end(i), proj.begin(j),
+                                        proj.end(j), degree, sc.cn);
+        if (s >= threshold) {
+            ++rec.above;
+            push_bounded(rec.best, k, ProposedLink{.source = i, .target = j, .ch_score = s});
+        }
+    }
+    return rec;
 }
 
 /// Resolve the effective worker count for a predict() call.
 uint32_t effective_threads(uint32_t requested) {
-  if (requested == 0) {
-    const unsigned hw = std::thread::hardware_concurrency();
-    if (hw == 0) {
-      return 1;
+    if (requested == 0) {
+        const unsigned hw = std::thread::hardware_concurrency();
+        if (hw == 0) return 1;
+        return std::min(kMaxPredictThreads, static_cast<uint32_t>(hw));
     }
-    return std::min(kMaxPredictThreads, static_cast<uint32_t>(hw));
-  }
-  return std::min(kMaxPredictThreads, requested);
+    return std::min(kMaxPredictThreads, requested);
 }
 
 } // namespace
 
 // ---- Construction -----------------------------------------------------------
 
-CannistraciHebbSystem::CannistraciHebbSystem(
-    const CannistraciHebbConfig &config)
+CannistraciHebbSystem::CannistraciHebbSystem(const CannistraciHebbConfig& config)
     : config_(config) {}
 
-// ---- CH3-L3 score for a single pair -----------------------------------------
+// ---- legacy_cn_v1 for a single pair ----------------------------------------------
 
-float CannistraciHebbSystem::score(const core::Graph &graph, uint32_t u,
-                                   uint32_t v) const {
-  if (u >= graph.num_nodes() || v >= graph.num_nodes() || u == v) {
-    return 0.0f;
-  }
-
-  // Find common neighbors
-  auto cn = graph.common_neighbors(u, v);
-  if (cn.empty())
-    return 0.0f;
-
-  const auto cn_size = static_cast<int>(cn.size());
-
-  float ch_score = 0.0f;
-  for (uint32_t k : cn) {
-    // External degree: total degree of k minus the number of common
-    // neighbors (i.e., links k has outside the local i-j community).
-    int deg_k = static_cast<int>(graph.degree(k));
-    int ext_deg = std::max(0, deg_k - cn_size);
-    ch_score += 1.0f / (1.0f + static_cast<float>(ext_deg));
-  }
-
-  return ch_score;
+float CannistraciHebbSystem::score(const core::Graph& graph, uint32_t u, uint32_t v) const {
+    const uint32_t n = graph.num_nodes();
+    if (u >= n || v >= n || u == v) return 0.0f;
+    // Distinct simple-projection neighbors of one node. Incoming-only
+    // half-edges are invisible from the node itself, so use the full
+    // projection for exact parity with predict().
+    const Projection proj = build_projection(graph);
+    std::vector<uint32_t> cn;
+    auto degree = [&proj](uint32_t z) { return proj.degree(z); };
+    return legacy_cn_score(proj.begin(u), proj.end(u), proj.begin(v), proj.end(v),
+                           degree, cn);
 }
 
 // ---- Predict (read-only) ----------------------------------------------------
 
-CannistraciHebbResult
-CannistraciHebbSystem::predict(const core::Graph &graph) const {
-  const uint32_t threads = effective_threads(config_.threads);
-  if (threads <= 1 || graph.num_nodes() < kParallelPredictMinNodes) {
-    return predict_sequential(graph);
-  }
-  return predict_parallel(graph, threads);
-}
+CannistraciHebbResult CannistraciHebbSystem::predict(const core::Graph& graph) const {
+    CannistraciHebbResult result;
+    const uint32_t n = graph.num_nodes();
+    result.next_source = n;
+    // Zero means zero: no proposals wanted, nothing scanned.
+    if (config_.max_proposals == 0 || n == 0) return result;
 
-// ---- Sequential scan (reference implementation) ------------------------------
-
-CannistraciHebbResult
-CannistraciHebbSystem::predict_sequential(const core::Graph &graph) const {
-  CannistraciHebbResult result;
-  const uint32_t n = graph.num_nodes();
-
-  // For each node i, look at 2-hop candidates (neighbors of neighbors)
-  for (uint32_t i = 0; i < n; ++i) {
-    // Build set of i's direct neighbors for O(1) lookup
-    std::unordered_set<uint32_t> nbrs_i;
-    for (const auto &e : graph.neighbors(i)) {
-      nbrs_i.insert(e.target);
+    const Projection proj = build_projection(graph);
+    for (uint32_t z = 0; z < n; ++z) {
+        const uint64_t d = proj.degree(z);
+        result.wedge_estimate += d * (d - (d > 0 ? 1 : 0)) / 2;
     }
 
-    // Collect 2-hop candidates (neighbors of i's neighbors)
-    std::unordered_set<uint32_t> candidates;
-    for (const auto &e : graph.neighbors(i)) {
-      for (const auto &f : graph.neighbors(e.target)) {
-        uint32_t j = f.target;
-        // Skip: self-loop, already connected, already seen
-        if (j == i || nbrs_i.count(j) || j < i)
-          continue;
-        // j < i: avoid evaluating pair (i,j) and (j,i) twice
-        candidates.insert(j);
-      }
-    }
+    const std::size_t k = config_.max_proposals;
+    const uint64_t max_work = config_.max_work;
+    const uint32_t num_blocks = (n + kPredictBlockNodes - 1) / kPredictBlockNodes;
+    std::vector<std::vector<NodeScan>> blocks(num_blocks);
+    std::atomic<uint32_t> next_block{0};
+    std::atomic<uint64_t> done_work{0};
 
-    // Evaluate each candidate
-    for (uint32_t j : candidates) {
-      ++result.candidates_evaluated;
-
-      float s = score(graph, i, j);
-      if (s >= config_.threshold) {
-        result.proposals.push_back(ProposedLink{
-            .source = i,
-            .target = j,
-            .ch_score = s,
-        });
-
-        // Early exit if we've reached max proposals
-        if (result.proposals.size() >= config_.max_proposals) {
-          goto done;
+    // Blocks are claimed in ascending order and every claimed block is
+    // finished. A worker stops claiming once the finished work exceeds
+    // max_work; the finished blocks all lie in the claimed prefix, so the
+    // source-order cut below falls inside that prefix and every source
+    // before it has been scanned — the cut is the same for any worker
+    // count.
+    auto worker = [&]() {
+        Scratch sc;
+        while (true) {
+            if (max_work != kUnlimitedWork &&
+                done_work.load(std::memory_order_acquire) > max_work) {
+                break;
+            }
+            const uint32_t b = next_block.fetch_add(1u, std::memory_order_relaxed);
+            if (b >= num_blocks) break;
+            const uint32_t begin = b * kPredictBlockNodes;
+            const uint32_t end = std::min(n, begin + kPredictBlockNodes);
+            auto& records = blocks[b];
+            records.reserve(end - begin);
+            uint64_t work = 0;
+            for (uint32_t i = begin; i < end; ++i) {
+                records.push_back(scan_source(proj, i, config_.threshold, k, sc));
+                work += records.back().candidates;
+            }
+            done_work.fetch_add(work, std::memory_order_acq_rel);
         }
-      }
+    };
+
+    const uint32_t threads =
+        n < kParallelPredictMinNodes ? 1u : effective_threads(config_.threads);
+    {
+        std::vector<std::thread> pool;
+        if (threads > 1) pool.reserve(threads - 1);
+        for (uint32_t t = 1; t < threads; ++t) pool.emplace_back(worker);
+        worker();  // the calling thread is worker 0
+        for (auto& t : pool) t.join();
     }
-  }
 
-done:
-  // Sort by descending CH score
-  std::sort(result.proposals.begin(), result.proposals.end(),
-            [](const ProposedLink &a, const ProposedLink &b) {
-              return a.ch_score > b.ch_score;
-            });
-
-  return result;
-}
-
-// ---- Parallel scan -----------------------------------------------------------
-
-CannistraciHebbResult CannistraciHebbSystem::predict_parallel(
-    const core::Graph &graph, uint32_t threads) const {
-  const uint32_t n = graph.num_nodes();
-  const uint32_t num_blocks =
-      (n + kPredictBlockNodes - 1) / kPredictBlockNodes;
-
-  // Per-block scan records. Block b covers nodes [b*64, min(n, (b+1)*64));
-  // exactly one worker populates each block, and the calling thread reads
-  // them only after joining the pool, so no further synchronisation is
-  // needed.
-  std::vector<std::vector<NodeScan>> blocks(num_blocks);
-  std::atomic<uint32_t> next_block{0};
-
-  auto worker = [&]() {
-    // Per-thread scratch: stamp array for the common-neighbor intersection
-    // and the common-neighbor output. Reused across nodes (pure arrays /
-    // vectors — iteration order is fully determined by the data, not by any
-    // hash-table growth history).
-    std::vector<uint32_t> stamp;
-    uint32_t stamp_seq = 0;
-    std::vector<uint32_t> cn;
-
-    while (true) {
-      const uint32_t b = next_block.fetch_add(1u, std::memory_order_relaxed);
-      if (b >= num_blocks) {
-        break;
-      }
-      const uint32_t begin = b * kPredictBlockNodes;
-      const uint32_t end = std::min(n, begin + kPredictBlockNodes);
-
-      auto &records = blocks[b];
-      records.reserve(end - begin);
-
-      for (uint32_t i = begin; i < end; ++i) {
-        // Built fresh per node, exactly as the sequential scan does: an
-        // unordered_set's iteration order depends on its rehash-growth
-        // history, so a cleared-and-reused set would order candidates
-        // differently than a fresh one.
-        std::unordered_set<uint32_t> nbrs_i;
-        for (const auto &e : graph.neighbors(i)) {
-          nbrs_i.insert(e.target);
+    // Merge in source order on the calling thread.
+    std::vector<ProposedLink> heap;
+    uint64_t work = 0;
+    bool stopped = false;
+    for (uint32_t b = 0; b < num_blocks && !stopped; ++b) {
+        const uint32_t begin = b * kPredictBlockNodes;
+        for (std::size_t r = 0; r < blocks[b].size(); ++r) {
+            const NodeScan& rec = blocks[b][r];
+            if (max_work != kUnlimitedWork && work + rec.candidates > max_work) {
+                result.status = PredictStatus::Partial;
+                result.next_source = begin + static_cast<uint32_t>(r);
+                stopped = true;
+                break;
+            }
+            work += rec.candidates;
+            result.candidates_above_threshold += rec.above;
+            for (const auto& link : rec.best) push_bounded(heap, k, link);
         }
-
-        std::unordered_set<uint32_t> candidates;
-        for (const auto &e : graph.neighbors(i)) {
-          for (const auto &f : graph.neighbors(e.target)) {
-            uint32_t j = f.target;
-            if (j == i || nbrs_i.count(j) || j < i)
-              continue;
-            candidates.insert(j);
-          }
+        if (!stopped && blocks[b].size() <
+                            std::min(n, begin + kPredictBlockNodes) - begin) {
+            // An unclaimed block: only possible once the limit was passed.
+            result.status = PredictStatus::Partial;
+            result.next_source = begin + static_cast<uint32_t>(blocks[b].size());
+            stopped = true;
         }
-
-        NodeScan record;
-        uint32_t cand_idx = 0;
-        for (uint32_t j : candidates) {
-          ++cand_idx;
-          const float s =
-              ch_score_scratch(graph, i, j, stamp, stamp_seq, cn);
-          if (s >= config_.threshold) {
-            record.proposals.push_back(
-                ProposedLink{.source = i, .target = j, .ch_score = s});
-            record.proposal_at.push_back(cand_idx);
-          }
-        }
-        record.candidates_total = cand_idx;
-        records.push_back(std::move(record));
-      }
     }
-  };
-
-  {
-    std::vector<std::thread> pool;
-    pool.reserve(threads - 1);
-    for (uint32_t t = 1; t < threads; ++t) {
-      pool.emplace_back(worker);
-    }
-    worker(); // The calling thread participates as worker 0.
-    for (auto &t : pool) {
-      t.join();
-    }
-  }
-
-  // Merge on the calling thread: replay the per-node records in node order,
-  // reproducing the sequential scan's candidate accounting and its early
-  // exit the moment the proposal count reaches max_proposals.
-  CannistraciHebbResult result;
-  const std::size_t cap = config_.max_proposals;
-  bool stopped = false;
-  for (uint32_t b = 0; b < num_blocks && !stopped; ++b) {
-    for (const auto &record : blocks[b]) {
-      if (stopped) {
-        break;
-      }
-      std::size_t prev_idx = 0;
-      for (std::size_t p = 0; p < record.proposals.size(); ++p) {
-        // Candidates from prev_idx+1 .. proposal_at[p], including the one
-        // that produced this proposal, were evaluated before the push.
-        result.candidates_evaluated +=
-            static_cast<std::size_t>(record.proposal_at[p]) - prev_idx;
-        prev_idx = record.proposal_at[p];
-        result.proposals.push_back(record.proposals[p]);
-        if (result.proposals.size() >= cap) {
-          stopped = true;
-          break;
-        }
-      }
-      if (!stopped) {
-        // Remaining candidates of this node evaluated without a proposal.
-        result.candidates_evaluated +=
-            static_cast<std::size_t>(record.candidates_total) - prev_idx;
-      }
-    }
-  }
-
-  // Same sort as the sequential path over the same input sequence.
-  std::sort(result.proposals.begin(), result.proposals.end(),
-            [](const ProposedLink &a, const ProposedLink &b) {
-              return a.ch_score > b.ch_score;
-            });
-
-  return result;
+    result.candidates_evaluated = work;
+    std::sort(heap.begin(), heap.end(), better);
+    result.proposals = std::move(heap);
+    return result;
 }
 
 // ---- Predict and insert -----------------------------------------------------
@@ -350,9 +300,11 @@ CannistraciHebbResult CannistraciHebbSystem::predict_parallel(
 CannistraciHebbResult
 CannistraciHebbSystem::predict_and_insert(core::Graph &graph,
                                          core::EventLog *event_log) const {
-  // Run prediction on the current graph state (internally parallel;
-  // the insert phase below stays sequential — single-writer).
+  // Run prediction on the current graph state (possibly on several
+  // workers; the insert phase below stays sequential — single-writer).
   auto result = predict(graph);
+  // A partial scan makes no global top-k claim: report, never apply.
+  if (result.status != PredictStatus::Complete) return result;
 
   // Insert proposed links into the graph
   for (const auto &link : result.proposals) {

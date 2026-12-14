@@ -3,25 +3,36 @@
 // Apeiron — Cannistraci-Hebb Link Prediction (Epitopological Engine)
 // ============================================================================
 //
-// Implements the CH3-L3 rule for discovering latent links in the knowledge
-// graph. This is the "hallucination" engine: it finds node pairs (i, j) that
-// should be connected based on their shared neighborhood structure.
+// Scores candidate links (i, j) from their shared neighborhood and, on
+// request, inserts the strongest ones as EdgeType::Hallucinated edges.
 //
-// CH3-L3 Rule:
-//   S_CH(i,j) = Σ_{k ∈ N(i)∩N(j)} 1 / (1 + deg_ext(k))
+// The score is `legacy_cn_v1` (spec v1.1 Part 9, "Reproducible score
+// definitions"). It is NOT CH3-L3: it is a common-neighbor sum with a
+// CH-style external-degree discount, kept under its own algorithm id so
+// that no result is mistaken for a reference CH score.
 //
-//   where deg_ext(k) = degree(k) - |N(i)∩N(j)|
-//   (external degree = how many of k's connections are outside the local
-//   community of i and j).
+//   legacy_cn_v1(i,j) = Σ_{z ∈ N(i)∩N(j)} 1 / (1 + max(0, d(z) − |C₂|))
 //
-// Intuition:
-//   - Common neighbors that are "hubs" (high external degree) contribute
-//     little signal — they connect to everything.
-//   - Common neighbors that are tightly embedded in the local community
-//     (low external degree) are strong evidence for a missing link.
+// computed on the unweighted, undirected SIMPLE projection of the graph
+// (parallel edges collapse, self-loops are dropped): N(z) is the set of
+// distinct neighbors, d(z) = |N(z)|, and C₂ = N(i)∩N(j) is the set of
+// internal vertices of the 2-paths from i to j. Scores are summed in
+// float64 in ascending z order and published as float. Worked control:
+// on the path 0–1–2–3 the pair (0,2) scores 0.5.
 //
-// The system proposes new edges of type EdgeType::Hallucinated when the
-// CH score exceeds a configurable threshold.
+// Candidates are every non-adjacent pair joined by a 2-path, each
+// unordered pair once. Scores can exceed one; the threshold is specific
+// to this algorithm.
+//
+// Top-k contract (spec LNK-02, wave 19): `max_proposals` limits the
+// RETURNED proposals and never the scan. The result is the exact top-k of
+// all candidates at or above the threshold, ordered by descending score,
+// then ascending source, then ascending target — identical for every
+// worker count. `max_proposals = 0` returns an empty, complete result
+// without scanning. `max_work` bounds the candidate pairs evaluated:
+// hitting it yields status Partial with the first unprocessed source
+// (`next_source`) and no global top-k claim. The bound is applied at
+// whole-source granularity, so the evaluated count never exceeds it.
 //
 // References:
 //   Cannistraci et al., "From link-prediction in brain connectomes
@@ -44,55 +55,88 @@ namespace apeiron::systems {
 
 // ---- Configuration ----------------------------------------------------------
 
-/// Parameters for the Cannistraci-Hebb link prediction system.
+/// Algorithm id of the score this system computes (spec Part 9).
+inline constexpr const char* kLegacyCnAlgorithmId = "legacy_cn_v1";
+
+/// `max_work` value meaning "no work limit".
+inline constexpr uint64_t kUnlimitedWork = UINT64_MAX;
+
+/// Parameters for the link prediction system.
 struct CannistraciHebbConfig {
-    float    threshold      = 0.5f;   ///< Minimum CH score to propose a link
-    uint32_t max_proposals  = 1000;   ///< Max new edges per run (avoid runaway)
+    float    threshold      = 0.1f;   ///< Minimum legacy_cn_v1 score to propose a link
+    uint32_t max_proposals  = 1000;   ///< Top-k: proposals returned (0 = none, no scan)
+    uint64_t max_work       = kUnlimitedWork; ///< Candidate pairs evaluated (0 = none)
     float    initial_weight = 0.1f;   ///< Weight for newly hallucinated edges
     float    initial_conductivity = 0.5f; ///< Initial Physarum conductivity
     bool     symmetric      = true;   ///< Add links in both directions
 
     /// Worker threads for predict() scans (T1E-07).
     ///   0 = auto: min(hardware_concurrency, 16) workers, sequential if unknown
-    ///   1 = force the sequential scan
+    ///   1 = force a single worker
     ///   N = use N workers (capped at 16)
-    /// The parallel scan is read-only over the graph and produces EXACTLY the
-    /// same proposals, order and candidate count as the sequential scan.
+    /// Every worker count yields the same proposals, order, counters and
+    /// status (the merge is in source order; see the top-k contract above).
     uint32_t threads = 0;
 };
 
 // ---- Proposed link ----------------------------------------------------------
 
-/// A proposed new link with its CH score.
+/// A proposed new link with its score. source < target.
 struct ProposedLink {
     uint32_t source;
     uint32_t target;
-    float    ch_score;    ///< CH3-L3 score (higher = stronger evidence)
+    float    ch_score;    ///< legacy_cn_v1 score (field name kept for API stability)
 };
 
 // ---- Result -----------------------------------------------------------------
 
-/// Result of a CH link prediction run.
+/// Whether the scan covered every source.
+enum class PredictStatus : uint8_t {
+    Complete,  ///< Every candidate examined; proposals are the exact top-k
+    Partial,   ///< max_work reached; sources [next_source, n) unexamined
+};
+
+[[nodiscard]] constexpr const char* predict_status_name(PredictStatus s) noexcept {
+    return s == PredictStatus::Complete ? "complete" : "partial";
+}
+
+/// Result of a link prediction run.
 struct CannistraciHebbResult {
-    /// Links proposed (above threshold, up to max_proposals).
+    /// Exact top-k of the examined candidates at or above the threshold,
+    /// by descending score, ascending source, ascending target.
     std::vector<ProposedLink> proposals;
 
-    /// Total candidate pairs evaluated.
+    /// Candidate pairs evaluated.
     std::size_t candidates_evaluated = 0;
+
+    /// Evaluated candidates at or above the threshold (>= proposals.size()).
+    std::size_t candidates_above_threshold = 0;
 
     /// Number of links actually inserted into the graph.
     std::size_t links_inserted = 0;
+
+    PredictStatus status = PredictStatus::Complete;
+
+    /// Partial: the first source not examined (sources >= it were skipped).
+    /// Complete: the node count.
+    uint32_t next_source = 0;
+
+    /// Σ_z C(d(z), 2) over the simple projection: the 2-path (wedge)
+    /// count, an upper bound on enumeration cost. 0 when nothing ran.
+    uint64_t wedge_estimate = 0;
+
+    /// The score's algorithm id.
+    const char* algorithm = kLegacyCnAlgorithmId;
 };
 
 // ---- Cannistraci-Hebb System ------------------------------------------------
 
-/// The epitopological learning engine.
+/// The link prediction engine (legacy_cn_v1 score).
 ///
-/// predict() is read-only over the graph and, since T1E-07, runs as a
-/// thread-parallel scan (see CannistraciHebbConfig::threads). The parallel
-/// result is identical to the sequential scan — same proposals, same order,
-/// same candidate count — and predict_and_insert() keeps its insert phase
-/// sequential (single-writer graph mutation).
+/// predict() is read-only over the graph and may run on several workers
+/// (see CannistraciHebbConfig::threads); every worker count gives the same
+/// result. predict_and_insert() keeps its insert phase sequential
+/// (single-writer graph mutation).
 ///
 /// Usage:
 ///   CannistraciHebbSystem ch(config);
@@ -110,14 +154,16 @@ public:
     explicit CannistraciHebbSystem(const CannistraciHebbConfig& config = {});
 
     /// Predict missing links without modifying the graph.
-    /// Scans all 2-hop candidate pairs and computes CH3-L3 scores.
+    /// Scans all 2-hop candidate pairs and keeps the exact top-k.
     ///
     /// @param graph The graph to analyze (read-only).
     /// @returns Proposed links sorted by descending CH score.
     [[nodiscard]] CannistraciHebbResult predict(const core::Graph& graph) const;
 
     /// Predict missing links AND insert them into the graph.
-    /// Proposed edges are added as EdgeType::Hallucinated.
+    /// Proposed edges are added as EdgeType::Hallucinated. Only a Complete
+    /// scan inserts; a Partial one (max_work reached) returns its
+    /// proposals with links_inserted = 0.
     ///
     /// When @p event_log is non-null, one EdgeAdded event is recorded
     /// per inserted link (viz spec §5.5): source/target = the link's
@@ -133,13 +179,13 @@ public:
         core::Graph& graph,
         core::EventLog* event_log = nullptr) const;
 
-    /// Compute the CH3-L3 score for a specific node pair.
-    /// Returns 0.0 if the pair has no common neighbors.
+    /// Compute the legacy_cn_v1 score for a specific node pair, on the
+    /// simple projection. Returns 0.0 if the pair has no common neighbors.
     ///
     /// @param graph The graph.
     /// @param u     First node.
     /// @param v     Second node.
-    /// @returns The CH3-L3 score.
+    /// @returns The legacy_cn_v1 score.
     [[nodiscard]] float score(
         const core::Graph& graph,
         uint32_t u, uint32_t v) const;
@@ -151,18 +197,6 @@ public:
 
 private:
     CannistraciHebbConfig config_;
-
-    /// The historical single-threaded scan. Reference implementation: the
-    /// parallel path must reproduce its output bit-for-bit.
-    [[nodiscard]] CannistraciHebbResult predict_sequential(
-        const core::Graph& graph) const;
-
-    /// Thread-parallel scan. Partitions source nodes into blocks, scans blocks
-    /// on a worker pool, then replays the per-node records in node order on
-    /// the calling thread (reproducing the sequential early-exit at
-    /// max_proposals) and applies the same final sort.
-    [[nodiscard]] CannistraciHebbResult predict_parallel(
-        const core::Graph& graph, uint32_t threads) const;
 };
 
 } // namespace apeiron::systems

@@ -1223,6 +1223,12 @@ NB_MODULE(_native, m) {
                         d["proposals"] = proposals;
                         d["candidates_evaluated"] = payload.candidates_evaluated;
                         d["links_inserted"] = payload.links_inserted;
+                        d["algorithm"] = payload.algorithm;
+                        d["status"] = payload.status;
+                        d["candidates_above_threshold"] =
+                            payload.candidates_above_threshold;
+                        d["next_source"] = payload.next_source;
+                        d["wedge_estimate"] = payload.wedge_estimate;
                         return d;
                     } else if constexpr (std::is_same_v<T,
                                                          aq::HomologyResult>) {

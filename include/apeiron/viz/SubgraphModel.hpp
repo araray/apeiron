@@ -44,8 +44,9 @@
 //
 // predict_links, honestly (verified against src/systems/
 // CannistraciHebb.cpp): predict() reads only the graph structure —
-// adjacency lists and degrees. The CH3-L3 rule scores common neighbors
-// by their external degree; it never touches node vectors, so
+// adjacency lists and degrees. The legacy_cn_v1 score (not CH3-L3)
+// discounts common neighbors by their external degree on the simple
+// projection; it never touches node vectors, so
 // Node.embedding (carried through extraction for the inspector heatmap
 // and the lens) plays no part in scoring. What the rebuild feeds the
 // graph is the subgraph's own edge list — weight/length/type/
@@ -53,11 +54,11 @@
 // so a later insert phase reuses the snapshot's metadata; the score
 // itself ignores them. predict() never proposes a pair that is already
 // an edge, skips self-pairs, and evaluates each unordered pair once
-// (j < i). The rebuilt core::Graph numbers nodes 0..n-1 in the
+// (source < target). The rebuilt core::Graph numbers nodes 0..n-1 in the
 // subgraph's own array order, so proposals are translated back to node
 // ids here — the selection currency. The default config is the
-// system's (threshold 0.5, max 1000 proposals, threads auto — the
-// parallel scan reproduces the sequential one exactly).
+// system's (threshold 0.1, exact top 1000 by score then ids, threads
+// auto — every worker count gives the same result).
 //
 // Header-only and ImGui-free (the InspectorPanel precedent); apeiron_core
 // (Graph + CannistraciHebbSystem) is always linked, so the GUI-less
@@ -206,7 +207,7 @@ struct LinkProposal {
     return extract_members(snap, member);
 }
 
-/// CH link prediction over a subgraph: rebuild the core::Graph from
+/// legacy_cn_v1 link prediction over a subgraph: rebuild the core::Graph from
 /// `sub`'s own edge list (the from_session inverse — nodes 0..n-1 in
 /// array order, corrupt edges skipped, weight/length/type/conductivity
 /// loaded), run CannistraciHebbSystem::predict, and translate the
