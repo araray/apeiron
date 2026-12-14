@@ -20,6 +20,9 @@
 //     what it answers. ArenaSession::pin() reuses the last view while the
 //     generation is unchanged, so repeated pins cost one copy.
 //
+// Metadata values are copied at pin time, so a pinned WHERE metadata[...]
+// answers with the values of the pinned generation.
+//
 // What a view does NOT copy: vector and text bytes are read from the
 // arena mapping at the addresses captured at pin time. Arena writes
 // append (a merge writes a fresh vector block and text region), so those
@@ -100,6 +103,12 @@ public:
         uint64_t text_base = 0;
         uint32_t embed_dim = 0;
         std::shared_ptr<const core::HyperArena> arena;  ///< For vector/text bytes
+        /// Metadata JSON per node as of the pin (spec ARC-01, T05; review
+        /// 7fea3c6 finding 05): a later UPDATE ... SET METADATA must not
+        /// change what a pinned WHERE metadata[...] reads. Empty when the
+        /// session had no metadata accessor.
+        std::vector<std::string> metadata;
+        bool has_metadata = false;
     };
 
     explicit PinnedView(std::shared_ptr<Data> data) : data_(std::move(data)) {}

@@ -714,6 +714,13 @@ std::shared_ptr<const PinnedView> ArenaSession::pin() const {
     data->text_base = entity_index_->text_base;
     data->embed_dim = embed_dim_;
     data->arena = arena_;
+    if (exec_ctx_.get_metadata) {
+        data->has_metadata = true;
+        data->metadata.reserve(data->live.size());
+        for (uint32_t node = 0; node < data->live.size(); ++node) {
+            data->metadata.push_back(exec_ctx_.get_metadata(node));
+        }
+    }
     identity_->pinned = std::make_shared<const PinnedView>(std::move(data));
     return identity_->pinned;
 }

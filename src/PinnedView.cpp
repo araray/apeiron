@@ -56,6 +56,11 @@ query::ExecutorContext PinnedView::read_context() const
     if (!d->text_table.empty()) {
         ctx.get_text = [d](uint32_t node) { return read_text(*d, node); };
     }
+    if (d->has_metadata) {
+        ctx.get_metadata = [d](uint32_t node) -> std::string {
+            return node < d->metadata.size() ? d->metadata[node] : std::string{};
+        };
+    }
     ctx.node_entity = [d](uint32_t node) -> EntityId {
         return node < d->live.size() ? d->live[node] : kInvalidEntity;
     };
