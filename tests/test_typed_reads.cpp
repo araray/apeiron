@@ -318,6 +318,78 @@ TEST(QueryLimits, ZeroDisablesALimit)
     EXPECT_TRUE(exec.run("SELECT * FROM nodes LIMIT 2000000").success);
 }
 
+TEST(QueryLimits, ReturnedRowListsAreCutWithPartialStatus)
+{
+    auto g = ring(20);
+    ExecutorContext ctx;
+    ctx.graph = &g;
+    ctx.limits.max_rows = 5;
+    Executor exec(std::move(ctx));
+    const auto nodes = exec.run("SELECT * FROM nodes");  // asks for no count
+    EXPECT_TRUE(nodes.success);
+    EXPECT_EQ(nodes.status, Status::Partial);
+    ASSERT_TRUE(std::holds_alternative<std::vector<NodeRow>>(nodes.data));
+    EXPECT_EQ(std::get<std::vector<NodeRow>>(nodes.data).size(), 5u);
+    EXPECT_NE(nodes.message.find("5 of 20 rows returned"), std::string::npos) << nodes.message;
+    EXPECT_NE(nodes.format_json().find("\"status\":\"partial\""), std::string::npos);
+
+    const auto edges = exec.run("SELECT * FROM edges");
+    EXPECT_EQ(edges.status, Status::Partial);
+    ASSERT_TRUE(std::holds_alternative<std::vector<EdgeRow>>(edges.data));
+    EXPECT_EQ(std::get<std::vector<EdgeRow>>(edges.data).size(), 5u);
+
+    // Within the limit nothing changes.
+    const auto few = exec.run("SELECT * FROM nodes LIMIT 3");
+    EXPECT_EQ(few.status, Status::Ok);
+    EXPECT_EQ(std::get<std::vector<NodeRow>>(few.data).size(), 3u);
+}
+
+TEST(QueryLimits, GraphResultsOverTheLimitAreRefusedNotCut)
+{
+    auto g = ring(20);
+    ExecutorContext ctx;
+    ctx.graph = &g;
+    ctx.limits.max_rows = 4;
+    Executor exec(std::move(ctx));
+    const auto r = exec.run("SUBGRAPH 0 depth=3");  // 7 nodes on a ring
+    EXPECT_FALSE(r.success);
+    EXPECT_EQ(r.status, Status::Limit);
+    ASSERT_TRUE(r.error.has_value());
+    EXPECT_EQ(r.error->stage, "execute");
+    EXPECT_FALSE(r.error->hint.empty());
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(r.data));
+    EXPECT_EQ(exec.run("SUBGRAPH 0 depth=1").status, Status::Ok);  // 3 nodes
+}
+
+TEST(QueryLimits, ConfiguredConditionDepth)
+{
+    auto g = ring(6);
+    const auto nested = [](uint32_t depth) {
+        return "SELECT * FROM nodes WHERE " + std::string(depth, '(') + "degree > 1" +
+               std::string(depth, ')');
+    };
+    {
+        ExecutorContext ctx;
+        ctx.graph = &g;
+        ctx.limits.max_ast_depth = 3;
+        Executor exec(std::move(ctx));
+        EXPECT_NE(exec.run(nested(3)).status, Status::Limit);
+        const auto r = exec.run(nested(4));
+        EXPECT_EQ(r.status, Status::Limit);
+        EXPECT_NE(r.message.find("deeper than 3"), std::string::npos) << r.message;
+        ASSERT_TRUE(r.error.has_value());
+        EXPECT_NE(r.error->hint.find("query.max_ast_depth"), std::string::npos);
+    }
+    {
+        ExecutorContext ctx;
+        ctx.graph = &g;
+        ctx.limits.max_ast_depth = 0;  // the ceiling, never unbounded
+        Executor exec(std::move(ctx));
+        EXPECT_NE(exec.run(nested(kMaxConditionDepthCeiling)).status, Status::Limit);
+        EXPECT_EQ(exec.run(nested(kMaxConditionDepthCeiling + 1)).status, Status::Limit);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The typed C call's argument contract (spec v1.1 API-02)
 // ---------------------------------------------------------------------------
