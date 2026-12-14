@@ -412,6 +412,9 @@ TEST(AutomataRunner, BackgroundScanRecordsWithAttachedLog) {
     core::EventLog log2;
     runner.set_event_log(&log2);
     const auto first_size = log.events().size();
+    // New evidence gives the manual scan new pairs: predictions alone
+    // never support further predictions (review 7fea3c6 finding 08).
+    g.add_edge(0, 19, 1.0f, 1.0f, core::EdgeType::Original);
     runner.run_once();
 
     auto snap = runner.last_result();

@@ -337,7 +337,7 @@ TEST_F(CQLExecutorTest, PredictDefaultThreshold) {
     Executor exec(ctx);
     auto result = exec.run("PREDICT");
     EXPECT_TRUE(result.success);
-    EXPECT_NE(result.message.find("threshold=0.1)"), std::string::npos) << result.message;
+    EXPECT_NE(result.message.find("threshold=0.1, support=evidence)"), std::string::npos) << result.message;
     EXPECT_NE(result.message.find("legacy_cn_v1"), std::string::npos);
 }
 

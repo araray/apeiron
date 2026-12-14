@@ -91,7 +91,7 @@ TEST(TypedReads, UnknownOptionPointsAtItsBytesAndSuggests)
     EXPECT_EQ(bytes(q, *r.error), "treshold=0.5");
     EXPECT_EQ(r.error->line, 1u);
     EXPECT_EQ(r.error->column, 10u);
-    EXPECT_EQ(r.error->expected, "threshold, max or max_work");
+    EXPECT_EQ(r.error->expected, "threshold, max, max_work, support or apply");
     EXPECT_EQ(r.error->hint, "did you mean threshold?");
     EXPECT_EQ(r.error->operation, 1u);
     // A far miss gets no guess.

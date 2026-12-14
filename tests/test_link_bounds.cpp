@@ -23,6 +23,7 @@
 
 #include "apeiron/core/Graph.hpp"
 #include "apeiron/systems/CannistraciHebb.hpp"
+#include "apeiron/query/Executor.hpp"
 
 #include <gtest/gtest.h>
 
@@ -294,4 +295,86 @@ TEST(LinkBounds, ParallelEdgesAndSelfLoopsDoNotMoveScores) {
     const auto b = run(multi, 0.0f, 100, 1);
     expect_same_links(b.proposals, a.proposals, "multigraph");
     EXPECT_EQ(a.wedge_estimate, b.wedge_estimate);
+}
+
+// ---- Predictions never support predictions (review 7fea3c6 finding 08) ----
+
+namespace {
+
+core::Graph path_graph(uint32_t n)
+{
+    core::Graph g(n);
+    for (uint32_t i = 0; i + 1 < n; ++i) g.add_edge(i, i + 1, 1.0f, 1.0f, core::EdgeType::Original);
+    return g;
+}
+
+std::size_t pairs(const core::Graph& g)
+{
+    std::size_t p = 0;
+    g.for_each_edge([&p](uint32_t s, const core::HalfEdge& e) { if (s < e.target) ++p; });
+    return p;
+}
+
+}  // namespace
+
+TEST(LinkEvidence, RepeatedScansOverUnchangedEvidenceAreStable)
+{
+    auto g = path_graph(12);
+    systems::CannistraciHebbConfig cfg;
+    cfg.threshold = 0.1f;
+    systems::CannistraciHebbSystem ch(cfg);
+    const auto first = ch.predict_and_insert(g);
+    ASSERT_GT(first.links_inserted, 0u);
+    const std::size_t after_first = pairs(g);
+    for (int round = 0; round < 100; ++round) {
+        systems::CannistraciHebbConfig c = cfg;
+        c.threads = 1u + static_cast<uint32_t>(round % 4);  // 1..4 workers
+        const auto again = systems::CannistraciHebbSystem(c).predict_and_insert(g);
+        EXPECT_EQ(again.links_inserted, 0u) << "round " << round;
+        ASSERT_EQ(again.proposals.size(), first.proposals.size());
+        for (std::size_t i = 0; i < first.proposals.size(); ++i) {
+            EXPECT_EQ(again.proposals[i].source, first.proposals[i].source);
+            EXPECT_EQ(again.proposals[i].target, first.proposals[i].target);
+            EXPECT_EQ(again.proposals[i].ch_score, first.proposals[i].ch_score);
+        }
+    }
+    EXPECT_EQ(pairs(g), after_first);
+    EXPECT_LT(pairs(g), 66u);
+}
+
+TEST(LinkEvidence, LegacyRecursiveModeStillReachesTheCompleteGraph)
+{
+    auto g = path_graph(12);
+    systems::CannistraciHebbConfig cfg;
+    cfg.threshold = 0.1f;
+    cfg.evidence_only = false;
+    systems::CannistraciHebbSystem ch(cfg);
+    for (int round = 0; round < 6; ++round) (void)ch.predict_and_insert(g);
+    EXPECT_EQ(pairs(g), 66u);  // the reported 11 -> 21 -> 38 -> 60 -> 66
+}
+
+TEST(LinkEvidence, CqlSupportOption)
+{
+    auto g = path_graph(12);
+    query::ExecutorContext ctx;
+    ctx.graph = &g;
+    query::Executor exec(std::move(ctx));
+    ASSERT_TRUE(exec.run("PREDICT threshold=0.1").success);
+    const std::size_t after_first = pairs(g);
+    const auto again = exec.run("PREDICT threshold=0.1");
+    ASSERT_TRUE(again.success) << again.message;
+    EXPECT_EQ(std::get<query::PredictionResult>(again.data).links_inserted, 0u);
+    EXPECT_EQ(pairs(g), after_first);
+    EXPECT_TRUE(exec.run("PREDICT threshold=0.1 support=all").success);
+    EXPECT_GT(pairs(g), after_first);
+    EXPECT_FALSE(exec.run("PREDICT support=maybe").success);
+
+    // apply=false proposes and changes nothing.
+    const std::size_t before_pure = pairs(g);
+    const auto pure = exec.run("PREDICT threshold=0.1 support=all apply=false");
+    ASSERT_TRUE(pure.success) << pure.message;
+    EXPECT_FALSE(std::get<query::PredictionResult>(pure.data).proposals.empty());
+    EXPECT_EQ(std::get<query::PredictionResult>(pure.data).links_inserted, 0u);
+    EXPECT_EQ(pairs(g), before_pure);
+    EXPECT_FALSE(exec.run("PREDICT apply=maybe").success);
 }
