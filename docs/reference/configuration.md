@@ -57,6 +57,7 @@ Look for `Iterations: 37`. Adding `iterations=12` to the statement should produc
 | `hnsw.ef_search` | 50 | Stored search beam on creation and call-time override in `aprn query` |
 | `hnsw.max_layers` | 6 | Maximum layer count at index creation |
 | `hnsw.seed` | 42 | Layer-assignment RNG seed. `0` picks a random seed each run; any nonzero value makes `ingest` graphs reproducible. |
+| `hnsw.selection` | `"diversified"` | How a new index chooses neighbors: `"diversified"` (the HNSW heuristic) or `"simple"` (keep the nearest; every index built before this option). The choice is stored in the index, which keeps it when the setting changes later. |
 
 An attached HNSW index uses the persisted header. Rebuild into a fresh arena to change its geometry. CQL uses the attached search settings. Check `aprn info` to see what was saved.
 
