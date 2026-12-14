@@ -113,17 +113,16 @@ TEST(PersistencePanelDistance, EdgeMatchesEitherOrientation) {
     EXPECT_FLOAT_EQ(PersistencePanel::snapshot_distance(snap, 3, 2), 7.25f);
 }
 
-TEST(PersistencePanelDistance, AbsentPairIsHundred) {
+TEST(PersistencePanelDistance, AbsentPairIsAbsent) {
     GraphSnapshot snap = plain_snapshot(4);
     snap.edges.push_back(make_edge(0, 1, 2.5f));
     snap.edges.push_back(make_edge(2, 3, 7.25f));
 
-    // No snapshot edge spans these pairs (and the executor's fallback).
-    EXPECT_FLOAT_EQ(PersistencePanel::snapshot_distance(snap, 0, 2), 100.0f);
-    EXPECT_FLOAT_EQ(PersistencePanel::snapshot_distance(snap, 1, 3), 100.0f);
-    // Out-of-range endpoints behave like the executor's has_edge guard.
-    EXPECT_FLOAT_EQ(PersistencePanel::snapshot_distance(snap, 0, 99),
-                     100.0f);
+    // No snapshot edge spans these pairs: absent (+inf), as in the
+    // executor's flag complex — the retired 100.0f stand-in is gone.
+    EXPECT_TRUE(std::isinf(PersistencePanel::snapshot_distance(snap, 0, 2)));
+    EXPECT_TRUE(std::isinf(PersistencePanel::snapshot_distance(snap, 1, 3)));
+    EXPECT_TRUE(std::isinf(PersistencePanel::snapshot_distance(snap, 0, 99)));
 }
 
 TEST(PersistencePanelDistance, UsesLengthNotWeight) {
@@ -150,13 +149,13 @@ TEST(PersistencePanelDistance, FirstStoredMatchWinsAndCorruptSkipped) {
     EXPECT_FLOAT_EQ(PersistencePanel::snapshot_distance(snap, 0, 1), 3.0f);
     EXPECT_FLOAT_EQ(PersistencePanel::snapshot_distance(snap, 1, 0), 3.0f);
     // The corrupt edge never contributes.
-    EXPECT_FLOAT_EQ(PersistencePanel::snapshot_distance(snap, 0, 2), 100.0f);
+    EXPECT_TRUE(std::isinf(PersistencePanel::snapshot_distance(snap, 0, 2)));
 }
 
 // ---- compute_from_snapshot: hand-checkable fixtures -----------------------------
 
 TEST(PersistencePanelCompute, PathGraphBetti0OneNoDim1Bars) {
-    // 0 -1.0- 1 -2.0- 2; the (0,2) pair is the 100.0f fallback.
+    // 0 -1.0- 1 -2.0- 2; the (0,2) pair is absent.
     GraphSnapshot snap = plain_snapshot(3);
     snap.edges.push_back(make_edge(0, 1, 1.0f));
     snap.edges.push_back(make_edge(1, 2, 2.0f));
@@ -168,8 +167,7 @@ TEST(PersistencePanelCompute, PathGraphBetti0OneNoDim1Bars) {
     EXPECT_EQ(stats.betti_0, 1u);
     EXPECT_EQ(stats.total_intervals_0, 3u);
     EXPECT_FLOAT_EQ(stats.max_persistence_0, 2.0f);
-    // The 100.0f "diagonal" closes a cycle at 100.0 that its own
-    // triangle kills at 100.0 — a zero-persistence pair, never emitted.
+    // No cycle exists: the (0,2) pair is absent.
     EXPECT_EQ(count_dim(ivs, 1), 0u);
 }
 
@@ -192,12 +190,11 @@ TEST(PersistencePanelCompute, CompleteTriangleHasNoDim1Bars) {
     EXPECT_EQ(count_dim(ivs, 1), 0u);
 }
 
-TEST(PersistencePanelCompute, SquareCycleYieldsOneDim1Bar) {
-    // Square 0-1-2-3-0 with distinct side lengths 1 < 2 < 3 < 4; the
-    // diagonals are the 100.0f fallback. The cycle is born when the
-    // longest side (0,3) closes it at 4.0; every triangle needs a
-    // 100.0f diagonal, so the bar dies at 100.0 — the one-bar case,
-    // with the longest-edge pair as the §5.4 birth simplex.
+TEST(PersistencePanelCompute, SquareWithoutDiagonalsKeepsAnOpenLoop) {
+    // Square 0-1-2-3-0 with distinct side lengths 1 < 2 < 3 < 4 and no
+    // diagonals. As a flag complex the diagonals are ABSENT, so no
+    // triangle ever fills the cycle: one eternal dim-1 bar born when the
+    // longest side (0,3) closes it at 4.0.
     GraphSnapshot snap = plain_snapshot(4);
     snap.edges.push_back(make_edge(0, 1, 1.0f));
     snap.edges.push_back(make_edge(1, 2, 2.0f));
@@ -209,44 +206,50 @@ TEST(PersistencePanelCompute, SquareCycleYieldsOneDim1Bar) {
 
     EXPECT_EQ(stats.betti_0, 1u);
     ASSERT_EQ(count_dim(ivs, 1), 1u);
-
     const PersistenceInterval* loop = nullptr;
     for (const auto& iv : ivs) {
         if (iv.dimension == 1) loop = &iv;
     }
     ASSERT_NE(loop, nullptr);
     EXPECT_FLOAT_EQ(loop->birth, 4.0f);
-    EXPECT_FLOAT_EQ(loop->death, 100.0f);
-    // The closing side is tie-free (distinct lengths), so the birth
-    // simplex is deterministic; which 100.0f triangle kills the loop
-    // is not (unstable tie order), so only its shape is pinned.
+    EXPECT_EQ(loop->death, kInfiniteBar);
     EXPECT_EQ(loop->birth_simplex, (std::vector<uint32_t>{0, 3}));
-    EXPECT_EQ(loop->death_simplex.size(), std::size_t{3});
+    EXPECT_TRUE(loop->death_simplex.empty());
 }
 
-TEST(PersistencePanelCompute, TwoDisconnectedNodesMergeAtFallbackDistance) {
+TEST(PersistencePanelCompute, SquareCompletesAtSqrt2) {
+    // Spec T01: the unit square with both diagonals. The loop is born
+    // when the last side arrives (1) and dies when the diagonals and
+    // their triangles arrive (sqrt 2).
+    const float d = std::sqrt(2.0f);
+    GraphSnapshot snap = plain_snapshot(4);
+    snap.edges.push_back(make_edge(0, 1, 1.0f));
+    snap.edges.push_back(make_edge(1, 2, 1.0f));
+    snap.edges.push_back(make_edge(2, 3, 1.0f));
+    snap.edges.push_back(make_edge(3, 0, 1.0f));
+    snap.edges.push_back(make_edge(0, 2, d));
+    snap.edges.push_back(make_edge(1, 3, d));
+
+    const auto ivs = PersistencePanel::compute_from_snapshot(snap);
+    ASSERT_EQ(count_dim(ivs, 1), 1u);
+    for (const auto& iv : ivs) {
+        if (iv.dimension != 1) continue;
+        EXPECT_FLOAT_EQ(iv.birth, 1.0f);
+        EXPECT_FLOAT_EQ(iv.death, d);
+    }
+}
+
+TEST(PersistencePanelCompute, TwoDisconnectedNodesStayTwoComponents) {
     GraphSnapshot snap = plain_snapshot(2);  // no edges at all
 
     const auto ivs = PersistencePanel::compute_from_snapshot(snap);
+    // No edge, no merge: two eternal components (the retired 100.0f
+    // stand-in used to merge them at 100).
     ASSERT_EQ(ivs.size(), std::size_t{2});
-    // Executor parity: with no snapshot edge the pair's distance is the
-    // 100.0f non-edge fallback, so the two components merge AT 100 —
-    // one finite bar [0, 100] plus one eternal survivor, never two
-    // eternal bars.
-    EXPECT_EQ(count_dim(ivs, 1), 0u);  // n < 3: no dim-1 computation.
-    const auto& merged = ivs[0];
-    EXPECT_EQ(merged.dimension, 0);
-    EXPECT_FLOAT_EQ(merged.birth, 0.0f);
-    EXPECT_FLOAT_EQ(merged.death, 100.0f);
-    // Rank-tie on the (virtual) merge pair (0,1): the second vertex dies.
-    EXPECT_EQ(merged.birth_simplex, (std::vector<uint32_t>{1}));
-    EXPECT_EQ(merged.death_simplex, (std::vector<uint32_t>{0, 1}));
-    const auto& eternal = ivs[1];
-    EXPECT_EQ(eternal.dimension, 0);
-    EXPECT_FLOAT_EQ(eternal.birth, 0.0f);
-    EXPECT_EQ(eternal.death, kInfiniteBar);
-    EXPECT_EQ(eternal.birth_simplex, (std::vector<uint32_t>{0}));
-    EXPECT_EQ(eternal.death_simplex.size(), std::size_t{0});
+    for (const auto& iv : ivs) {
+        EXPECT_EQ(iv.dimension, 0);
+        EXPECT_EQ(iv.death, kInfiniteBar);
+    }
 }
 
 // ---- filter + clamp -----------------------------------------------------------
@@ -427,13 +430,15 @@ TEST(PersistencePanelHighlight, SkipsCorruptVertices) {
 // ---- compute → highlight end-to-end (§5.4 chain) -----------------------------
 
 TEST(PersistencePanelEndToEnd, ComputedBarsHighlightTheirFeature) {
-    // The square-cycle fixture: the computed dim-1 bar must map back to
-    // the graph feature that created it.
+    // The square-cycle fixture with both diagonals at 5.0: the computed
+    // dim-1 bar must map back to the graph feature that created it.
     GraphSnapshot snap = plain_snapshot(4);
     snap.edges.push_back(make_edge(0, 1, 1.0f));
     snap.edges.push_back(make_edge(1, 2, 2.0f));
     snap.edges.push_back(make_edge(2, 3, 3.0f));
     snap.edges.push_back(make_edge(0, 3, 4.0f));
+    snap.edges.push_back(make_edge(0, 2, 5.0f));
+    snap.edges.push_back(make_edge(1, 3, 5.0f));
 
     const auto ivs = PersistencePanel::compute_from_snapshot(snap);
     const PersistenceInterval* loop = nullptr;
@@ -444,16 +449,16 @@ TEST(PersistencePanelEndToEnd, ComputedBarsHighlightTheirFeature) {
 
     const FeatureHighlight hl =
         PersistencePanel::highlight_from_interval(snap, *loop);
-    // The loop's triangle is one of the two 100.0f triangles containing
+    // The loop's triangle is one of the two diagonal triangles containing
     // the closing edge {0,3}: nodes are its three vertices.
     ASSERT_EQ(hl.nodes.size(), std::size_t{3});
     EXPECT_NE(std::find(hl.nodes.begin(), hl.nodes.end(), 0u),
              hl.nodes.end());
     EXPECT_NE(std::find(hl.nodes.begin(), hl.nodes.end(), 3u),
              hl.nodes.end());
-    // Exactly the two square sides inside the triangle, as id pairs
-    // in stored orientation.
-    ASSERT_EQ(hl.edges.size(), std::size_t{2});
+    // All three triangle edges are real snapshot edges (two square sides
+    // and one diagonal), as id pairs in stored orientation.
+    ASSERT_EQ(hl.edges.size(), std::size_t{3});
 
     // The first dim-0 merge: edge {0,1} at 1.0 absorbs root 1
     // (union by rank, rank tie → ry dies — the Dim0ThreeCollinearExact

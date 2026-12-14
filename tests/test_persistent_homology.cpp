@@ -26,6 +26,8 @@
 #include <limits>
 #include <numeric>
 #include <set>
+#include <random>
+#include <tuple>
 #include <vector>
 
 using namespace apeiron::systems;
@@ -732,4 +734,192 @@ TEST(PersistentHomologyCQL, HelpShowsHomology) {
     auto result = exec.run("HELP");
     EXPECT_TRUE(result.success);
     EXPECT_NE(result.format().find("HOMOLOGY"), std::string::npos);
+}
+
+// ============================================================================
+// TEST GROUP: Grade-complete reporting (spec v1.1 TDA-01, T01, wave 18)
+// ============================================================================
+
+namespace {
+
+using Bar = std::tuple<int, float, float>;
+
+/// Barcode as a sorted multiset of (dimension, birth, death) — labels free.
+std::vector<Bar> bars_of(const std::vector<PersistenceInterval>& ivs) {
+    std::vector<Bar> out;
+    for (const auto& iv : ivs) out.emplace_back(iv.dimension, iv.birth, iv.death);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+/// Points 0..n-1 on a line, at position[i]; distance |x_i - x_j|.
+PersistenceReport line_report(const std::vector<float>& x, HomologyConfig cfg) {
+    return compute_persistence_report(
+        [&x](uint32_t i, uint32_t j) { return std::fabs(x[i] - x[j]); },
+        static_cast<uint32_t>(x.size()), cfg);
+}
+
+std::vector<float> shuffled_line(uint32_t n, uint64_t seed) {
+    std::vector<float> x(n);
+    std::iota(x.begin(), x.end(), 0.0f);
+    std::mt19937_64 rng(seed);
+    std::shuffle(x.begin(), x.end(), rng);
+    return x;
+}
+
+} // namespace
+
+TEST(PersistentHomologyGrades, OrderedAndShuffledLineAgreeOrExplicitlyStop) {
+    // 120 collinear points: C(120,3) = 280,840 triangles exceed the
+    // default 200,000 cap. Both orders must STOP the same way (H1
+    // refused, identical H0) — never report spurious loops.
+    std::vector<float> ordered(120);
+    std::iota(ordered.begin(), ordered.end(), 0.0f);
+    const auto a = line_report(ordered, {});
+    const auto b = line_report(shuffled_line(120, 7), {});
+    EXPECT_EQ(a.status, HomologyStatus::H1Refused);
+    EXPECT_EQ(b.status, HomologyStatus::H1Refused);
+    EXPECT_EQ(count_dim(a.intervals, 1), 0u);
+    EXPECT_EQ(bars_of(a.intervals), bars_of(b.intervals));
+    EXPECT_EQ(a.suggested_radius, b.suggested_radius);
+    EXPECT_GT(a.suggested_radius, 0.0f);
+    EXPECT_FALSE(a.detail.empty());
+
+    // At the suggested radius every triangle fits: both complete, and a
+    // line has no loops at all.
+    HomologyConfig cfg;
+    cfg.max_threshold = a.suggested_radius;
+    const auto c = line_report(ordered, cfg);
+    const auto d = line_report(shuffled_line(120, 7), cfg);
+    EXPECT_EQ(c.status, HomologyStatus::Complete);
+    EXPECT_EQ(d.status, HomologyStatus::Complete);
+    EXPECT_EQ(count_dim(c.intervals, 1), 0u);
+    EXPECT_EQ(bars_of(c.intervals), bars_of(d.intervals));
+    EXPECT_LE(c.triangles, cfg.max_triangles);
+}
+
+TEST(PersistentHomologyGrades, LineNeverGetsLoopsFromACappedTriangleList) {
+    // The pre-wave-18 bug: a triangle cap truncated enumeration and the
+    // reduction reported thousands of dim-1 bars on a line.
+    std::vector<float> x(40);
+    std::iota(x.begin(), x.end(), 0.0f);
+    HomologyConfig cfg;
+    cfg.max_triangles = 100;
+    const auto r = line_report(x, cfg);
+    EXPECT_EQ(r.status, HomologyStatus::H1Refused);
+    EXPECT_EQ(count_dim(r.intervals, 1), 0u);
+    EXPECT_EQ(r.triangles, 0u);
+    EXPECT_EQ(r.triangles_counted, 101u);  // saturated at cap + 1
+}
+
+TEST(PersistentHomologyGrades, UnitSquareCompletesAtSqrt2) {
+    const float pts[] = {0, 0, 1, 0, 1, 1, 0, 1};
+    HomologyConfig cfg;
+    const auto r = compute_persistence_report(
+        [&pts](uint32_t i, uint32_t j) {
+            return std::hypot(pts[2 * i] - pts[2 * j], pts[2 * i + 1] - pts[2 * j + 1]);
+        },
+        4, cfg);
+    EXPECT_EQ(r.status, HomologyStatus::Complete);
+    EXPECT_FLOAT_EQ(r.completed_radius, std::sqrt(2.0f));
+    ASSERT_EQ(count_dim(r.intervals, 1), 1u);
+    for (const auto& iv : r.intervals) {
+        if (iv.dimension != 1) continue;
+        EXPECT_FLOAT_EQ(iv.birth, 1.0f);
+        EXPECT_FLOAT_EQ(iv.death, std::sqrt(2.0f));
+    }
+}
+
+TEST(PersistentHomologyGrades, EdgeCapDropsTheWholeTiedGrade) {
+    // Square: 4 sides at 1, 2 diagonals at sqrt 2. A cap of 5 keeps one
+    // diagonal; the partial grade is dropped entirely, the report stops
+    // at radius 1 and says so.
+    const float s2 = std::sqrt(2.0f);
+    auto dist = [s2](uint32_t i, uint32_t j) {
+        return (j - i == 2) ? s2 : 1.0f;  // (0,2), (1,3) are diagonals
+    };
+    HomologyConfig cfg;
+    cfg.max_edges = 5;
+    const auto r = compute_persistence_report(dist, 4, cfg);
+    EXPECT_EQ(r.status, HomologyStatus::Truncated);
+    EXPECT_EQ(r.edges, 4u);
+    EXPECT_FLOAT_EQ(r.completed_radius, 1.0f);
+    EXPECT_NE(r.detail.find("edge cap"), std::string::npos);
+    // The loop is alive (censored) at the completed radius.
+    ASSERT_EQ(count_dim(r.intervals, 1), 1u);
+}
+
+TEST(PersistentHomologyGrades, InvalidDistancesAreRefused) {
+    for (float bad : {std::numeric_limits<float>::quiet_NaN(), -1.0f}) {
+        const auto r = compute_persistence_report(
+            [bad](uint32_t i, uint32_t j) { return (i == 0 && j == 2) ? bad : 1.0f; },
+            3, {});
+        EXPECT_EQ(r.status, HomologyStatus::InvalidInput);
+        EXPECT_TRUE(r.intervals.empty());
+    }
+    // Negative zero is a valid distance (normalized to 0).
+    const auto z = compute_persistence_report(
+        [](uint32_t, uint32_t) { return -0.0f; }, 3, {});
+    EXPECT_EQ(z.status, HomologyStatus::Complete);
+}
+
+TEST(PersistentHomologyGrades, AbsentPairsStayAbsent) {
+    // +inf is "no edge": two isolated pairs never merge.
+    auto dist = [](uint32_t i, uint32_t j) {
+        return (i / 2 == j / 2) ? 1.0f : std::numeric_limits<float>::infinity();
+    };
+    const auto r = compute_persistence_report(dist, 4, {});
+    EXPECT_EQ(r.status, HomologyStatus::Complete);
+    EXPECT_EQ(persistence_stats(r.intervals).betti_0, 2u);
+    EXPECT_EQ(r.candidate_pairs, 2u);
+}
+
+TEST(PersistentHomologyGrades, DuplicatePointsAreRepresented) {
+    // Two coincident points and a third: one zero-length dim-0 bar.
+    const auto r = compute_persistence_report(
+        [](uint32_t i, uint32_t j) { return (i == 0 && j == 1) ? 0.0f : 2.0f; }, 3, {});
+    EXPECT_EQ(r.status, HomologyStatus::Complete);
+    std::size_t zero_bars = 0;
+    for (const auto& iv : r.intervals)
+        if (iv.dimension == 0 && iv.death == 0.0f) ++zero_bars;
+    EXPECT_EQ(zero_bars, 1u);
+}
+
+TEST(PersistentHomologyGrades, ZeroTriangleCapRefusesH1KeepsH0) {
+    HomologyConfig cfg;
+    cfg.max_triangles = 0;
+    const auto r = compute_persistence_report(
+        [](uint32_t, uint32_t) { return 1.0f; }, 4, cfg);
+    EXPECT_EQ(r.status, HomologyStatus::H1Refused);
+    EXPECT_EQ(persistence_stats(r.intervals).betti_0, 1u);
+    EXPECT_EQ(count_dim(r.intervals, 1), 0u);
+}
+
+TEST(PersistentHomologyCQL, ExecutorReportsStatusAndRefusesMissingVectors) {
+    apeiron::core::Graph g(6);
+    for (uint32_t i = 0; i < 5; ++i)
+        g.add_edge(i, i + 1, 1.0f, 1.0f, apeiron::core::EdgeType::HNSW);
+
+    apeiron::query::ExecutorContext ctx;
+    ctx.graph = &g;
+    apeiron::query::Executor exec(ctx);
+    auto ok = exec.run("HOMOLOGY");
+    ASSERT_TRUE(ok.success) << ok.message;
+    auto* hr = std::get_if<apeiron::query::HomologyResult>(&ok.data);
+    ASSERT_NE(hr, nullptr);
+    EXPECT_EQ(hr->status, "complete");
+    EXPECT_EQ(hr->input_space, "graph edges (flag complex)");
+    EXPECT_EQ(hr->betti_0, 1u);        // one path component, no fake merges
+    EXPECT_EQ(hr->edges, 5u);          // only real edges
+
+    // Vectors with a hole: refused rather than read as the origin.
+    std::vector<float> v(6 * 2, 0.5f);
+    ctx.embed_dim = 2;
+    ctx.get_vector = [&v](uint32_t i) -> const float* {
+        return i == 3 ? nullptr : v.data() + static_cast<std::size_t>(i) * 2;
+    };
+    apeiron::query::Executor exec2(ctx);
+    auto refused = exec2.run("HOMOLOGY");
+    EXPECT_FALSE(refused.success);
+    EXPECT_NE(refused.message.find("no vector"), std::string::npos);
 }

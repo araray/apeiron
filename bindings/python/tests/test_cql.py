@@ -128,3 +128,30 @@ def test_parse_error_is_a_failed_result():
 def test_format_json_is_nonempty_text():
     r = ap.Executor(ap.Graph()).run("STATS")
     assert isinstance(r.format_json(), str) and r.format_json()
+
+
+def test_homology_and_pathfind_report_status():
+    """Spec v1.1 TDA-01 / PHY: both kernels say what they computed."""
+    graph = ap.Graph()
+    graph.ensure_nodes(4)
+    for a, b in ((0, 1), (1, 2), (2, 3), (3, 0)):  # a square, no diagonals
+        graph.add_edge(a, b, 1.0, 1.0)
+    ex = ap.Executor(graph)
+
+    h = ex.run("HOMOLOGY")
+    assert h.success, h.message
+    row = h.rows if isinstance(h.rows, dict) else h.rows[0]
+    assert row["status"] == "complete"
+    assert row["input_space"] == "graph edges (flag complex)"
+    assert row["edges"] == 4          # only real edges enter
+    assert row["betti_1"] == 1        # the open square keeps its loop
+
+    p = ex.run("PATHFIND 0 TO 2")
+    assert p.success, p.message
+    prow = p.rows if isinstance(p.rows, dict) else p.rows[0]
+    assert prow["status"] == "found"
+    assert prow["hops"] == 2
+
+    bad = ex.run("PATHFIND 0 TO 2 decay=0.1")
+    assert not bad.success
+    assert "eta=" in bad.message

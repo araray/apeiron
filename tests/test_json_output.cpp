@@ -618,14 +618,19 @@ TEST(FormatJson, HomologyRow) {
     h.max_persistence_0 = 0.5f;
     h.max_persistence_1 = 0.25f;
     h.barcode_text = "B0: 2\nB1: 1";
+    h.status = "complete";
+    h.completed_radius = 1.5f;
+    h.edges = 6;
+    h.triangles = 4;
     query::QueryResult r{.success = true, .message = "homology",
                         .data = std::move(h)};
     EXPECT_EQ(r.format_json(),
               "{\"success\":true,"
               "\"columns\":[\"betti_0\",\"betti_1\",\"total_intervals\","
               "\"max_persistence_0\",\"max_persistence_1\","
-              "\"barcode_text\"],"
-              "\"rows\":[[2,1,3,0.5,0.25,\"B0: 2\\nB1: 1\"]],"
+              "\"barcode_text\",\"status\",\"completed_radius\",\"edges\","
+              "\"triangles\",\"suggested_radius\"],"
+              "\"rows\":[[2,1,3,0.5,0.25,\"B0: 2\\nB1: 1\",\"complete\",1.5,6,4,0]],"
               "\"message\":\"homology\"}");
 }
 
