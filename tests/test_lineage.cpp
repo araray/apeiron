@@ -682,3 +682,89 @@ TEST(RepresentationProfile, RejectionRowsAreNotCountedAsMalformed)
     EXPECT_EQ(index.runs(), 1u);
     EXPECT_EQ(index.skipped_lines(), 0u);
 }
+
+// ---- Resume checkpoints (spec ING-03) --------------------------------------
+
+namespace {
+
+systems::RecordedRunSources run_of(std::string key, std::vector<std::string> digests,
+                                   uint32_t size = 512)
+{
+    systems::RecordedRunSources r;
+    r.run = std::move(key);
+    r.provider = "StubEmbeddingProvider";
+    r.chunk_size = size;
+    r.chunk_overlap = 64;
+    r.min_chunk_len = 32;
+    r.profile = profile_of("StubEmbeddingProvider", "");
+    r.source_digests = std::move(digests);
+    return r;
+}
+
+}  // namespace
+
+TEST(ResumeCheckpoint, RecordedRunsReadTheLedger)
+{
+    TempFile a(".txt");
+    TempFile b(".txt");
+    write_text(a.path(), "the first file talks about rivers and the sea for a while");
+    write_text(b.path(), "the second file talks about mountains and snow for a while");
+    TempFile arena_file(".aprn");
+    core::ArenaOptions opts;
+    opts.path = arena_file.path();
+    opts.size_mb = 8;
+    opts.entity_capacity = 1024;
+    core::HyperArena arena(opts);
+    systems::IngestConfig cfg;
+    cfg.hnsw.dim = kDim;
+    for (const auto* f : {&a, &b}) {
+        systems::IngestPipeline pipeline(
+            arena, std::make_unique<systems::StubEmbeddingProvider>(kDim, 1), cfg);
+        ASSERT_TRUE(pipeline.ingest_file(f->path()).has_value());
+    }
+    const auto runs = systems::recorded_runs(arena_file.path());
+    ASSERT_EQ(runs.size(), 2u);
+    EXPECT_EQ(runs[0].chunk_size, cfg.chunk.chunk_size);
+    EXPECT_EQ(runs[0].chunk_overlap, cfg.chunk.chunk_overlap);
+    ASSERT_TRUE(runs[1].profile.has_value());
+    ASSERT_EQ(runs[0].source_digests.size(), 1u);
+    EXPECT_EQ(runs[0].source_digests[0],
+              hex_of("the first file talks about rivers and the sea for a while"));
+
+    // The run's own profile resumes cleanly: both sources are receipts.
+    systems::StubEmbeddingProvider stub(kDim, 1);
+    const auto plan = systems::plan_resume(
+        runs, cfg.chunk.chunk_size, cfg.chunk.chunk_overlap, cfg.chunk.min_chunk_len,
+        systems::representation_profile(stub, cfg),
+        {runs[1].source_digests[0], runs[0].source_digests[0], hex_of("new")});
+    EXPECT_TRUE(plan.refusal.empty()) << plan.refusal;
+    EXPECT_EQ(plan.skipped, 2u);
+    EXPECT_EQ(plan.skip, (std::vector<bool>{true, true, false}));
+    EXPECT_EQ(plan.receipts, (std::vector<std::string>{runs[0].run, runs[1].run}));
+}
+
+TEST(ResumeCheckpoint, ChangedIdentityRefusesAndOnlyCompatibleRunsCount)
+{
+    const auto stub = profile_of("StubEmbeddingProvider", "");
+    // Chunker changed since the last run: refused.
+    auto plan = systems::plan_resume({run_of("r1", {"d1"})}, 256, 64, 32, stub, {"d1"});
+    EXPECT_NE(plan.refusal.find("chunker size/overlap/min 512/64/32 vs 256/64/32"),
+              std::string::npos)
+        << plan.refusal;
+    // Provider identity changed: refused.
+    plan = systems::plan_resume({run_of("r1", {"d1"})}, 512, 64, 32,
+                                profile_of("OtherEncoder", "", "as-produced"), {"d1"});
+    EXPECT_NE(plan.refusal.find("producer StubEmbeddingProvider vs OtherEncoder"),
+              std::string::npos)
+        << plan.refusal;
+    // An earlier run under another chunker does not vouch for its sources.
+    plan = systems::plan_resume({run_of("old", {"d1"}, 256), run_of("r2", {"d2"})}, 512, 64,
+                                32, stub, {"d1", "d2"});
+    EXPECT_TRUE(plan.refusal.empty());
+    EXPECT_EQ(plan.skip, (std::vector<bool>{false, true}));
+    EXPECT_EQ(plan.receipts, (std::vector<std::string>{"r2"}));
+    // No ledger: nothing to resume, nothing skipped.
+    plan = systems::plan_resume({}, 512, 64, 32, stub, {"d1"});
+    EXPECT_TRUE(plan.refusal.empty());
+    EXPECT_EQ(plan.skipped, 0u);
+}
