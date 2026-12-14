@@ -591,13 +591,16 @@ TEST(FormatJson, PredictionResultRow) {
     p.proposals = {{.source = 2, .target = 5, .score = 0.75f}};
     p.candidates_evaluated = 42;
     p.links_inserted = 1;
+    p.candidates_above_threshold = 3;
+    p.next_source = 9;
     query::QueryResult r{.success = true, .message = "predicted",
                          .data = std::move(p)};
     EXPECT_EQ(r.format_json(),
               "{\"success\":true,"
               "\"columns\":[\"proposals\",\"candidates_evaluated\","
-              "\"links_inserted\"],"
-              "\"rows\":[[[[2,5,0.75]],42,1]],"
+              "\"links_inserted\",\"algorithm\",\"status\","
+              "\"candidates_above_threshold\",\"next_source\"],"
+              "\"rows\":[[[[2,5,0.75]],42,1,\"legacy_cn_v1\",\"complete\",3,9]],"
               "\"message\":\"predicted\"}");
 }
 

@@ -155,3 +155,30 @@ def test_homology_and_pathfind_report_status():
     bad = ex.run("PATHFIND 0 TO 2 decay=0.1")
     assert not bad.success
     assert "eta=" in bad.message
+
+
+def test_predict_reports_exact_topk_and_refuses_unknown_options():
+    """Spec v1.1 LNK-02 / T17: legacy_cn_v1, exact top-k, zero means zero."""
+    graph = ap.Graph()
+    graph.ensure_nodes(6)
+    for i in range(6):
+        graph.add_edge(i, (i + 1) % 6, 1.0, 1.0)
+    ex = ap.Executor(graph)
+
+    zero = ex.run("PREDICT max=0 threshold=0")
+    assert zero.success, zero.message
+    z = zero.rows if isinstance(zero.rows, dict) else zero.rows[0]
+    assert z["candidates_evaluated"] == 0 and z["links_inserted"] == 0
+    assert graph.num_edges == 12
+
+    r = ex.run("PREDICT threshold=0 max=1")
+    assert r.success, r.message
+    row = r.rows if isinstance(r.rows, dict) else r.rows[0]
+    assert row["algorithm"] == "legacy_cn_v1"
+    assert row["status"] == "complete"
+    assert len(row["proposals"]) == 1
+    assert row["candidates_above_threshold"] > 1
+
+    bad = ex.run("PREDICT thresh=0.2")
+    assert not bad.success
+    assert "unknown PREDICT argument" in bad.message

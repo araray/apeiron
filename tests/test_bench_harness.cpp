@@ -16,8 +16,8 @@
 //   2. Determinism proof: on a seeded 5K-node graph, the thread-parallel
 //      CannistraciHebbSystem::predict() must produce EXACTLY the same
 //      proposal list (sources, targets, bitwise-equal scores), the same
-//      candidate count and the same early-exit behaviour at max_proposals
-//      as the sequential scan.
+//      candidate counts and the same status as the single-worker scan,
+//      including the exact top-k at a binding max_proposals.
 // ============================================================================
 
 #include "benchmarks/bench_scenarios.hpp"
@@ -318,8 +318,9 @@ TEST(ChParallelDeterminism, SeqVsParallel_MaxProposalsCap_Identical) {
 }
 
 TEST(ChParallelDeterminism, SeqVsParallel_ZeroCapEdgeCase_Identical) {
-    // max_proposals == 0 stops the sequential scan right after the first
-    // proposal; the parallel replay must reproduce that exact quirk.
+    // max_proposals == 0 means zero (spec LNK-02): an empty, complete
+    // result with nothing scanned — for every worker count. (Before wave
+    // 19 it returned one proposal, an early-exit quirk.)
     const auto graph = make_seeded_graph();
 
     CannistraciHebbConfig cfg;
@@ -334,7 +335,9 @@ TEST(ChParallelDeterminism, SeqVsParallel_ZeroCapEdgeCase_Identical) {
     const auto seq = CannistraciHebbSystem(seq_cfg).predict(graph);
     const auto par = CannistraciHebbSystem(par_cfg).predict(graph);
 
-    ASSERT_EQ(seq.proposals.size(), 1u);
+    EXPECT_TRUE(seq.proposals.empty());
+    EXPECT_EQ(seq.candidates_evaluated, 0u);
+    EXPECT_EQ(seq.status, PredictStatus::Complete);
     expect_identical(seq, par);
 }
 

@@ -732,9 +732,10 @@ TEST(SelectionModel, LassoToInducedDrilldownFlow) {
 
     // The star's latent pairs — (0,1), (0,2), (1,2) — each share the hub
     // as their only common neighbor: deg(3) = 3, |common| = 1, ext_deg =
-    // 3-1 = 2, score = 1/(1+2) ≈ 0.3333 < 0.5 → the honest default
-    // answer is no proposals at the default threshold.
-    EXPECT_TRUE(predict_links(sub).empty());
+    // 3-1 = 2, score = 1/(1+2) ≈ 0.3333 < 0.5 → no proposals at 0.5.
+    CannistraciHebbConfig strict;
+    strict.threshold = 0.5f;
+    EXPECT_TRUE(predict_links(sub, strict).empty());
 
     // At a threshold the star's latent pairs clear, all three come back.
     CannistraciHebbConfig loose;

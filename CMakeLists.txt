@@ -583,6 +583,8 @@ if(BUILD_TESTING)
         tests/test_persistence_isolation.cpp
         tests/test_store_states.cpp
         tests/test_deleted_hits.cpp
+        tests/test_link_bounds.cpp
+        tests/test_cql_contract.cpp
         # 9b: MapperPanel §4.5 model helpers (header-inline)
         tests/test_mapper_panel.cpp
         tests/test_ingest.cpp

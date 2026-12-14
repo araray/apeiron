@@ -16,6 +16,9 @@ static Statement parse_ok(const char* input) {
     auto result = parse(input);
     EXPECT_TRUE(result.has_value()) << "Parse failed: "
         << (result.has_value() ? "" : result.error().format());
+    // A failed parse must not dereference the error (that was UB): hand
+    // back a default statement so the caller's std::get fails cleanly.
+    if (!result) return Statement{};
     return std::move(*result);
 }
 
@@ -217,13 +220,14 @@ TEST(CQLParser, PathfindBasic) {
 }
 
 TEST(CQLParser, PathfindWithArgs) {
-    auto stmt = parse_ok("PATHFIND 5 TO 10 iterations=200 decay=0.3");
+    auto stmt = parse_ok("PATHFIND 5 TO 10 iterations=200 eta=0.3");
+    ASSERT_TRUE(std::holds_alternative<PathfindStmt>(stmt));
     auto& pf = std::get<PathfindStmt>(stmt);
     EXPECT_EQ(pf.source, 5u);
     EXPECT_EQ(pf.target, 10u);
     ASSERT_EQ(pf.params.size(), 2u);
     EXPECT_EQ(pf.params[0].name, "iterations");
-    EXPECT_EQ(pf.params[1].name, "decay");
+    EXPECT_EQ(pf.params[1].name, "eta");
 }
 
 // ---- NEAREST ----------------------------------------------------------------
@@ -280,10 +284,12 @@ TEST(CQLParser, NegativeIntLiteral) {
 }
 
 TEST(CQLParser, NegativeFloatLiteral) {
-    auto stmt = parse_ok("PATHFIND 1 TO 2 decay=-0.5");
+    // The parser keeps the sign; the executor judges the range.
+    auto stmt = parse_ok("PATHFIND 1 TO 2 eta=-0.5");
+    ASSERT_TRUE(std::holds_alternative<PathfindStmt>(stmt));
     auto& pf = std::get<PathfindStmt>(stmt);
     ASSERT_EQ(pf.params.size(), 1u);
-    EXPECT_EQ(pf.params[0].name, "decay");
+    EXPECT_EQ(pf.params[0].name, "eta");
     ASSERT_TRUE(std::holds_alternative<double>(pf.params[0].value));
     EXPECT_DOUBLE_EQ(std::get<double>(pf.params[0].value), -0.5);
 }
