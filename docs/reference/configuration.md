@@ -98,7 +98,7 @@ The engine side of the viewer's [live view](cli.md#live-view-over-ipc). Only `ap
 | `ipc.enabled` | false | Start the listener when an arena is open |
 | `ipc.socket_path` | `"/tmp/aprn-{pid}.sock"` (`"\\.\pipe\aprn-{pid}"` on Windows) | Socket path; `{pid}` expands to the engine's process id |
 | `ipc.max_clients` | 4 | Viewers served at once |
-| `ipc.buffer_size_kb` | 1024 | Per-frame payload ceiling, in KiB |
+| `ipc.buffer_size_kb` | 1024 | Per-frame payload ceiling, in KiB. A larger snapshot goes out without node embeddings; if that still does not fit, the viewer is dropped with a stderr line naming the sizes |
 | `ipc.heartbeat_interval_ms` | 5000 | Keep-alive cadence, in milliseconds |
 
 ## Viewer

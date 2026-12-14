@@ -82,6 +82,8 @@ Constructors can return `NULL`. Use a writable arena. Chunk sizes use bytes. Com
 
 `aprn_cql_execute(query, graph, hnsw)` returns an allocated, terminated UTF-8 result or `NULL`. Free each successful allocation exactly once with `aprn_free_string(result)`. A non-null result can contain a formatted query error. The C API does not expose `QueryResult::success` separately.
 
+`aprn_cql_execute_effects(query, graph, hnsw, permitted)` is the same call with a permitted-effect mask. The bits are `APRN_EFFECT_SESSION_GRAPH`, `APRN_EFFECT_LABELS`, `APRN_EFFECT_ARENA_WRITE` and `APRN_EFFECT_FILE_EXPORT`; `APRN_EFFECTS_NONE` permits inspection only. A statement that may have any effect outside the mask is refused before it runs. Its reply starts with `Error: ` and names the missing effects. Bits outside `APRN_EFFECTS_ALL` return `NULL` and set `aprn_last_error`. `aprn_cql_execute` is this call with `APRN_EFFECTS_ALL`.
+
 ```c
 #include <apeiron/bindings/apeiron_c.h>
 #include <stdio.h>

@@ -85,6 +85,7 @@ LD_LIBRARY_PATH="$PWD/build${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
 | Build pipeline | `Pipeline.stub`, `.file`, `.external` | `Pipeline::create_stub`, `::create_file`, `::create_external` |
 | Ingest | `pipeline.ingest_file(path)` returns a pair | `pipeline.ingest_file(path)?` returns `IngestStats` |
 | Run CQL | `ap.cql("STATS", graph, idx)` with that ctypes graph | `cql::execute("STATS", Some(&graph), Some(&idx))?` |
+| Limit effects | `ap.cql(q, graph, effects=["file_export"])`; `effects=()` is inspection only | `cql::execute_with_effects(q, Some(&graph), None, cql::Effects::NONE)?` |
 | Handle failures | `ApeironError`, argument errors | `Result` and `Option` |
 
 ## Why answers differ from the CLI

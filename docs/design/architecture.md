@@ -62,6 +62,8 @@ The lexer emits tokens with offsets. The recursive-descent parser produces a var
 
 The executor copies the context. It retains the latest Mapper result inside that copy. This is why reusing the **executor** matters even when two executors share one graph. A graph update is visible to both. A Mapper result stored by one executor is private to it. The dashboard holds its executor across input events. See the [statement table](../CQL_USAGE.md#commands) for effects.
 
+**One owner per live session.** The graph, executor and event log are not thread-safe. In `aprn tui` with IPC on, every user of the session goes through one owner lane ([OwnerLane](../../include/apeiron/core/OwnerLane.hpp)): the dashboard holds it for each input event and frame, the shell for each statement, and the IPC server for each viewer command and each snapshot capture. A capture reads the graph and the event watermark in one turn and releases the lane before the force layout, encoding and socket writes. Viewer commands wait in a bounded queue: a full queue answers `busy`, shutdown answers `cancelled`, and neither runs the command. Each request gets exactly one reply and none is retried.
+
 ## Persistence and lifetime
 
 | State | Lifetime | After reopening |
