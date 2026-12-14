@@ -4,6 +4,8 @@
 // ============================================================================
 
 #include "apeiron/systems/Ingest.hpp"
+#include "apeiron/core/Digest.hpp"
+#include "apeiron/systems/Lineage.hpp"
 
 #include "apeiron/core/EdgeStore.hpp"
 #include "apeiron/systems/Curation.hpp"
@@ -22,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iostream>
 #include <functional>
 #include <limits>
 #include <numeric>
@@ -496,57 +499,113 @@ void ExternalEmbeddingProvider::record_server_error(const char* phase) {
 DocumentChunker::DocumentChunker(const ChunkConfig& config)
     : config_(config) {}
 
+namespace {
+
+/// The code point starting at byte p (U+FFFD for a malformed sequence),
+/// and its byte length (1 for malformed bytes, so scanning always moves).
+std::pair<char32_t, std::size_t> decode_at(std::string_view t, std::size_t p) noexcept {
+    const auto b0 = static_cast<unsigned char>(t[p]);
+    if (b0 < 0x80) return {b0, 1};
+    std::size_t len = 0;
+    char32_t cp = 0;
+    if ((b0 & 0xE0) == 0xC0) { len = 2; cp = b0 & 0x1F; }
+    else if ((b0 & 0xF0) == 0xE0) { len = 3; cp = b0 & 0x0F; }
+    else if ((b0 & 0xF8) == 0xF0) { len = 4; cp = b0 & 0x07; }
+    else return {0xFFFD, 1};
+    if (p + len > t.size()) return {0xFFFD, 1};
+    for (std::size_t i = 1; i < len; ++i) {
+        const auto b = static_cast<unsigned char>(t[p + i]);
+        if ((b & 0xC0) != 0x80) return {0xFFFD, 1};
+        cp = (cp << 6) | (b & 0x3F);
+    }
+    return {cp, len};
+}
+
+/// Code points that attach to the previous one: combining marks, variation
+/// selectors, zero-width joiner, emoji modifiers and tag characters.
+bool extends_cluster(char32_t c) noexcept {
+    return (c >= 0x0300 && c <= 0x036F) || (c >= 0x1AB0 && c <= 0x1AFF) ||
+           (c >= 0x1DC0 && c <= 0x1DFF) || (c >= 0x20D0 && c <= 0x20FF) ||
+           (c >= 0xFE20 && c <= 0xFE2F) || (c >= 0xFE00 && c <= 0xFE0F) ||
+           c == 0x200D || (c >= 0x1F3FB && c <= 0x1F3FF) ||
+           (c >= 0xE0020 && c <= 0xE007F) || (c >= 0xE0100 && c <= 0xE01EF);
+}
+
+bool regional_indicator(char32_t c) noexcept { return c >= 0x1F1E6 && c <= 0x1F1FF; }
+
+/// Whether a chunk may begin or end at byte p (0 and size() always may):
+/// not inside a UTF-8 sequence, not before an extending code point, not
+/// after a zero-width joiner and not between two regional indicators. An
+/// approximation of extended grapheme clusters (UAX #29) that never
+/// splits a code point, a base from its combining marks, a joined emoji
+/// sequence or a flag; a run of flags stays together.
+bool cluster_boundary(std::string_view t, std::size_t p) noexcept {
+    if (p == 0 || p >= t.size()) return true;
+    if ((static_cast<unsigned char>(t[p]) & 0xC0) == 0x80) return false;
+    const char32_t here = decode_at(t, p).first;
+    if (extends_cluster(here)) return false;
+    // After a ZWJ (E2 80 8D) the next code point joins the cluster.
+    if (p >= 3 && t.substr(p - 3, 3) == "\xE2\x80\x8D") return false;
+    // A regional indicator is 4 bytes (F0 9F 87 xx).
+    return !(regional_indicator(here) && p >= 4 && regional_indicator(decode_at(t, p - 4).first));
+}
+
+} // namespace
+
 std::vector<TextChunk> DocumentChunker::chunk(
     std::string_view text, uint32_t source_index) const {
 
+    // Spec v1.1 ING-02 / T07: chunks are byte ranges [char_offset,
+    // char_offset + text.size()) of the input that (1) begin and end on
+    // cluster boundaries, so every chunk is valid UTF-8 when the input
+    // is and no character is split; (2) cover the whole input, with
+    // consecutive chunks overlapping or touching; (3) start strictly
+    // later than the previous chunk. Ends prefer the last ASCII
+    // whitespace after min_chunk_len; a single cluster longer than
+    // chunk_size is kept whole. min_chunk_len only guides that choice:
+    // no chunk is ever dropped, so no text is lost.
     std::vector<TextChunk> chunks;
 
     if (text.empty() || config_.chunk_size == 0) return chunks;
 
-    uint64_t offset = 0;
+    const std::size_t n = text.size();
+    std::size_t offset = 0;
     uint32_t chunk_idx = 0;
-    auto text_len = text.size();
 
-    while (offset < text_len) {
-        // Determine chunk end
-        auto remaining = text_len - offset;
-        auto len = std::min(static_cast<std::size_t>(config_.chunk_size),
-                            remaining);
-
-        // Try to break at a word boundary (look backward from chunk end)
-        if (offset + len < text_len && len > config_.min_chunk_len) {
-            auto break_pos = len;
-            // Search backward for whitespace
-            while (break_pos > config_.min_chunk_len &&
-                   !std::isspace(static_cast<unsigned char>(text[offset + break_pos]))) {
-                --break_pos;
+    while (offset < n) {
+        std::size_t end = std::min(n, offset + config_.chunk_size);
+        if (end < n) {
+            // Prefer a whitespace break past the minimum length.
+            std::size_t ws = end;
+            while (ws > offset + config_.min_chunk_len &&
+                   !std::isspace(static_cast<unsigned char>(text[ws]))) {
+                --ws;
             }
-            // Only use the word boundary if we found one
-            if (break_pos > config_.min_chunk_len) {
-                len = break_pos;
+            if (ws > offset + config_.min_chunk_len) {
+                end = ws;
+            } else {
+                while (end > offset && !cluster_boundary(text, end)) --end;
+                if (end == offset) {
+                    // One cluster longer than chunk_size: keep it whole.
+                    end = std::min(n, offset + config_.chunk_size);
+                    while (end < n && !cluster_boundary(text, end)) ++end;
+                }
             }
         }
 
-        auto chunk_text = text.substr(offset, len);
+        chunks.push_back(TextChunk{
+            .text = std::string(text.substr(offset, end - offset)),
+            .source_index = source_index,
+            .chunk_index = chunk_idx++,
+            .char_offset = offset,
+        });
 
-        // Skip chunks that are too short (unless it's the last chunk)
-        if (chunk_text.size() >= config_.min_chunk_len ||
-            (offset + len >= text_len && !chunk_text.empty())) {
-            chunks.push_back(TextChunk{
-                .text = std::string(chunk_text),
-                .source_index = source_index,
-                .chunk_index = chunk_idx,
-                .char_offset = offset,
-            });
-            ++chunk_idx;
-        }
-
-        // Advance with overlap (unless we've consumed all remaining text)
-        if (offset + len >= text_len) break;
-        auto step = (len > config_.chunk_overlap) ?
-                    (len - config_.chunk_overlap) : len;
-        if (step == 0) step = 1;  // Prevent infinite loop
-        offset += step;
+        if (end >= n) break;
+        const std::size_t len = end - offset;
+        std::size_t next = offset + (len > config_.chunk_overlap ? len - config_.chunk_overlap : len);
+        while (next < end && !cluster_boundary(text, next)) ++next;
+        if (next <= offset) next = end;  // strictly advance
+        offset = next;
     }
 
     return chunks;
@@ -555,6 +614,19 @@ std::vector<TextChunk> DocumentChunker::chunk(
 // ============================================================================
 // File format detection and reading
 // ============================================================================
+
+std::string_view input_format_name(InputFormat format) noexcept {
+    switch (format) {
+        case InputFormat::PlainText: return "plain";
+        case InputFormat::CSV:       return "csv";
+        case InputFormat::JSONL:     return "jsonl";
+        case InputFormat::Markdown:  return "markdown";
+        case InputFormat::HTML:      return "html";
+        case InputFormat::JSON:      return "json";
+        case InputFormat::PDF:       return "pdf";
+    }
+    return "plain";
+}
 
 InputFormat detect_format(const std::filesystem::path& path) {
     auto ext = path.extension().string();
@@ -1467,8 +1539,10 @@ load_field_mapping(const std::filesystem::path& path) {
 // Structured Readers (T2-07)
 // ============================================================================
 
+namespace {
+
 std::expected<std::vector<StructuredDocument>, std::string>
-read_structured_documents(const std::filesystem::path& path,
+read_structured_documents_unlabeled(const std::filesystem::path& path,
                          InputFormat format,
                          const FieldMapping& mapping) {
     std::vector<StructuredDocument> docs;
@@ -1669,6 +1743,24 @@ read_structured_documents(const std::filesystem::path& path,
     docs.reserve(plain->size());
     for (auto& t : *plain) {
         docs.push_back({std::move(t), {}, {}});
+    }
+    return docs;
+}
+
+} // namespace
+
+std::expected<std::vector<StructuredDocument>, std::string>
+read_structured_documents(const std::filesystem::path& path,
+                         InputFormat format,
+                         const FieldMapping& mapping) {
+    auto docs = read_structured_documents_unlabeled(path, format, mapping);
+    if (docs) {
+        const std::string label = path.string();
+        const std::string fmt(input_format_name(format));
+        for (auto& d : *docs) {
+            d.source_label = label;
+            d.source_format = fmt;
+        }
     }
     return docs;
 }
@@ -2594,6 +2686,50 @@ IngestPipeline::ingest_structured(
             "}";
         (void)systems::append_provenance_line(
             arena_.path(), "ingest", entity_ids_.front(), prov_args);
+    }
+
+    // Lineage (spec ID-01 / ID-02, T07): one run record per ingest with
+    // every source stream's digest and every passage's byte range, text
+    // digest and passage key, appended to <arena>.lineage.jsonl. A
+    // companion, so best-effort: a warning, never a failed ingest.
+    if (result.entities_stored > 0) {
+        LineageRun run;
+        run.provider = result.embedding_provider;
+        run.dim = embedder_ ? embedder_->dim() : 0;
+        run.chunk_size = config_.chunk.chunk_size;
+        run.chunk_overlap = config_.chunk.chunk_overlap;
+        run.min_chunk_len = config_.chunk.min_chunk_len;
+        run.sources.reserve(documents.size());
+        for (uint32_t d = 0; d < documents.size(); ++d) {
+            run.sources.push_back(LineageSource{
+                .index = d,
+                .label = documents[d].source_label,
+                .format = documents[d].source_format.empty()
+                              ? std::string("inline") : documents[d].source_format,
+                .sha256 = core::to_hex(core::Sha256::of(documents[d].text)),
+                .bytes = documents[d].text.size(),
+            });
+        }
+        run.passages.reserve(result.entities_stored);
+        for (uint32_t i = 0; i < result.entities_stored; ++i) {
+            const TextChunk& c = all_chunks[i];
+            LineagePassage p;
+            p.entity = entity_ids_[i];
+            p.source = c.source_index;
+            p.chunk = c.chunk_index;
+            p.begin = c.char_offset;
+            p.end = c.char_offset + c.text.size();
+            p.text_sha256 = core::to_hex(core::Sha256::of(c.text));
+            p.passage = passage_key(run.sources[c.source_index].sha256, p.begin, p.end,
+                                    p.text_sha256);
+            run.passages.push_back(std::move(p));
+        }
+        make_run_key(run);
+        result.lineage_run = run.run;
+        std::string error;
+        if (!append_lineage(arena_.path(), run, &error)) {
+            std::cerr << "Warning: lineage not recorded: " << error << "\n";
+        }
     }
 
     auto t1 = std::chrono::steady_clock::now();

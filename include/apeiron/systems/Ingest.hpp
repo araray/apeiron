@@ -280,20 +280,24 @@ private:
 
 /// Configuration for text chunking.
 struct ChunkConfig {
-    uint32_t chunk_size    = 512;   ///< Target chunk size in characters
-    uint32_t chunk_overlap = 64;    ///< Overlap between consecutive chunks
-    uint32_t min_chunk_len = 32;    ///< Minimum chunk length (discard shorter)
+    uint32_t chunk_size    = 512;   ///< Target chunk size in bytes
+    uint32_t chunk_overlap = 64;    ///< Overlap between consecutive chunks, bytes
+    uint32_t min_chunk_len = 32;    ///< Shortest chunk a whitespace break may make
 };
+
+/// Chunking policy version recorded in lineage (bump when boundaries move).
+inline constexpr std::string_view kChunkPolicy = "aprn/chunk/2";
 
 /// A single chunk of text with source metadata.
 struct TextChunk {
     std::string text;                ///< The chunk content
     uint32_t    source_index = 0;    ///< Index of the source document
     uint32_t    chunk_index  = 0;    ///< Index within the source document
-    uint64_t    char_offset  = 0;    ///< Character offset in the source
+    uint64_t    char_offset  = 0;    ///< Byte offset in the source text
 };
 
-/// Splits text documents into overlapping chunks.
+/// Splits text documents into overlapping byte ranges that never split a
+/// UTF-8 character or a combining sequence and never drop text (ING-02).
 class DocumentChunker {
 public:
     explicit DocumentChunker(const ChunkConfig& config = {});
@@ -321,6 +325,10 @@ enum class InputFormat : uint8_t {
     JSON,        ///< JSON file (text fields extracted from nested structure)
     PDF,         ///< PDF file (text extracted via pdftotext, poppler-utils)
 };
+
+/// Lineage name of a format: "plain", "csv", "jsonl", "markdown", "html",
+/// "json" or "pdf".
+[[nodiscard]] std::string_view input_format_name(InputFormat format) noexcept;
 
 /// Detect input file format from extension.
 [[nodiscard]] InputFormat detect_format(const std::filesystem::path& path);
@@ -408,6 +416,11 @@ struct StructuredDocument {
     std::string text;              ///< Long-text content (chunked downstream)
     std::vector<float> embedding;   ///< Pre-computed vector; empty = provider
     std::string metadata_json;      ///< Compact JSON metadata object; empty = none
+    /// Lineage (ID-02): the file this text was extracted from and its
+    /// format name; read_structured_documents fills both, in-memory
+    /// documents leave them empty ("inline").
+    std::string source_label{};
+    std::string source_format{};
 };
 
 /// Read documents with structured fields from a file (T2-07).
@@ -517,6 +530,7 @@ struct IngestResult {
     std::string embedding_provider;  ///< Name of the embedding provider used
     uint32_t structured_vectors = 0; ///< Chunks whose vector came from input (T2-07)
     uint32_t metadata_refs      = 0;  ///< Entities with a MetadataRef written (T2-07)
+    std::string lineage_run;          ///< Lineage run key (hex); empty when nothing stored
 };
 
 /// Orchestrates the full document ingestion pipeline.

@@ -1,0 +1,263 @@
+// src/systems/Lineage.cpp
+// ============================================================================
+// Apeiron — ingest lineage and citations. See Lineage.hpp.
+// ============================================================================
+
+#include "apeiron/systems/Lineage.hpp"
+
+#include "apeiron/core/Digest.hpp"
+#include "apeiron/systems/Ingest.hpp"
+#include "apeiron/util/Json.hpp"
+
+#include <confy/Config.hpp>
+
+#include <fstream>
+#include <iterator>
+#include <sstream>
+
+namespace apeiron::systems {
+
+namespace {
+
+std::string source_key(const std::string& run, uint32_t index)
+{
+    return run + "/" + std::to_string(index);
+}
+
+std::string source_line(const std::string& run, const LineageSource& s)
+{
+    util::JsonWriter w;
+    w.begin_object();
+    w.key("kind");   w.value("source");
+    w.key("run");    w.value(run);
+    w.key("index");  w.value(s.index);
+    w.key("label");  w.value(s.label);
+    w.key("format"); w.value(s.format);
+    w.key("sha256"); w.value(s.sha256);
+    w.key("bytes");  w.value(s.bytes);
+    w.end_object();
+    return w.take();
+}
+
+std::string passage_line(const LineagePassage& p)
+{
+    util::JsonWriter w;
+    w.begin_object();
+    w.key("kind");        w.value("passage");
+    w.key("run");         w.value(p.run);
+    w.key("entity");      w.value(static_cast<uint64_t>(p.entity));
+    w.key("source");      w.value(p.source);
+    w.key("chunk");       w.value(p.chunk);
+    w.key("begin");       w.value(p.begin);
+    w.key("end");         w.value(p.end);
+    w.key("text_sha256"); w.value(p.text_sha256);
+    w.key("passage");     w.value(p.passage);
+    w.end_object();
+    return w.take();
+}
+
+void write_source(util::JsonWriter& w, const LineageSource& s)
+{
+    w.begin_object();
+    w.key("index");  w.value(s.index);
+    w.key("label");  w.value(s.label);
+    w.key("format"); w.value(s.format);
+    w.key("sha256"); w.value(s.sha256);
+    w.key("bytes");  w.value(s.bytes);
+    w.end_object();
+}
+
+} // namespace
+
+std::filesystem::path lineage_path(const std::filesystem::path& arena_path)
+{
+    std::filesystem::path p = arena_path;
+    p += ".lineage.jsonl";
+    return p;
+}
+
+std::string passage_key(std::string_view stream_sha256_hex, uint64_t begin, uint64_t end,
+                        std::string_view text_sha256_hex)
+{
+    core::FramedDigest d(kPassageTag);
+    d.bytes(stream_sha256_hex).u64(begin).u64(end).bytes(text_sha256_hex);
+    return core::to_hex(d.finish());
+}
+
+void make_run_key(LineageRun& run)
+{
+    core::FramedDigest d(kRunTag);
+    d.bytes(kLineageSchema).bytes(kNormalizationPolicy).bytes(run.provider).u64(run.dim);
+    d.u64(run.chunk_size).u64(run.chunk_overlap).u64(run.min_chunk_len);
+    d.u64(run.sources.size());
+    for (const auto& s : run.sources) d.bytes(s.sha256);
+    run.run = core::to_hex(d.finish());
+    for (auto& p : run.passages) p.run = run.run;
+}
+
+bool append_lineage(const std::filesystem::path& arena_path, const LineageRun& run,
+                    std::string* error)
+{
+    util::JsonWriter head;
+    head.begin_object();
+    head.key("kind");          head.value("run");
+    head.key("schema");        head.value(kLineageSchema);
+    head.key("run");           head.value(run.run);
+    head.key("normalization"); head.value(kNormalizationPolicy);
+    head.key("chunker");
+    head.begin_object();
+    head.key("policy");  head.value(kChunkPolicy);
+    head.key("size");    head.value(run.chunk_size);
+    head.key("overlap"); head.value(run.chunk_overlap);
+    head.key("min");     head.value(run.min_chunk_len);
+    head.end_object();
+    head.key("provider"); head.value(run.provider);
+    head.key("dim");      head.value(run.dim);
+    head.key("sources");  head.value(static_cast<uint64_t>(run.sources.size()));
+    head.key("passages"); head.value(static_cast<uint64_t>(run.passages.size()));
+    head.end_object();
+
+    // One buffered write: a run is appended whole or the write fails.
+    std::string buffer = head.take() + "\n";
+    for (const auto& s : run.sources) buffer += source_line(run.run, s) + "\n";
+    for (const auto& p : run.passages) buffer += passage_line(p) + "\n";
+
+    std::ofstream out(lineage_path(arena_path), std::ios::app | std::ios::binary);
+    if (out) out << buffer;
+    out.flush();
+    if (!out) {
+        if (error) *error = "cannot append to " + lineage_path(arena_path).string();
+        return false;
+    }
+    return true;
+}
+
+LineageIndex LineageIndex::load(const std::filesystem::path& arena_path)
+{
+    LineageIndex index;
+    std::ifstream in(lineage_path(arena_path), std::ios::binary);
+    if (!in) return index;
+    index.present_ = true;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.empty()) continue;
+        try {
+            const auto v = confy::Value::parse(line);
+            const std::string kind = v.at("kind").get<std::string>();
+            if (kind == "run") {
+                ++index.runs_;
+            } else if (kind == "source") {
+                LineageSource s;
+                s.index = v.at("index").get<uint32_t>();
+                s.label = v.at("label").get<std::string>();
+                s.format = v.at("format").get<std::string>();
+                s.sha256 = v.at("sha256").get<std::string>();
+                s.bytes = v.at("bytes").get<uint64_t>();
+                index.sources_[source_key(v.at("run").get<std::string>(), s.index)] = s;
+            } else if (kind == "passage") {
+                LineagePassage p;
+                p.run = v.at("run").get<std::string>();
+                p.entity = v.at("entity").get<uint64_t>();
+                p.source = v.at("source").get<uint32_t>();
+                p.chunk = v.at("chunk").get<uint32_t>();
+                p.begin = v.at("begin").get<uint64_t>();
+                p.end = v.at("end").get<uint64_t>();
+                p.text_sha256 = v.at("text_sha256").get<std::string>();
+                p.passage = v.at("passage").get<std::string>();
+                index.passages_[p.entity] = std::move(p);  // later runs win
+            } else {
+                ++index.skipped_;
+            }
+        } catch (const std::exception&) {
+            ++index.skipped_;
+        }
+    }
+    return index;
+}
+
+const LineagePassage* LineageIndex::find(EntityId entity) const
+{
+    const auto it = passages_.find(entity);
+    return it == passages_.end() ? nullptr : &it->second;
+}
+
+const LineageSource* LineageIndex::source(const LineagePassage& p) const
+{
+    const auto it = sources_.find(source_key(p.run, p.source));
+    return it == sources_.end() ? nullptr : &it->second;
+}
+
+const char* citation_status_name(Citation::Status s) noexcept
+{
+    switch (s) {
+        case Citation::Status::Verified: return "verified";
+        case Citation::Status::Stale:    return "stale";
+        case Citation::Status::Unknown:  return "unknown";
+    }
+    return "unknown";
+}
+
+Citation cite(const LineageIndex& index, EntityId entity, std::string_view arena_text,
+              bool check_source)
+{
+    Citation c;
+    if (!index.present()) {
+        c.detail = "no lineage companion beside this arena";
+        return c;
+    }
+    const LineagePassage* p = index.find(entity);
+    if (!p) {
+        c.detail = "no lineage recorded for this entity";
+        return c;
+    }
+    c.passage = *p;
+    if (const LineageSource* s = index.source(*p)) c.source = *s;
+
+    if (core::to_hex(core::Sha256::of(arena_text)) == p->text_sha256) {
+        c.status = Citation::Status::Verified;
+        c.detail = "arena text matches the recorded passage";
+    } else {
+        c.status = Citation::Status::Stale;
+        c.detail = "arena text differs from the recorded passage (entity deleted or reused)";
+    }
+
+    // Only a plain-text file is its own stream; other formats are
+    // extracted streams that cannot be re-derived from the path here.
+    if (check_source && c.source && !c.source->label.empty() && c.source->format == "plain") {
+        std::ifstream in(c.source->label, std::ios::binary);
+        if (!in) {
+            c.source_check = "missing";
+        } else {
+            const std::string bytes((std::istreambuf_iterator<char>(in)), {});
+            c.source_check =
+                core::to_hex(core::Sha256::of(bytes)) == c.source->sha256 ? "matches" : "changed";
+        }
+    }
+    return c;
+}
+
+std::string citation_json(EntityId entity, const Citation& c)
+{
+    util::JsonWriter w;
+    w.begin_object();
+    w.key("entity"); w.value(static_cast<uint64_t>(entity));
+    w.key("status"); w.value(citation_status_name(c.status));
+    w.key("detail"); w.value(c.detail);
+    if (c.passage) {
+        w.key("passage");     w.value(c.passage->passage);
+        w.key("run");         w.value(c.passage->run);
+        w.key("begin");       w.value(c.passage->begin);
+        w.key("end");         w.value(c.passage->end);
+        w.key("chunk");       w.value(c.passage->chunk);
+        w.key("text_sha256"); w.value(c.passage->text_sha256);
+    }
+    if (c.source) {
+        w.key("source");
+        write_source(w, *c.source);
+    }
+    w.key("source_check"); w.value(c.source_check);
+    w.end_object();
+    return w.take();
+}
+
+} // namespace apeiron::systems

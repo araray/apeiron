@@ -8,6 +8,7 @@
 //
 // ============================================================================
 
+#include "apeiron/systems/Lineage.hpp"
 #include "apeiron/Apeiron.hpp"
 // T2-06: schema discovery for `aprn analyze`
 #include "apeiron/systems/SchemaDiscoverer.hpp"
@@ -105,6 +106,8 @@ void print_usage() {
       << "\nUsage:\n"
       << "  aprn init   <path>                    Create a new arena file\n"
       << "  aprn info   <path>                    Show arena metadata (+ HNSW stats)\n"
+      << "  aprn cite   <path> <entity>...        Source, byte range and passage key\n"
+      << "                                        [--json] [--check-source]\n"
       << "  aprn resize <path> <size-mib>          Grow/shrink an arena "
          "(blob heap only)\n"
       << "  aprn ingest <file|dir|-> [flags]      Ingest documents into arena\n"
@@ -230,6 +233,77 @@ int cmd_init(const std::string &path_str, const std::string &config_path = {}) {
     std::cerr << "Error: " << e.what() << "\n";
     return 1;
   }
+}
+
+/// `aprn cite ARENA ENTITY... [--json] [--check-source]` (spec ID-02,
+/// T07): each entity's source stream, byte range and passage key from
+/// the lineage companion, verified against the arena's current text.
+int cmd_cite(int argc, char *argv[]) {
+  std::string arena_path;
+  std::vector<apeiron::EntityId> entities;
+  bool json_out = false;
+  bool check_source = false;
+  for (int i = 2; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--json") {
+      json_out = true;
+    } else if (arg == "--check-source") {
+      check_source = true;
+    } else if (arg == "--config") {
+      ++i;  // handled globally
+    } else if (arena_path.empty()) {
+      arena_path = arg;
+    } else {
+      try {
+        std::size_t used = 0;
+        const auto id = std::stoull(arg, &used);
+        if (used != arg.size()) throw std::invalid_argument(arg);
+        entities.push_back(static_cast<apeiron::EntityId>(id));
+      } catch (const std::exception &) {
+        std::cerr << "Error: not an entity id: " << arg << "\n";
+        return 1;
+      }
+    }
+  }
+  if (arena_path.empty() || entities.empty()) {
+    std::cerr << "Usage: aprn cite ARENA ENTITY... [--json] [--check-source]\n";
+    return 1;
+  }
+  apeiron::ArenaSession::Options opts;
+  opts.read_only = true;
+  auto session = apeiron::ArenaSession::open(arena_path, opts);
+  if (!session) {
+    std::cerr << "Error: cannot open " << arena_path << "\n";
+    return 1;
+  }
+  const auto index = apeiron::systems::LineageIndex::load(arena_path);
+  bool all_verified = true;
+  for (const auto eid : entities) {
+    const auto node = session->node_of(eid);
+    const std::string text = node ? session->get_text(*node) : std::string();
+    const auto c = apeiron::systems::cite(index, eid, text, check_source);
+    all_verified = all_verified && c.status == apeiron::systems::Citation::Status::Verified;
+    if (json_out) {
+      std::cout << apeiron::systems::citation_json(eid, c) << "\n";
+      continue;
+    }
+    std::cout << "entity " << eid << ": "
+              << apeiron::systems::citation_status_name(c.status) << " - "
+              << c.detail << "\n";
+    if (c.source) {
+      std::cout << "  source " << c.source->index << ": "
+                << (c.source->label.empty() ? "(in-memory)" : c.source->label)
+                << " (" << c.source->format << ", " << c.source->bytes
+                << " bytes, sha256 " << c.source->sha256.substr(0, 16) << "...)\n";
+    }
+    if (c.passage) {
+      std::cout << "  bytes [" << c.passage->begin << ", " << c.passage->end
+                << ")  chunk " << c.passage->chunk << "\n"
+                << "  passage " << c.passage->passage << "\n";
+    }
+    if (check_source) std::cout << "  source check: " << c.source_check << "\n";
+  }
+  return all_verified ? 0 : 2;
 }
 
 int cmd_info(const std::string &path_str) {
@@ -3743,6 +3817,9 @@ int main(int argc, char *argv[]) {  if (argc < 2) {
       return 1;
     }
     return cmd_init(argv[2], global_config_path);
+  }
+  if (cmd == "cite") {
+    return cmd_cite(argc, argv);
   }
   if (cmd == "info") {
     if (argc < 3) {
