@@ -64,6 +64,8 @@ Set `graph_k`, `embed_cmd`, `snippet_max_len`, `homology_sample_cap`, `graph_rer
 
 Each statement declares its possible effects: `query::statement_effects(stmt)` returns a mask of `SessionGraph`, `Labels`, `ArenaWrite` and `FileExport`. Set `ExecutorContext::permitted_effects` to refuse, before execution, anything outside the mask — for example, allow curation without file exports.
 
+Every `QueryResult` carries `generation`, the session state the statement was admitted against. For read-only work off the owner thread, `session.pin()` returns an immutable `PinnedView`. Run its `read_context()` in an `Executor`: answers never change after later edits, and every effect is refused. See [generations and pinned views](../design/architecture.md#query-execution).
+
 Long operators can be stopped. Set `ExecutorContext::stop` to a `std::stop_token`, `deadline_ms` to a per-statement limit, or both. When calling a system directly, fill the `control` field of its config (`core::OpControl` in [OpControl.hpp](../../include/apeiron/core/OpControl.hpp)). `PREDICT`, `PATHFIND`, `HOMOLOGY` and `COMMUNITY` check the control at least every 4,096 steps. A stopped operator publishes nothing it did not finish and reports a `stop_reason` of `cancelled` or `deadline`. The work limits (`max_work`, `iterations`, edge and triangle caps) stay the reproducible way to bound a run.
 
 ## Create an arena and a custom column

@@ -130,7 +130,7 @@ The arena opens read-only by default. `--write` opens it writable: the DML state
 ./build/bin/aprn cql 'SELECT * FROM nodes WHERE degree > 3'
 ```
 
-With `--json`, the result is one compact machine-readable object instead of the text table: `{"success":bool,"columns":[...],"rows":[[...]],"message":"..."}`. Each entry of `rows` is one result row (numbers unquoted, strings escaped, floats in shortest round-trip form); list-shaped fields — cluster members, PATHFIND hops, PREDICT proposals — nest as arrays. Unlike the text table, which caps node and edge listings at 50 rows and the proposal list at 20, the JSON form emits every row without truncation. A failed statement still produces a valid object with `"success": false` and the error text in `message` (the exit status stays 1), so pipes like `python3 -m json.tool` never choke on errors.
+With `--json`, the result is one compact machine-readable object instead of the text table: `{"success":bool,"columns":[...],"rows":[[...]],"message":"...","generation":N}`. `generation` is the session state the statement read ([generations](../design/architecture.md#query-execution)); executors without a session omit it. Each entry of `rows` is one result row (numbers unquoted, strings escaped, floats in shortest round-trip form); list-shaped fields — cluster members, PATHFIND hops, PREDICT proposals — nest as arrays. Unlike the text table, which caps node and edge listings at 50 rows and the proposal list at 20, the JSON form emits every row without truncation. A failed statement still produces a valid object with `"success": false` and the error text in `message` (the exit status stays 1), so pipes like `python3 -m json.tool` never choke on errors.
 
 ## export
 
