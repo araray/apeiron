@@ -116,12 +116,15 @@ Resolve each entity's citation from the [lineage companion](../guides/ingestion.
 
 ```text
 aprn index PATH MATRIX [--config FILE]
-aprn query PATH MATRIX [-k N | --k N] [--json] [--config FILE]
+aprn query PATH MATRIX [-k N | --k N] [--exact] [--json] [--config FILE]
+aprn recall PATH [-k N] [--ef A,B,...] [--samples N] [--seed S] [--json]
 ```
 
 Both expect an existing arena and the [binary matrix format](../guides/ingestion.md#binary-matrices). `index` allocates one entity per row, appends contiguous vector bytes and publishes a new canonical base and dimension. It creates no text. Compare the reported inserted count with the input row count. Allocation and capacity warnings can accompany partial success.
 
-`query` accepts multiple rows. Each list contains up to `k` results (default 10) in ascending distance order, with **entity IDs**. The CLI uses the matrix width to address vector bytes. Verify it matches `info` before querying. `hnsw.ef_search` overrides the beam for this invocation. No session graph is constructed.
+`query` accepts multiple rows. Each list contains up to `k` results (default 10) in ascending distance order, with **entity IDs**. The CLI uses the matrix width to address vector bytes. Verify it matches `info` before querying. `hnsw.ef_search` overrides the beam for this invocation. No session graph is constructed. `--exact` scores every live entry instead of walking the index: the reference that recall is measured against. Equal distances rank by entity ID in both modes, so repeated queries return the same order.
+
+`recall` measures the stored index against exact search. Queries are `--samples` live entities (default 200; 0 means all) drawn with `--seed` (default 1). Each query excludes itself on both sides, so a duplicate still counts as a neighbor. For each beam in `--ef` (default 16,32,64,128) it prints recall@k, the worst query's recall, distance evaluations per query and underfilled queries. These are reproducible. Wall-clock latency is printed separately because it depends on the host. A missed neighbor is shown as a witness: the query, the lost entity, its exact rank and distance. `--json` prints the same report as one object.
 
 With `--json`, the index preamble is suppressed and each query row prints one compact JSON object on standard output (NDJSON when the matrix holds several rows), using the same `columns`/`rows`/`message` schema as [`cql --json`](#cql). Rows carry **entity IDs** and distances.
 

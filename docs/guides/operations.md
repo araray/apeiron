@@ -77,7 +77,7 @@ Keep the `.log` file with the arena when copying or backing up a curated dataset
 
 ## Tune retrieval
 
-Measure answers and latency together. For a held-out set, compare HNSW's top k with exact neighbors under the same metric. Recall at k is the fraction of exact top-k items recovered, averaged over queries. Decide how to handle ties and self-matches before measuring.
+Measure answers and latency together, but report them apart. `aprn recall PATH --ef 16,32,64,128` compares the index's top k with exact neighbors under the same metric on sampled in-corpus queries. It excludes self matches and ranks ties by entity ID. For each beam it reports recall@k, the work done and a witness for the worst miss, with latency on a separate line. `aprn query --exact` answers single queries the same exhaustive way. A beam at least as large as the index is always exhaustive.
 
 Change one variable at a time. Start with `hnsw.ef_search` on `query`. Larger beams can improve recall at additional cost. Vary `M` or `ef_construction` by rebuilding. Measure `NEAREST` separately because its graph bonus changes ordering. `graph_k` sets how many neighbors ingestion links per passage; reopening a file loads the stored graph, so compare densities by ingesting at fresh paths. The [published runs](../../benchmarks/BENCHMARKS.md) use synthetic data. See [methodology](../../benchmarks/README.md) before comparing numbers.
 
