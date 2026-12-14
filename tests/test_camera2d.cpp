@@ -604,3 +604,21 @@ TEST(LensControls, Neighborhood2HopSkipsCorruptEdgesAndSeed) {
     const std::vector<uint32_t> solo = neighborhood_2hop(snap, 3);
     EXPECT_EQ(solo, (std::vector<uint32_t>{3u}));
 }
+
+// Spec v1.1 "Visual language": no-motion mode jumps instead of easing.
+TEST(Camera2D, ReduceMotionJumpsToTheTarget)
+{
+    apeiron::viz::Camera2D cam;
+    cam.reduce_motion = true;
+    cam.animate_to(10.0f, -4.0f, 2.0f, 30);
+    EXPECT_FALSE(cam.animating());
+    EXPECT_FLOAT_EQ(cam.center_x, 10.0f);
+    EXPECT_FLOAT_EQ(cam.center_y, -4.0f);
+    EXPECT_FLOAT_EQ(cam.zoom, 2.0f);
+
+    apeiron::viz::Camera2D eased;  // the default still eases over frames
+    eased.animate_to(10.0f, -4.0f, 2.0f, 30);
+    EXPECT_TRUE(eased.animating());
+    eased.step_animation();
+    EXPECT_LT(eased.center_x, 10.0f);
+}
