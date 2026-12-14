@@ -8,6 +8,7 @@
 //
 // ============================================================================
 
+#include "apeiron/BuildInfo.hpp"
 #include "apeiron/ConfigKeys.hpp"
 #include "apeiron/util/Json.hpp"
 #include "apeiron/core/SearchHarness.hpp"
@@ -22,6 +23,7 @@
 #include "apeiron/ipc/IpcServer.hpp"
 #include "apeiron/core/OwnerLane.hpp"
 
+#include <confy/Loader.hpp>
 #include <confy/Config.hpp>
 
 #include <cctype>
@@ -112,6 +114,7 @@ void print_usage() {
       << "  aprn cite   <path> <entity>...        Source, byte range and passage key\n"
       << "  aprn recall <path> [-k N] [--ef A,B]  Index recall vs exact search\n"
       << "  aprn graph info|build <path>          Inspect or commit the stored graph\n"
+      << "  aprn doctor [path] [--json]           Build, host, configuration and arena report\n"
       << "                                        [--json] [--check-source]\n"
       << "  aprn resize <path> <size-mib>          Grow/shrink an arena "
          "(blob heap only)\n"
@@ -849,6 +852,300 @@ int cmd_query(const std::string &arena_path, const std::string &query_path,
 apeiron::ArenaSession::Options session_options_from(
     const confy::Config &cfg, const std::string &embed_cmd,
     bool writable = false);
+
+/// `aprn doctor [ARENA] [--json]` (spec v1.1 OPS-02, UX-01, T22): what
+/// this build is, what the host permits, the effective configuration with
+/// where each value came from, and — given an arena — its format, epoch,
+/// graph source and companions. Read-only; derives nothing.
+int cmd_doctor(int argc, char *argv[], const std::string &config_path) {
+  std::string arena_path;
+  bool json_out = false;
+  for (int i = 2; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--json") {
+      json_out = true;
+    } else if (arg == "--config" && i + 1 < argc) {
+      ++i;
+    } else if (arena_path.empty() && !arg.empty() && arg[0] != '-') {
+      arena_path = arg;
+    } else {
+      std::cerr << "Usage: aprn doctor [ARENA] [--json] [--config FILE]\n";
+      return 1;
+    }
+  }
+
+  const auto &build = apeiron::build_info();
+#if defined(APEIRON_HAS_TUI)
+  const bool tui = true;
+#else
+  const bool tui = false;
+#endif
+  const confy::Config cfg = load_config(config_path);
+  const std::string config_file = find_config_path(config_path);
+  const bool have_file =
+      !config_file.empty() && std::filesystem::exists(config_file);
+  confy::Value file_values = confy::Value::object();
+  if (have_file) {
+    try {
+      file_values = confy::load_config_file(config_file);
+    } catch (const std::exception &) {
+      // check_config_file already refused unreadable files before dispatch.
+    }
+  }
+
+  // Effective configuration: every registry key, its value and its source.
+  struct Setting {
+    std::string key, value, source;
+  };
+  std::vector<Setting> settings;
+  for (const auto key_view : apeiron::known_config_keys()) {
+    const std::string key(key_view);
+    std::string env = "APRN_" + key;
+    for (auto &c : env) {
+      c = (c == '.') ? '_'
+                     : static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
+    std::string source = "default";
+    if (std::getenv(env.c_str()) != nullptr) {
+      source = "env " + env;
+    } else {
+      const auto dot = key.find('.');
+      const auto section = key.substr(0, dot);
+      const auto leaf = key.substr(dot + 1);
+      if (file_values.is_object() && file_values.contains(section) &&
+          file_values[section].is_object() &&
+          file_values[section].contains(leaf)) {
+        source = "file";
+      }
+    }
+    std::string value = "(unset)";
+    if (cfg.contains(key)) {
+      value = cfg.get(key).dump();
+    } else if (source == "default") {
+      source = "unset";
+    }
+    settings.push_back({key, value, source});
+  }
+
+  // Host: may this process listen on a local socket? (T22: socket-denied
+  // and socket-enabled hosts are told apart; a disabled feature is not an
+  // unsupported one.)
+  const std::string socket_problem = apeiron::probe_local_socket();
+  const bool ipc_configured = cfg.contains("ipc.enabled") &&
+                              cfg.get("ipc.enabled").is_boolean() &&
+                              cfg.get("ipc.enabled").get<bool>();
+
+  // Arena (optional): never derives the graph, never writes.
+  struct ArenaFacts {
+    bool present = false;
+    std::string error;
+    uint32_t format_version = 0;
+    uint64_t epoch = 0;
+    uint32_t dim = 0;
+    uint64_t live = 0, capacity = 0;
+    uint32_t index_nodes = 0, dead_index_nodes = 0;
+    std::string graph_source, graph_detail;
+    bool graph_built = false;
+    bool lineage = false, provenance = false;
+    uint64_t lineage_bytes = 0, provenance_lines = 0;
+  } arena;
+  if (!arena_path.empty()) {
+    arena.present = true;
+    if (!std::filesystem::exists(arena_path)) {
+      arena.error = "arena not found";
+    } else {
+      auto opts = session_options_from(cfg, "", /*writable=*/false);
+      auto session = apeiron::ArenaSession::open(arena_path, opts);
+      if (!session) {
+        // No session (no entities or no index yet): the file-level facts
+        // still come straight from the superblock, read-only.
+        try {
+          apeiron::core::ArenaOptions aopts;
+          aopts.path = arena_path;
+          aopts.create_if_missing = false;
+          aopts.read_only = true;
+          apeiron::core::HyperArena raw(aopts);
+          const auto &sb = raw.superblock();
+          arena.format_version = sb.version;
+          arena.epoch = sb.sb_epoch;
+          arena.dim = sb.embedding_dim;
+          arena.live = sb.entity_count;
+          arena.capacity = sb.entity_capacity;
+          arena.graph_source = "none";
+          arena.graph_detail = "no session: the arena has no indexed entities";
+        } catch (const std::exception &e) {
+          arena.error = std::string("cannot open: ") + e.what();
+        }
+      } else {
+        const auto &sb = session->arena().superblock();
+        arena.format_version = sb.version;
+        arena.epoch = sb.sb_epoch;
+        arena.dim = session->embed_dim();
+        arena.live = sb.entity_count;
+        arena.capacity = sb.entity_capacity;
+        const auto &idx = session->hnsw();
+        arena.index_nodes = idx.node_count();
+        for (uint32_t n = 0; n < idx.node_count(); ++n) {
+          if (!idx.node_eligible(n)) ++arena.dead_index_nodes;
+        }
+        arena.graph_source =
+            apeiron::ArenaSession::graph_source_name(session->graph_source());
+        arena.graph_detail = session->graph_source_detail();
+        arena.graph_built = !session->graph_deferred();
+      }
+      if (arena.error.empty()) {
+        std::error_code ec;
+        const auto lineage = apeiron::systems::lineage_path(arena_path);
+        arena.lineage = std::filesystem::exists(lineage, ec);
+        if (arena.lineage) arena.lineage_bytes = std::filesystem::file_size(lineage, ec);
+        const std::string log = arena_path + ".log";
+        arena.provenance = std::filesystem::exists(log, ec);
+        if (arena.provenance) {
+          std::ifstream in(log);
+          for (std::string line; std::getline(in, line);) ++arena.provenance_lines;
+        }
+      }
+    }
+  }
+
+  if (json_out) {
+    apeiron::util::JsonWriter w;
+    w.begin_object();
+    w.key("build");
+    w.begin_object();
+    w.key("version");    w.value(build.version);
+    w.key("revision");   w.value(build.revision);
+    w.key("build_type"); w.value(build.build_type);
+    w.key("compiler");   w.value(build.compiler);
+    w.key("arch");       w.value(build.arch);
+    w.key("simd_compiled");
+    w.begin_array();
+    for (const auto &s : build.simd_compiled) w.value(s);
+    w.end_array();
+    w.key("simd_selected"); w.value(build.simd_selected);
+    w.key("tui");        w.value(tui);
+    w.key("viz");        w.value(build.viz);
+    w.key("plugins");    w.value(build.plugins);
+    w.key("cql_dialect"); w.value(build.cql_dialect);
+    w.key("arena_format"); w.value(apeiron::kArenaVersion);
+    w.end_object();
+    w.key("ipc");
+    w.begin_object();
+    w.key("transport");  w.value(build.ipc_transport);
+    w.key("configured"); w.value(ipc_configured);
+    w.key("permitted");  w.value(socket_problem.empty());
+    w.key("detail");     w.value(socket_problem);
+    w.end_object();
+    w.key("config");
+    w.begin_object();
+    w.key("file");
+    if (have_file) {
+      w.value(config_file);
+    } else {
+      w.raw("null");
+    }
+    w.key("settings");
+    w.begin_array();
+    for (const auto &s : settings) {
+      w.begin_object();
+      w.key("key");    w.value(s.key);
+      w.key("value");  w.raw(s.value == "(unset)" ? "null" : s.value);
+      w.key("source"); w.value(s.source);
+      w.end_object();
+    }
+    w.end_array();
+    w.end_object();
+    if (arena.present) {
+      w.key("arena");
+      w.begin_object();
+      w.key("path"); w.value(arena_path);
+      if (!arena.error.empty()) {
+        w.key("error"); w.value(arena.error);
+      } else {
+        w.key("format_version");   w.value(arena.format_version);
+        w.key("epoch");            w.value(arena.epoch);
+        w.key("dimension");        w.value(arena.dim);
+        w.key("live_entities");    w.value(arena.live);
+        w.key("entity_capacity");  w.value(arena.capacity);
+        w.key("index_nodes");      w.value(arena.index_nodes);
+        w.key("dead_index_nodes"); w.value(arena.dead_index_nodes);
+        w.key("graph_source");     w.value(arena.graph_source);
+        w.key("graph_detail");     w.value(arena.graph_detail);
+        w.key("graph_built");      w.value(arena.graph_built);
+        w.key("lineage_companion"); w.value(arena.lineage);
+        w.key("lineage_bytes");    w.value(arena.lineage_bytes);
+        w.key("provenance_log");   w.value(arena.provenance);
+        w.key("provenance_lines"); w.value(arena.provenance_lines);
+      }
+      w.end_object();
+    }
+    w.end_object();
+    std::cout << w.take() << "\n";
+    return arena.error.empty() ? 0 : 1;
+  }
+
+  std::cout << "Build\n"
+            << "  aprn " << build.version << " (" << build.revision << ", "
+            << build.build_type << ", " << build.compiler << ", " << build.arch
+            << ")\n  SIMD: compiled";
+  for (const auto &s : build.simd_compiled) std::cout << " " << s;
+  std::cout << "; selected " << build.simd_selected << "\n"
+            << "  Optional parts: tui " << (tui ? "yes" : "no") << ", viz "
+            << (build.viz ? "yes" : "no") << ", plugins "
+            << (build.plugins ? "yes" : "no") << "\n"
+            << "  Formats: arena v" << apeiron::kArenaVersion << ", "
+            << build.cql_dialect << "\n"
+            << "Live IPC\n"
+            << "  Transport: " << build.ipc_transport
+            << " (compiled)\n  Configured: "
+            << (ipc_configured ? "enabled" : "disabled (ipc.enabled = false)")
+            << "\n  Host: "
+            << (socket_problem.empty()
+                    ? "permits a local socket"
+                    : "denies a local socket (" + socket_problem +
+                          "); file analysis still works")
+            << "\nConfiguration\n  File: "
+            << (have_file ? config_file : std::string("none (defaults)"))
+            << "\n";
+  std::size_t from_file = 0, from_default = 0;
+  for (const auto &s : settings) {
+    if (s.source == "file") {
+      ++from_file;
+    } else if (s.source == "default") {
+      ++from_default;
+    } else {
+      std::cout << "  " << s.key << " = " << s.value << "  [" << s.source
+                << "]\n";
+    }
+  }
+  std::cout << "  " << from_file << " key(s) from the file, " << from_default
+            << " at built-in defaults (--json lists every key and source)\n";
+  if (arena.present) {
+    std::cout << "Arena " << arena_path << "\n";
+    if (!arena.error.empty()) {
+      std::cout << "  " << arena.error << "\n";
+      return 1;
+    }
+    std::cout << "  Format v" << arena.format_version << ", epoch "
+              << arena.epoch << ", dimension " << arena.dim << "\n"
+              << "  Entities: " << arena.live << " live of " << arena.capacity
+              << "; index nodes " << arena.index_nodes << " ("
+              << arena.dead_index_nodes << " retired)\n"
+              << "  Graph: " << arena.graph_source << " — "
+              << arena.graph_detail
+              << (!arena.graph_built && arena.graph_source == "derived" ? " (not built)" : "") << "\n"
+              << "  Lineage companion: "
+              << (arena.lineage
+                      ? std::to_string(arena.lineage_bytes) + " bytes"
+                      : std::string("absent"))
+              << "\n  Provenance log: "
+              << (arena.provenance
+                      ? std::to_string(arena.provenance_lines) + " lines"
+                      : std::string("absent"))
+              << "\n";
+  }
+  return 0;
+}
 
 /// `aprn graph info ARENA [--json]` and `aprn graph build ARENA
 /// [--neighbors K]` (spec S1-12, STO-04): inspect the stored projection
@@ -4106,6 +4403,9 @@ int main(int argc, char *argv[]) {  if (argc < 2) {
   }
   if (cmd == "graph") {
     return cmd_graph(argc, argv, global_config_path);
+  }
+  if (cmd == "doctor") {
+    return cmd_doctor(argc, argv, global_config_path);
   }
   if (cmd == "tui") {
     return cmd_tui(argc, argv, global_config_path);

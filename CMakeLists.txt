@@ -328,6 +328,7 @@ add_library(apeiron_core_obj OBJECT
     src/core/Graph.cpp
     src/core/Digest.cpp
     src/ConfigKeys.cpp
+    src/BuildInfo.cpp
     # T2-01: persisted graph-edge store
     src/core/EdgeStore.cpp
     # Tier-3: viz interchange snapshot (viz spec §2.2; seeded stub —
@@ -599,6 +600,7 @@ if(BUILD_TESTING)
         tests/test_search_harness.cpp
         tests/test_typed_reads.cpp
         tests/test_sheaf_triangle.cpp
+        tests/test_doctor.cpp
         # 9b: MapperPanel §4.5 model helpers (header-inline)
         tests/test_mapper_panel.cpp
         tests/test_ingest.cpp
@@ -888,3 +890,35 @@ message(STATUS "  - GraphSnapshot (msgpack-c, header-only) + EventLog replay his
 message(STATUS "  - IPC engine/viewer stream (Unix socket; named pipe on Windows)")
 message(STATUS "  - GUI layer: apeiron_viz + aprn-viz binary (APEIRON_BUILD_VIZ)")
 message(STATUS "")
+
+# OPS-02: the revision at configure time and the build options, on the one
+# source that reports them (a new revision recompiles one file).
+execute_process(
+    COMMAND git rev-parse --short=12 HEAD
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    OUTPUT_VARIABLE APEIRON_GIT_REVISION
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET RESULT_VARIABLE APEIRON_GIT_RC)
+if(NOT APEIRON_GIT_RC EQUAL 0 OR APEIRON_GIT_REVISION STREQUAL "")
+    set(APEIRON_GIT_REVISION "unknown")
+else()
+    execute_process(
+        COMMAND git status --porcelain --untracked-files=no
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        OUTPUT_VARIABLE APEIRON_GIT_DIRTY
+        OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    if(NOT APEIRON_GIT_DIRTY STREQUAL "")
+        string(APPEND APEIRON_GIT_REVISION "+dirty")
+    endif()
+endif()
+set(APEIRON_BUILD_INFO_DEFS
+    APEIRON_GIT_REVISION="${APEIRON_GIT_REVISION}"
+    APEIRON_BUILD_TYPE_NAME="${CMAKE_BUILD_TYPE}")
+if(APEIRON_BUILD_VIZ)
+    list(APPEND APEIRON_BUILD_INFO_DEFS APEIRON_VIZ_CONFIGURED=1)
+endif()
+if(APEIRON_BUILD_PLUGINS)
+    list(APPEND APEIRON_BUILD_INFO_DEFS APEIRON_PLUGINS_CONFIGURED=1)
+endif()
+set_source_files_properties(src/BuildInfo.cpp PROPERTIES
+    COMPILE_DEFINITIONS "${APEIRON_BUILD_INFO_DEFS}")
