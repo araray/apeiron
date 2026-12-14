@@ -488,6 +488,7 @@ The fit shortcuts:
 | Input | Effect |
 | --- | --- |
 | `F` | Fit the whole graph in the window again — the start-up fit, on demand |
+| `P` | Pin a live view for inspection, or resume it. While pinned, later snapshots, deltas and events are buffered unapplied, and the status reads "Pinned at #N · M later changes buffered". Commands wait until you resume. Resuming replays the buffer through the usual order checks; a missing event still triggers a resync. More than 10,000 buffered frames drop the buffer and resync from a fresh frame |
 | `L` | Re-run the layout with the current lens settings (the Re-layout button on a key) |
 | Double-click a node | Frame that node plus everything within two hops of it |
 | `T` | Cycle the theme, dark → light → solarized → high-contrast; the choice is remembered |
