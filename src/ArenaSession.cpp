@@ -236,26 +236,23 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
     }
 
     if (derive) {
-        // Historical path: rebuild the k-NN graph from HNSW search.
-        for (uint32_t i = 0; i < n; ++i) {
-            const float* vec = get_vec_fn(ix->live[i]);
-            if (!vec) continue;
-            auto results = session.hnsw_->search(vec, options.graph_k);
-            for (auto& r : results) {
-                // Translate the result's entity id to a graph node index —
-                // entity ids are not node indices in general.
-                auto it = ix->to_node.find(r.entity_id);
-                if (it == ix->to_node.end()) continue;
-                uint32_t target = it->second;
-                if (target == i || target >= n) continue;
-                const float len = session.hnsw_->analysis_length(vec, r.entity_id, r.distance);
-                session.graph_->add_edge(
-                    i, target,
-                    1.0f / (1.0f + len),
-                    len,
-                    core::EdgeType::HNSW);
-            }
-        }
+        session.deferred_ = std::make_unique<DeferredGraph>();
+        auto& d = *session.deferred_;
+        d.pending = true;
+        d.graph = session.graph_.get();
+        d.hnsw = session.hnsw_.get();
+        d.index = ix;
+        d.vector = get_vec_fn;
+        d.k = options.graph_k;
+    }
+    if (derive && session.arena_->read_only()) {
+        // S1-12: a read-only open derives nothing until something needs
+        // the graph (any statement but HELP, graph(), pin(), introspection).
+        // Vector, text and index reads never pay for the k-NN rebuild.
+        session.graph_source_detail_ += "; built on first use";
+    } else if (derive) {
+        // A writable session derives now: the migration below commits it.
+        session.deferred_->ensure();
 
         // T2-01 legacy migration: first writable open persists the rebuilt
         // edges once (EdgeStore::save_graph carves the store at the
@@ -532,6 +529,14 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
     session.identity_->source = graph_source_name(session.graph_source_);
     IdentityState* id_state = session.identity_.get();
     session.exec_ctx_.generation = [id_state] { return id_state->refresh().generation; };
+    // S1-12: a deferred k-NN graph is derived before the first statement
+    // that reads it, ahead of admission so the result's generation names
+    // the derived state. HELP reads nothing.
+    if (session.deferred_) {
+        session.exec_ctx_.prepare = [d = session.deferred_.get()](const query::Statement& s) {
+            if (!std::holds_alternative<query::HelpStmt>(s)) d->ensure();
+        };
+    }
 
     return session;
 }
@@ -555,6 +560,7 @@ SessionIdentity ArenaSession::IdentityState::refresh() {
 }
 
 std::string ArenaSession::introspect_json(std::string_view backend) const {
+    ensure_graph();  // it reports edge counts and types
     const SessionIdentity id = identity();
     std::size_t pairs = 0;
     std::set<std::string> types;
@@ -586,12 +592,35 @@ std::string ArenaSession::introspect_json(std::string_view backend) const {
     return w.take();
 }
 
+void ArenaSession::DeferredGraph::ensure() {
+    if (!pending) return;
+    pending = false;
+    // Historical path: rebuild the k-NN graph from HNSW search.
+    const auto n = static_cast<uint32_t>(index->live.size());
+    for (uint32_t i = 0; i < n; ++i) {
+        const float* vec = vector(index->live[i]);
+        if (!vec) continue;
+        const auto results = hnsw->search(vec, k);
+        for (const auto& r : results) {
+            // Translate the result's entity id to a graph node index —
+            // entity ids are not node indices in general.
+            const auto it = index->to_node.find(r.entity_id);
+            if (it == index->to_node.end()) continue;
+            const uint32_t target = it->second;
+            if (target == i || target >= n) continue;
+            const float len = hnsw->analysis_length(vec, r.entity_id, r.distance);
+            graph->add_edge(i, target, 1.0f / (1.0f + len), len, core::EdgeType::HNSW);
+        }
+    }
+}
+
 SessionIdentity ArenaSession::identity() const {
     return identity_ ? identity_->refresh() : SessionIdentity{};
 }
 
 std::shared_ptr<const PinnedView> ArenaSession::pin() const {
     if (!identity_) return nullptr;
+    ensure_graph();  // a pin copies the graph
     const SessionIdentity id = identity_->refresh();
     if (identity_->pinned && identity_->pinned->generation() == id.generation) {
         return identity_->pinned;
@@ -675,6 +704,7 @@ const char* ArenaSession::graph_source_name(GraphSource s) noexcept {
 }
 
 bool ArenaSession::persist_edges() {
+    ensure_graph();
     if (!arena_ || !graph_) return false;
     if (graph_source_ == GraphSource::Withheld) {
         // Never overwrite records that failed verification: they may hold
@@ -718,6 +748,7 @@ void ArenaSession::apply_relation_delta(
 }
 
 bool ArenaSession::forget_entity(EntityId eid) {
+    ensure_graph();
     if (!entity_index_ || !graph_ || !communities_) return false;
     if (!arena_ || arena_->entities().is_alive(eid)) return false;
     auto it = entity_index_->to_node.find(eid);
@@ -920,6 +951,7 @@ std::string json_escape(std::string_view s) {
 
 ArenaSession::IngestSnapshot ArenaSession::take_ingest_snapshot()
     const {
+    ensure_graph();
     IngestSnapshot snap;
     if (!entity_index_ || !graph_ || !hnsw_) {
         return snap;

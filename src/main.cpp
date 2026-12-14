@@ -9,6 +9,7 @@
 // ============================================================================
 
 #include "apeiron/ConfigKeys.hpp"
+#include "apeiron/util/Json.hpp"
 #include "apeiron/core/SearchHarness.hpp"
 #include "apeiron/systems/Lineage.hpp"
 #include "apeiron/Apeiron.hpp"
@@ -110,6 +111,7 @@ void print_usage() {
       << "  aprn info   <path>                    Show arena metadata (+ HNSW stats)\n"
       << "  aprn cite   <path> <entity>...        Source, byte range and passage key\n"
       << "  aprn recall <path> [-k N] [--ef A,B]  Index recall vs exact search\n"
+      << "  aprn graph info|build <path>          Inspect or commit the stored graph\n"
       << "                                        [--json] [--check-source]\n"
       << "  aprn resize <path> <size-mib>          Grow/shrink an arena "
          "(blob heap only)\n"
@@ -847,6 +849,125 @@ int cmd_query(const std::string &arena_path, const std::string &query_path,
 apeiron::ArenaSession::Options session_options_from(
     const confy::Config &cfg, const std::string &embed_cmd,
     bool writable = false);
+
+/// `aprn graph info ARENA [--json]` and `aprn graph build ARENA
+/// [--neighbors K]` (spec S1-12, STO-04): inspect the stored projection
+/// without deriving anything, and materialize a derived k-NN projection
+/// into the arena's edge store only on this explicit request.
+int cmd_graph(int argc, char *argv[], const std::string &config_path) {
+  const auto usage = [] {
+    std::cerr << "Usage: aprn graph info ARENA [--json]\n"
+                 "       aprn graph build ARENA [--neighbors K]\n";
+    return 1;
+  };
+  if (argc < 4) return usage();
+  const std::string action = argv[2];
+  const std::string arena_path = argv[3];
+  bool json_out = false;
+  int neighbors = 0;
+  for (int i = 4; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--json") {
+      json_out = true;
+    } else if (arg == "--neighbors" && i + 1 < argc) {
+      neighbors = std::atoi(argv[++i]);
+    } else if (arg == "--config" && i + 1 < argc) {
+      ++i;
+    } else {
+      std::cerr << "Error: unknown graph option: " << arg << "\n";
+      return usage();
+    }
+  }
+  if (action != "info" && action != "build") return usage();
+  if (!std::filesystem::exists(arena_path)) {
+    std::cerr << "Error: arena not found: " << arena_path << "\n";
+    return 1;
+  }
+  const confy::Config cfg = load_config(config_path);
+  auto opts = session_options_from(cfg, "", /*writable=*/action == "build");
+  if (neighbors > 0) opts.graph_k = static_cast<uint32_t>(neighbors);
+  auto session = apeiron::ArenaSession::open(arena_path, opts);
+  if (!session) {
+    std::cerr << "Error: cannot open " << arena_path << "\n";
+    return 1;
+  }
+  using Source = apeiron::ArenaSession::GraphSource;
+  const auto undirected_edges = [&] {
+    std::size_t pairs = 0;
+    session->graph().for_each_edge(
+        [&pairs](uint32_t src, const apeiron::core::HalfEdge &e) {
+          if (src <= e.target) ++pairs;
+        });
+    return pairs;
+  };
+
+  if (action == "info") {
+    // Never derives: a deferred projection is reported as not built.
+    const bool deferred = session->graph_deferred();
+    const std::size_t nodes = session->node_count();
+    const std::size_t edges = deferred ? 0 : undirected_edges();
+    const char *source =
+        apeiron::ArenaSession::graph_source_name(session->graph_source());
+    if (json_out) {
+      apeiron::util::JsonWriter w;
+      w.begin_object();
+      w.key("graph_source");        w.value(source);
+      w.key("graph_source_detail"); w.value(session->graph_source_detail());
+      w.key("nodes");               w.value(static_cast<uint64_t>(nodes));
+      w.key("built");               w.value(!deferred);
+      w.key("edges");
+      if (deferred) {
+        w.raw("null");
+      } else {
+        w.value(static_cast<uint64_t>(edges));
+      }
+      w.end_object();
+      std::cout << w.take() << "\n";
+      return 0;
+    }
+    std::cout << "Graph source: " << source << "\n"
+              << "  " << session->graph_source_detail() << "\n"
+              << "  Nodes: " << nodes << "\n";
+    if (deferred) {
+      std::cout << "  Edges: not built (derived from the HNSW index when a "
+                   "statement needs it; `aprn graph build` commits it)\n";
+    } else {
+      std::cout << "  Edges: " << edges << "\n";
+    }
+    return 0;
+  }
+
+  // build
+  switch (session->graph_source()) {
+  case Source::Loaded:
+  case Source::CommittedEmpty:
+    std::cout << "Edge store already committed ("
+              << apeiron::ArenaSession::graph_source_name(session->graph_source())
+              << ", " << undirected_edges()
+              << " edges); nothing to build\n";
+    return 0;
+  case Source::Withheld:
+    std::cerr << "Error: the edge store failed verification ("
+              << session->graph_source_detail()
+              << "); graph build will not overwrite it\n";
+    return 1;
+  case Source::Derived:
+    break;
+  }
+  if (session->graph_source_detail().find("committed by migration") ==
+      std::string::npos) {
+    // The store exists but holds nothing committed (or the migration was
+    // skipped): publish the derived graph by name.
+    if (!session->persist_edges()) {
+      std::cerr << "Error: could not commit the derived edges\n";
+      return 1;
+    }
+    session->arena().flush();
+  }
+  std::cout << "Committed " << undirected_edges() << " derived k-NN edges (graph_k="
+            << opts.graph_k << ") to the edge store of " << arena_path << "\n";
+  return 0;
+}
 
 int cmd_export(int argc, char *argv[], const std::string &config_path) {
   std::string arena_path;
@@ -3982,6 +4103,9 @@ int main(int argc, char *argv[]) {  if (argc < 2) {
   }
   if (cmd == "recall") {
     return cmd_recall(argc, argv);
+  }
+  if (cmd == "graph") {
+    return cmd_graph(argc, argv, global_config_path);
   }
   if (cmd == "tui") {
     return cmd_tui(argc, argv, global_config_path);

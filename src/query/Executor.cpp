@@ -1227,6 +1227,7 @@ QueryResult Executor::run(std::string_view query) {
 QueryResult Executor::execute(const Statement& stmt) {
     // ARC-01: the generation is read at admission, before the statement
     // runs, so a result names the state it read even if it then changed it.
+    if (ctx_.prepare) ctx_.prepare(stmt);
     const uint64_t generation = ctx_.generation ? ctx_.generation() : 0;
     const uint64_t operation = ++operations_;
     QueryResult result = execute_admitted(stmt);

@@ -156,8 +156,18 @@ public:
     [[nodiscard]] core::HNSWIndex& hnsw() noexcept { return *hnsw_; }
     [[nodiscard]] const core::HNSWIndex& hnsw() const noexcept { return *hnsw_; }
 
-    [[nodiscard]] core::Graph& graph() noexcept { return *graph_; }
-    [[nodiscard]] const core::Graph& graph() const noexcept { return *graph_; }
+    /// The working graph. On a read-only session over an arena with no
+    /// committed edge store, the first call derives the k-NN graph from
+    /// the HNSW index (spec S1-12: derivation on request, not at open).
+    [[nodiscard]] core::Graph& graph() { ensure_graph(); return *graph_; }
+    [[nodiscard]] const core::Graph& graph() const { ensure_graph(); return *graph_; }
+
+    /// True while a derived graph is still pending: the arena has no
+    /// committed store and nothing has asked for the graph yet. Reads that
+    /// need only vectors, text or the index never build it.
+    [[nodiscard]] bool graph_deferred() const noexcept {
+        return deferred_ && deferred_->pending;
+    }
 
     [[nodiscard]] std::vector<uint32_t>& communities() noexcept { return *communities_; }
     [[nodiscard]] const std::vector<uint32_t>& communities() const noexcept { return *communities_; }
@@ -412,6 +422,20 @@ private:
         uint64_t text_base = 0;      ///< Text region base (derived, not persisted).
     };
 
+    /// A k-NN graph to derive on first use (S1-12). Heap-held with raw
+    /// pointers to heap-held members, like graph_, so the executor's
+    /// prepare hook stays valid across open()'s return-by-value move.
+    struct DeferredGraph {
+        bool pending = false;
+        core::Graph* graph = nullptr;
+        const core::HNSWIndex* hnsw = nullptr;
+        const EntityIndex* index = nullptr;
+        std::function<const float*(EntityId)> vector;
+        uint32_t k = 0;
+        /// Derive now if still pending; afterwards a no-op.
+        void ensure();
+    };
+
     /// Pre-run snapshot for adopt_ingest (T2-15): everything the ingest
     /// pipeline overwrites or renumbers, captured before load_file /
     /// insert_node run the pipeline.
@@ -490,6 +514,12 @@ private:
 
     GraphSource graph_source_ = GraphSource::Derived;
     std::string graph_source_detail_;
+
+    // Set when the graph is derived lazily (read-only, no committed store).
+    std::unique_ptr<DeferredGraph> deferred_;
+    void ensure_graph() const {
+        if (deferred_) deferred_->ensure();
+    }
 
     // Heap-indirected like graph_ so the executor context's raw
     // event_log pointer survives open()'s return-by-value move.

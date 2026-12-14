@@ -361,6 +361,11 @@ struct ExecutorContext {
     /// earn no rank; core::kLegacyPredictedBonus reproduces v1.0.
     float graph_rerank_predicted_bonus = 0.0f;
 
+    /// Called with each statement before admission (S1-12): a session
+    /// fills a deferred graph here, so a statement that needs the graph
+    /// never sees it half built. Optional.
+    std::function<void(const Statement&)> prepare;
+
     // -- Mutation hooks (--write sessions) ----------------------------------
     //
     // DML and LOAD statements dispatch through these hooks so the query
