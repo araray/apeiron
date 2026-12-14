@@ -117,7 +117,9 @@ protected:
         // The engine's exact wiring (src/main.cpp): the session log's
         // hook is the single event source.
         session_->event_log().set_event_hook(
-            [this](const core::GraphEvent& ev) { server_->enqueue(ev); });
+            [this](const core::GraphEvent& ev) {
+                server_->enqueue(ev, session_->event_log().recorded_total());
+            });
     }
 
     void TearDown() override
@@ -268,8 +270,9 @@ TEST_F(IpcEngineTest, RecordedEventsFanOutAsDeltasThenBatch)
     EXPECT_FLOAT_EQ((*batch)[0].value, 0.5f);
     EXPECT_EQ((*batch)[0].edge_type, 2u);
 
-    // A node-score event maps to a NodeDelta (id = source, score = value;
-    // the event carries no community label, so 0 per the mapping).
+    // A node-score event maps to a NodeDelta (id = source, score = value).
+    // The event carries no community, so the delta carries none (review gap
+    // G4): the viewer keeps the node's label.
     session_->event_log().record(core::EventType::NodeScoreUpdated, 3u, 0u,
                                  0.75f, 0u);
     ASSERT_TRUE(receive_one(client, buffer, frame));
@@ -277,8 +280,10 @@ TEST_F(IpcEngineTest, RecordedEventsFanOutAsDeltasThenBatch)
     const auto node = apeiron::ipc::decode_node_delta(frame.payload);
     ASSERT_TRUE(node.has_value());
     EXPECT_EQ(node->id, 3u);
-    EXPECT_EQ(node->community, 0u);
+    EXPECT_FALSE(node->has_community);
+    EXPECT_TRUE(node->has_sheaf_score);
     EXPECT_FLOAT_EQ(node->sheaf_score, 0.75f);
+    EXPECT_EQ(node->seq, session_->event_log().recorded_total());
 
     ASSERT_TRUE(receive_one(client, buffer, frame));
     ASSERT_EQ(frame.type, MessageType::EventBatch);
@@ -288,6 +293,26 @@ TEST_F(IpcEngineTest, RecordedEventsFanOutAsDeltasThenBatch)
     EXPECT_EQ((*batch)[0].type, core::EventType::NodeScoreUpdated);
     EXPECT_EQ((*batch)[0].source, 3u);
     EXPECT_FLOAT_EQ((*batch)[0].value, 0.75f);
+}
+
+TEST_F(IpcEngineTest, ConsistencyEventIsReplayOnly)
+{
+    // G4: ConsistencyComputed's source is the flagged-node COUNT, not a
+    // node id. It must not become a NodeDelta that overwrites node 5.
+    UnixSocketClient client(cfg_.resolved_socket_path());
+    std::vector<std::byte> buffer;
+    expect_connect_snapshot(client, buffer);
+
+    session_->event_log().record(core::EventType::ConsistencyComputed, 5u, 0u,
+                                 0.9f, 0u);
+    IncomingFrame frame{};
+    ASSERT_TRUE(receive_one(client, buffer, frame));
+    ASSERT_EQ(frame.type, MessageType::EventBatch);
+    const auto batch = apeiron::ipc::decode_event_batch_frame(frame.payload);
+    ASSERT_TRUE(batch.has_value());
+    ASSERT_EQ(batch->events.size(), 1u);
+    EXPECT_EQ(batch->events[0].type, core::EventType::ConsistencyComputed);
+    EXPECT_EQ(batch->first_seq, session_->event_log().recorded_total());
 }
 
 // ---------------------------------------------------------------------------

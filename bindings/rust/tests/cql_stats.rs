@@ -84,3 +84,28 @@ fn end_to_end_nearest_uses_hnsw() {
         "wired NEAREST should not fall back to edge neighbours:\n{nearest}"
     );
 }
+
+#[test]
+fn effects_mask_refuses_before_running() {
+    // Spec v1.1 INT-02 / T17: inspection only refuses PREDICT (it would
+    // change the working graph) and leaves the graph as it was.
+    let mut graph = Graph::create(4).expect("create graph");
+    graph.add_edge(0, 1, 1.0, 0.5).expect("add edge");
+    graph.add_edge(1, 2, 1.0, 0.5).expect("add edge");
+
+    let refused = cql::execute_with_effects(
+        "PREDICT threshold=0 max=5", Some(&graph), None, cql::Effects::NONE)
+        .expect("expected Ok");
+    assert!(refused.starts_with("Error"), "expected a refusal:\n{refused}");
+    assert!(refused.contains("session_graph"), "names the effect:\n{refused}");
+
+    let read = cql::execute_with_effects("STATS", Some(&graph), None, cql::Effects::NONE)
+        .expect("STATS");
+    assert!(read.contains("Nodes:"), "a read still runs:\n{read}");
+
+    let granted = cql::execute_with_effects(
+        "PREDICT threshold=0 max=5", Some(&graph), None,
+        cql::Effects::SESSION_GRAPH | cql::Effects::LABELS)
+        .expect("PREDICT");
+    assert!(!granted.starts_with("Error"), "granted runs:\n{granted}");
+}

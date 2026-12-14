@@ -221,6 +221,73 @@ def test_loop_cap_fails_honestly(arena_with_metadata):
 
 
 # ---------------------------------------------------------------------------
+# Effects (spec v1.1 INT-02 / S0-07): agent turns default to inspection
+# ---------------------------------------------------------------------------
+
+def _edge_count(backend):
+    return backend.cql("SELECT COUNT(*) FROM edges")
+
+
+def test_agent_turns_default_to_inspection(arena_with_metadata, tmp_path):
+    export = tmp_path / "leak.csv"
+    with ArenaBackend(arena_with_metadata) as backend:
+        before = _edge_count(backend)
+        fake = FakeTranslator([
+            "PREDICT threshold=0 max=5",                       # session_graph
+            f'EXPORT SELECT * FROM nodes INTO "{export}"',     # file_export
+            "SELECT COUNT(*) FROM nodes",                       # a read
+        ])
+        agent = ApeironAgent(backend, translator=fake, max_rounds=3)
+        answer = asyncio.run(agent.ask("how many nodes are there?"))
+        # Exactly one read ran; both refusals were fed back as errors.
+        assert answer.success
+        assert answer.attempts == 3
+        assert answer.cql == "SELECT COUNT(*) FROM nodes"
+        assert "not permitted" in fake.prompts[1]
+        assert "session_graph" in fake.prompts[1]
+        assert "file_export" in fake.prompts[2]
+        # No durable or incidental effect.
+        assert not export.exists()
+        assert _edge_count(backend) == before
+
+
+def test_backend_grants_only_named_effects(arena_with_metadata, tmp_path):
+    export = tmp_path / "granted.csv"
+    with ArenaBackend(arena_with_metadata,
+                      effects=["file_export"]) as backend:
+        assert backend.effects == frozenset({"file_export"})
+        reply = backend.cql(f'EXPORT SELECT * FROM nodes INTO "{export}"')
+        assert not reply.startswith("Error"), reply
+        assert export.exists()
+        # Granting export does not grant graph changes.
+        refused = backend.cql("PREDICT threshold=0 max=5")
+        assert refused.startswith("Error"), refused
+        assert "session_graph" in refused
+
+
+def test_backend_rejects_unknown_effect_names(arena_with_metadata):
+    with pytest.raises(ValueError, match="unknown effect"):
+        ArenaBackend(arena_with_metadata, effects=["everything"])
+    with pytest.raises(TypeError):
+        ArenaBackend(arena_with_metadata, effects="file_export")
+
+
+def test_ctypes_cql_without_effects_keeps_full_permission(arena_with_metadata):
+    # The historical call is unchanged: effects=None permits everything.
+    arena = ap.Arena(arena_with_metadata, read_only=True, create=False)
+    try:
+        graph = ap.Graph(4)
+        try:
+            assert not ap.cql("PREDICT threshold=0 max=1", graph=graph).startswith("Error")
+            refused = ap.cql("PREDICT threshold=0 max=1", graph=graph, effects=())
+            assert refused.startswith("Error") and "not permitted" in refused
+        finally:
+            graph.close()
+    finally:
+        arena.close()
+
+
+# ---------------------------------------------------------------------------
 # Synthesis (blob text for nodes)
 # ---------------------------------------------------------------------------
 

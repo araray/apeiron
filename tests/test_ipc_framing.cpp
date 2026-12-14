@@ -17,6 +17,7 @@
 // ============================================================================
 
 #include "apeiron/ipc/Connection.hpp"
+#include "apeiron/ipc/IpcClient.hpp"
 #include "apeiron/ipc/Protocol.hpp"
 
 #include <gtest/gtest.h>
@@ -257,6 +258,76 @@ TEST(IpcCodec, NodeDeltaRoundTrip)
     EXPECT_EQ(back->id, 42u);
     EXPECT_EQ(back->community, 3u);
     EXPECT_FLOAT_EQ(back->sheaf_score, 0.875f);
+}
+
+// ---- Event sequence (spec v1.1 ARC-04, wave 20) -------------------------------
+
+TEST(IpcCodec, SnapshotWatermarkRoundTripsAndOldDecoderReadsIt)
+{
+    const auto payload = apeiron::ipc::encode_full_snapshot(sample_snapshot(), 41);
+    const auto frame = apeiron::ipc::decode_snapshot_frame(payload);
+    ASSERT_TRUE(frame.has_value());
+    EXPECT_EQ(frame->watermark, 41u);
+    EXPECT_EQ(frame->snapshot.nodes.size(), 2u);
+    // The plain decoder still reads the snapshot; an unsequenced frame has
+    // watermark 0.
+    EXPECT_TRUE(apeiron::ipc::decode_full_snapshot(payload).has_value());
+    const auto plain = apeiron::ipc::decode_snapshot_frame(
+        apeiron::ipc::encode_full_snapshot(sample_snapshot()));
+    ASSERT_TRUE(plain.has_value());
+    EXPECT_EQ(plain->watermark, 0u);
+}
+
+TEST(IpcCodec, DeltaSequenceAndNodePresenceRoundTrip)
+{
+    EdgeDelta edge{EdgeDeltaKind::Add, 1, 2, 0.5f, 1.0f, 1.0f, 0};
+    edge.seq = 9;
+    const auto e = apeiron::ipc::decode_edge_delta(apeiron::ipc::encode_edge_delta(edge));
+    ASSERT_TRUE(e.has_value());
+    EXPECT_EQ(e->seq, 9u);
+
+    NodeDelta score_only{};
+    score_only.id = 4;
+    score_only.sheaf_score = 0.25f;
+    score_only.has_community = false;
+    score_only.seq = 10;
+    const auto n = apeiron::ipc::decode_node_delta(apeiron::ipc::encode_node_delta(score_only));
+    ASSERT_TRUE(n.has_value());
+    EXPECT_EQ(n->seq, 10u);
+    EXPECT_FALSE(n->has_community);
+    EXPECT_TRUE(n->has_sheaf_score);
+    EXPECT_FLOAT_EQ(n->sheaf_score, 0.25f);
+
+    // Applying it leaves the node's community alone (review gap G4).
+    Snapshot snap = sample_snapshot();
+    snap.nodes[0].community = 7;
+    NodeDelta onto_zero = *n;
+    onto_zero.id = 0;
+    apeiron::ipc::apply_node_delta(snap, onto_zero);
+    EXPECT_EQ(snap.nodes[0].community, 7u);
+    EXPECT_FLOAT_EQ(snap.nodes[0].sheaf_score, 0.25f);
+
+    // An unsequenced, fully populated delta (the 9c shape) is unchanged.
+    const auto legacy = apeiron::ipc::decode_node_delta(
+        apeiron::ipc::encode_node_delta(NodeDelta{1, 2, 0.5f}));
+    ASSERT_TRUE(legacy.has_value());
+    EXPECT_EQ(legacy->seq, 0u);
+    EXPECT_TRUE(legacy->has_community);
+    EXPECT_EQ(legacy->community, 2u);
+}
+
+TEST(IpcCodec, EventBatchFirstSequenceRoundTrips)
+{
+    const std::vector<apeiron::core::GraphEvent> events = {
+        sample_event(apeiron::core::EventType::EdgeAdded, 1),
+        sample_event(apeiron::core::EventType::EdgeRemoved, 2),
+    };
+    const auto frame = apeiron::ipc::decode_event_batch_frame(
+        apeiron::ipc::encode_event_batch(events, 17));
+    ASSERT_TRUE(frame.has_value());
+    EXPECT_EQ(frame->first_seq, 17u);
+    ASSERT_EQ(frame->events.size(), 2u);
+    EXPECT_EQ(frame->events[1].type, apeiron::core::EventType::EdgeRemoved);
 }
 
 TEST(IpcCodec, LayoutUpdateRoundTrip)
