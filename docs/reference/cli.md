@@ -172,7 +172,7 @@ aprn graph build PATH [--neighbors K] [--config FILE]
 
 `graph info` reports where the session graph comes from (`loaded`, `committed-empty`, `derived` or `withheld`), the store detail, the node count and the edge count. It never builds anything. For an arena without committed edges it says the k-NN graph is not built, and `--json` gives `"built":false,"edges":null`.
 
-`graph build` is the explicit way to commit a derived graph. It opens the arena for writing, derives the k-NN graph with `--neighbors` (default `ingest.graph_k`) and commits it to the edge store. An arena whose store already holds committed edges is left as it is (exit 0). A store that failed verification is never overwritten (exit 1). See [store states](../design/storage.md#store-states).
+`graph build` is the explicit way to commit a derived graph. It opens the arena for writing, derives the k-NN graph with `--neighbors` (default `ingest.graph_k`) and commits it to the edge store. An arena whose store already holds committed edges is left as it is (exit 0), except that a store holding symmetric records under format version 1 is resaved to stamp version 2 (see [storage](../design/storage.md#edge-store)). A store that failed verification is never overwritten (exit 1). See [store states](../design/storage.md#store-states).
 
 ## doctor
 
