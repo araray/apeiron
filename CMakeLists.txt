@@ -597,6 +597,7 @@ if(BUILD_TESTING)
         tests/test_session_resolver.cpp
         tests/test_lineage.cpp
         tests/test_search_harness.cpp
+        tests/test_typed_reads.cpp
         # 9b: MapperPanel §4.5 model helpers (header-inline)
         tests/test_mapper_panel.cpp
         tests/test_ingest.cpp
@@ -658,6 +659,10 @@ if(BUILD_TESTING)
         # Tier-3: InspectorPanel §4.2 model helpers (header-inline)
         tests/test_inspector_model.cpp
     )
+
+    # test_typed_reads checks the shipped config/apeiron.toml against the key registry.
+
+    target_compile_definitions(apeiron_tests PRIVATE APEIRON_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 
     target_link_libraries(apeiron_tests PRIVATE
         apeiron_core

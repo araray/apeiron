@@ -1,0 +1,238 @@
+// tests/test_typed_reads.cpp
+// ============================================================================
+// Apeiron — typed reads: status codes, structured errors and the config
+// key registry (spec v1.1 S1-13, CQL-02, T17)
+// ============================================================================
+//
+//   - Every result has one Status; success mirrors it; failures carry a
+//     QueryError with the refusing stage and the statement's number.
+//   - Parse refusals point at the offending bytes, with a human line and
+//     a column counted in code points; unknown options say what was
+//     expected and suggest the near miss; duplicates and wrong types
+//     point at the argument, not at the end of the statement.
+//   - Capability gaps are "unavailable", denied effects "authorize",
+//     bad file targets "io"; truncated homology is "partial".
+//   - JSON carries status and error; v1 fields are unchanged.
+//   - The config registry knows every key the shipped config sets, and
+//     reports typos with the closest known key; a broken file is refused.
+// ============================================================================
+
+#include "apeiron/ConfigKeys.hpp"
+#include "apeiron/core/Graph.hpp"
+#include "apeiron/query/Executor.hpp"
+#include "apeiron/query/Status.hpp"
+
+#include "test_helpers.hpp"
+
+#include <gtest/gtest.h>
+
+#include <filesystem>
+#include <fstream>
+#include <string>
+
+using namespace apeiron;
+using namespace apeiron::query;
+
+namespace {
+
+core::Graph ring(uint32_t n)
+{
+    core::Graph g(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        (void)g.add_edge(i, (i + 1) % n, 1.0f, 1.0f, core::EdgeType::HNSW);
+    }
+    return g;
+}
+
+Executor make(core::Graph* g, EffectMask effects = kAllEffects)
+{
+    ExecutorContext ctx;
+    ctx.graph = g;
+    ctx.permitted_effects = effects;
+    return Executor(std::move(ctx));
+}
+
+std::string bytes(std::string_view q, const QueryError& e)
+{
+    return std::string(q.substr(e.begin, e.end - e.begin));
+}
+
+std::filesystem::path config_dir()
+{
+    return std::filesystem::path(APEIRON_SOURCE_DIR) / "config";
+}
+
+} // namespace
+
+TEST(TypedReads, SuccessIsOkWithNoError)
+{
+    auto g = ring(6);
+    auto exec = make(&g);
+    const auto r = exec.run("SELECT * FROM nodes LIMIT 2");
+    ASSERT_TRUE(r.success);
+    EXPECT_EQ(r.status, Status::Ok);
+    EXPECT_FALSE(r.error.has_value());
+    EXPECT_NE(r.format_json().find("\"status\":\"ok\""), std::string::npos);
+    EXPECT_EQ(r.format_json().find("\"error\""), std::string::npos);
+}
+
+TEST(TypedReads, UnknownOptionPointsAtItsBytesAndSuggests)
+{
+    auto g = ring(6);
+    auto exec = make(&g);
+    const std::string q = "PREDICT  treshold=0.5 max=3";
+    const auto r = exec.run(q);
+    ASSERT_FALSE(r.success);
+    EXPECT_EQ(r.status, Status::InvalidInput);
+    ASSERT_TRUE(r.error);
+    EXPECT_EQ(r.error->stage, "parse");
+    EXPECT_EQ(bytes(q, *r.error), "treshold=0.5");
+    EXPECT_EQ(r.error->line, 1u);
+    EXPECT_EQ(r.error->column, 10u);
+    EXPECT_EQ(r.error->expected, "threshold, max or max_work");
+    EXPECT_EQ(r.error->hint, "did you mean threshold?");
+    EXPECT_EQ(r.error->operation, 1u);
+    // A far miss gets no guess.
+    const auto far = exec.run("PREDICT zzzzzzzz=1");
+    ASSERT_TRUE(far.error);
+    EXPECT_TRUE(far.error->hint.empty());
+    EXPECT_EQ(far.error->operation, 2u);  // statements are numbered
+}
+
+TEST(TypedReads, DuplicateAndMistypedArgumentsPointAtTheArgument)
+{
+    auto g = ring(6);
+    auto exec = make(&g);
+    const std::string dup = "NEAREST 0 k=3 k=4";
+    const auto d = exec.run(dup);
+    ASSERT_TRUE(d.error);
+    EXPECT_EQ(bytes(dup, *d.error), "k=4");
+    EXPECT_EQ(d.error->hint, "give k= once");
+
+    const std::string typed = "NEAREST 0 k=\"three\"";
+    const auto t = exec.run(typed);
+    ASSERT_TRUE(t.error);
+    EXPECT_EQ(bytes(typed, *t.error), "k=\"three\"");
+    EXPECT_EQ(t.error->expected, "an integer");
+}
+
+TEST(TypedReads, LineAndColumnCountLinesAndCodePoints)
+{
+    auto g = ring(6);
+    auto exec = make(&g);
+    // "é" is two bytes: byte offsets and code-point columns differ.
+    const std::string q = "SELECT * FROM nodes\nWHERE text = \"é\" AND bogus";
+    const auto r = exec.run(q);
+    ASSERT_FALSE(r.success);
+    ASSERT_TRUE(r.error);
+    EXPECT_EQ(r.error->line, 2u);
+    const std::size_t line_start = q.find('\n') + 1;
+    // Column = code points from the line start + 1; the 2-byte é counts once.
+    const std::string before = q.substr(line_start, r.error->begin - line_start);
+    std::size_t cps = 0;
+    for (const char c : before) cps += (static_cast<unsigned char>(c) & 0xC0u) != 0x80u;
+    EXPECT_EQ(r.error->column, cps + 1);
+    ASSERT_NE(before.find("é"), std::string::npos) << "the error must follow the é";
+    EXPECT_EQ(r.error->column, before.size());  // one fewer than the byte count + 1
+}
+
+TEST(TypedReads, CapabilityGapsAndDeniedEffectsAreUnavailable)
+{
+    auto g = ring(6);
+    auto exec = make(&g);
+    const auto search = exec.run("SEARCH \"anything\"");
+    ASSERT_FALSE(search.success);
+    EXPECT_EQ(search.status, Status::Unavailable);
+    EXPECT_EQ(search.error->stage, "execute");
+
+    auto empty = make(nullptr);
+    EXPECT_EQ(empty.run("STATS").status, Status::Unavailable);
+
+    auto readonly = make(&g, kNoEffects);
+    const auto denied = readonly.run("COMMUNITY");
+    EXPECT_EQ(denied.status, Status::Unavailable);
+    ASSERT_TRUE(denied.error);
+    EXPECT_EQ(denied.error->stage, "authorize");
+    EXPECT_FALSE(denied.error->hint.empty());
+    const auto json = denied.format_json();
+    EXPECT_NE(json.find("\"status\":\"unavailable\""), std::string::npos);
+    EXPECT_NE(json.find("\"code\":-2"), std::string::npos);
+    EXPECT_NE(json.find("\"stage\":\"authorize\""), std::string::npos);
+}
+
+TEST(TypedReads, BadExportTargetIsIo)
+{
+    auto g = ring(6);
+    auto exec = make(&g);
+    const auto r = exec.run("EXPORT SELECT * FROM nodes INTO \"/nonexistent-dir/x.csv\"");
+    ASSERT_FALSE(r.success);
+    EXPECT_EQ(r.status, Status::Io);
+}
+
+TEST(TypedReads, UnclassifiedFailuresReportInternal)
+{
+    QueryResult r{.success = false, .message = "built by hand", .data = {}};
+    EXPECT_NE(r.format_json().find("\"status\":\"internal\""), std::string::npos);
+}
+
+TEST(TypedReads, StatusNamesAreStable)
+{
+    EXPECT_STREQ(status_name(Status::Ok), "ok");
+    EXPECT_STREQ(status_name(Status::Partial), "partial");
+    EXPECT_STREQ(status_name(Status::Limit), "limit");
+    EXPECT_STREQ(status_name(Status::UnsupportedVersion), "unsupported_version");
+    EXPECT_EQ(static_cast<int>(Status::Canceled), -5);
+    EXPECT_TRUE(status_ok(Status::Degraded));
+    EXPECT_FALSE(status_ok(Status::Io));
+}
+
+TEST(ConfigRegistry, ShippedConfigUsesOnlyKnownKeys)
+{
+    EXPECT_EQ(check_config_file((config_dir() / "apeiron.toml").string()), "");
+    const auto& keys = known_config_keys();
+    EXPECT_TRUE(std::is_sorted(keys.begin(), keys.end()));
+    EXPECT_EQ(std::adjacent_find(keys.begin(), keys.end()), keys.end());
+}
+
+TEST(ConfigRegistry, TyposAndDeadSectionsAreReportedWithSuggestions)
+{
+    test::TempFile tmp(".toml");
+    {
+        std::ofstream out(tmp.path());
+        out << "[query]\nsnippet_max_len = 40\nsnipet_max_len = 50\n"
+               "[hnsw]\nef_serch = 64\n[nowhere]\nx = 1\n";
+    }
+    const auto unknown = unknown_config_keys(
+        {"query.snipet_max_len", "hnsw.ef_serch", "nowhere.x", "query.snippet_max_len"});
+    ASSERT_EQ(unknown.size(), 3u);
+    EXPECT_EQ(unknown[0].suggestion, "query.snippet_max_len");
+    EXPECT_EQ(unknown[1].suggestion, "hnsw.ef_search");
+    EXPECT_EQ(unknown[2].suggestion, "");
+
+    const auto msg = check_config_file(tmp.path());
+    EXPECT_NE(msg.find("3 keys no command reads"), std::string::npos) << msg;
+    EXPECT_NE(msg.find("query.snipet_max_len (did you mean query.snippet_max_len?)"),
+              std::string::npos) << msg;
+    EXPECT_NE(msg.find("nowhere.x"), std::string::npos);
+}
+
+TEST(ConfigRegistry, BrokenFilesAreRefusedNotIgnored)
+{
+    test::TempFile tmp(".toml");
+    {
+        std::ofstream out(tmp.path());
+        out << "[query\nx=";
+    }
+    const auto msg = check_config_file(tmp.path());
+    EXPECT_NE(msg.find("cannot read config"), std::string::npos) << msg;
+}
+
+TEST(ConfigRegistry, RetiredKeysNameTheirReplacement)
+{
+    const auto unknown = unknown_config_keys({"physarum.decay_rate"});
+    ASSERT_EQ(unknown.size(), 1u);
+    EXPECT_NE(unknown[0].retired.find("physarum.eta"), std::string::npos);
+    const auto msg = unknown_config_keys_message("c.toml", unknown);
+    EXPECT_NE(msg.find("physarum.decay_rate (retired with fixed-pressure Physarum; use physarum.eta)"),
+              std::string::npos) << msg;
+}

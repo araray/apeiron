@@ -148,3 +148,26 @@ def test_pinned_executor_reads_one_generation(ingested_path):
     assert not refused.success and "not permitted" in refused.message
     del pinned
     del session
+
+
+def test_results_carry_a_typed_status_and_error(ingested_path):
+    """Spec S1-13 / T17 / CQL-02: clients branch on status and error,
+    never on message text. Byte ranges point at the offending option."""
+    path, _chunks = ingested_path
+    session = ap.ArenaSession.open(path)
+    ok = session.run("STATS")
+    assert ok.status == "ok" and ok.error is None
+
+    query = "NEAREST 0 k=3 kk=4"
+    bad = session.run(query)
+    assert not bad.success and bad.status == "invalid_input"
+    err = bad.error
+    assert err["code"] == -1 and err["stage"] == "parse"
+    assert query.encode()[err["begin"]:err["end"]] == b"kk=4"
+    assert err["line"] == 1 and err["column"] == err["begin"] + 1
+    assert err["expected"] == "k" and err["hint"] == "did you mean k?"
+
+    refused = session.pinned_executor().run("COMMUNITY")
+    assert refused.status == "unavailable"
+    assert refused.error["stage"] == "authorize"
+    del session
