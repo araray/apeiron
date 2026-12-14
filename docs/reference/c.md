@@ -102,3 +102,13 @@ int main(void) {
 ```
 
 A null graph supplies an empty graph for commands such as `HELP`. An attached index enables vector access and neighbor callbacks. This callback can include self. `SEARCH` still needs a text encoder unavailable in this ABI. Each call creates a new executor. Graph mutations can survive through the caller's graph handle, while Mapper results and session label state do not.
+
+## Sessions
+
+A session resolves an arena the same way `aprn cql -f`, the Python `ArenaSession` and the agent do. It reads the live rows and the verified edge store; a store that fails verification is withheld, not replayed. A legacy arena without a store gets the k-NN rebuild. Text and vector callbacks are attached. Use a session rather than a graph handle when results should match the CLI.
+
+`aprn_session_open(path, read_only, graph_k)` returns a handle or `NULL` with `aprn_last_error` set: a missing file, an empty arena or one without an index. `read_only != 0` maps the file read-only. `graph_k` is the k for a legacy rebuild; 0 means 10. `aprn_session_close(session)` releases it and accepts `NULL`.
+
+`aprn_session_cql(session, query, permitted, json)` runs one statement under a permitted-effect mask. With `json == 0` it returns the text reply, which starts with `Error: ` on failure. Otherwise it returns the `--json` object, whose `generation` names the session state the statement read. A `NULL` session or query, or unknown effect bits, return `NULL` with `aprn_last_error` set.
+
+`aprn_session_introspect(session)` returns one JSON object: `backend` (`"c"`), `dialect`, `read_only`, `graph_source` and `graph_source_detail`, `generation`, `nodes`, `edges` (linked pairs), `edge_types`, `embedder` and `capabilities`. Other clients report the same object with their own `backend`, so differences between clients show up directly. Free both strings with `aprn_free_string`.

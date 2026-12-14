@@ -119,7 +119,7 @@ With `--json`, the index preamble is suppressed and each query row prints one co
 ## cql
 
 ```text
-aprn cql [-f PATH | --file PATH] [--embed-cmd COMMAND] [--json] [--write] [--config FILE] STATEMENT
+aprn cql [-f PATH | --file PATH] [--embed-cmd COMMAND] [--json] [--write] [--introspect] [--config FILE] [STATEMENT]
 ```
 
 Quote the whole [statement](../CQL_USAGE.md) so the shell passes `*`, comparison signs and string literals intact. One process runs one statement. When provided, `--embed-cmd` supplies the query encoder for `SEARCH`. Always repeat your ingestion encoder for text retrieval. Besides row queries, statements cover aggregates with `GROUP BY` and `LIMIT`, `CONTAINS` and metadata predicates, `SEARCH … FILTER IN community[M]` and `DESCRIBE` for schema introspection.
@@ -131,6 +131,8 @@ The arena opens read-only by default. `--write` opens it writable: the DML state
 ```
 
 With `--json`, the result is one compact machine-readable object instead of the text table: `{"success":bool,"columns":[...],"rows":[[...]],"message":"...","generation":N}`. `generation` is the session state the statement read ([generations](../design/architecture.md#query-execution)); executors without a session omit it. Each entry of `rows` is one result row (numbers unquoted, strings escaped, floats in shortest round-trip form); list-shaped fields — cluster members, PATHFIND hops, PREDICT proposals — nest as arrays. Unlike the text table, which caps node and edge listings at 50 rows and the proposal list at 20, the JSON form emits every row without truncation. A failed statement still produces a valid object with `"success": false` and the error text in `message` (the exit status stays 1), so pipes like `python3 -m json.tool` never choke on errors.
+
+With `--introspect`, the first output line is the session's introspection object: `{"backend":"cli","dialect":"cql-v1","read_only":…,"graph_source":…,"graph_source_detail":…,"generation":…,"nodes":…,"edges":…,"edge_types":[…],"embedder":…,"capabilities":[…]}`. The statement is optional and its result follows. The C, Python and agent sessions report the same object with their own `backend`. See [C sessions](c.md#sessions).
 
 ## export
 

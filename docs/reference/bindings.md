@@ -57,7 +57,7 @@ For a Python callable that stays loaded across chunks, use `apeiron_native.embed
 
 These examples use the pure-ctypes layer, where query-time CQL still lacks a Python callback. The nanobind extension (built with `bindings/python/build_native.sh`, documented in the [package README](../../bindings/python/README.md)) closes that gap in-process: `ArenaSession.open(path, embed=callable)` and `Executor(embed=callable)` re-enter Python for every CQL `SEARCH`, and its zero-copy vector views are writable on read-write arenas.
 
-For natural-language questions over an arena, the [apeiron.agent subpackage](../../bindings/python/apeiron/README.md) drives this same C ABI: it translates questions to CQL with an LLM, executes them and answers in plain language. The `aprn ask` CLI command shells out to it.
+For natural-language questions over an arena, the [apeiron.agent subpackage](../../bindings/python/apeiron/README.md) drives this same C ABI: it translates questions to CQL with an LLM, executes them through a native session (the same resolver as `aprn cql -f`), and answers in plain language. The ctypes layer exposes that session as `Session(path, read_only=True, graph_k=0, effects=None)`, with `cql(query, json=False)`, `query(query)` (parsed JSON), `introspect()` and `close()`; see [C sessions](c.md#sessions). The `aprn ask` CLI command shells out to it.
 
 ## Read the same file from Rust
 

@@ -105,6 +105,12 @@ assert_eq!(graph.num_edges(), 2);
 // CQL: result strings; parse/runtime errors arrive inside the string.
 let out = cql::execute("NEAREST 0 k=5", Some(&graph), Some(&hnsw))?;
 
+// A session resolves the arena like `aprn cql -f`: stored edges, text,
+// vectors. Results carry the generation; introspect() is JSON text.
+let session = Session::open("notes.aprn", true, 0)?;
+let json = session.cql_json("STATS", cql::Effects::NONE)?;
+let info = session.introspect()?;
+
 version() // engine version string, e.g. "0.9.0"
 ```
 
@@ -213,7 +219,8 @@ bindings/rust/
 │   ├── hnsw.rs             # Hnsw (insert/search/node_count), SearchResult
 │   ├── graph.rs            # Graph (add_edge/degree/num_*)
 │   ├── pipeline.rs          # Pipeline (stub/external/file), IngestStats
-│   ├── cql.rs              # cql::execute
+│   ├── cql.rs              # cql::execute, execute_with_effects, Effects
+│   ├── session.rs          # Session (same resolver as `aprn cql -f`)
 │   └── lib.rs              # prelude, version(), crate docs
-└── tests/                  # 5 integration suites + shared helpers
+└── tests/                  # 6 integration suites + shared helpers
 ```

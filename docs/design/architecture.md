@@ -38,9 +38,11 @@ The binary `index` path starts with entity allocation, writes a matrix and publi
 
 **Binary query.** `cmd_query` attaches directly to the stored HNSW index and supplies a blob-backed vector accessor. It issues a search for each input row. This avoids building a full analysis graph and returns arena entity IDs.
 
-**Arena-backed CQL, dashboard and rendering.** `ArenaSession::open` maps the existing file, resolves the dimension from the header or HNSW fallback and attaches to the index. It enumerates live entities in ascending order and loads the graph from the persisted edge store. Only an arena without stored edges falls back to the historical rebuild: for each available vector it requests `graph_k` hits, translates the results, removes self-matches and adds undirected links (a writable open of such a legacy arena then saves the rebuilt edges once). It reads available community labels and reconstructs text lookup. Reuse a session for multiple questions.
+**Arena-backed CQL, dashboard and rendering.** `ArenaSession::open` maps the existing file, resolves the dimension from the header or HNSW fallback and attaches to the index. It enumerates live entities in ascending order and loads the graph from the persisted edge store. Only an arena without stored edges falls back to the historical rebuild: for each available vector it requests `graph_k` hits, translates the results, removes self-matches and adds undirected links. Opening never saves the rebuilt edges; `persist_edges()` or a curation write commits them. It reads available community labels and reconstructs text lookup. Reuse a session for multiple questions.
 
-**C ABI.** `aprn_cql_execute` constructs a temporary context around handles supplied by the caller. It can attach vector and text callbacks through an index. It does not load the session's stored graph or attach a text encoder. An empty graph with N allocated nodes has N isolated nodes. A caller wanting graph analysis must supply edges.
+**One resolver for every client.** `aprn cql -f`, the C `aprn_session_*` calls, the Python `ArenaSession` and ctypes `Session`, the agent backend and the Rust `Session` all open the arena through `ArenaSession`. They report the same introspection — graph source, generation, counts, edge types and capabilities — and return the same rows. Only `backend` differs.
+
+**C ABI graph handles.** `aprn_cql_execute` constructs a temporary context around handles supplied by the caller. It can attach vector and text callbacks through an index. It does not load the session's stored graph or attach a text encoder. An empty graph with N allocated nodes has N isolated nodes. A caller wanting graph analysis must supply edges.
 
 ## Three identities for one passage
 
