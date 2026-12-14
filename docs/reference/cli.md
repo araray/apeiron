@@ -68,14 +68,14 @@ aprn ingest FILE|DIR|- [-o PATH] [--dim N] [--mapping FILE] [--text-col NAME]
 | `--embeddings` | unset | Consume one float32 matrix row per chunk, using the file's width |
 | `--embed-cmd` | unset | Run a shell command to embed each chunk, optionally in server mode |
 | `--threads` | 1 | Worker threads for the parallel ingest stages (see below) |
-| `--emodel` | unset | Record the embedding model name in the arena's provenance log |
+| `--emodel` | unset | Declare the embedding model. It is recorded in the run's representation profile (see below) and in the arena's provenance log |
 | `--hnsw-params` | unset | Comma-separated HNSW overrides: `M`, `ef`/`efc`/`ef_construction`, `efs`/`ef_search`, `layers`/`max_layers`, `seed` |
 
 The input is a file, a directory, or `-` for standard input. A file is read by its extension through the [readers](../guides/ingestion.md#choose-an-input-reader). A directory is walked recursively, skipping hidden entries; every file with a known ingest extension is taken, or only those matching `--ext`. Standard input is read as JSONL records when the first non-blank line starts with `{`, otherwise as one plain-text document.
 
 `ingest.min_chunk_len` is a TOML setting. This version has no working `--min-chunk-len` switch. Choose one provider. The last provider flag wins. See [readers and protocols](../guides/ingestion.md) for formats, ordering and model selection.
 
-`--emodel NAME` and `--hnsw-params K=V,...` accept both the `--flag value` and `--flag=value` forms. `--emodel` appends one JSONL record to the [provenance log](../guides/operations.md#curation-and-the-provenance-log) beside the arena — `{"op":"emodel","entity":0,"args":{"model":...,"dim":N,"provider":...},"timestamp":...}` — marking the arena-level model choice. `--hnsw-params` overrides the `[hnsw]` configuration with validated keys; an unknown key or a negative value aborts before anything is written. Construction-time parameters (`M`, `ef_construction`, `max_layers`, `seed`) take effect when this run creates a fresh index; `ef_search` adjusts the persisted runtime knob either way.
+`--emodel NAME` and `--hnsw-params K=V,...` accept both the `--flag value` and `--flag=value` forms. `--emodel` appends one JSONL record to the [provenance log](../guides/operations.md#curation-and-the-provenance-log) beside the arena — `{"op":"emodel","entity":0,"args":{"model":...,"dim":N,"provider":...},"timestamp":...}` — marking the arena-level model choice. The same name is the declared model of the run's representation profile (spec ING-04). An arena that already holds entities is extended only under a compatible profile: same dimension, metric and known normalization, and the same declared model, or the same embedding provider when either run declares none. Otherwise the ingest is refused before anything is written, naming the difference. Equal widths are not enough: a stub run followed by an `--embed-cmd` run of the same `--dim` is refused. Declaring the same `--emodel` on both runs lets a changed command line, or `LOAD` through another route, extend the arena. `--hnsw-params` overrides the `[hnsw]` configuration with validated keys; an unknown key or a negative value aborts before anything is written. Construction-time parameters (`M`, `ef_construction`, `max_layers`, `seed`) take effect when this run creates a fresh index; `ef_search` adjusts the persisted runtime knob either way.
 
 A successful run writes the built graph's edges to the persisted [edge store](../design/storage.md#edge-store) and reports the record count under `Edges persisted`. Reopening such an arena loads the edges directly instead of rebuilding the graph from HNSW.
 
@@ -182,10 +182,10 @@ The exit status is 1 for a missing or unreadable arena or an unknown option, els
 ## cql
 
 ```text
-aprn cql [-f PATH | --file PATH] [--embed-cmd COMMAND] [--json] [--write] [--introspect] [--config FILE] [STATEMENT]
+aprn cql [-f PATH | --file PATH] [--embed-cmd COMMAND] [--emodel NAME] [--json] [--write] [--introspect] [--config FILE] [STATEMENT]
 ```
 
-Quote the whole [statement](../CQL_USAGE.md) so the shell passes `*`, comparison signs and string literals intact. One process runs one statement. When provided, `--embed-cmd` supplies the query encoder for `SEARCH`. Always repeat your ingestion encoder for text retrieval. Besides row queries, statements cover aggregates with `GROUP BY` and `LIMIT`, `CONTAINS` and metadata predicates, `SEARCH … FILTER IN community[M]` and `DESCRIBE` for schema introspection.
+Quote the whole [statement](../CQL_USAGE.md) so the shell passes `*`, comparison signs and string literals intact. One process runs one statement. When provided, `--embed-cmd` supplies the query encoder for `SEARCH`. Always repeat your ingestion encoder for text retrieval. With `--write`, `--emodel NAME` declares the model `LOAD` and `INSERT` record, as `ingest --emodel` does. Besides row queries, statements cover aggregates with `GROUP BY` and `LIMIT`, `CONTAINS` and metadata predicates, `SEARCH … FILTER IN community[M]` and `DESCRIBE` for schema introspection.
 
 The arena opens read-only by default. `--write` opens it writable: the DML statements (`LOAD`, `LINK`, `UNLINK`, `DELETE`, `INSERT NODE`, `UPDATE`) run and are logged — see [writable sessions](../CQL_USAGE.md#writable-sessions) — and `COMMUNITY` and `MAPPER` save their labels to the arena. Without it those statements fail with `arena opened read-only: use --write to enable DML`, and analysis labels stay in memory.
 
@@ -225,7 +225,7 @@ Node rows carry `node_id`, `entity`, `degree`, the optional `community`, the opt
 ## shell
 
 ```text
-aprn shell [-f PATH | --file PATH] [--embed-cmd COMMAND] [--write] [--config FILE]
+aprn shell [-f PATH | --file PATH] [--embed-cmd COMMAND] [--emodel NAME] [--write] [--config FILE]
 ```
 
 An interactive [CQL](../CQL_USAGE.md) loop over one `ArenaSession` and one executor for the whole process, so in-session state persists across statements: a `COMMUNITY seed=7` statement re-labels communities in memory and a following `SELECT * FROM nodes WHERE community = 0` sees the labels. One-shot [`cql`](#cql) cannot — it rebuilds its executor per invocation. `--write` has the same meaning as for [`cql`](#cql): DML statements run, and the labels `COMMUNITY` computes are saved. Input lines are read with `std::getline`, so piping a script works:
@@ -268,7 +268,7 @@ There is no demo fallback: without an arena path the command fails, unlike [`she
 ## tui
 
 ```text
-aprn tui [-f PATH | --file PATH] [--embed-cmd COMMAND] [--automata] [--write] [--config FILE]
+aprn tui [-f PATH | --file PATH] [--embed-cmd COMMAND] [--emodel NAME] [--automata] [--write] [--config FILE]
 ```
 
 Reuses an executor until exit. `--automata` steps link-prediction scans on the dashboard's refresh tick (no background thread); `--write` opens a writable session: the inspector can edit nodes in place, and DML statements typed in the command pane run as under [`cql --write`](#cql). With `[ipc] enabled = true` and an arena open, this command also starts the IPC listener for [`aprn-viz --connect`](#live-view-over-ipc); it is the only command that does. See the [dashboard guide](../guides/exploration.md) before combining it with graph operations. Use `quit` in the input or `q` outside it.
