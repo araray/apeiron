@@ -1205,6 +1205,9 @@ NB_MODULE(_native, m) {
                         d["total_conductivity"] = payload.total_conductivity;
                         d["alive_edges"] = payload.alive_edges;
                         d["iterations"] = payload.iterations;
+                        d["status"] = payload.status;
+                        d["hops"] = payload.hops;
+                        d["length"] = payload.length;
                         return d;
                     } else if constexpr (std::is_same_v<T,
                                                     aq::PredictionResult>) {

@@ -20,9 +20,8 @@ seed = 42                     # RNG seed for layer assignment; 0 = random each
                              # run, nonzero = reproducible HNSW graphs
 
 [physarum]
-iterations = 100
-decay_rate = 0.5
-adaptation_step = 0.1
+iterations = 200             # Outer conductivity updates (PATHFIND stops early on convergence)
+eta = 0.2                    # Update rate: D <- clip((1-eta) D + eta |q|), 0 < eta <= 1
 
 [automata]
 ch_threshold = 0.3           # Minimum CH-score to hallucinate a link

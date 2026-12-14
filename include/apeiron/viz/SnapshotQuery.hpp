@@ -87,19 +87,17 @@ namespace apeiron::viz {
 /// Overlay presence is pinned to what the executor and the solver
 /// actually do, never re-derived from the text result:
 ///   - PATHFIND is the only statement that fills the PhysarumResult
-///     out-hook, and a solve that clears the solver's trivial rejections
-///     (empty graph, out-of-range or equal endpoints) always publishes
-///     an n-sized pressure field — a non-empty pressure field is the
-///     "a solve really ran" signal and the only condition under which
+///     out-hook, and only a solve that actually produced a flow field (a
+///     found route through at least one solved edge) publishes an
+///     n-sized pressure field — a non-empty pressure field is the "a
+///     field really exists" signal and the only condition under which
 ///     the overlay is built.
-///   - A solve that finds no route (disconnected pair) still publishes
-///     its pressure field, so the overlay is PRESENT with an empty
-///     path and path_conductivity 0 — the canvas can still render the
-///     pressure field; the empty path is the honest "no route".
-///   - A PATHFIND refused before the solve (an out-of-range endpoint
-///     in exec_pathfind, or equal endpoints — the solver's trivial
-///     rejection) leaves the overlay absent alongside the failed
-///     QueryResult, and non-PATHFIND statements never fill the hook.
+///   - Every other outcome leaves the overlay absent: no route
+///     (complete search, status no_path), a zero-length route that
+///     needed no solve, identical endpoints, invalid input, and solver
+///     failures (not converged, numerical failure). The text result
+///     carries the status; there is no partial field to draw.
+///   - Non-PATHFIND statements never fill the hook.
 struct SnapshotRun {
     query::QueryResult qr;
     std::optional<PhysarumOverlay> overlay;
@@ -111,10 +109,10 @@ struct SnapshotRun {
 /// communities (both outlive the run), the snapshot's text through
 /// ctx.get_text, every live-engine hook unset — plus the executor's
 /// PhysarumResult out-hook pointed at a local result that outlives
-/// the run. The solve mutates that local graph in place (per-half-edge
-/// conductivity adaptation + primary-path edge re-typing), which is
-/// why the overlay's conductivities are read out of the same graph
-/// right after the run; the frozen snapshot is never touched.
+/// the run. The solver never mutates the graph (spec PTH-02): its final
+/// field comes back in PhysarumResult::edge_conductivity, aligned with
+/// the rebuilt graph's half-edges, and is read from there; the frozen
+/// snapshot is never touched.
 [[nodiscard]] inline SnapshotRun run_snapshot_query_full(
     const core::GraphSnapshot& snap, std::string_view cql) {
     core::Graph graph = graph_from_snapshot(snap);
@@ -161,23 +159,26 @@ struct SnapshotRun {
         overlay.path.push_back(snap.nodes[idx].id);
     }
 
-    // Post-solve conductivity per snapshot edge, parallel to snap.edges.
-    // The rebuilt graph stores both orientations of every valid edge and
-    // at most one half-edge per directed pair, so the live value is
-    // the first hit in the snapshot edge's source list — the snapshot's
-    // source/target order never matters. Corrupt-endpoint edges never
-    // reached the graph (and a hypothetical unmatched valid pair would
-    // find no half-edge either), so those entries keep the snapshot's
-    // stored conductivity: index alignment with snap.edges survives any
-    // corrupt input, and the untouched value marks the gap.
+    // Field conductivity per snapshot edge, parallel to snap.edges. The
+    // rebuilt graph stores both orientations of every valid edge and at
+    // most one half-edge per directed pair; the solver's field is aligned
+    // with graph.neighbors(source), so the value is the one at the
+    // matching half-edge's position. Corrupt-endpoint edges never reached
+    // the graph (and a hypothetical unmatched valid pair would find no
+    // half-edge either), so those entries keep the snapshot's stored
+    // conductivity: index alignment with snap.edges survives any corrupt
+    // input, and the untouched value marks the gap.
     overlay.edge_conductivity.reserve(snap.edges.size());
     for (const auto& edge : snap.edges) {
         float conductivity = edge.conductivity;
         if (edge.source < snap.nodes.size() &&
-            edge.target < snap.nodes.size()) {
-            for (const auto& half : graph.neighbors(edge.source)) {
-                if (half.target == edge.target) {
-                    conductivity = half.conductivity;
+            edge.target < snap.nodes.size() &&
+            edge.source < phys.edge_conductivity.size()) {
+            const auto nbrs = graph.neighbors(edge.source);
+            const auto& field = phys.edge_conductivity[edge.source];
+            for (std::size_t h = 0; h < nbrs.size() && h < field.size(); ++h) {
+                if (nbrs[h].target == edge.target) {
+                    conductivity = field[h];
                     break;
                 }
             }

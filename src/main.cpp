@@ -66,7 +66,7 @@ confy::Config load_config(const std::string& config_path = {}) {
       {"embedding", {{"dimension", 128}}},
       {"hnsw", {{"M", 16}, {"ef_construction", 200}, {"ef_search", 50}, {"max_layers", 6},
                {"seed", 42}}},
-      {"physarum", {{"iterations", 100}, {"decay_rate", 0.5}, {"adaptation_step", 0.1}}},
+      {"physarum", {{"iterations", 200}, {"eta", 0.2}}},
       {"automata", {{"ch_threshold", 0.3}, {"scan_interval_ms", 1000}, {"auto_insert", true}}},
       {"community", {{"algorithm", "louvain"}, {"max_iterations", 20}, {"convergence_theta", 1e-7}, {"seed", 0}}},
       {"tui", {{"braille_enabled", true}, {"color_mode", "truecolor"}, {"refresh_rate_ms", 16},
@@ -2068,17 +2068,23 @@ int cmd_pipeline(int argc, char *argv[]) {
   }
 }
 
-/// Build a PhysarumConfig from the [physarum] config section. The toml key
-/// adaptation_step maps to PhysarumConfig::adapt_rate.
+/// Build a PhysarumConfig from the [physarum] config section: the outer
+/// update cap and the update rate eta of the unit-flow model. The
+/// fixed-pressure keys decay_rate and adaptation_step were retired in
+/// wave 18 (spec PTH-02); a config that still sets them gets a warning.
 apeiron::systems::PhysarumConfig physarum_from_config(
     const confy::Config &cfg) {
   apeiron::systems::PhysarumConfig p;
   p.iterations =
-      static_cast<uint32_t>(cfg.get<int>("physarum.iterations", 100));
-  p.decay_rate =
-      static_cast<float>(cfg.get<double>("physarum.decay_rate", 0.5));
-  p.adapt_rate =
-      static_cast<float>(cfg.get<double>("physarum.adaptation_step", 0.1));
+      static_cast<uint32_t>(cfg.get<int>("physarum.iterations", 200));
+  p.eta = cfg.get<double>("physarum.eta", 0.2);
+  for (const char *retired :
+       {"physarum.decay_rate", "physarum.adaptation_step"}) {
+    if (cfg.contains(retired)) {
+      std::cerr << "Warning: " << retired
+                << " is retired (fixed-pressure Physarum); use physarum.eta\n";
+    }
+  }
   return p;
 }
 

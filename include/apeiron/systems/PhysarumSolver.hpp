@@ -1,28 +1,45 @@
 // include/apeiron/systems/PhysarumSolver.hpp
 // ============================================================================
-// Apeiron — Physarum Solver (Bio-Mimetic Pathfinding)
+// Apeiron — Physarum Solver (fixed-throughput flow pathfinding)
 // ============================================================================
 //
-// Implements flux-based pathfinding inspired by the slime mold
-// Physarum polycephalum. The algorithm finds "robust" semantic paths
-// between concepts by simulating fluid flow through a network of
-// adaptive tubes.
+// Finds a route between two nodes by adapting a conductance field under a
+// fixed unit throughput, after Tero et al. and the convergence analysis of
+// Bonifaci et al. (spec v1.1 Part 11, PTH-01/PTH-02, wave 18). The
+// projection is the graph's undirected, positive-length view; the solver
+// NEVER mutates the graph — every quantity lives in a private field
+// reported through PhysarumResult ("a failed solve commits no field";
+// "verify the original graph remains unchanged in every case").
 //
-// Algorithm Overview:
-//   1. Model graph edges as tubes with conductivity D_ij and length L_ij.
-//   2. Fix pressure at source (p=1) and sink (p=0).
-//   3. Solve for pressure at intermediate nodes via iterative relaxation
-//      (Gauss-Seidel) of Kirchhoff's flow conservation equations.
-//   4. Compute flux Q_ij = (D_ij / L_ij) * (p_i - p_j).
-//   5. Adapt conductivities: dD/dt = f(|Q|) - μ·D  (tubes grow with
-//      use and decay without it).
-//   6. Repeat for N iterations. High-conductivity edges after convergence
-//      form the "knowledge highway".
+// Per outer update t, with conductances g_e = D_e / L_e on the contracted
+// projection (see below):
 //
-// References:
-//   Tero et al., "Rules for Biologically Inspired Adaptive Network Design",
-//   Science 327 (2010), pp. 439-442.
-//   https://doi.org/10.1126/science.1177894
+//   B diag(g) Bᵀ p = b,  p_sink = 0       (unit demand: +1 source, −1 sink)
+//   q = diag(g) Bᵀ p                      (edge flows)
+//   D ← clip((1−η) D + η |q|, D_min, D_max)
+//
+// The reduced (grounded) system is solved in float64 by Jacobi-
+// preconditioned conjugate gradients; every solve is checked against the
+// full conservation residual ‖Bq − b‖∞ ≤ conservation_tol and for
+// finiteness, and fails the whole operation (NUMERICAL_FAILURE) otherwise.
+// The field has converged after `stable_updates` consecutive updates with
+// ‖ΔD‖∞ / max(1, ‖D‖∞) ≤ change_tol; hitting `iterations` first returns
+// NOT_CONVERGED with no route (a partially converged field is never
+// presented as a validated route).
+//
+// Zero-length edges: their connected components are contracted for the
+// solve and expanded afterwards through a deterministic zero-cost BFS
+// witness; when both endpoints share one, that witness is returned
+// immediately at cost zero. Positive lengths are scaled by the median of
+// the component's lengths (dimensionless solve); a length dynamic range
+// above max_length_range is refused as ill-conditioned.
+//
+// Route extraction orients every edge along its measured flow and runs a
+// deterministic Dijkstra (cost L_e / max(|q_e|, 1e-8), ties by node id).
+// Every adjacent pair of the expanded route is verified against the graph.
+// Hops are max(0, vertices − 1); identical endpoints return a singleton
+// with cost zero and no bottleneck; a complete search that cannot reach
+// the sink returns NO_PATH.
 //
 // ============================================================================
 
@@ -33,138 +50,113 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace apeiron::systems {
 
-// ---- Solver configuration ---------------------------------------------------
+// ---- Configuration -------------------------------------------------------------
 
-/// Parameters controlling the Physarum simulation.
+/// Parameters of the bounded flow solver (provisional dimensionless
+/// defaults from spec PTH-02).
 struct PhysarumConfig {
-    uint32_t iterations    = 100;   ///< Number of relaxation iterations
-    float    decay_rate    = 0.1f;  ///< Conductivity decay μ (0..1)
-    float    adapt_rate    = 0.1f;  ///< Learning rate for conductivity update
-    float    pressure_src  = 1.0f;  ///< Fixed pressure at source node
-    float    pressure_sink = 0.0f;  ///< Fixed pressure at sink node
-    float    min_conductivity = 1e-6f; ///< Floor to prevent complete tube death
-    uint32_t relaxation_sweeps = 5; ///< Gauss-Seidel sweeps per iteration
-    float    conductivity_threshold = 0.01f; ///< Below this, edge is "dead"
+    uint32_t iterations       = 200;   ///< Outer update cap
+    double   eta              = 0.2;   ///< Update rate η, 0 < η ≤ 1
+    double   d_min            = 1e-8;  ///< Conductivity floor
+    double   d_max            = 2.0;   ///< Conductivity ceiling
+    double   conservation_tol = 1e-8;  ///< Max normalized ‖Bq − b‖∞ per solve
+    double   change_tol       = 1e-6;  ///< Convergence: relative ‖ΔD‖∞
+    uint32_t stable_updates   = 3;     ///< Consecutive small changes to stop
+    uint32_t cg_max_iterations = 0;    ///< Inner budget (0 = 20·n + 1000)
+    double   max_length_range = 1e12;  ///< Refuse wider length ranges
+    float    conductivity_threshold = 0.01f; ///< "Alive" diagnostic cutoff
 };
 
-// ---- Solver result ----------------------------------------------------------
+// ---- Result --------------------------------------------------------------------------
 
-/// Result of a Physarum solve: the discovered path network.
+/// Outcome class of a solve (spec PTH-01: an unreachable or failed route
+/// carries an explicit status, never a sentinel value).
+enum class PathStatus : uint8_t {
+    Found,             ///< Route found and verified
+    Identical,         ///< source == sink: singleton route, cost 0
+    NoPath,            ///< Complete search: the sink is unreachable
+    NotConverged,      ///< Iteration cap hit before the field converged
+    NumericalFailure,  ///< Inner solve failed, non-finite or unbalanced
+    InvalidInput,      ///< Endpoint out of range, bad length, bad config
+    RouteDisconnected, ///< Converged field yields no forward route
+};
+
+/// Stable lowercase name ("found", "no_path", ...).
+[[nodiscard]] const char* path_status_name(PathStatus s) noexcept;
+
+/// Result of a solve. The graph is never modified; the field lives here.
 struct PhysarumResult {
-    /// Node IDs on the strongest path from source to sink (pressure-guided
-    /// greedy walk descending toward the sink). Empty if no path found.
+    PathStatus status = PathStatus::InvalidInput;
+    std::string detail;               ///< Human-readable explanation
+
+    /// Route (graph node ids, source → sink); empty unless Found/Identical.
     std::vector<uint32_t> primary_path;
+    uint32_t hops = 0;                ///< max(0, |primary_path| − 1)
+    double   path_length = 0.0;       ///< Sum of the route's graph lengths
 
-    /// Bottleneck (minimum) conductivity along the primary path.
+    /// Bottleneck (minimum) field conductivity along the route; valid only
+    /// when has_bottleneck (a found route through at least one solved edge).
     float path_conductivity = 0.0f;
+    bool  has_bottleneck = false;
 
-    /// Pressure field at each node after convergence.
+    /// Final pressure per graph node (n-sized) when a field was solved;
+    /// nodes outside the solved component read 0. Empty otherwise.
     std::vector<float> pressures;
 
-    /// Number of "alive" edges (conductivity > threshold) after solve.
-    std::size_t alive_edges = 0;
+    /// Final field conductivity per half-edge, aligned with
+    /// graph.neighbors(u) for every u (empty when no field was solved).
+    /// Half-edges outside the solve keep their graph conductivity.
+    std::vector<std::vector<float>> edge_conductivity;
 
-    /// Number of iterations actually performed.
-    uint32_t iterations_done = 0;
+    std::size_t alive_edges = 0;      ///< Half-edges above the threshold
+    uint32_t iterations_done = 0;     ///< Outer updates performed
+    bool     converged = false;
+    double   conservation_error = 0.0;///< Last normalized ‖Bq − b‖∞
+    uint32_t clipped = 0;             ///< Clip events across all updates
+
+    [[nodiscard]] bool ok() const noexcept {
+        return status == PathStatus::Found || status == PathStatus::Identical;
+    }
 };
 
-// ---- Physarum Solver --------------------------------------------------------
+// ---- Solver --------------------------------------------------------------------------
 
-/// Solves multi-hop semantic pathfinding using Physarum-inspired flux dynamics.
-///
-/// Operates directly on a Graph, modifying edge conductivities in-place.
-/// After solving, the caller can inspect the graph's edge conductivities
-/// to find the high-flow "knowledge highway" between source and sink.
-///
-/// Usage:
-///   PhysarumSolver solver(config);
-///   PhysarumResult result = solver.solve(graph, source, sink);
-///   // result.primary_path contains the strongest route.
-///   // graph edges now have updated conductivities.
 class PhysarumSolver {
 public:
-    /// Construct a solver with the given configuration.
     explicit PhysarumSolver(const PhysarumConfig& config = {});
 
-    /// Solve for the best path network between source and sink.
+    /// Solve source → sink. The graph is read only.
     ///
-    /// When a primary path is found, its edges that are still typed
-    /// EdgeType::Original are re-tagged as EdgeType::Physarum so downstream
-    /// consumers (TUI highlighting, STATS type counters) can identify the
-    /// discovered highway. HNSW-typed edges keep their type (vector-space
-    /// provenance); Hallucinated edges likewise keep their type.
-    ///
-    /// When @p event_log is non-null, one PhysarumSolveCompleted event is
-    /// recorded after the solve (viz spec §5.5): source/target = the
-    /// solve endpoints, value = the discovered highway's bottleneck
-    /// conductivity (PhysarumResult::path_conductivity; 0.0 when no
-    /// path was found), timestamp stamped from the log's own timeline.
-    /// Trivial rejections (empty graph, out-of-range or equal
-    /// endpoints) return before any computation and record nothing.
-    /// With no log attached the call is bit-identical to the unwired
-    /// behavior.
-    ///
-    /// @param graph     The graph (edge conductivities and edge types are
-    ///                    modified in-place).
-    /// @param source     Source node ID.
-    /// @param sink       Sink/target node ID.
-    /// @param event_log  Optional EventLog for viz replay.
-    /// @returns Result containing the primary path and diagnostics.
-    [[nodiscard]] PhysarumResult solve(
-        core::Graph& graph,
-        uint32_t source,
-        uint32_t sink,
-        core::EventLog* event_log = nullptr) const;
+    /// When @p event_log is non-null one PhysarumSolveCompleted event is
+    /// recorded for a COMPLETE answer (Found or NoPath): value = the
+    /// bottleneck conductivity (0 when none). Identical endpoints, invalid
+    /// input and solver failures record nothing — no event may claim a
+    /// result that was not produced.
+    [[nodiscard]] PhysarumResult solve(const core::Graph& graph,
+                                       uint32_t source, uint32_t sink,
+                                       core::EventLog* event_log = nullptr) const;
 
-    /// Multi-source solve: find paths from multiple sources to a single sink.
-    /// Useful for "find all paths to concept X".
-    ///
-    /// @param graph   The graph (conductivities modified in-place).
-    /// @param sources Multiple source node IDs.
-    /// @param sink    Sink/target node ID.
-    /// @returns Result for the combined flow (primary_path follows strongest flux).
-    [[nodiscard]] PhysarumResult solve_multi(
-        core::Graph& graph,
-        const std::vector<uint32_t>& sources,
-        uint32_t sink) const;
+    /// Several sources to one sink: the unit demand is split equally over
+    /// the distinct sources that can reach the sink (others are excluded
+    /// and named in `detail`); the reported route starts from the source
+    /// with the cheapest extraction cost (ties: lower id).
+    [[nodiscard]] PhysarumResult solve_multi(const core::Graph& graph,
+                                             const std::vector<uint32_t>& sources,
+                                             uint32_t sink) const;
 
-    /// Access the config.
     [[nodiscard]] const PhysarumConfig& config() const noexcept { return config_; }
 
 private:
     PhysarumConfig config_;
 
-    /// Solve the pressure field using iterative Gauss-Seidel relaxation.
-    /// Boundary conditions: source nodes get pressure_src, sink gets pressure_sink.
-    void solve_pressure(
-        const core::Graph& graph,
-        const std::vector<bool>& is_source,
-        uint32_t sink,
-        std::vector<float>& pressure) const;
-
-    /// Compute flux on each edge and update conductivities.
-    void update_conductivities(
-        core::Graph& graph,
-        const std::vector<float>& pressure) const;
-
-    /// Extract the primary path by pressure-guided greedy walk from source
-    /// to sink: at each node prefer the unvisited conductive neighbor with
-    /// the lowest pressure (flow descends source -> sink), breaking ties by
-    /// highest conductivity. Falls back to pure conductivity ranking when
-    /// the pressure field is empty.
-    [[nodiscard]] std::vector<uint32_t> extract_path(
-        const core::Graph& graph,
-        uint32_t source,
-        uint32_t sink,
-        const std::vector<float>& pressure) const;
-
-    /// Count edges with conductivity above the threshold.
-    [[nodiscard]] std::size_t count_alive_edges(
-        const core::Graph& graph) const;
+    [[nodiscard]] PhysarumResult solve_impl(const core::Graph& graph,
+                                            const std::vector<uint32_t>& sources,
+                                            uint32_t sink) const;
 };
 
 } // namespace apeiron::systems

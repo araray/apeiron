@@ -782,14 +782,17 @@ std::string QueryResult::format() const {
         } else if constexpr (std::is_same_v<T, PathResult>) {
             oss << message << "\n";
             if (d.path.empty()) { oss << "  No path found."; return; }
-            oss << "  Path (" << d.path.size() << " hops): ";
+            oss << "  Path (" << d.hops << (d.hops == 1 ? " hop" : " hops") << "): ";
             for (std::size_t i = 0; i < d.path.size(); ++i) {
                 if (i > 0) oss << " -> ";
                 oss << d.path[i];
             }
-            oss << "\n  Conductivity: " << std::fixed << std::setprecision(4)
-                << d.total_conductivity << "  |  Alive edges: " << d.alive_edges
-                << "  |  Iterations: " << d.iterations;
+            oss << "\n  Length: " << std::fixed << std::setprecision(4) << d.length
+                << "  |  Bottleneck conductivity: " << d.total_conductivity
+                << "  |  Alive edges: " << d.alive_edges
+                << "  |  Updates: " << d.iterations
+                << "  |  Conservation error: " << std::scientific
+                << std::setprecision(2) << d.conservation_error << std::defaultfloat;
         } else if constexpr (std::is_same_v<T, PredictionResult>) {
             oss << message << "\n  Candidates evaluated: " << d.candidates_evaluated
                 << "  |  Links inserted: " << d.links_inserted << "\n";
@@ -912,6 +915,9 @@ std::string path_row_json(const PathResult& r) {
     w.value(r.total_conductivity);
     w.value(r.alive_edges);
     w.value(r.iterations);
+    w.value(r.status);
+    w.value(r.hops);
+    w.value(r.length);
     w.end_array();
     return w.take();
 }
@@ -1030,8 +1036,8 @@ std::string QueryResult::format_json() const {
             for (const auto& r : d) rows.push_back(cluster_row_json(r));
         } else if constexpr (std::is_same_v<T, PathResult>) {
             columns = {"path", "total_conductivity", "alive_edges",
-                       "iterations"};
-            if (!d.path.empty()) rows.push_back(path_row_json(d));
+                       "iterations", "status", "hops", "length"};
+            rows.push_back(path_row_json(d));
         } else if constexpr (std::is_same_v<T, PredictionResult>) {
             columns = {"proposals", "candidates_evaluated",
                        "links_inserted"};
@@ -1273,21 +1279,42 @@ QueryResult Executor::exec_pathfind(const PathfindStmt& stmt) {
                            .message = "Node out of range (graph has " +
                                       std::to_string(g.num_nodes()) + " nodes)", .data = {}};
     // Context config is the base; CQL named args override when provided.
+    // `decay` belonged to the retired fixed-pressure model (spec PTH-02,
+    // wave 18): refuse it rather than silently reinterpret it.
+    if (std::any_of(stmt.params.begin(), stmt.params.end(),
+                    [](const NamedArg& a) { return a.name == "decay"; })) {
+        return QueryResult{.success = false,
+                           .message = "PATHFIND: decay= was retired with the "
+                                      "fixed-pressure model; use eta= (0 < eta <= 1)",
+                           .data = {}};
+    }
     systems::PhysarumConfig cfg = ctx_.physarum;
     cfg.iterations = static_cast<uint32_t>(
         get_arg(stmt.params, "iterations", static_cast<int64_t>(cfg.iterations)));
-    cfg.decay_rate = static_cast<float>(
-        get_arg(stmt.params, "decay", static_cast<double>(cfg.decay_rate)));
+    cfg.eta = get_arg(stmt.params, "eta", cfg.eta);
     systems::PhysarumSolver solver(cfg);
+    // The solver reads the graph and never writes it: PATHFIND changes no
+    // conductivity and no edge type (spec Part 11 acceptance).
     auto result = solver.solve(g, stmt.source, stmt.target, ctx_.event_log);
     if (ctx_.physarum_out) *ctx_.physarum_out = result;
+    const std::string head = "Physarum: " + std::to_string(stmt.source) + " -> " +
+                             std::to_string(stmt.target) + " [" +
+                             systems::path_status_name(result.status) + "]";
+    if (!result.ok() && result.status != systems::PathStatus::NoPath) {
+        return QueryResult{.success = false,
+                           .message = head + ": " + result.detail, .data = {}};
+    }
     return QueryResult{.success = true,
-                       .message = "Physarum: " + std::to_string(stmt.source) +
-                                  " -> " + std::to_string(stmt.target),
+                       .message = result.detail.empty() ? head
+                                                        : head + " " + result.detail,
                        .data = PathResult{.path = std::move(result.primary_path),
                                           .total_conductivity = result.path_conductivity,
                                           .alive_edges = static_cast<uint32_t>(result.alive_edges),
-                                          .iterations = result.iterations_done}};
+                                          .iterations = result.iterations_done,
+                                          .status = systems::path_status_name(result.status),
+                                          .hops = result.hops,
+                                          .length = result.path_length,
+                                          .conservation_error = result.conservation_error}};
 }
 
 QueryResult Executor::exec_nearest(const NearestStmt& stmt) {
@@ -1802,7 +1829,7 @@ QueryResult Executor::exec_help([[maybe_unused]] const HelpStmt& stmt) {
         "  SELECT COUNT(*), community FROM nodes GROUP BY community\n"
         "  SELECT AVG(weight) FROM edges LIMIT 5\n"
         "  PREDICT [threshold=F] [max=N]             CH link prediction (threshold=0.1, max=1000)\n"
-        "  PATHFIND src TO dst [iterations=N] [decay=F]  Physarum pathfinding (defaults: physarum.* config)\n"
+        "  PATHFIND src TO dst [iterations=N] [eta=F]    Unit-flow Physarum route (defaults: physarum.* config)\n"
         "  NEAREST node_id [k=N]                     k-NN with graph-link rerank (k=5)\n"
         "  SEARCH \"text\" [k=N] [FILTER IN community[M]]  Semantic search (k=10)\n"
         "  HOMOLOGY [max_dim=N] [threshold=F] [sample=N]  Persistence barcodes (sample=0 = auto)\n"

@@ -11,7 +11,7 @@
 //   - SelectStmt:   SELECT items FROM source [WHERE condition]
 //                     [GROUP BY field] [LIMIT n [OFFSET m]]
 //   - PredictStmt:  PREDICT [threshold=X] [max=N]
-//   - PathfindStmt: PATHFIND src TO dst [iterations=N] [decay=F]
+//   - PathfindStmt: PATHFIND src TO dst [iterations=N] [eta=F]
 //   - NearestStmt:  NEAREST node_id [k=N]
 //   - MapperStmt:   MAPPER [intervals=N] [overlap=F] [eps=F] [min_pts=N]
 //                     [lens=degree|eccentricity|density|component]
@@ -201,7 +201,7 @@ struct PredictStmt {
     std::vector<NamedArg> params;
 };
 
-/// PATHFIND src TO dst [iterations=N] [decay=F]
+/// PATHFIND src TO dst [iterations=N] [eta=F]
 struct PathfindStmt {
     uint32_t source = 0;
     uint32_t target = 0;

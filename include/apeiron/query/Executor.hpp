@@ -78,9 +78,13 @@ struct ClusterRow {
 /// Pathfinding result.
 struct PathResult {
     std::vector<uint32_t> path;
-    float total_conductivity = 0.0f;
+    float total_conductivity = 0.0f;  ///< Bottleneck field conductivity (0 = none)
     uint32_t alive_edges     = 0;
     uint32_t iterations      = 0;
+    std::string status;               ///< systems::path_status_name()
+    uint32_t hops            = 0;     ///< max(0, |path| − 1)
+    double   length          = 0.0;   ///< Sum of the route's edge lengths
+    double   conservation_error = 0.0;
 };
 
 /// Link prediction result.
@@ -265,7 +269,7 @@ struct ExecutorContext {
     EntityToNodeCallback entity_to_node;
 
     /// Base Physarum config for PATHFIND (wired from config/CLI by the
-    /// caller). CQL named args (iterations=, decay=) override the matching
+    /// caller). CQL named args (iterations=, eta=) override the matching
     /// fields per query; the remaining fields apply as-is.
     systems::PhysarumConfig physarum;
 
