@@ -8,11 +8,13 @@
 #include <cstdio>
 #include <filesystem>
 #include <string>
+#include <utility>
 
 #ifdef _WIN32
 #include <process.h>
 #define getpid _getpid
 #else
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -47,5 +49,34 @@ private:
     std::filesystem::path path_;
     static inline int counter_ = 0;
 };
+
+#ifndef _WIN32
+/// The aprn binary next to the test binary (build/bin/aprn), or empty.
+inline std::filesystem::path aprn_binary_path() {
+    std::error_code ec;
+    const auto self = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (ec) return {};
+    const auto bin = self.parent_path() / "bin" / "aprn";
+    return std::filesystem::exists(bin) ? bin : std::filesystem::path{};
+}
+
+/// Run `[env] aprn <args>` through the shell: exit code and stdout. The
+/// code is -1 when the binary is missing or did not exit normally.
+inline std::pair<int, std::string> run_aprn(const std::string& args,
+                                            const std::string& env = {}) {
+    const auto bin = aprn_binary_path();
+    if (bin.empty()) return {-1, {}};
+    const std::string cmd = env + (env.empty() ? "" : " ") + "\"" + bin.string() +
+                            "\" " + args + " 2>/dev/null";
+    FILE* pipe = popen(cmd.c_str(), "r");
+    if (pipe == nullptr) return {-1, {}};
+    std::string out;
+    char buf[4096];
+    std::size_t n = 0;
+    while ((n = std::fread(buf, 1, sizeof(buf), pipe)) > 0) out.append(buf, n);
+    const int status = pclose(pipe);
+    return {WIFEXITED(status) ? WEXITSTATUS(status) : -1, out};
+}
+#endif
 
 } // namespace apeiron::test

@@ -35,6 +35,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <utility>
 #include <vector>
@@ -758,6 +759,29 @@ TEST_F(EdgeStoreTest, ReadOnlyOpenOfLegacyArenaNeverMigrates) {
 // Projection selection (spec v1.1 S1-12): opening derives nothing it was
 // not asked for; a stored view is used as stored
 // ---------------------------------------------------------------------------
+
+#ifndef _WIN32
+// OPS-02 / T22: the doctor reports a pending derivation without running it
+// and leaves the file byte-for-byte as it was.
+TEST_F(EdgeStoreTest, DoctorReportsDeferredGraphWithoutDeriving) {
+    zero_edge_fields();
+    ingest_document(nullptr, false);
+    arena_->flush();
+    arena_.reset();
+
+    const auto read_all = [this] {
+        std::ifstream in(arena_file_.path(), std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    const auto before = read_all();
+    auto [rc, out] = test::run_aprn("doctor \"" + arena_file_.string() + "\" --json");
+    if (rc == -1) GTEST_SKIP() << "aprn binary not built";
+    ASSERT_EQ(rc, 0) << out;
+    EXPECT_NE(out.find("\"graph_source\":\"derived\""), std::string::npos) << out;
+    EXPECT_NE(out.find("\"graph_built\":false"), std::string::npos) << out;
+    EXPECT_EQ(read_all(), before);
+}
+#endif
 
 TEST_F(EdgeStoreTest, ReadOnlyLegacyOpenDefersDerivationUntilAsked) {
     zero_edge_fields();
