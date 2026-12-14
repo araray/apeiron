@@ -204,6 +204,12 @@ def _bind_prototypes(lib: ctypes.CDLL) -> None:
     lib.aprn_session_cql.restype = ptr
     lib.aprn_session_introspect.argtypes = [ptr]
     lib.aprn_session_introspect.restype = ptr
+    lib.aprn_status_name.argtypes = [ctypes.c_int]
+    lib.aprn_status_name.restype = ctypes.c_char_p
+    lib.aprn_session_cql_status.argtypes = [ptr, ctypes.c_char_p, ctypes.c_size_t,
+                                            ctypes.c_uint32, ctypes.c_int,
+                                            ctypes.POINTER(ctypes.c_void_p)]
+    lib.aprn_session_cql_status.restype = ctypes.c_int
 
     lib._aprn_search_result = _SearchResult
 
@@ -850,6 +856,22 @@ class Session:
         if ptr is None:
             raise _fail("aprn_session_cql", query[:60])
         return _take_string(ptr)
+
+    def cql_status(self, query: str, *, effects=None, json: bool = False):
+        """Run one statement through the typed ABI (spec v1.1 API-02):
+        ``(status, status_name, reply)``. 0 ok, 1 degraded, 2 partial,
+        negative for errors; the reply is present for failed statements
+        too."""
+        self._check_open()
+        mask = self._mask if effects is None else effect_mask(effects)
+        raw = query.encode("utf-8")
+        out = ctypes.c_void_p()
+        status = _lib().aprn_session_cql_status(self._handle, raw, len(raw), mask,
+                                                1 if json else 0, ctypes.byref(out))
+        name = _lib().aprn_status_name(status).decode("utf-8")
+        if out.value is None:
+            raise _fail("aprn_session_cql_status", query[:60])
+        return status, name, _take_string(out.value)
 
     def query(self, query: str, *, effects=None) -> dict:
         """Run one statement; the parsed ``--json`` object."""

@@ -4,6 +4,7 @@
 // ============================================================================
 
 #include "apeiron/query/Executor.hpp"
+#include "apeiron/query/Lexer.hpp"
 #include "apeiron/query/Parser.hpp"
 #include "apeiron/core/SimdVec.hpp"
 #include "apeiron/systems/CannistraciHebb.hpp"
@@ -1209,8 +1210,79 @@ const char* status_name(Status s) noexcept {
     return "internal";
 }
 
+namespace {
+
+/// The rows a statement asks for explicitly (k, LIMIT); 0 when none.
+uint64_t requested_rows(const Statement& stmt) {
+    return std::visit(
+        [](const auto& s) -> uint64_t {
+            using T = std::decay_t<decltype(s)>;
+            if constexpr (std::is_same_v<T, SearchStmt> || std::is_same_v<T, NearestStmt>) {
+                return s.k;
+            } else if constexpr (std::is_same_v<T, SelectStmt> || std::is_same_v<T, MatchStmt>) {
+                return s.limit;
+            } else {
+                return 0;
+            }
+        },
+        stmt);
+}
+
+} // namespace
+
+QueryResult Executor::limit_refusal(std::string_view query, uint32_t begin, uint32_t end,
+                                    std::string message, std::string expected,
+                                    std::string hint) {
+    const auto [line, column] = line_column(query, begin);
+    return QueryResult{.success = false,
+                       .message = "limit exceeded at offset " + std::to_string(begin) + ": " +
+                                  message,
+                       .data = {},
+                       .status = Status::Limit,
+                       .error = QueryError{.stage = "limits",
+                                           .begin = begin,
+                                           .end = std::max(begin, end),
+                                           .line = line,
+                                           .column = column,
+                                           .expected = std::move(expected),
+                                           .hint = std::move(hint),
+                                           .operation = ++operations_}};
+}
+
 QueryResult Executor::run(std::string_view query) {
-    auto result = parse(query);
+    // CQL-02: sizes are checked before any parsing or work.
+    const QueryLimits& lim = ctx_.limits;
+    if (lim.max_statement_bytes != 0 && query.size() > lim.max_statement_bytes) {
+        return limit_refusal(query, lim.max_statement_bytes, static_cast<uint32_t>(query.size()),
+                             "statement is " + std::to_string(query.size()) +
+                                 " bytes; the limit is " +
+                                 std::to_string(lim.max_statement_bytes),
+                             "at most " + std::to_string(lim.max_statement_bytes) + " bytes",
+                             "split the work into smaller statements");
+    }
+    const auto tokens = tokenize(query);
+    if (lim.max_tokens != 0 && tokens.size() > lim.max_tokens) {
+        const Token& over = tokens[lim.max_tokens];
+        return limit_refusal(query, over.offset, static_cast<uint32_t>(query.size()),
+                             "statement has " + std::to_string(tokens.size()) +
+                                 " tokens; the limit is " + std::to_string(lim.max_tokens),
+                             "at most " + std::to_string(lim.max_tokens) + " tokens",
+                             "split the work into smaller statements");
+    }
+    auto result = parse_tokens(tokens);
+    if (result && lim.max_rows != 0) {
+        if (const uint64_t rows = requested_rows(*result); rows > lim.max_rows) {
+            return limit_refusal(query, 0, static_cast<uint32_t>(query.size()),
+                                 "statement asks for " + std::to_string(rows) +
+                                     " rows; the limit is " + std::to_string(lim.max_rows),
+                                 "at most " + std::to_string(lim.max_rows) + " rows",
+                                 "ask for fewer rows (k or LIMIT)");
+        }
+    }
+    if (!result && result.error().limit) {
+        const ParseError& pe = result.error();
+        return limit_refusal(query, pe.offset, pe.end, pe.message, pe.expected, pe.hint);
+    }
     if (!result) {
         // CQL-02: the refusal carries its bytes, a human position, what
         // was expected and a hint, under one status code.

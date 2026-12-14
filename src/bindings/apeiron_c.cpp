@@ -711,6 +711,66 @@ char* aprn_session_cql(aprn_session_t* session, const char* query,
     }
 }
 
+const char* aprn_status_name(int status) {
+    switch (status) {
+        case APRN_OK:                    return "ok";
+        case APRN_DEGRADED:              return "degraded";
+        case APRN_PARTIAL:               return "partial";
+        case APRN_E_INVALID_INPUT:       return "invalid_input";
+        case APRN_E_UNAVAILABLE:         return "unavailable";
+        case APRN_E_IO:                  return "io";
+        case APRN_E_LIMIT:               return "limit";
+        case APRN_E_CANCELED:            return "canceled";
+        case APRN_E_STALE:               return "stale";
+        case APRN_E_NUMERICAL:           return "numerical";
+        case APRN_E_INTERNAL:            return "internal";
+        case APRN_E_UNSUPPORTED_VERSION: return "unsupported_version";
+        default:                         return "unknown";
+    }
+}
+
+int aprn_session_cql_status(aprn_session_t* session, const char* query, size_t query_len,
+                            uint32_t permitted_effects, int json, char** out) {
+    clear_error();
+    if (out != nullptr) *out = nullptr;  // initialized before any work
+    if (out == nullptr) {
+        set_error("NULL out");
+        return APRN_E_INVALID_INPUT;
+    }
+    if (query == nullptr && query_len != 0) {
+        set_error("NULL query with a nonzero length");
+        return APRN_E_INVALID_INPUT;
+    }
+    const std::string_view text(query == nullptr ? "" : query, query_len);
+    if (text.find('\0') != std::string_view::npos) {
+        set_error("embedded NUL in query");
+        return APRN_E_INVALID_INPUT;
+    }
+    if (permitted_effects & ~static_cast<uint32_t>(APRN_EFFECTS_ALL)) {
+        set_error("unknown effect bits in permitted_effects");
+        return APRN_E_INVALID_INPUT;
+    }
+    if (!session || !session->session) {
+        set_error("NULL session");
+        return APRN_E_INVALID_INPUT;
+    }
+    try {
+        apeiron::query::ExecutorContext ctx = session->session->executor_context();
+        ctx.permitted_effects = static_cast<apeiron::query::EffectMask>(permitted_effects);
+        apeiron::query::Executor executor(ctx);
+        const auto result = executor.run(text);
+        *out = dup_c_string(json != 0 ? result.format_json() : result.format());
+        if (*out == nullptr) {
+            set_error("out of memory");
+            return APRN_E_INTERNAL;
+        }
+        return static_cast<int>(result.status);
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return APRN_E_INTERNAL;
+    }
+}
+
 char* aprn_session_introspect(aprn_session_t* session) {
     clear_error();
     if (!session || !session->session) {

@@ -239,6 +239,15 @@ struct QueryResult {
 
 /// Holds references to the subsystems that the executor dispatches to.
 /// The caller is responsible for keeping these alive during execution.
+/// Size limits checked before a statement is parsed or run (spec v1.1
+/// CQL-02). A statement over a limit is refused with status `limit` and a
+/// byte range; nothing runs. Zero disables a limit.
+struct QueryLimits {
+    uint32_t max_statement_bytes = 1u << 20;  ///< 1 MiB of statement text
+    uint32_t max_tokens = 100'000;            ///< Lexical tokens per statement
+    uint32_t max_rows = 1'000'000;            ///< Rows a statement may ask for (k, LIMIT)
+};
+
 struct ExecutorContext {
     core::Graph* graph = nullptr;  ///< The primary graph (required)
 
@@ -342,6 +351,9 @@ struct ExecutorContext {
     /// fall outside this mask — e.g. kAllEffects minus FileExport lets a
     /// session curate the arena but not create files. Default: all.
     EffectMask permitted_effects = kAllEffects;
+
+    /// Statement size limits (spec v1.1 CQL-02), checked before parsing.
+    QueryLimits limits{};
 
     /// Stop token and per-statement deadline (spec ARC-03). Each statement
     /// gets a fresh OpControl: `stop`, and a deadline `deadline_ms` after
@@ -518,6 +530,11 @@ public:
     [[nodiscard]] const ExecutorContext& context() const noexcept { return ctx_; }
 
 private:
+    /// A CQL-02 limit refusal: status `limit`, stage "limits", the byte
+    /// range and its line and column; nothing runs.
+    QueryResult limit_refusal(std::string_view query, uint32_t begin, uint32_t end,
+                              std::string message, std::string expected, std::string hint);
+
     ExecutorContext ctx_;
 
     /// execute() minus the generation stamp.

@@ -373,6 +373,37 @@ void aprn_session_close(aprn_session_t* session);
 char* aprn_session_cql(aprn_session_t* session, const char* query,
                        uint32_t permitted_effects, int json);
 
+/// Result statuses (spec v1.1 API-02): 0 ok, 1 degraded, 2 partial, and
+/// negative codes for errors. The values match apeiron::query::Status.
+#define APRN_OK                   0
+#define APRN_DEGRADED             1
+#define APRN_PARTIAL              2
+#define APRN_E_INVALID_INPUT     (-1)
+#define APRN_E_UNAVAILABLE       (-2)
+#define APRN_E_IO                (-3)
+#define APRN_E_LIMIT             (-4)
+#define APRN_E_CANCELED          (-5)
+#define APRN_E_STALE             (-6)
+#define APRN_E_NUMERICAL         (-7)
+#define APRN_E_INTERNAL          (-8)
+#define APRN_E_UNSUPPORTED_VERSION (-9)
+
+/// The name of a status ("ok", "invalid_input", ...); "unknown" otherwise.
+/// The string is static.
+const char* aprn_status_name(int status);
+
+/// Run one statement and return its status (spec v1.1 API-02). The query
+/// is query_len bytes of UTF-8 (no terminator needed; NULL only with
+/// length 0, and an embedded NUL is invalid input). *out is set to NULL
+/// before any work and then receives the reply, as aprn_session_cql would
+/// return it (the --json object when json != 0), also for a failed
+/// statement: test the status before reading it. A NULL session or out,
+/// or unknown effect bits, return APRN_E_INVALID_INPUT with
+/// aprn_last_error set and *out left NULL. Free *out with
+/// aprn_free_string.
+int aprn_session_cql_status(aprn_session_t* session, const char* query, size_t query_len,
+                            uint32_t permitted_effects, int json, char** out);
+
 /// The session's introspection object (backend "c"): dialect, read_only,
 /// graph_source and detail, generation, nodes, edges, embedder and
 /// capabilities. Free with aprn_free_string; NULL for a NULL session.

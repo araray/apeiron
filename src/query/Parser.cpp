@@ -1405,7 +1405,16 @@ std::expected<ConditionPtr, ParseError> Parser::parse_unary_cond() {
 std::expected<ConditionPtr, ParseError> Parser::parse_primary_cond() {
     // Parenthesized condition
     if (match(TokenType::Lparen)) {
+        if (condition_depth_ >= kMaxConditionDepth) {
+            ParseError e = error("conditions nest deeper than " +
+                                 std::to_string(kMaxConditionDepth) + " parentheses");
+            e.hint = "flatten the condition; AND and OR need no extra parentheses";
+            e.limit = true;
+            return std::unexpected(e);
+        }
+        ++condition_depth_;
         auto cond = parse_condition();
+        --condition_depth_;
         if (!cond) return cond;
         auto rp = expect(TokenType::Rparen);
         if (!rp) return std::unexpected(rp.error());

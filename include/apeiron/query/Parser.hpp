@@ -99,12 +99,18 @@ namespace apeiron::query {
 // ---- Parse error -----------------------------------------------------------
 
 /// A parse error with location and message.
+/// Deepest parenthesized WHERE nesting the parser follows (spec v1.1
+/// CQL-02: AST depth is limited). The recursion stops here with a limit
+/// error instead of exhausting the stack.
+inline constexpr uint32_t kMaxConditionDepth = 64;
+
 struct ParseError {
     std::string message;
     uint32_t    offset = 0;   ///< Byte offset in the input where the error starts
     uint32_t    end = 0;      ///< One past the offending bytes (== offset at the end)
     std::string expected{};   ///< What would have been accepted there, if known
     std::string hint{};       ///< A corrective suggestion, if one is known
+    bool        limit = false;  ///< A size or depth limit, not a grammar error
 
     /// Format as "error at offset N: message".
     [[nodiscard]] std::string format() const;
@@ -153,6 +159,7 @@ public:
 private:
     std::vector<Token> tokens_;
     std::size_t        pos_ = 0;
+    uint32_t           condition_depth_ = 0;  ///< Open parentheses in a WHERE
 
     // -- Token stream access -------------------------------------------------
 

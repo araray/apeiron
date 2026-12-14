@@ -294,6 +294,16 @@ extern "C" {
     /// `aprn_free_string`; NULL for a NULL session.
     pub fn aprn_session_introspect(session: *mut aprn_session_t) -> *mut c_char;
 
+    /// One statement through the typed ABI (spec v1.1 API-02): returns the
+    /// status (0 ok, 1 degraded, 2 partial, negative errors); `*out` is
+    /// NULL before any work, then the reply (also for failed statements).
+    pub fn aprn_session_cql_status(session: *mut aprn_session_t, query: *const c_char,
+                                   query_len: usize, permitted_effects: u32, json: c_int,
+                                   out: *mut *mut c_char) -> c_int;
+
+    /// A status code's name ("ok", "limit", ...); static storage.
+    pub fn aprn_status_name(status: c_int) -> *const c_char;
+
     /// Free a string returned by `aprn_cql_execute` (NULL is allowed).
     /// Mirrors `aprn_free_string` (apeiron_c.h:312).
     pub fn aprn_free_string(str: *mut c_char);

@@ -47,6 +47,23 @@ impl Session {
         self.run(query, permitted, true)
     }
 
+    /// One statement through the typed ABI (spec v1.1 API-02): the status
+    /// code, its name and the reply (present for failed statements too).
+    /// The query is passed by length, so it needs no terminator.
+    pub fn cql_status(&self, query: &str, permitted: Effects, json: bool)
+                      -> Result<(i32, String, String)> {
+        let mut out: *mut std::ffi::c_char = std::ptr::null_mut();
+        let status = unsafe {
+            ffi::aprn_session_cql_status(self.handle, query.as_ptr().cast(), query.len(),
+                                         permitted.0, i32::from(json), &mut out)
+        };
+        let name = unsafe { CStr::from_ptr(ffi::aprn_status_name(status)) }
+            .to_string_lossy()
+            .into_owned();
+        let reply = take_string(out)?;
+        Ok((status, name, reply))
+    }
+
     /// The session's introspection object as JSON text.
     pub fn introspect(&self) -> Result<String> {
         take_string(unsafe { ffi::aprn_session_introspect(self.handle) })
