@@ -68,7 +68,7 @@ Creation budgets 80% of the post-header region for slots and leaves the rest for
 
 A nonzero `edge_store_offset` marks an active store, carved at the tail of the graph region with `edge_store_offset = graph_offset + graph_size - edge_store_capacity` and a capacity of `max(1 MiB, 25% of graph_size)` bytes. [EdgeStore](../../include/apeiron/core/EdgeStore.hpp) appends 24-byte records: `src` and `dst` (u32 node IDs), `weight` and `conductivity` (float32), `length` (float32), `type` (u8, an `EdgeType` value), and three pad bytes. `aprn ingest` writes the built graph's edges before flushing, and a writable `ArenaSession::persist_edges()` does the same for an existing graph.
 
-On open, a populated store is checked in full and then loaded directly into the heap `Graph`, so weights, conductivities, lengths and type tags round-trip exactly instead of being rebuilt from HNSW neighbors. Legacy arenas with a zeroed extension keep working: the first writable open that builds a graph carves the store at the tail, writes the derived edges once, flushes and reports the migration on standard error. When the graph region has no room below the HNSW data, the arena stays legacy and keeps the rebuild path.
+On open, a populated store is checked in full and then loaded directly into the heap `Graph`, so weights, conductivities, lengths and type tags round-trip exactly instead of being rebuilt from HNSW neighbors. Legacy arenas with a zeroed extension keep working. A read-only open derives their k-NN graph only when a statement or caller first needs it. The first writable open carves the store at the tail, writes the derived edges once, flushes and reports the migration on standard error. `aprn graph build` performs that commit on request; `aprn graph info` inspects the state without deriving anything. When the graph region has no room below the HNSW data, the arena stays legacy and keeps the rebuild path.
 
 ### Store states
 
@@ -76,8 +76,8 @@ Every `EdgeStore::save_graph` sets bit 0 of `sb_flags` (`kSbFlagEdgeStoreCommitt
 
 | Store | `classify` | Session graph (`graph_source`) | Writes |
 |---|---|---|---|
-| No store carved | `Absent` | k-NN derived from HNSW (`derived`) | The first writable open migrates and commits it |
-| Carved, zero records, bit clear | `Unsaved` | k-NN derived from HNSW (`derived`) | Nothing is saved until an explicit write |
+| No store carved | `Absent` | k-NN derived from HNSW on first use (`derived`) | The first writable open, or `aprn graph build`, migrates and commits it |
+| Carved, zero records, bit clear | `Unsaved` | k-NN derived from HNSW on first use (`derived`) | Nothing is saved until an explicit write such as `aprn graph build` |
 | Zero records, bit set | `CommittedEmpty` | The declared nodes with zero arcs (`committed-empty`) | Only an explicit operation adds an edge; the ingest merge derives edges for new rows only |
 | One or more records, all valid | `Populated` | The stored records (`loaded`) | Declared changes only |
 | A record fails, or the header is inconsistent | `Populated` or `Invalid` | Zero arcs (`withheld`), with the failing record and reason in `graph_source_detail()` and on standard error | Link, unlink, delete, `INSERT`/`LOAD`, `persist_edges`, the ingest merge and `save_graph` refuse to overwrite the store. Notes, tags and metadata edits still work |

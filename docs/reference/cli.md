@@ -13,6 +13,8 @@ Use `./build/bin/aprn` from the project root or put `build/bin` on `PATH`. Run `
 | `cite PATH ENTITY...` | Read | Source stream, byte range and passage key per entity |
 | `resize PATH SIZE_MIB` | Write | Grown, or safely refused, blob heap in place |
 | `query PATH MATRIX` | Read | IDs and distances per query row; `--json` for NDJSON |
+| `recall PATH` | Read | Index recall@k against exact search, per beam |
+| `graph info PATH` / `graph build PATH` | Read / Write | The stored graph's source and counts; a derived k-NN graph committed on request |
 | `cql -f PATH STATEMENT` | Read; write with `--write` | One formatted result; `--json` for machine output |
 | `shell [-f PATH]` | Read; write with `--write` | A persistent CQL loop; `:tui`, `:render`, `:stats`, `:history` escapes |
 | `ask PATH QUESTION` | Read | One natural-language answer through the Python NL agent |
@@ -125,6 +127,17 @@ Both expect an existing arena and the [binary matrix format](../guides/ingestion
 `query` accepts multiple rows. Each list contains up to `k` results (default 10) in ascending distance order, with **entity IDs**. The CLI uses the matrix width to address vector bytes. Verify it matches `info` before querying. `hnsw.ef_search` overrides the beam for this invocation. No session graph is constructed. `--exact` scores every live entry instead of walking the index: the reference that recall is measured against. Equal distances rank by entity ID in both modes, so repeated queries return the same order.
 
 `recall` measures the stored index against exact search. Queries are `--samples` live entities (default 200; 0 means all) drawn with `--seed` (default 1). Each query excludes itself on both sides, so a duplicate still counts as a neighbor. For each beam in `--ef` (default 16,32,64,128) it prints recall@k, the worst query's recall, distance evaluations per query and underfilled queries. These are reproducible. Wall-clock latency is printed separately because it depends on the host. A missed neighbor is shown as a witness: the query, the lost entity, its exact rank and distance. `--json` prints the same report as one object.
+
+## graph
+
+```text
+aprn graph info PATH [--json]
+aprn graph build PATH [--neighbors K] [--config FILE]
+```
+
+`graph info` reports where the session graph comes from (`loaded`, `committed-empty`, `derived` or `withheld`), the store detail, the node count and the edge count. It never builds anything. For an arena without committed edges it says the k-NN graph is not built, and `--json` gives `"built":false,"edges":null`.
+
+`graph build` is the explicit way to commit a derived graph. It opens the arena for writing, derives the k-NN graph with `--neighbors` (default `ingest.graph_k`) and commits it to the edge store. An arena whose store already holds committed edges is left as it is (exit 0). A store that failed verification is never overwritten (exit 1). See [store states](../design/storage.md#store-states).
 
 With `--json`, the index preamble is suppressed and each query row prints one compact JSON object on standard output (NDJSON when the matrix holds several rows), using the same `columns`/`rows`/`message` schema as [`cql --json`](#cql). Rows carry **entity IDs** and distances.
 
