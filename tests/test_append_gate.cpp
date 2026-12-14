@@ -30,6 +30,12 @@
 
 #include <gtest/gtest.h>
 
+#include <sys/wait.h>
+
+#include <cstdio>
+#include <filesystem>
+#include <iterator>
+
 #include <expected>
 #include <fstream>
 #include <memory>
@@ -78,9 +84,10 @@ IngestConfig config()
 
 /// A fresh arena holding `batch` through the raw pipeline (the CLI's
 /// fresh-target path), graph persisted.
-void create_arena(const TempFile& file, const std::vector<StructuredDocument>& batch)
+void create_arena(const TempFile& file, const std::vector<StructuredDocument>& batch,
+                  uint64_t capacity = 1024)
 {
-    core::ArenaOptions opts{.path = file.path(), .size_mb = 8, .entity_capacity = 1024};
+    core::ArenaOptions opts{.path = file.path(), .size_mb = 8, .entity_capacity = capacity};
     core::HyperArena arena(opts);
     IngestPipeline pipeline(arena, std::make_unique<StubEmbeddingProvider>(kDim), config());
     auto run = pipeline.ingest_structured(batch);
@@ -247,4 +254,138 @@ TEST(AppendGate, TailDeletionsInAnyOrderStillAppendContiguously)
     auto added = append(*session, docs(30, 1));
     ASSERT_TRUE(added.has_value()) << added.error();
     EXPECT_EQ(session->live_entities(), (std::vector<EntityId>{0, 1, 2, 3, 4, 5, 6}));
+}
+
+// ---------------------------------------------------------------------------
+// Review 7fea3c6 finding 01: a run that cannot fit is refused before writing
+// ---------------------------------------------------------------------------
+
+TEST(AppendGate, CapacityShortfallIsRefusedBeforeAnyWrite)
+{
+    TempFile file(".aprn");
+    create_arena(file, docs(0, 60), /*capacity=*/64);
+    auto session = open(file, false);
+    ASSERT_TRUE(session.has_value());
+    const Footprint before = footprint(*session);
+    const std::size_t log_before = files_provenance_lines(file);
+    for (const uint32_t extra : {12u, 5u}) {
+        SCOPED_TRACE("60 + " + std::to_string(extra));
+        auto refused = append(*session, docs(60, extra));
+        ASSERT_FALSE(refused.has_value());
+        EXPECT_NE(refused.error().find("Entity capacity exceeded"), std::string::npos)
+            << refused.error();
+        EXPECT_NE(refused.error().find("nothing was written"), std::string::npos)
+            << refused.error();
+        EXPECT_EQ(footprint(*session), before);
+        EXPECT_EQ(session->arena().entities().count(), 60u);  // no slot allocated
+        EXPECT_EQ(files_provenance_lines(file), log_before);
+    }
+    // Exactly enough room: the append completes.
+    auto fits = append(*session, docs(60, 4));
+    ASSERT_TRUE(fits.has_value()) << fits.error();
+    session.reset();
+    auto ro = open(file, true);
+    ASSERT_TRUE(ro.has_value());
+    EXPECT_EQ(ro->node_count(), 64u);
+    EXPECT_EQ(ro->arena().superblock().entity_count, 64u);
+    EXPECT_EQ(ro->hnsw().node_count(), 64u);
+    for (uint32_t id = 0; id < 64; ++id) expect_survivor(*ro, id);
+}
+
+TEST(AppendGate, BlobShortfallIsRefusedBeforeAnyWrite)
+{
+    TempFile file(".aprn");
+    create_arena(file, docs(0, 6));
+    auto session = open(file, false);
+    ASSERT_TRUE(session.has_value());
+    const Footprint before = footprint(*session);
+    auto big = docs(6, 2);
+    big[1].metadata_json = "{\"blob\":\"" + std::string(9u << 20, 'x') + "\"}";  // > 8 MiB
+    auto refused = append(*session, big);
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_NE(refused.error().find("Blob heap too small"), std::string::npos) << refused.error();
+    EXPECT_EQ(footprint(*session), before);
+    EXPECT_EQ(session->arena().entities().count(), 6u);
+}
+
+// ---------------------------------------------------------------------------
+// The CLI extends an existing arena through a staged copy
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::filesystem::path aprn_binary()
+{
+    std::error_code ec;
+    const auto self = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (ec) return {};
+    const auto bin = self.parent_path() / "bin" / "aprn";
+    return std::filesystem::exists(bin) ? bin : std::filesystem::path{};
+}
+
+int run_cli(const std::string& args)
+{
+    const std::string cmd = "\"" + aprn_binary().string() + "\" " + args + " >/dev/null 2>&1";
+    const int status = std::system(cmd.c_str());
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+std::string slurp(const std::filesystem::path& p)
+{
+    std::ifstream in(p, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), {}};
+}
+
+void write_jsonl(const std::filesystem::path& p, uint32_t first, uint32_t count)
+{
+    std::ofstream out(p);
+    for (uint32_t i = first; i < first + count; ++i) {
+        out << "{\"text\":\"Field note " << i << " about rivers, ice and soil, long enough "
+            << "to make one chunk.\"}\n";
+    }
+}
+
+}  // namespace
+
+TEST(AppendGate, CliFailedAppendLeavesTheOriginalByteForByte)
+{
+    if (aprn_binary().empty()) GTEST_SKIP() << "build/bin/aprn not found";
+    TempFile dir_anchor(".d");
+    const auto dir = std::filesystem::path(dir_anchor.path()).string() + ".dir";
+    std::filesystem::create_directories(dir);
+    const std::string arena = dir + "/a.aprn";
+    const std::string cfg = dir + "/c.toml";
+    {
+        std::ofstream c(cfg);
+        c << "[arena]\nsize_mb = 16\nentity_capacity = 64\n";
+    }
+    write_jsonl(dir + "/first.jsonl", 0, 60);
+    write_jsonl(dir + "/more.jsonl", 60, 12);
+    write_jsonl(dir + "/few.jsonl", 72, 4);
+    const std::string common = " -o \"" + arena + "\" --config \"" + cfg + "\" --dim 8";
+    ASSERT_EQ(run_cli("ingest \"" + dir + "/first.jsonl\"" + common), 0);
+
+    const std::string bytes = slurp(arena);
+    const std::string ledger = slurp(arena + ".lineage.jsonl");
+    ASSERT_FALSE(ledger.empty());
+    EXPECT_EQ(run_cli("ingest \"" + dir + "/more.jsonl\"" + common), 1);
+    EXPECT_TRUE(slurp(arena) == bytes) << "the refused append changed the arena";
+    EXPECT_EQ(slurp(arena + ".lineage.jsonl"), ledger);
+    for (const auto& e : std::filesystem::directory_iterator(dir)) {
+        EXPECT_EQ(e.path().string().find(".staging."), std::string::npos) << e.path();
+    }
+
+    // An append that fits is published whole.
+    ASSERT_EQ(run_cli("ingest \"" + dir + "/few.jsonl\"" + common), 0);
+    {
+        ArenaSession::Options ro;
+        ro.read_only = true;
+        auto s = ArenaSession::open(arena, ro);
+        ASSERT_TRUE(s.has_value());
+        EXPECT_EQ(s->node_count(), 64u);
+        EXPECT_EQ(s->arena().superblock().entity_count, 64u);
+        EXPECT_EQ(s->hnsw().node_count(), 64u);
+    }
+    EXPECT_GT(slurp(arena + ".lineage.jsonl").size(), ledger.size());
+    std::filesystem::remove_all(dir);
 }
