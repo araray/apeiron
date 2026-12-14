@@ -12,6 +12,7 @@
 #include "apeiron/ConfigKeys.hpp"
 #include "apeiron/util/Json.hpp"
 #include "apeiron/core/GraphQuality.hpp"
+#include "apeiron/systems/GraphComparison.hpp"
 #include "apeiron/core/Interrupt.hpp"
 #include "apeiron/core/SearchHarness.hpp"
 #include "apeiron/systems/Lineage.hpp"
@@ -118,6 +119,7 @@ void print_usage() {
       << "  aprn graph info|build <path>          Inspect or commit the stored graph\n"
       << "  aprn doctor [path] [--json]           Build, host, configuration and arena report\n"
       << "  aprn graph-quality <path> [-k N] [--samples N] [--seed S] [--json]\n"
+      << "                     [--graph-k N] [--top N] [--compare-max N]\n"
       << "                                         Graph structure and sampled row quality\n"
       << "                                        [--json] [--check-source]\n"
       << "  aprn resize <path> <size-mib>          Grow/shrink an arena "
@@ -777,20 +779,31 @@ int cmd_recall(int argc, char *argv[]) {
   return 0;
 }
 
-/// `aprn graph-quality ARENA [-k N] [--samples N] [--seed S] [--json]`
-/// (spec v1.1 "Graph quality is an output", GRA-03): structure of the
-/// arena's graph and the recall and Jaccard of sampled rows per stratum
-/// against exact in-corpus neighbors.
-int cmd_graph_quality(int argc, char *argv[]) {
+/// `aprn graph-quality ARENA [-k N] [--samples N] [--seed S] [--json]
+/// [--graph-k N] [--top N] [--compare-max N]` (spec v1.1 "Graph quality is
+/// an output", GRA-03): structure of the arena's graph, the recall and
+/// Jaccard of sampled rows per stratum against exact in-corpus neighbors,
+/// and the derived graph's communities and top bridge candidates against
+/// an exact reconstruction (systems::compare_with_exact).
+int cmd_graph_quality(int argc, char *argv[], const std::string &config_path) {
   std::string arena_path;
   std::size_t k = 10, samples = 50;
   uint64_t seed = 1;
   bool json_out = false;
+  std::optional<std::size_t> graph_k;
+  std::size_t top_n = 20;
+  std::size_t compare_max = apeiron::systems::kDefaultCompareMaxRows;
   try {
     for (int i = 2; i < argc; ++i) {
       const std::string arg = argv[i];
       if ((arg == "-k" || arg == "--k") && i + 1 < argc) {
         k = std::stoul(argv[++i]);
+      } else if (arg == "--graph-k" && i + 1 < argc) {
+        graph_k = std::stoul(argv[++i]);
+      } else if (arg == "--top" && i + 1 < argc) {
+        top_n = std::stoul(argv[++i]);
+      } else if (arg == "--compare-max" && i + 1 < argc) {
+        compare_max = std::stoul(argv[++i]);
       } else if (arg == "--samples" && i + 1 < argc) {
         samples = std::stoul(argv[++i]);
       } else if (arg == "--seed" && i + 1 < argc) {
@@ -810,8 +823,14 @@ int cmd_graph_quality(int argc, char *argv[]) {
     return 1;
   }
   if (arena_path.empty() || k == 0) {
-    std::cerr << "Usage: aprn graph-quality ARENA [-k N] [--samples N] [--seed S] [--json]\n";
+    std::cerr << "Usage: aprn graph-quality ARENA [-k N] [--samples N] [--seed S] [--json] "
+                 "[--graph-k N] [--top N] [--compare-max N]\n";
     return 1;
+  }
+  if (!graph_k) {
+    // The k the derived graph was built with (ingestion's setting).
+    graph_k = static_cast<std::size_t>(
+        std::max(0, load_config(config_path).get<int>("ingest.graph_k", 10)));
   }
   apeiron::ArenaSession::Options opts;
   opts.read_only = true;
@@ -821,8 +840,13 @@ int cmd_graph_quality(int argc, char *argv[]) {
     return 1;
   }
   const auto r = apeiron::core::graph_quality(session->graph(), session->hnsw(), k, samples, seed);
+  const auto cmp = apeiron::systems::compare_with_exact(session->graph(), session->hnsw(),
+                                                        *graph_k, top_n, seed, compare_max);
   if (json_out) {
-    std::cout << apeiron::core::graph_quality_json(r) << "\n";
+    std::string out = apeiron::core::graph_quality_json(r);
+    out.pop_back();  // splice the comparison into the report object
+    out += ",\"comparison\":" + apeiron::systems::graph_comparison_json(cmp) + "}";
+    std::cout << out << "\n";
     return 0;
   }
   std::cout << "Graph: " << r.nodes << " nodes, " << r.logical_edges << " logical edges ("
@@ -850,6 +874,32 @@ int cmd_graph_quality(int argc, char *argv[]) {
     }
   }
   std::cout << "  family resampling: " << r.family_resampling << "\n";
+  std::cout << "Against an exact reconstruction (graph k=" << cmp.graph_k << ", seed "
+            << cmp.seed << "):\n";
+  if (!cmp.unavailable.empty()) {
+    std::cout << "  unavailable: " << cmp.unavailable << "\n";
+    return 0;
+  }
+  std::printf("  geometric arcs: derived %llu, exact %llu\n",
+              static_cast<unsigned long long>(cmp.derived_arcs),
+              static_cast<unsigned long long>(cmp.exact_arcs));
+  std::printf("  communities: derived %u (modularity %.4f), exact %u (modularity %.4f); "
+              "NMI %.4f\n",
+              cmp.derived_communities, cmp.derived_modularity, cmp.exact_communities,
+              cmp.exact_modularity, cmp.nmi);
+  std::printf("  bridge candidates (%s, top %zu): derived %zu, exact %zu, shared %zu",
+              cmp.bridge_method.c_str(), cmp.top_n, cmp.derived_candidates,
+              cmp.exact_candidates, cmp.candidate_overlap);
+  if (cmp.candidate_jaccard) {
+    std::printf(", Jaccard %.4f\n", *cmp.candidate_jaccard);
+  } else {
+    std::printf(", Jaccard null (neither graph proposes a link)\n");
+  }
+  if (!cmp.derived_only.empty()) {
+    std::cout << "  proposed only on the derived graph:";
+    for (const auto &[a, b] : cmp.derived_only) std::cout << " " << a << "-" << b;
+    std::cout << "\n";
+  }
   return 0;
 }
 
@@ -4632,7 +4682,7 @@ int main(int argc, char *argv[]) {  if (argc < 2) {
     return cmd_recall(argc, argv);
   }
   if (cmd == "graph-quality") {
-    return cmd_graph_quality(argc, argv);
+    return cmd_graph_quality(argc, argv, global_config_path);
   }
   if (cmd == "graph") {
     return cmd_graph(argc, argv, global_config_path);

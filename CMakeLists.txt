@@ -348,6 +348,7 @@ add_library(apeiron_core_obj OBJECT
     src/systems/Mapper.cpp
     src/systems/PersistentHomology.cpp
     src/systems/Louvain.cpp
+    src/systems/GraphComparison.cpp
     src/systems/TopologyPersistence.cpp
     src/systems/SheafConsistency.cpp
 
