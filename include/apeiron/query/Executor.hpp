@@ -59,6 +59,11 @@ struct NodeRow {
     uint32_t community  = 0;      ///< Community/cluster label (if available)
     float    ch_score   = 0.0f;   ///< Best CH score (if computed) / distance (SEARCH)
     std::string text_snippet;     ///< Text content snippet (for SEARCH results, empty otherwise)
+    /// Protected reference `E@I` (entity id, incarnation) for SELECT rows
+    /// in an arena session; empty when unknown. A bare node_id is local
+    /// to the current view; the ref stays valid across deletes and is
+    /// refused as stale once the row is deleted or its id recycled.
+    std::string ref{};
 };
 
 /// A single edge result row.
@@ -364,6 +369,16 @@ struct ExecutorContext {
     /// Optional: graph node → arena entity translation, used with `arena`
     /// by the persistence triggers. Return kInvalidEntity for unmapped nodes.
     systems::NodeEntityFn node_entity;
+
+    /// Optional: an entity's incarnation (spec ID-04, RET-03): how many
+    /// earlier rows held its id, counted from the vector index's retired
+    /// nodes. nullopt when the entity is not alive or has no indexed
+    /// vector. Resolves the protected `E@I` reference of the DML
+    /// statements and fills NodeRow::ref (review 7fea3c6 finding 07).
+    std::function<std::optional<uint32_t>(EntityId)> entity_incarnation;
+    /// Optional: graph node → arena entity, the reverse of a protected
+    /// reference (the node a resolved `E@I` row sits at). Null = identity.
+    std::function<std::optional<uint32_t>(EntityId)> entity_node;
 
     /// Base Louvain config for COMMUNITY (wired from config/CLI by the
     /// caller). CQL named args (iterations=, seed=) override the matching

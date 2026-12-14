@@ -47,6 +47,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <variant>
 #include <vector>
@@ -320,9 +321,16 @@ struct LoadStmt {
 };
 
 /// LINK a b [WEIGHT w] [TYPE name] — default weight 1.0, type Manual
+// Protected references (spec ID-04; review 7fea3c6 finding 07): `E@I`
+// names entity E at incarnation I. When an inc_* field is set, the
+// matching id is an ENTITY id, not a node ordinal, and the executor
+// refuses the statement as stale unless that entity is alive at exactly
+// that incarnation.
+
 struct LinkStmt {
     uint32_t    a = 0;
     uint32_t    b = 0;
+    std::optional<uint32_t> inc_a, inc_b;
     bool        has_weight = false;
     double      weight = 1.0;
     bool        has_type = false;
@@ -333,6 +341,7 @@ struct LinkStmt {
 struct UnlinkStmt {
     uint32_t a = 0;
     uint32_t b = 0;
+    std::optional<uint32_t> inc_a, inc_b;
     bool        all = false;       ///< UNLINK a b ALL: every relation
     bool        has_type = false;  ///< UNLINK a b TYPE t: that relation
     std::string edge_type;         ///< Raw name; validated by the executor
@@ -341,6 +350,7 @@ struct UnlinkStmt {
 /// DELETE id — destroys an entity and its incident edges
 struct DeleteStmt {
     uint32_t id = 0;
+    std::optional<uint32_t> inc;
 };
 
 /// INSERT NODE "text" [VECTOR [f, ...]] [METADATA "json"]
@@ -361,6 +371,7 @@ struct UpdateStmt {
     };
 
     uint32_t    id = 0;
+    std::optional<uint32_t> inc;
     Kind        kind = Kind::Metadata;
     std::string value;   ///< JSON text, tag, or note depending on kind
 };

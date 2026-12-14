@@ -153,6 +153,39 @@ std::expected<EntityId, std::string> dml_entity_for_node(
     return eid;
 }
 
+/// A DML target: a bare node ordinal (local to the current view) or a
+/// protected `E@I` reference, refused as stale unless entity E is alive
+/// at incarnation I (spec ID-04; review 7fea3c6 finding 07). The second
+/// member is true when the refusal is a stale reference.
+std::expected<EntityId, std::pair<std::string, Status>> dml_target(
+    const ExecutorContext& ctx, uint32_t id, const std::optional<uint32_t>& inc) {
+    if (!inc) {
+        auto e = dml_entity_for_node(ctx, id);
+        if (!e) return std::unexpected(std::pair{e.error(), Status::InvalidInput});
+        return *e;
+    }
+    const std::string ref = std::to_string(id) + "@" + std::to_string(*inc);
+    if (!ctx.entity_incarnation) {
+        return std::unexpected(std::pair{
+            "protected reference " + ref + " needs an arena session", Status::Unavailable});
+    }
+    const auto now = ctx.entity_incarnation(static_cast<EntityId>(id));
+    if (!now) {
+        return std::unexpected(std::pair{
+            "stale reference " + ref + ": entity " + std::to_string(id) +
+                " is not alive (deleted) or has no indexed vector; nothing changed",
+            Status::Stale});
+    }
+    if (*now != *inc) {
+        return std::unexpected(std::pair{
+            "stale reference " + ref + ": entity " + std::to_string(id) +
+                " is now a different row (incarnation " + std::to_string(*now) +
+                "; its id was recycled); nothing changed",
+            Status::Stale});
+    }
+    return static_cast<EntityId>(id);
+}
+
 bool eval_func_pred(
     std::string_view name, const std::vector<Value>& args,
     uint32_t node_id, const core::Graph& g) {
@@ -684,7 +717,7 @@ void apply_paging(std::vector<Row>& rows, uint32_t limit, uint32_t offset) {
 std::vector<std::string> csv_row(const NodeRow& r) {
     return {std::to_string(r.node_id), std::to_string(r.degree),
             std::to_string(r.community), util::json_number(r.ch_score),
-            r.text_snippet};
+            r.text_snippet, r.ref};
 }
 
 /// CSV cells of an edge row.
@@ -744,15 +777,19 @@ std::string QueryResult::format() const {
             bool has_text = std::any_of(
                 d.begin(), d.end(),
                 [](const NodeRow& row) { return !row.text_snippet.empty(); });
+            const bool has_ref = std::any_of(
+                d.begin(), d.end(), [](const NodeRow& row) { return !row.ref.empty(); });
             oss << "  " << std::left
                 << std::setw(8) << "NODE" << std::setw(8) << "DEGREE"
                 << std::setw(10) << "COMMUNITY"
+                << (has_ref ? "REF       " : "")
                 << (has_text ? "  TEXT" : "") << "\n";
             auto shown = std::min(d.size(), std::size_t{50});
             for (std::size_t i = 0; i < shown; ++i) {
                 oss << "  " << std::left << std::setw(8) << d[i].node_id
                     << std::setw(8) << d[i].degree
                     << std::setw(10) << d[i].community;
+                if (has_ref) oss << std::setw(10) << d[i].ref;
                 if (has_text && !d[i].text_snippet.empty())
                     oss << "  " << d[i].text_snippet;
                 oss << "\n";
@@ -890,6 +927,7 @@ std::string node_row_json(const NodeRow& r) {
     w.value(r.community);
     w.value(r.ch_score);
     w.value(r.text_snippet);
+    if (r.ref.empty()) w.null_value(); else w.value(r.ref);
     w.end_array();
     return w.take();
 }
@@ -1055,7 +1093,7 @@ std::string QueryResult::format_json() const {
             // STATS / HELP / failures: the message is the payload.
         } else if constexpr (std::is_same_v<T, std::vector<NodeRow>>) {
             columns = {"node_id", "degree", "community", "ch_score",
-                       "text_snippet"};
+                       "text_snippet", "ref"};
             rows.reserve(d.size());
             for (const auto& r : d) rows.push_back(node_row_json(r));
         } else if constexpr (std::is_same_v<T, std::vector<EdgeRow>>) {
@@ -1529,6 +1567,17 @@ QueryResult Executor::exec_select(const SelectStmt& stmt) {
                 .node_id = i, .degree = g.degree(i),
                 .community = (ctx_.communities && i < ctx_.communities->size())
                              ? (*ctx_.communities)[i] : 0u, .text_snippet = {}});
+        }
+        // Protected references for the rows (spec ID-04): the entity and
+        // its incarnation, so a saved selection can be checked later.
+        if (ctx_.entity_incarnation && ctx_.node_entity) {
+            for (auto& r : rows) {
+                const EntityId e = ctx_.node_entity(r.node_id);
+                if (e == kInvalidEntity) continue;
+                if (auto inc = ctx_.entity_incarnation(e)) {
+                    r.ref = std::to_string(e) + "@" + std::to_string(*inc);
+                }
+            }
         }
         if (stmt.has_aggregates() || !stmt.group_by.empty()) {
             if (auto err = validate_agg_items(
@@ -2655,7 +2704,7 @@ QueryResult Executor::exec_export(const ExportStmt& stmt) {
             using T = std::decay_t<decltype(d)>;
             if constexpr (std::is_same_v<T, std::vector<NodeRow>>) {
                 header = {"node_id", "degree", "community",
-                           "ch_score", "text_snippet"};
+                           "ch_score", "text_snippet", "ref"};
                 csv_rows.reserve(d.size());
                 for (const auto& r : d) csv_rows.push_back(csv_row(r));
             } else if constexpr (std::is_same_v<T, std::vector<EdgeRow>>) {
@@ -2884,10 +2933,10 @@ QueryResult Executor::exec_link(const LinkStmt& stmt) {
 
     const float weight =
         stmt.has_weight ? static_cast<float>(stmt.weight) : 1.0f;
-    auto ea = dml_entity_for_node(ctx_, stmt.a);
-    if (!ea) return QueryResult{.success = false, .message = ea.error(), .data = {}};
-    auto eb = dml_entity_for_node(ctx_, stmt.b);
-    if (!eb) return QueryResult{.success = false, .message = eb.error(), .data = {}};
+    auto ea = dml_target(ctx_, stmt.a, stmt.inc_a);
+    if (!ea) return QueryResult{.success = false, .message = ea.error().first, .data = {}, .status = ea.error().second};
+    auto eb = dml_target(ctx_, stmt.b, stmt.inc_b);
+    if (!eb) return QueryResult{.success = false, .message = eb.error().first, .data = {}, .status = eb.error().second};
     auto r = ctx_.link(*ea, *eb, weight, type_byte);
     if (!r) {
         return QueryResult{.success = false, .message = r.error(), .data = {}};
@@ -2897,10 +2946,10 @@ QueryResult Executor::exec_link(const LinkStmt& stmt) {
 
 QueryResult Executor::exec_unlink(const UnlinkStmt& stmt) {
     if (!ctx_.unlink) return read_only_error();
-    auto ea = dml_entity_for_node(ctx_, stmt.a);
-    if (!ea) return QueryResult{.success = false, .message = ea.error(), .data = {}};
-    auto eb = dml_entity_for_node(ctx_, stmt.b);
-    if (!eb) return QueryResult{.success = false, .message = eb.error(), .data = {}};
+    auto ea = dml_target(ctx_, stmt.a, stmt.inc_a);
+    if (!ea) return QueryResult{.success = false, .message = ea.error().first, .data = {}, .status = ea.error().second};
+    auto eb = dml_target(ctx_, stmt.b, stmt.inc_b);
+    if (!eb) return QueryResult{.success = false, .message = eb.error().first, .data = {}, .status = eb.error().second};
     int type = static_cast<int>(core::EdgeType::Manual);
     if (stmt.all) {
         type = ExecutorContext::kUnlinkAll;
@@ -2924,8 +2973,8 @@ QueryResult Executor::exec_unlink(const UnlinkStmt& stmt) {
 
 QueryResult Executor::exec_delete(const DeleteStmt& stmt) {
     if (!ctx_.delete_entity) return read_only_error();
-    auto eid = dml_entity_for_node(ctx_, stmt.id);
-    if (!eid) return QueryResult{.success = false, .message = eid.error(), .data = {}};
+    auto eid = dml_target(ctx_, stmt.id, stmt.inc);
+    if (!eid) return QueryResult{.success = false, .message = eid.error().first, .data = {}, .status = eid.error().second};
     auto r = ctx_.delete_entity(*eid);
     if (!r) {
         return QueryResult{.success = false, .message = r.error(), .data = {}};
@@ -2961,10 +3010,11 @@ QueryResult Executor::exec_insert(const InsertStmt& stmt) {
 }
 
 QueryResult Executor::exec_update(const UpdateStmt& stmt) {
-    auto eid_or_err = dml_entity_for_node(ctx_, stmt.id);
+    auto eid_or_err = dml_target(ctx_, stmt.id, stmt.inc);
     if (!eid_or_err) {
         return QueryResult{.success = false,
-                           .message = eid_or_err.error(), .data = {}};
+                           .message = eid_or_err.error().first, .data = {},
+                           .status = eid_or_err.error().second};
     }
     const EntityId eid = *eid_or_err;
     ExecutorContext::MutationResult r = std::unexpected(std::string{"unreachable"});

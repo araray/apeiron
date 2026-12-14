@@ -218,6 +218,10 @@ private:
 
     /// A non-negative integer node/entity id.
     [[nodiscard]] std::expected<uint32_t, ParseError> parse_node_id();
+    /// A DML target: a node ordinal, or a protected `E@I` reference
+    /// (entity id E at incarnation I, which is stored in `inc`).
+    [[nodiscard]] std::expected<uint32_t, ParseError> parse_dml_ref(
+        std::optional<uint32_t>& inc);
 
     /// Decode an already-parsed named-argument value as a boolean:
     /// true/false (case-insensitive) or 1/0.

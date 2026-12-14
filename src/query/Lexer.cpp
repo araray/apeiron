@@ -82,6 +82,7 @@ std::string_view token_type_name(TokenType type) noexcept {
         case TokenType::Persistence:  return "PERSISTENCE";
         case TokenType::Star:       return "STAR";
         case TokenType::Comma:      return "COMMA";
+        case TokenType::At:         return "AT";
         case TokenType::Lparen:     return "LPAREN";
         case TokenType::Rparen:     return "RPAREN";
         case TokenType::Eq:         return "EQ";
@@ -335,6 +336,7 @@ Token Lexer::next_token() {
     switch (c) {
         case '*': return Token{.type = TokenType::Star,   .lexeme = "*", .offset = start};
         case ',': return Token{.type = TokenType::Comma,  .lexeme = ",", .offset = start};
+        case '@': return Token{.type = TokenType::At,     .lexeme = "@", .offset = start};
         case '(': return Token{.type = TokenType::Lparen, .lexeme = "(", .offset = start};
         case ')': return Token{.type = TokenType::Rparen, .lexeme = ")", .offset = start};
         case '.': return Token{.type = TokenType::Dot,    .lexeme = ".", .offset = start};

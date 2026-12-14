@@ -1191,6 +1191,8 @@ NB_MODULE(_native, m) {
                             d["community"] = row.community;
                             d["ch_score"] = row.ch_score;
                             d["text_snippet"] = row.text_snippet;
+                            if (row.ref.empty()) d["ref"] = nb::none();
+                            else d["ref"] = row.ref;
                             out.append(d);
                         }
                         return out;
@@ -1307,6 +1309,8 @@ NB_MODULE(_native, m) {
                             nd["community"] = row.community;
                             nd["ch_score"] = row.ch_score;
                             nd["text_snippet"] = row.text_snippet;
+                            if (row.ref.empty()) nd["ref"] = nb::none();
+                            else nd["ref"] = row.ref;
                             nodes.append(nd);
                         }
                         nb::list edges;

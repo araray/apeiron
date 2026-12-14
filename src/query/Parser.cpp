@@ -266,18 +266,18 @@ std::string dump_ast(const Statement& stmt) {
             if (s.has_dim) r += " DIM " + std::to_string(s.dim);
             return r;
         } else if constexpr (std::is_same_v<T, LinkStmt>) {
-            std::string r = "LINK " + std::to_string(s.a) + " " +
-                             std::to_string(s.b);
+            std::string r = "LINK " + std::to_string(s.a) + (s.inc_a ? "@" + std::to_string(*s.inc_a) : std::string{}) + " " +
+                             std::to_string(s.b) + (s.inc_b ? "@" + std::to_string(*s.inc_b) : std::string{});
             if (s.has_weight) r += " WEIGHT " + std::to_string(s.weight);
             if (s.has_type) r += " TYPE " + s.edge_type;
             return r;
         } else if constexpr (std::is_same_v<T, UnlinkStmt>) {
-            std::string r = "UNLINK " + std::to_string(s.a) + " " + std::to_string(s.b);
+            std::string r = "UNLINK " + std::to_string(s.a) + (s.inc_a ? "@" + std::to_string(*s.inc_a) : std::string{}) + " " + std::to_string(s.b) + (s.inc_b ? "@" + std::to_string(*s.inc_b) : std::string{});
             if (s.has_type) r += " TYPE " + s.edge_type;
             if (s.all) r += " ALL";
             return r;
         } else if constexpr (std::is_same_v<T, DeleteStmt>) {
-            return "DELETE " + std::to_string(s.id);
+            return "DELETE " + std::to_string(s.id) + (s.inc ? "@" + std::to_string(*s.inc) : std::string{});
         } else if constexpr (std::is_same_v<T, InsertStmt>) {
             std::string r = "INSERT NODE \"" + s.text + "\"";
             if (s.has_vector) {
@@ -295,7 +295,7 @@ std::string dump_ast(const Statement& stmt) {
                 s.kind == UpdateStmt::Kind::Metadata ? "METADATA"
                 : s.kind == UpdateStmt::Kind::Tag      ? "TAG"
                                                          : "NOTE";
-            return "UPDATE " + std::to_string(s.id) + " SET " + kind +
+            return "UPDATE " + std::to_string(s.id) + (s.inc ? "@" + std::to_string(*s.inc) : std::string{}) + " SET " + kind +
                    " \"" + s.value + "\"";
         }
     }, stmt);
@@ -1159,10 +1159,10 @@ ParseResult Parser::parse_link() {
 
     LinkStmt stmt;
 
-    auto a = parse_node_id();
+    auto a = parse_dml_ref(stmt.inc_a);
     if (!a) return std::unexpected(a.error());
     stmt.a = *a;
-    auto b = parse_node_id();
+    auto b = parse_dml_ref(stmt.inc_b);
     if (!b) return std::unexpected(b.error());
     stmt.b = *b;
 
@@ -1207,10 +1207,10 @@ ParseResult Parser::parse_unlink() {
 
     UnlinkStmt stmt;
 
-    auto a = parse_node_id();
+    auto a = parse_dml_ref(stmt.inc_a);
     if (!a) return std::unexpected(a.error());
     stmt.a = *a;
-    auto b = parse_node_id();
+    auto b = parse_dml_ref(stmt.inc_b);
     if (!b) return std::unexpected(b.error());
     stmt.b = *b;
 
@@ -1234,7 +1234,7 @@ ParseResult Parser::parse_delete() {
 
     DeleteStmt stmt;
 
-    auto id = parse_node_id();
+    auto id = parse_dml_ref(stmt.inc);
     if (!id) return std::unexpected(id.error());
     stmt.id = *id;
 
@@ -1293,7 +1293,7 @@ ParseResult Parser::parse_update() {
 
     UpdateStmt stmt;
 
-    auto id = parse_node_id();
+    auto id = parse_dml_ref(stmt.inc);
     if (!id) return std::unexpected(id.error());
     stmt.id = *id;
 
@@ -1343,6 +1343,24 @@ std::expected<uint32_t, ParseError> Parser::parse_node_id() {
             .offset = tok->offset});
     }
     return static_cast<uint32_t>(v);
+}
+
+std::expected<uint32_t, ParseError> Parser::parse_dml_ref(
+    std::optional<uint32_t>& inc) {
+    auto id = parse_node_id();
+    if (!id) return id;
+    if (match(TokenType::At)) {
+        auto i = expect(TokenType::Integer);
+        if (!i) return std::unexpected(i.error());
+        const int64_t v = std::stoll(i->lexeme);
+        if (v < 0 || v > static_cast<int64_t>(UINT32_MAX)) {
+            return std::unexpected(ParseError{
+                .message = "an incarnation must be a non-negative integer",
+                .offset = i->offset});
+        }
+        inc = static_cast<uint32_t>(v);
+    }
+    return id;
 }
 
 std::expected<bool, ParseError> Parser::value_as_bool(const Value& v) const {

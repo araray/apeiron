@@ -227,6 +227,13 @@ public:
     /// dead or has no graph node.
     [[nodiscard]] std::optional<uint32_t> node_of(EntityId eid) const;
 
+    /// The entity's incarnation (spec ID-04, RET-03): how many earlier
+    /// rows held its id, counted from the vector index's retired nodes.
+    /// nullopt when the entity is not alive or has no indexed vector.
+    /// With the entity id it forms the protected reference `E@I` that CQL
+    /// DML accepts and refuses as stale once the row is gone or recycled.
+    [[nodiscard]] std::optional<uint32_t> incarnation(EntityId eid) const;
+
     /// Entity id at a graph node index (kInvalidEntity if out of range).
     [[nodiscard]] EntityId entity_of(uint32_t node_id) const noexcept;
 
@@ -450,7 +457,19 @@ private:
         std::unordered_map<EntityId, uint32_t> to_node;    ///< id → node index.
         uint64_t vector_base = 0;   ///< Canonical vector block base (superblock mirror).
         uint64_t text_base = 0;      ///< Text region base (derived, not persisted).
+        /// Incarnation cache (spec ID-04): retired index nodes per entity
+        /// and the entities with a live node. Rebuilt when the index grows
+        /// or an entity is forgotten (inc_dirty).
+        std::unordered_map<EntityId, uint32_t> inc_retired;
+        std::unordered_map<EntityId, bool>     inc_indexed;
+        uint32_t inc_nodes = UINT32_MAX;
+        bool     inc_dirty = true;
     };
+
+    /// incarnation() over heap-held parts, for the executor hook.
+    static std::optional<uint32_t> incarnation_of(const core::HyperArena* arena,
+                                                  const core::HNSWIndex* hnsw,
+                                                  EntityIndex* ix, EntityId eid);
 
     /// A k-NN graph to derive on first use (S1-12). Heap-held with raw
     /// pointers to heap-held members, like graph_, so the executor's

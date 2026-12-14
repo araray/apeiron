@@ -492,6 +492,14 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
             if (!ix_ptr || node_id >= ix_ptr->live.size()) return kInvalidEntity;
             return ix_ptr->live[node_id];
         };
+    {
+        const core::HyperArena* arena_raw = session.arena_.get();
+        const core::HNSWIndex* hnsw_ro = session.hnsw_.get();
+        session.exec_ctx_.entity_incarnation =
+            [arena_raw, hnsw_ro, ix_ptr](EntityId eid) -> std::optional<uint32_t> {
+                return incarnation_of(arena_raw, hnsw_ro, ix_ptr, eid);
+            };
+    }
 
     // NEAREST support: HNSW k-NN over the node's own vector, with result
     // entity ids translated back to graph node indices (self excluded).
@@ -817,10 +825,39 @@ void ArenaSession::apply_relation_delta(
     }
 }
 
+std::optional<uint32_t> ArenaSession::incarnation_of(const core::HyperArena* arena,
+                                                     const core::HNSWIndex* hnsw,
+                                                     EntityIndex* ix, EntityId eid) {
+    if (!arena || !hnsw || !ix || !arena->entities().is_alive(eid)) return std::nullopt;
+    const uint32_t nodes = hnsw->node_count();
+    if (ix->inc_dirty || ix->inc_nodes != nodes) {
+        ix->inc_retired.clear();
+        ix->inc_indexed.clear();
+        for (uint32_t i = 0; i < nodes; ++i) {
+            const EntityId e = hnsw->node_entity(i);
+            if (hnsw->node_retired(i)) {
+                ++ix->inc_retired[e];
+            } else {
+                ix->inc_indexed[e] = true;
+            }
+        }
+        ix->inc_nodes = nodes;
+        ix->inc_dirty = false;
+    }
+    if (!ix->inc_indexed.contains(eid)) return std::nullopt;
+    const auto it = ix->inc_retired.find(eid);
+    return it == ix->inc_retired.end() ? 0u : it->second;
+}
+
+std::optional<uint32_t> ArenaSession::incarnation(EntityId eid) const {
+    return incarnation_of(arena_.get(), hnsw_.get(), entity_index_.get(), eid);
+}
+
 bool ArenaSession::forget_entity(EntityId eid) {
     ensure_graph();
     if (!entity_index_ || !graph_ || !communities_) return false;
     if (!arena_ || arena_->entities().is_alive(eid)) return false;
+    entity_index_->inc_dirty = true;  // the index retired its node
     auto it = entity_index_->to_node.find(eid);
     if (it == entity_index_->to_node.end()) return false;
     const uint32_t old_node = it->second;

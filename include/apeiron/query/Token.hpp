@@ -108,6 +108,7 @@ enum class TokenType : uint8_t {
     // --- Operators ---
     Star,           ///< *
     Comma,          ///< ,
+    At,             ///< @ (protected reference E@I)
     Lparen,         ///< (
     Rparen,         ///< )
     Eq,             ///< =
