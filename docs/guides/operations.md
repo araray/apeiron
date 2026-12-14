@@ -91,7 +91,7 @@ Change one variable at a time. Start with the search width: `aprn recall PATH --
 | --- | --- | --- |
 | Unexpected 30 nodes | Demo fallback | Confirm the path, `info` output and nonempty index. |
 | `No text chunks produced` | No matching fields or empty extraction | Inspect the JSONL key or CSV header. Run `pdftotext -layout input.pdf -` for PDF. |
-| `Embedding failed at chunk` | Wrong row count, width, exit status or protocol | Run the encoder alone. Check for stray stdout and verify the frame length. |
+| `Embedding failed at chunk` | Wrong row count, width, exit status or protocol | Run the encoder alone. Check for stray stdout and verify the frame length. The run's vector blobs are rewound, so the message ends with "the arena is unchanged". |
 | Results look random | Stub, hash fallback, mismatched model or preprocessing | Verify the encoder on both sides with a known sentence. |
 | `No embedding provider available` | C ABI context without a text callback | Use a query vector or configure a CLI or C++ session. |
 | `No Mapper result` | A new executor was created | Run both statements in the same `shell`, TUI or C++ executor. |
