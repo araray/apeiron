@@ -444,6 +444,20 @@ struct ExecutorContext {
     systems::PhysarumResult* physarum_out = nullptr;
 };
 
+/// The callbacks and hooks a context provides, by name, in a fixed order
+/// (spec API-03 introspection): "graph", "vectors", "text", "metadata",
+/// "embed", "nearest", "entity_ids", "labels", "arena", "generation",
+/// "link", "unlink", "delete", "insert", "set_metadata", "set_tag",
+/// "add_note", "load", "export_snapshot", "event_log". Every client
+/// reports the same list for the same context, so a missing callback is
+/// visible before a statement that needs it fails.
+[[nodiscard]] std::vector<std::string> context_capabilities(const ExecutorContext& ctx);
+
+/// The CQL name of an edge type ("Original", "HNSW", "Hallucinated",
+/// "Physarum", "Manual"), as edge rows and has_type() spell it.
+[[nodiscard]] std::string edge_type_name(core::EdgeType type);
+
+
 // ---- Executor --------------------------------------------------------------
 
 /// Executes CQL statements against the Apeiron engine.

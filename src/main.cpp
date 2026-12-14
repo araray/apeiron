@@ -114,6 +114,8 @@ void print_usage() {
          "(one-shot)\n"
       << "                                        [--json: machine-readable "
          "JSON result]\n"
+      << "                                        [--introspect: session "
+         "JSON first]\n"
       << "  aprn query  <path> <vector.bin> [-k N] Search for nearest "
          "neighbors\n"
       << "                                        [--json: one JSON object "
@@ -2221,9 +2223,12 @@ int cmd_cql(int argc, char *argv[], const std::string &config_path) {
   std::string embed_cmd;
   bool json_out = false;
   bool write_mode = false;  // T2-15: --write enables DML statements
+  bool introspect = false;  // API-03: print the session's introspection
   for (int i = 2; i < argc; ++i) {
     std::string arg = argv[i];
-    if ((arg == "-f" || arg == "--file") && i + 1 < argc) {
+    if (arg == "--introspect") {
+      introspect = true;
+    } else if ((arg == "-f" || arg == "--file") && i + 1 < argc) {
       arena_path = argv[++i];
     } else if (arg == "--embed-cmd" && i + 1 < argc) {
       embed_cmd = argv[++i];
@@ -2238,7 +2243,11 @@ int cmd_cql(int argc, char *argv[], const std::string &config_path) {
       query_str += arg;
     }
   }
-  if (query_str.empty()) {
+  if (introspect && arena_path.empty()) {
+    std::cerr << "Error: --introspect needs an arena (-f <arena>)\n";
+    return 1;
+  }
+  if (query_str.empty() && !introspect) {
     std::cerr << "Error: empty CQL query. Try: aprn cql HELP\n";
     return 1;
   }
@@ -2260,6 +2269,11 @@ int cmd_cql(int argc, char *argv[], const std::string &config_path) {
           wire_mutation_hooks(session->executor_context(), *session);
         }
         wire_snapshot_export(session->executor_context(), *session);
+        if (introspect) {
+          // One JSON line describing the session, before any statement.
+          std::cout << session->introspect_json("cli") << "\n";
+          if (query_str.empty()) return 0;
+        }
         apeiron::query::Executor executor(session->executor_context());
         auto result = executor.run(query_str);
         // --json: the machine object is the ONLY thing on stdout.
@@ -2269,6 +2283,11 @@ int cmd_cql(int argc, char *argv[], const std::string &config_path) {
       }
       // Session unavailable (empty arena / no HNSW nodes): fall through to
       // the demo graph below, matching the pre-session behaviour.
+      if (introspect) {
+        std::cerr << "Error: --introspect: no session could be opened on "
+                  << arena_path << " (empty arena or no index)\n";
+        return 1;
+      }
     } catch (const std::exception &e) {
       std::cerr << "Error loading arena: " << e.what() << "\n";
       return 1;

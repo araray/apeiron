@@ -194,6 +194,17 @@ def _bind_prototypes(lib: ctypes.CDLL) -> None:
     lib.aprn_free_string.argtypes = [ptr]
     lib.aprn_free_string.restype = None
 
+    lib.aprn_session_open.argtypes = [ctypes.c_char_p, ctypes.c_int,
+                                      ctypes.c_uint32]
+    lib.aprn_session_open.restype = ptr
+    lib.aprn_session_close.argtypes = [ptr]
+    lib.aprn_session_close.restype = None
+    lib.aprn_session_cql.argtypes = [ptr, ctypes.c_char_p, ctypes.c_uint32,
+                                     ctypes.c_int]
+    lib.aprn_session_cql.restype = ptr
+    lib.aprn_session_introspect.argtypes = [ptr]
+    lib.aprn_session_introspect.restype = ptr
+
     lib._aprn_search_result = _SearchResult
 
 
@@ -788,6 +799,11 @@ def cql(query: str, graph: Graph | None = None,
                                               effect_mask(effects))
     if ptr is None:
         raise _fail("aprn_cql_execute", query[:60])
+    return _take_string(ptr)
+
+
+def _take_string(ptr) -> str:
+    """Decode and release a string the C side malloc'd."""
     try:
         # The C side mallocs size+1 and copies a NUL-terminated c_str, so
         # c_char_p's NUL-scan is well-defined here.
@@ -795,6 +811,83 @@ def cql(query: str, graph: Graph | None = None,
         return raw.decode("utf-8", "replace") if raw else ""
     finally:
         _lib().aprn_free_string(ptr)
+
+
+# ============================================================================
+# Sessions (spec v1.1 API-03 / T21)
+# ============================================================================
+
+class Session:
+    """An arena session (``aprn_session_t``): the native resolver the CLI
+    and nanobind ``ArenaSession`` use for row identity, liveness, the
+    stored graph and its source, so all report the same ``graph_source``
+    and ``generation`` for one file.
+
+    ``effects`` (names from ``EFFECTS``) is the default permitted set for
+    :meth:`cql`; ``None`` permits everything, ``()`` inspection only.
+    """
+
+    def __init__(self, path, *, read_only: bool = True, graph_k: int = 0,
+                 effects=None):
+        self._mask = 0x0F if effects is None else effect_mask(effects)
+        self.path = str(path)
+        self._handle = _lib().aprn_session_open(
+            self.path.encode("utf-8"), 1 if read_only else 0, int(graph_k))
+        if self._handle is None:
+            raise _fail("aprn_session_open", self.path)
+
+    def _check_open(self):
+        if self._handle is None:
+            raise ApeironError("Session is closed", api="aprn_session_*")
+
+    def cql(self, query: str, *, effects=None, json: bool = False) -> str:
+        """Run one statement; the text reply (``"Error: "`` on failure),
+        or the ``--json`` object text when ``json=True``."""
+        self._check_open()
+        mask = self._mask if effects is None else effect_mask(effects)
+        ptr = _lib().aprn_session_cql(self._handle, query.encode("utf-8"),
+                                      mask, 1 if json else 0)
+        if ptr is None:
+            raise _fail("aprn_session_cql", query[:60])
+        return _take_string(ptr)
+
+    def query(self, query: str, *, effects=None) -> dict:
+        """Run one statement; the parsed ``--json`` object."""
+        import json as _json
+        return _json.loads(self.cql(query, effects=effects, json=True))
+
+    def introspect(self) -> dict:
+        """The session's introspection object (``backend`` is ``"c"``)."""
+        import json as _json
+        self._check_open()
+        ptr = _lib().aprn_session_introspect(self._handle)
+        if ptr is None:
+            raise _fail("aprn_session_introspect", self.path)
+        return _json.loads(_take_string(ptr))
+
+    def close(self):
+        """Release the session (idempotent)."""
+        if self._handle is not None:
+            _lib().aprn_session_close(self._handle)
+        self._handle = None
+
+    def __enter__(self):
+        self._check_open()
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def __repr__(self):
+        state = "closed" if self._handle is None else "open"
+        return f"<Session {self.path!r} {state}>"
 
 
 # ============================================================================

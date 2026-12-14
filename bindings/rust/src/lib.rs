@@ -78,6 +78,9 @@ pub mod hnsw;
 /// RAII wrapper around the C API's ingestion pipeline handle: stub,
 /// external and file-backed embedding providers plus [`pipeline::Pipeline::ingest_file`].
 pub mod pipeline;
+/// RAII wrapper around the C API's session handle: the native resolver
+/// shared with the CLI and Python ([`session::Session`]).
+pub mod session;
 
 use std::ffi::CStr;
 
@@ -106,5 +109,6 @@ pub mod prelude {
     pub use crate::graph::Graph;
     pub use crate::hnsw::{Hnsw, SearchResult};
     pub use crate::pipeline::{IngestStats, Pipeline};
+    pub use crate::session::Session;
     pub use crate::version;
 }

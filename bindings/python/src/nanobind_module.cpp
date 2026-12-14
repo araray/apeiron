@@ -1130,7 +1130,11 @@ NB_MODULE(_native, m) {
               "embed"_a = nb::none(), "embed_dim"_a = 0)
         .def("run", [](aq::Executor& ex, std::string_view query) {
             return ex.run(query);
-        }, "query"_a, "Parse + execute one CQL statement");
+        }, "query"_a, "Parse + execute one CQL statement")
+        .def("capabilities", [](const aq::Executor& ex) {
+            return aq::context_capabilities(ex.context());
+        }, "Callbacks and hooks this executor's context provides (spec "
+           "API-03), in the order every client reports them");
 
     nb::class_<aq::QueryResult>(m, "QueryResult",
             "Structured CQL result: success/message plus a `rows` "
@@ -1497,6 +1501,19 @@ NB_MODULE(_native, m) {
         }, "The identity of the session's readable state (spec ARC-01): "
            "the generation advances whenever the graph, labels or live "
            "rows change")
+        .def("introspect", [](PySession& s) {
+            return nb::module_::import_("json").attr("loads")(
+                s.get().introspect_json("nanobind"));
+        }, "The session's introspection (spec API-03 / T21): backend, "
+           "dialect, read_only, graph_source and detail, generation, "
+           "nodes, edges, edge_types, embedder and capabilities - the "
+           "same object `aprn cql -f ARENA --introspect` prints")
+        .def("close", [](PySession& s) {
+            s.exec.reset();
+            s.session.reset();
+        }, "Close the session: later calls raise 'session is closed'. "
+           "Pinned executors keep their own copy and stay usable")
+        .def_prop_ro("closed", [](const PySession& s) { return !s.session; })
         .def("pinned_executor", [](PySession& s) {
             return new aq::Executor(s.get().pin()->read_context());
         }, nb::keep_alive<0, 1>(),

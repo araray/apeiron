@@ -254,9 +254,19 @@ public:
     /// changed since the last call. See PinnedView.hpp.
     [[nodiscard]] SessionIdentity identity() const;
 
+    /// Introspection (spec API-03 / T21): one JSON object every client
+    /// reports the same way — {"backend","dialect","read_only",
+    /// "graph_source","graph_source_detail","generation","nodes",
+    /// "edges" (undirected pairs, self-loops once),"edge_types" (sorted
+    /// names present),"embedder"
+    /// ("callback"|"command"|"stub"),"capabilities":[...]}.
+    /// `backend` names the client ("cli", "c", "nanobind", ...); the
+    /// rest comes from this session, so equal arenas compare equal.
+    [[nodiscard]] std::string introspect_json(std::string_view backend) const;
+
     /// An immutable copy of the readable state for read-only work off the
     /// owner (spec ARC-01, T05). Reused while the generation is unchanged.
-    /// Must not outlive the session (vector/text bytes stay in its arena).
+    /// Shares the arena mapping, so it stays valid after the session closes.
     [[nodiscard]] std::shared_ptr<const PinnedView> pin() const;
 
     /// The committed relation set, or nullptr on a read-only session.
@@ -456,7 +466,9 @@ private:
     // graph_ / communities_ are heap-indirected for the same reason: the
     // executor context holds raw pointers to them and open() returns the
     // session by value (a move must not invalidate those pointers).
-    std::unique_ptr<core::HyperArena> arena_;
+    // Shared so a PinnedView keeps the mapping its vector and text reads
+    // use alive after the session closes (ARC-01).
+    std::shared_ptr<core::HyperArena> arena_;
     std::unique_ptr<core::HNSWIndex>  hnsw_;
     std::unique_ptr<systems::EmbeddingProvider> embedder_;
     std::unique_ptr<EntityIndex>      entity_index_;

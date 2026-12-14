@@ -1108,6 +1108,39 @@ std::string QueryResult::format_json() const {
     return w.take();
 }
 
+// ---- Capabilities (spec API-03) -----------------------------------------------
+
+std::string edge_type_name(core::EdgeType type) { return edge_type_str(type); }
+
+std::vector<std::string> context_capabilities(const ExecutorContext& ctx) {
+    std::vector<std::string> out;
+    const auto add = [&out](bool present, const char* name) {
+        if (present) out.emplace_back(name);
+    };
+    add(ctx.graph != nullptr, "graph");
+    add(static_cast<bool>(ctx.get_vector), "vectors");
+    add(static_cast<bool>(ctx.get_text), "text");
+    add(static_cast<bool>(ctx.get_metadata), "metadata");
+    add(static_cast<bool>(ctx.embed_text), "embed");
+    add(static_cast<bool>(ctx.nn_search) || ctx.hnsw_index != nullptr, "nearest");
+    add(static_cast<bool>(ctx.entity_to_node) && static_cast<bool>(ctx.node_entity),
+        "entity_ids");
+    add(ctx.communities != nullptr, "labels");
+    add(ctx.arena != nullptr, "arena");
+    add(static_cast<bool>(ctx.generation), "generation");
+    add(static_cast<bool>(ctx.link), "link");
+    add(static_cast<bool>(ctx.unlink), "unlink");
+    add(static_cast<bool>(ctx.delete_entity), "delete");
+    add(static_cast<bool>(ctx.insert_node), "insert");
+    add(static_cast<bool>(ctx.set_metadata), "set_metadata");
+    add(static_cast<bool>(ctx.set_tag), "set_tag");
+    add(static_cast<bool>(ctx.add_note), "add_note");
+    add(static_cast<bool>(ctx.load), "load");
+    add(static_cast<bool>(ctx.export_snapshot), "export_snapshot");
+    add(ctx.event_log != nullptr, "event_log");
+    return out;
+}
+
 // ---- Executor ---------------------------------------------------------------
 
 Executor::Executor(ExecutorContext ctx) : ctx_(std::move(ctx)) {}

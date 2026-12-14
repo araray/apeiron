@@ -14,6 +14,8 @@
 #include "apeiron/systems/PluginManager.hpp"
 #include "apeiron/util/Json.hpp"
 
+#include <set>
+
 #include <confy/Value.hpp>
 
 #include <algorithm>
@@ -53,7 +55,7 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
             .create_if_missing = false,
             .read_only = options.read_only,
         };
-        session.arena_ = std::make_unique<core::HyperArena>(opts);
+        session.arena_ = std::make_shared<core::HyperArena>(opts);
     } catch (const std::exception& e) {
         std::cerr << "Error opening arena: " << e.what() << "\n";
         return std::nullopt;
@@ -550,6 +552,38 @@ SessionIdentity ArenaSession::IdentityState::refresh() {
     return last;
 }
 
+std::string ArenaSession::introspect_json(std::string_view backend) const {
+    const SessionIdentity id = identity();
+    std::size_t pairs = 0;
+    std::set<std::string> types;
+    graph_->for_each_edge([&pairs, &types](uint32_t src, const core::HalfEdge& e) {
+        if (src <= e.target) ++pairs;
+        types.insert(query::edge_type_name(e.type));
+    });
+    util::JsonWriter w;
+    w.begin_object();
+    w.key("backend");             w.value(backend);
+    w.key("dialect");             w.value("cql-v1");
+    w.key("read_only");           w.value(opts_.read_only);
+    w.key("graph_source");        w.value(graph_source_name(graph_source_));
+    w.key("graph_source_detail"); w.value(graph_source_detail_);
+    w.key("generation");          w.value(id.generation);
+    w.key("nodes");               w.value(graph_->num_nodes());
+    w.key("edges");               w.value(static_cast<uint64_t>(pairs));
+    w.key("edge_types");
+    w.begin_array();
+    for (const auto& t : types) w.value(t);
+    w.end_array();
+    w.key("embedder");
+    w.value(opts_.embed_fn ? "callback" : (!opts_.embed_cmd.empty() ? "command" : "stub"));
+    w.key("capabilities");
+    w.begin_array();
+    for (const auto& c : query::context_capabilities(exec_ctx_)) w.value(c);
+    w.end_array();
+    w.end_object();
+    return w.take();
+}
+
 SessionIdentity ArenaSession::identity() const {
     return identity_ ? identity_->refresh() : SessionIdentity{};
 }
@@ -570,7 +604,7 @@ std::shared_ptr<const PinnedView> ArenaSession::pin() const {
     data->text_entry_for_node = *text_entry_for_node_;
     data->text_base = entity_index_->text_base;
     data->embed_dim = embed_dim_;
-    data->arena = arena_.get();
+    data->arena = arena_;
     identity_->pinned = std::make_shared<const PinnedView>(std::move(data));
     return identity_->pinned;
 }

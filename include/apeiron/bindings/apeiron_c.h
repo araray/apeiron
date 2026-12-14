@@ -68,6 +68,10 @@ typedef struct aprn_graph_t aprn_graph_t;
 /// Opaque handle to an IngestPipeline.
 typedef struct aprn_pipeline_t aprn_pipeline_t;
 
+/// Opaque handle to an arena session (arena + index + stored graph +
+/// executor context): the same resolver the CLI and nanobind use.
+typedef struct aprn_session_t aprn_session_t;
+
 // ============================================================================
 // Arena Lifecycle
 // ============================================================================
@@ -343,7 +347,38 @@ char* aprn_cql_execute_effects(const char* query,
                                aprn_hnsw_t* hnsw,
                                uint32_t permitted_effects);
 
-/// Free a string returned by aprn_cql_execute.
+// ============================================================================
+// Sessions (spec v1.1 API-03 / T21)
+// ============================================================================
+//
+// A session resolves row identity, liveness, the stored graph and its
+// source exactly as `aprn cql -f` and the nanobind ArenaSession do: one
+// native resolver, so every client reports the same graph_source and
+// generation for the same file.
+
+/// Open an arena session. read_only != 0 maps the file read-only (no
+/// statement can write it). graph_k is the k for the legacy k-NN rebuild
+/// (0 = default 10). Returns NULL (aprn_last_error set) on failure, e.g.
+/// an empty arena or a missing index.
+aprn_session_t* aprn_session_open(const char* path, int read_only, uint32_t graph_k);
+
+/// Close a session (NULL is accepted). The handle is invalid afterwards.
+void aprn_session_close(aprn_session_t* session);
+
+/// Run one CQL statement on the session with a permitted-effect mask.
+/// json != 0 returns the --json object (with "generation"); otherwise the
+/// text reply, which starts with "Error: " on failure. Returns NULL
+/// (aprn_last_error set) for a NULL session or query or unknown bits.
+/// Free with aprn_free_string.
+char* aprn_session_cql(aprn_session_t* session, const char* query,
+                       uint32_t permitted_effects, int json);
+
+/// The session's introspection object (backend "c"): dialect, read_only,
+/// graph_source and detail, generation, nodes, edges, embedder and
+/// capabilities. Free with aprn_free_string; NULL for a NULL session.
+char* aprn_session_introspect(aprn_session_t* session);
+
+/// Free a string returned by aprn_cql_execute or aprn_session_*.
 void aprn_free_string(char* str);
 
 #ifdef __cplusplus

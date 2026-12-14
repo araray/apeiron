@@ -23,10 +23,10 @@
 // What a view does NOT copy: vector and text bytes are read from the
 // arena mapping at the addresses captured at pin time. Arena writes
 // append (a merge writes a fresh vector block and text region), so those
-// bytes stay as they were; the mapping itself must outlive the view —
-// keep the session open while views are in use, and do not read a view's
-// vectors or text concurrently with an arena resize. NEAREST on a view
-// answers from the pinned graph (the session's HNSW index is live state).
+// bytes stay as they were. The view shares ownership of the mapping, so
+// it stays valid after the session closes; do not read a view's vectors
+// or text concurrently with an arena resize. NEAREST on a view answers
+// from the pinned graph (the session's HNSW index is live state).
 //
 // A view's executor context permits no effects: PREDICT, COMMUNITY,
 // exports and DML are refused before they run (spec INT-02 / T17).
@@ -97,7 +97,7 @@ public:
         std::vector<uint32_t> text_entry_for_node;
         uint64_t text_base = 0;
         uint32_t embed_dim = 0;
-        const core::HyperArena* arena = nullptr;  ///< For vector/text bytes
+        std::shared_ptr<const core::HyperArena> arena;  ///< For vector/text bytes
     };
 
     explicit PinnedView(std::shared_ptr<Data> data) : data_(std::move(data)) {}

@@ -44,6 +44,12 @@ pub struct aprn_graph_t {
     _opaque: [u8; 0],
 }
 
+/// Opaque handle to an arena session. Mirrors `aprn_session_t`.
+#[repr(C)]
+pub struct aprn_session_t {
+    _opaque: [u8; 0],
+}
+
 /// Opaque handle to an IngestPipeline. Mirrors `aprn_pipeline_t`
 /// (apeiron_c.h:69).
 #[repr(C)]
@@ -268,6 +274,25 @@ extern "C" {
                                     hnsw: *mut aprn_hnsw_t,
                                     permitted_effects: u32)
                                     -> *mut c_char;
+
+    /// -- Sessions (spec API-03 / T21) -------------------------------------
+
+    /// Open an arena session (read_only != 0 maps it read-only; graph_k 0
+    /// = default). NULL on failure (aprn_last_error set).
+    pub fn aprn_session_open(path: *const c_char, read_only: c_int, graph_k: u32)
+                             -> *mut aprn_session_t;
+
+    /// Close a session (NULL is allowed).
+    pub fn aprn_session_close(session: *mut aprn_session_t);
+
+    /// One CQL statement on the session; text, or the --json object when
+    /// json != 0. Free with `aprn_free_string`; NULL on argument errors.
+    pub fn aprn_session_cql(session: *mut aprn_session_t, query: *const c_char,
+                            permitted_effects: u32, json: c_int) -> *mut c_char;
+
+    /// The session's introspection JSON (backend "c"). Free with
+    /// `aprn_free_string`; NULL for a NULL session.
+    pub fn aprn_session_introspect(session: *mut aprn_session_t) -> *mut c_char;
 
     /// Free a string returned by `aprn_cql_execute` (NULL is allowed).
     /// Mirrors `aprn_free_string` (apeiron_c.h:312).

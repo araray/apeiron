@@ -46,6 +46,13 @@ void clear_error() {
     g_last_error.clear();
 }
 
+/// A malloc'd copy for the caller to release with aprn_free_string.
+char* dup_c_string(const std::string& text) {
+    char* out = static_cast<char*>(std::malloc(text.size() + 1));
+    if (out) std::memcpy(out, text.c_str(), text.size() + 1);
+    return out;
+}
+
 /// Blob-heap byte offset where the contiguous vector block begins.
 /// Read live from the superblock: 0 means "legacy arena, vectors at base 0",
 /// and ingestion updates the field after the vector block is written.
@@ -73,6 +80,10 @@ struct aprn_hnsw_t {
 
 struct aprn_graph_t {
     std::unique_ptr<apeiron::core::Graph> graph;
+};
+
+struct aprn_session_t {
+    std::unique_ptr<apeiron::ArenaSession> session;
 };
 
 struct aprn_pipeline_t {
@@ -638,6 +649,76 @@ char* aprn_cql_execute_effects(const char* query,
             std::memcpy(out, formatted.c_str(), formatted.size() + 1);
         }
         return out;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return nullptr;
+    }
+}
+
+aprn_session_t* aprn_session_open(const char* path, int read_only, uint32_t graph_k) {
+    clear_error();
+    if (!path) {
+        set_error("NULL path");
+        return nullptr;
+    }
+    try {
+        apeiron::ArenaSession::Options opts;
+        opts.read_only = read_only != 0;
+        if (graph_k != 0) opts.graph_k = graph_k;
+        auto opened = apeiron::ArenaSession::open(path, opts);
+        if (!opened) {
+            set_error(std::string("cannot open a session on ") + path +
+                      " (missing file, empty arena or no index)");
+            return nullptr;
+        }
+        auto* handle = new aprn_session_t;
+        handle->session = std::make_unique<apeiron::ArenaSession>(std::move(*opened));
+        return handle;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return nullptr;
+    }
+}
+
+void aprn_session_close(aprn_session_t* session) {
+    delete session;
+}
+
+char* aprn_session_cql(aprn_session_t* session, const char* query,
+                       uint32_t permitted_effects, int json) {
+    clear_error();
+    if (!session || !session->session) {
+        set_error("NULL session");
+        return nullptr;
+    }
+    if (!query) {
+        set_error("NULL query");
+        return nullptr;
+    }
+    if (permitted_effects & ~static_cast<uint32_t>(APRN_EFFECTS_ALL)) {
+        set_error("unknown effect bits in permitted_effects");
+        return nullptr;
+    }
+    try {
+        apeiron::query::ExecutorContext ctx = session->session->executor_context();
+        ctx.permitted_effects = static_cast<apeiron::query::EffectMask>(permitted_effects);
+        apeiron::query::Executor executor(ctx);
+        const auto result = executor.run(query);
+        return dup_c_string(json != 0 ? result.format_json() : result.format());
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return nullptr;
+    }
+}
+
+char* aprn_session_introspect(aprn_session_t* session) {
+    clear_error();
+    if (!session || !session->session) {
+        set_error("NULL session");
+        return nullptr;
+    }
+    try {
+        return dup_c_string(session->session->introspect_json("c"));
     } catch (const std::exception& e) {
         set_error(e.what());
         return nullptr;
