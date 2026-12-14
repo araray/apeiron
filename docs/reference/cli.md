@@ -28,7 +28,7 @@ Use `./build/bin/aprn` from the project root or put `build/bin` on `PATH`. Run `
 | `pipeline STEPS.toml` | Write | A declarative ingest → index → edges → analyze → export chain over one arena |
 | `aprn-viz [SNAPSHOT]` | Snapshot only | The SDL3 + Dear ImGui graph window — a separate binary, see [`aprn-viz`](#aprn-viz) |
 
-Use a fresh path for a new build. Writers can open existing files. Ingesting into an occupied arena merges with what is already there — vectors repacked, texts and graph rebuilt around the earlier runs — and is refused only when earlier deletions have left the live entity ids non-contiguous. Read [rebuild and recovery](../guides/operations.md#rebuild-and-recovery) first.
+Use a fresh path for a new build. Writers can open existing files. Ingesting into an occupied arena merges with what is already there — vectors repacked, texts and graph rebuilt around the earlier runs — and is refused, before anything is written, only when earlier deletions have left the live entity ids non-contiguous. Read [rebuild and recovery](../guides/operations.md#rebuild-and-recovery) first.
 
 ## init
 
@@ -330,7 +330,7 @@ format = "json"
 Semantics worth knowing:
 
 - The `ingest` step mirrors [`ingest`](#ingest): configuration defaults first (`ingest.*`, `[hnsw]`), then the step table. A nested `hnsw` table overrides each present key, canonical names only (`M`, `ef_construction`, `ef_search`, `max_layers`, `seed`). Construction-time parameters apply when this run creates a **fresh** index; `ef_search` is the runtime knob the `index` step can adjust later.
-- The `ingest` step merges into an arena that already holds a populated HNSW index: this run's chunks are appended, the canonical vector block is repacked, and the texts and graph are rebuilt around the earlier runs, so their vectors and HNSW hits stay findable — the run reports its own counts, then the arena totals after the merge. The step is refused only when earlier `DELETE` calls left the live entity ids non-contiguous — the same arena a CQL `LOAD` refuses.
+- The `ingest` step merges into an arena that already holds a populated HNSW index: this run's chunks are appended, the canonical vector block is repacked, and the texts and graph are rebuilt around the earlier runs, so their vectors and HNSW hits stay findable — the run reports its own counts, then the arena totals after the merge. The step is refused, before anything is written, only when earlier `DELETE` calls left the live entity ids non-contiguous — the same arena a CQL `LOAD` refuses.
 - `create = false` turns a missing arena into an error instead of creating it.
 - `index`, `edges`, `analyze` and `export` open the arena through a session and need a populated index — run `ingest` first in the chain, otherwise the step errors.
 - The `export` step is [`export`](#export) as-is: `node_id`, `entity`, `degree`, `text` node rows, plus the optional `community` and `x`/`y` columns under the same presence rules as the main command. The Python layer (`apeiron.pipeline.Pipeline`, the same steps schema through `from_toml`) exports the same columns; see [ingestion](../guides/ingestion.md#programmable-pipelines).

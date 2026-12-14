@@ -4,7 +4,7 @@
 
 ## Build on Linux
 
-Use CMake 3.25 or newer, Git and a compiler with a C++23 standard library including `std::expected`. CMake refuses GCC older than 13, Clang older than 17, Apple Clang older than 16 and MSVC older than 19.37. Boost is not needed: msgpack-c is configured header-only with `MSGPACK_USE_BOOST=OFF`. The memory mapper contains POSIX and Win32 branches, but the current external embedder includes POSIX process APIs unconditionally. These instructions cover Linux. The compiler checks alone do not establish native Windows compatibility.
+Use CMake 3.25 or newer, Git and a compiler with a C++23 standard library including `std::expected`. CMake refuses GCC older than 13, Clang older than 17, Apple Clang older than 16 and MSVC older than 19.37. Boost is not needed: msgpack-c is configured header-only with `MSGPACK_USE_BOOST=OFF`. The build forces that setting, so a clean machine without Boost headers configures as-is. A successful build of the msgpack codec does not show that the host allows a live listener. That is decided at run time: when `aprn tui` cannot bind `[ipc] socket_path`, it prints one stderr line and runs without IPC. The memory mapper contains POSIX and Win32 branches, but the current external embedder includes POSIX process APIs unconditionally. These instructions cover Linux. The compiler checks alone do not establish native Windows compatibility.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
