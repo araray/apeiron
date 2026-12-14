@@ -586,6 +586,7 @@ if(BUILD_TESTING)
         tests/test_link_bounds.cpp
         tests/test_cql_contract.cpp
         tests/test_owner_lane.cpp
+        tests/test_append_gate.cpp
         # 9b: MapperPanel §4.5 model helpers (header-inline)
         tests/test_mapper_panel.cpp
         tests/test_ingest.cpp

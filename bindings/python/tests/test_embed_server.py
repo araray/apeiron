@@ -140,6 +140,13 @@ def test_serve_subprocess_protocol_roundtrip(embedder_env):
                                  dtype="<f4")
             assert np.array_equal(vec, expected)
     finally:
-        proc.stdin.close()
-        rest = proc.communicate(timeout=30)
+        # communicate() flushes and closes stdin itself (the EOF that
+        # shuts the server down) and then reaps it; closing stdin first
+        # made it flush a closed file. A server that ignores EOF is killed
+        # rather than leaked.
+        try:
+            rest = proc.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            rest = proc.communicate()
     assert proc.returncode == 0, rest[1]  # clean EOF shutdown
