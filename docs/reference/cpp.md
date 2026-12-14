@@ -41,7 +41,9 @@ Look for `persisted to TopologyComponent` on the first run. The second reads the
 | `get_text(node)` | Copied string, empty if unavailable |
 | `vec_bytes()`, `vector_base_offset()` | Row width in bytes and blob-relative base |
 | `executor_context()` | Graph and callback bundle. Create `query::Executor` while its session is alive. |
-| `persist_edges()` | Writes the heap graph to the persisted edge store |
+| `committed_graph()` | The committed relations the edge store holds; `nullptr` on a read-only session |
+| `apply_relation_delta(fn)`, `persist_committed()` | Apply a declared relation change to the committed relations and the working graph; save the committed relations |
+| `persist_edges()` | Explicitly saves the whole working graph, predictions included, and makes it the committed relations |
 | `forget_entity(eid)` | Re-indexes the session after a destroyed entity; false when alive or no node |
 
 Set `graph_k`, `embed_cmd`, `snippet_max_len`, `homology_sample_cap`, `graph_rerank_weight`, `physarum` and `community` on the options before opening. The C++ API does not automatically read the CLI's TOML file.
@@ -179,7 +181,7 @@ int main() {
 
 ## Persisted edges, durability and resize
 
-A writable session persists the current heap graph with `persist_edges()`, which returns true when the records were stored; [EdgeStore::save_graph](../../include/apeiron/core/EdgeStore.hpp) is the lower-level entry point and also reports stored and duplicate-skipped counts. On open, a populated store is loaded into the graph directly and the k-NN rebuild stays a fallback for legacy arenas.
+A writable session keeps two adjacency images: `graph()`, the working copy that `PREDICT`, `PATHFIND` and the automata change, and `committed_graph()`, what the edge store holds. Curation saves only the committed relations. To make the working graph durable, call `persist_edges()` explicitly; it returns true when the records were stored and the working graph becomes the committed relations. [EdgeStore::save_graph](../../include/apeiron/core/EdgeStore.hpp) is the lower-level entry point and also reports stored and duplicate-skipped counts. On open, a populated store is loaded into the graph directly and the k-NN rebuild stays a fallback for legacy arenas.
 
 ```cpp
 if (session.persist_edges())

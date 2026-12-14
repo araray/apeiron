@@ -128,7 +128,7 @@ PREDICT threshold=0.2 max=3
 SELECT * FROM edges WHERE type = "Hallucinated"
 ```
 
-Defaults `threshold=0.1` and `max=1000`. Inserts Cannistraci-Hebb proposals into the current graph. The cutoff is inclusive. The cap can stop the scan early, so the list need not contain the globally highest scores. Use the C++ `predict` method to score without inserting. A predicted link is a suggestion for inspection.
+Defaults `threshold=0.1` and `max=1000`. Inserts Cannistraci-Hebb proposals into the session's working graph. They are not saved to the arena, even when a later write such as `UPDATE … SET NOTE` or `LINK` runs in the same `--write` session. The cutoff is inclusive. The cap can stop the scan early, so the list need not contain the globally highest scores. Use the C++ `predict` method to score without inserting. A predicted link is a suggestion for inspection.
 
 ### PATHFIND
 

@@ -71,7 +71,7 @@ The curation commands — `link`, `unlink`, `delete`, `tag`, `note` and `edit-me
 
 The `op` field names the command, `entity` is the target entity ID, `args` carries the operation's arguments, and `timestamp` is UTC. The log is append-only and never rewritten; removals and deletions are recorded there, so the arena plus its log together tell the whole story. Ingestion is not a curation operation and is not logged.
 
-Mutations rewrite the persisted edge store in place, so at every flush the store mirrors the session graph exactly — no tombstones, no stale rows — and reopening the arena round-trips the curated state byte-exactly. Entity IDs of survivors never change; deleting an entity severs its edges, drops its tags, notes and metadata, and shifts HNSW node IDs down by one.
+Each mutation commits only what it names. Notes, tags and metadata edits write their own field and leave the edge store alone. Links, unlinks and deletes apply their change to the arena's committed relations and rewrite the edge store in place (no tombstones, no stale rows). Links that `PREDICT` or the automata added in the same session, and conductivities `PATHFIND` changed, stay in that session's working graph: a later curation command does not save them. Reopening the arena returns the committed relations exactly. Entity IDs of survivors never change; deleting an entity severs its edges, drops its tags, notes and metadata, and shifts HNSW node IDs down by one.
 
 Keep the `.log` file with the arena when copying or backing up a curated dataset; the arena itself does not record provenance.
 

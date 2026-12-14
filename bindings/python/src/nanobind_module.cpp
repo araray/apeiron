@@ -1531,7 +1531,8 @@ NB_MODULE(_native, m) {
         }, "Ascending live entity ids (node i ↔ live_entities()[i])")
         .def("persist_edges", [](PySession& s) {
             return s.get().persist_edges();
-        }, "Write the current graph edges into the arena edge store")
+        }, "Explicitly save the whole working graph (predictions included) into "
+           "the arena edge store; curation never does this implicitly")
         .def("forget_entity", [](PySession& s, EntityId eid) {
             return s.get().forget_entity(eid);
         }, "eid"_a,
