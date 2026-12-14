@@ -369,4 +369,23 @@ value         = integer | float | string | identifier
 
 Named options are checked against each command's list. An unknown name, a repeated option or a value of the wrong kind (`max=1.5`) is a parse error naming the accepted options; names are case-insensitive. Out-of-range values are refused when the statement runs, and `iterations=0` for `COMMUNITY` changes nothing.
 
+Every result has a status: `ok`, `degraded` (PATHFIND `not_converged`) or `partial` (truncated or refused HOMOLOGY, a PREDICT that hit its work cap) on success. On failure the status is one of the following:
+
+- `invalid_input`: the statement or its arguments.
+- `unavailable`: the context lacks a graph, index, embedder or permission.
+- `io`: an export target.
+- `limit`: `query.deadline_ms`.
+- `canceled`: stopped by the caller.
+- `numerical`: a failed solve.
+
+A failure also carries an error with the stage that refused it (`parse`, `authorize` or `execute`) and the statement's number. For parse errors it adds the byte range `[begin, end)` of the offending text, its 1-based line and column (counted in characters), what was expected there and, for a near-miss option name, a hint:
+
+```text
+PREDICT treshold=0.5    →  invalid_input, bytes 8–20 "treshold=0.5",
+                           expected "threshold, max or max_work",
+                           hint "did you mean threshold?"
+```
+
+`aprn cql --json`, Python's `QueryResult.status` and `.error`, and the C and Rust sessions' JSON all carry these fields. Branch on them; message text may change.
+
 The words `count`, `avg`, `sum`, `min`, `max`, `group`, `by`, `limit`, `offset`, `contains`, `filter`, `in`, `describe`, `match`, `export`, `into`, `format`, `load`, `as`, `mapping`, `dim`, `link`, `unlink`, `delete`, `insert`, `node`, `vector`, `update`, `set`, `tag`, `note`, `type`, `weight`, `snapshot`, `subgraph`, `layout`, `depth`, `algorithm`, `iterations`, `theta` and `persistence` are reserved keywords. They still parse wherever a name is expected — field names, function names, MATCH variables and named-argument names — so `PREDICT max=100`, `SELECT * FROM edges WHERE type = "HNSW"` and `MATCH (type)-[e]->(m)` keep working; `metadata` deliberately stays a plain identifier and doubles as a field name. A legacy lone `*` or target word still parses as a one-item select list. Dotted names other than the `metadata.key` synonym parse but have no field resolver. The implementation is split across the [lexer](../src/query/Lexer.cpp), [parser](../src/query/Parser.cpp), [statement types](../include/apeiron/query/AST.hpp) and [executor](../src/query/Executor.cpp).

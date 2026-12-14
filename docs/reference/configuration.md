@@ -12,7 +12,17 @@ The first candidate wins in this order.
 2. `./apeiron.toml`.
 3. `./config/apeiron.toml`.
 
-Paths are relative to the process working directory. A missing explicit file suppresses automatic discovery and leaves defaults plus environment overrides. `info` and `render` do not use these settings.
+Paths are relative to the process working directory. An explicit `--config` file that does not exist is an error. `info` and `render` do not use these settings.
+
+The file is checked whole before any command runs, by `aprn` and `aprn-viz` alike. Every key in it must be one listed on this page. A misspelled key, a section nothing reads or a retired key stops the command with exit status 1. The error lists each offender, with the closest known key or its replacement, instead of quietly applying the default:
+
+```text
+Error: apeiron.toml sets 2 keys no command reads:
+  query.snipet_max_len (did you mean query.snippet_max_len?)
+  physarum.decay_rate (retired with fixed-pressure Physarum; use physarum.eta)
+```
+
+A file that does not parse is refused the same way. Environment overrides are not checked: `APRN_` also names settings of the bindings, such as `APRN_LIB`.
 
 ```sh
 APRN_PHYSARUM_ITERATIONS=37 ./build/bin/aprn cql 'PATHFIND 0 TO 7'
@@ -55,7 +65,7 @@ An attached HNSW index uses the persisted header. Rebuild into a fresh arena to 
 | Key | Default | Use |
 | --- | ---: | --- |
 | `physarum.iterations` | 200 | Cap on conductivity updates in `PATHFIND`; reaching it reports `not_converged` |
-| `physarum.eta` | 0.2 | Update step, 0 < eta ≤ 1. The retired `decay_rate` and `adaptation_step` keys are ignored with a warning. |
+| `physarum.eta` | 0.2 | Update step, 0 < eta ≤ 1. The retired `decay_rate` and `adaptation_step` keys are refused in a file; as environment overrides they only warn. |
 | `community.max_iterations` | 20 | Louvain passes and level bound |
 | `community.convergence_theta` | 1e-7 | Minimum gain for continuing aggregation |
 | `community.seed` | 0 | Node visit order seed |
