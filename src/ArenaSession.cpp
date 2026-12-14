@@ -920,6 +920,9 @@ ArenaSession::load_file(const std::string& path,
             static_cast<std::size_t>(provider_dim) * sizeof(float);
     }
 
+    if (auto ready = prepare_append("LOAD"); !ready) {
+        return std::unexpected(ready.error());
+    }
     const IngestSnapshot snap = take_ingest_snapshot();
 
     systems::IngestConfig icfg{};
@@ -1006,6 +1009,9 @@ ArenaSession::insert_node(const std::string& text,
     }
     const uint32_t provider_dim = embed_dim_;
 
+    if (auto ready = prepare_append("INSERT", 1); !ready) {
+        return std::unexpected(ready.error());
+    }
     const IngestSnapshot snap = take_ingest_snapshot();
 
     systems::StructuredDocument doc{
@@ -1082,6 +1088,9 @@ ArenaSession::ingest_documents(
             std::to_string(embed_dim_));
     }
 
+    if (auto ready = prepare_append("ingest"); !ready) {
+        return std::unexpected(ready.error());
+    }
     const IngestSnapshot snap = take_ingest_snapshot();
 
     systems::IngestConfig icfg = config;
@@ -1104,6 +1113,37 @@ ArenaSession::ingest_documents(
         return std::unexpected(adopted.error());
     }
     return result;
+}
+
+std::expected<void, std::string>
+ArenaSession::prepare_append(std::string_view op,
+                             std::optional<uint64_t> rows) {
+    auto& entities = arena_->entities();
+    uint64_t live = 0;
+    uint64_t highest = 0;
+    std::optional<EntityId> gap;
+    entities.for_each_alive([&](EntityId eid) {
+        if (!gap && eid != live) gap = live;
+        highest = eid;
+        ++live;
+    });
+    // Free ids below the highest live one: lowest-first allocation fills
+    // them before appending, so a run of at least that many rows closes
+    // every gap.
+    const uint64_t holes = live == 0 ? 0 : highest + 1 - live;
+    if (holes > 0 && !(rows && *rows >= holes)) {
+        return std::unexpected(
+            std::string{op} + " refused before writing: entity id " +
+            std::to_string(*gap) + " is free while ids up to " +
+            std::to_string(highest) + " are live (" + std::to_string(holes) +
+            " deleted row(s) leave a gap), and the rows this adds must keep "
+            "the ids a contiguous 0..N-1 range" +
+            (rows ? " (it adds " + std::to_string(*rows) + ")" : std::string{}) +
+            ". Nothing was written. To add to this corpus, ingest its sources "
+            "and the new input into a new arena.");
+    }
+    entities.reorder_free_ids_lowest_first();
+    return {};
 }
 
 std::expected<std::vector<EntityId>, std::string>
@@ -1148,9 +1188,12 @@ ArenaSession::adopt_ingest(systems::IngestPipeline& pipeline,
     const uint64_t first_id = ix->live.front();
     const uint64_t block_start = sb.blob_heap_used;
     if (!contiguous || first_id * vb > block_start) {
+        // prepare_append() refuses gaps before the run, so reaching this
+        // means an invariant broke after the pipeline wrote.
         return std::unexpected(
-            "non-contiguous live entity ids prevent vector repack — "
-            "the arena was appended; reopen it to resynchronize");
+            "internal error: live entity ids are not contiguous after the "
+            "run (prepare_append should have refused) — the arena was "
+            "appended; reopen it to resynchronize");
     }
 
     // 2. Vector repack: one fresh block with every live entity's vector

@@ -408,6 +408,18 @@ private:
     /// Capture the pre-mutation session state (see IngestSnapshot).
     [[nodiscard]] IngestSnapshot take_ingest_snapshot() const;
 
+    /// Pre-write gate for an appending ingest (spec v1.1 STO-01, S0-08):
+    /// refuses, before anything is written, when the run could leave the
+    /// live entity ids other than a contiguous 0..N-1 range — the merge
+    /// repacks the canonical vector block (base + id * vec_bytes) and
+    /// cannot place rows around a gap. On success it orders free ids
+    /// lowest first, so the run fills any holes and then appends, and the
+    /// post-run contiguity check holds. `rows` is the exact number of rows
+    /// the run adds when known (INSERT: 1): a run that fills every hole is
+    /// allowed. Unknown (LOAD): any hole refuses. `op` names the statement.
+    [[nodiscard]] std::expected<void, std::string> prepare_append(
+        std::string_view op, std::optional<uint64_t> rows = std::nullopt);
+
     /// Shared tail of load_file/insert_node: adopt an already-run
     /// pipeline's outcome into the live session — repack vectors, merge
     /// texts + table, rebuild the entity index / graph / labels / text

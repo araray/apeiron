@@ -85,6 +85,13 @@ public:
     /// or std::nullopt if the arena is full.
     [[nodiscard]] std::optional<EntityId> allocate();
 
+    /// Make the next allocations hand out free ids lowest first (the order
+    /// a fresh open uses), whatever order earlier destroy() calls pushed
+    /// them in. An appending ingest calls this so a run over live ids
+    /// 0..N-1 receives N, N+1, … (spec v1.1 STO-01). Requires external
+    /// serialization: no concurrent allocate() or destroy().
+    void reorder_free_ids_lowest_first() { rebuild_free_stack(); }
+
     /// Destroy an entity, marking it dead and returning its ID to the free list.
     /// @returns true if the entity was alive and is now destroyed.
     bool destroy(EntityId id);
