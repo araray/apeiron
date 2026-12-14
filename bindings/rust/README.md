@@ -8,7 +8,9 @@ Safe, zero-dependency Rust bindings for the Apeiron engine's C API
 raw declarations live in `src/ffi.rs` and are **hand-written** — no bindgen,
 so no libclang prerequisite, but the declarations are kept in sync with
 `include/apeiron/bindings/apeiron_c.h` by hand (every item in `ffi.rs`
-names the header function and line range it mirrors).
+names the header function and line range it mirrors). The mirror is not
+complete: `aprn_graph_add_edge_full` (typed edges with conductivity) has
+no declaration yet, so Rust graphs carry only weight and length.
 
 ## Toolchain
 
@@ -159,13 +161,11 @@ guarded in the wrapper or documented on the method):
    does not match the implementation, which is all-or-nothing: any
    `offset + length` past the used heap returns 0 bytes. The wrapper
    maps that to `None`.
-3. `aprn_arena_open`'s header contract ("size_mb ignored if file exists
-   and read_only") does not match the implementation: `size_mb` is
-   validated regardless (0 is rejected), and reopening an 8 MiB arena
-   with a mismatched `size_mb` silently returns garbage blob/vector data
-   (superblock fields stay correct, so it fails quietly).
-   `Arena::open_read_only` therefore derives `size_mb` from the file's
-   actual length.
+3. *(Fixed in the engine.)* `aprn_arena_open` used to honour a stale
+   `size_mb` on reopen and serve garbage blob/vector data; it now derives
+   the mapping size from the existing file and ignores `size_mb`, as the
+   header says. `Arena::open_read_only` still derives `size_mb` from the
+   file's length, which is harmless.
 4. `aprn_hnsw_insert` signals failure with `UINT32_MAX` but never sets
    `aprn_last_error`, so the wrapper's message is a placeholder.
 5. Through the pure C API, a *successful* `aprn_hnsw_insert` is

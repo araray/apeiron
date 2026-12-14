@@ -69,9 +69,9 @@ mutation.
 | `HyperArena` | `HyperArena(path, size_mb=256, entity_capacity=1048576, create=True, read_only=False)`; `entities()`, `components()`; `blob_append`, `blob_read`, `blob_view(off, len)→uint8 ndarray`; `vector_view(eid)`, `vector_block()`; `flush(async_flush=False)`; props `entity_count`, `entity_capacity`, `embedding_dim`, `magic`, `path`, `read_only` |
 | `EntityManager` | `allocate()→id`, `destroy(id)→bool`, `is_alive(id)`, `live_entities()`, `count()` |
 | `ComponentRegistry` | `register_component(name, element_size, element_alignment)→id` (`None` on conflict, oversize name or an array that does not fit the dense region); `find`, `names`, `meta(id)`, `registered_count` |
-| `HNSWIndex` | `HNSWIndex(arena, dim=0, get_vector=None, max_nodes=0, m=0, ef_construction=0)`; `insert(eid)→node id` (`None` when the entity has no vector); `search(query, k)→[(eid, distance)]`; `set_ef_search`, `seed`; props `dim`, `node_count`, `metric` |
+| `HNSWIndex` | `HNSWIndex(arena, dim=0, M=0, ef_construction=0, ef_search=0, max_layers=6, seed=0, get_vector=None)`; `insert(eid)→node id` (`None` when the entity has no vector); `search(query, k)→[(eid, distance)]`; `set_ef_search`, `seed`; props `dim`, `node_count`, `metric` |
 | `Graph` | `Graph()` / `Graph(n)` — **not** a context manager (the ctypes one is); `add_edge(u, v, weight, length, type, conductivity)`, `add_directed_edge`, `remove_edge`, `neighbors`, `degree`, `has_edge`, `num_nodes`, `num_edges` (counts both half-edges), `ensure_nodes`, `common_neighbors` |
-| `Executor` | `Executor(graph, hnsw=None, arena=None, embed=None, embed_dim=0, embed_cmd='')`; `run(cql)→QueryResult` |
+| `Executor` | `Executor(graph, hnsw=None, arena=None, embed=None, embed_dim=0)`; `run(cql)→QueryResult` (an external `embed_cmd` is an `ArenaSession.open` option) |
 | `QueryResult` | `success`, `message`, `rows` (list of dicts, or one dict, or `None`), `format()→str`, `format_json()→str` |
 | `SchemaDiscoverer` | `SchemaDiscoverer(max_rows=1000, categorical_max_ratio=0.05, min_key_rows=2)`; `analyze(path)→SchemaMapping` (raises `RuntimeError` on unreadable files) |
 | `SchemaMapping` | `format`, `rows_sampled`, `primary_key`, `text_column`, `embedding_column`, `categorical_columns`, `metadata_columns`, `columns` (`ColumnStats`: `name`, `kind`, `rows_seen`, `null_count`, `distinct`, `all_unique`, `mean_len`, `max_len`, `array_len`, `array_len_consistent`), `emit_toml()` |
@@ -133,7 +133,7 @@ Two mechanisms, one per layer:
 
 - **In-process (nanobind).** Pass a callable to `ArenaSession.open(embed=…)`
   or `Executor(embed=…, embed_dim=…)`: every CQL `SEARCH` re-enters
-  Python with the chunk text and expects exactly `embed_dim` floats back.
+  Python with the query text and expects exactly `embed_dim` floats back.
   A `None` return is a graceful miss; a wrong-length return raises
   `ValueError` naming the callback contract. `HNSWIndex(get_vector=…)`
   is the same hook for index construction; results are cached per entity,
@@ -191,7 +191,7 @@ From `bindings/python` with pytest available:
 PYTHONPATH=. .venv-nb/bin/python -m pytest tests/ -q
 ```
 
-79 tests, all offline: library resolution and ctypes RAII, arena lifecycle,
+106 tests, all offline (they include the `apeiron.agent` suite): library resolution and ctypes RAII, arena lifecycle,
 entity manager and component registry, blob round-trips against raw
 file bytes, both binding layers over one library, HNSW attach/search
 and the callback cache, CQL round-trips with structured rows, the
@@ -203,8 +203,9 @@ through the package.
 
 ## Limitations
 
-- `HNSWIndex`'s constructor writes a fresh index header, so never
-  construct it over a read-only arena; attach after an ingest instead
+- `HNSWIndex`'s constructor attaches to an index already in the arena
+  and writes a fresh header only when there is none, so over a
+  read-only arena construct it only after an ingest has built the index
   (`HNSWIndex(arena)` with no `dim`).
 - `HyperArena.blob_read` copies; use `blob_view` for mapped bytes.
   Writable views exist only because the binding `const_cast`s after

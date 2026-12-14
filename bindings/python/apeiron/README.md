@@ -47,7 +47,7 @@ async def main():
 asyncio.run(main())
 ```
 
-`ArenaBackend` opens the arena read-only, replays the persisted edge store through `aprn_graph_add_edge_full`, rebuilds missing edges from HNSW kNN hits when needed, and exposes `schema()`, `cql(statement)`, `text(node_id)` and `close()`. `ApeironAgent` accepts any async `translator(prompt) -> str` callable in place of llmcore — this is how the tests drive the loop with fakes — plus `max_rounds` and `llm_config_path`.
+`ArenaBackend` opens the arena read-only, replays the persisted edge store through `aprn_graph_add_edge_full`, rebuilds edges from HNSW kNN hits only when the arena has no edge store (and at most `knn_rebuild_cap` = 20000 live entities), and exposes `schema()`, `cql(statement)`, `text(entity_id)` and `close()`. `ApeironAgent` accepts any async `translator(prompt) -> str` callable in place of llmcore — this is how the tests drive the loop with fakes — plus `max_rounds` and `llm_config_path`.
 
 ## Configuring a model
 
