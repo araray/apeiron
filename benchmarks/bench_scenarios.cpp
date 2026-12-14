@@ -762,7 +762,9 @@ std::vector<ScenarioReport> run_snapshot(const SnapshotParams& p) {
 // broadcast cost); a drain thread — the viz side — receives them through
 // IpcClient::poll, which stitches frames, decodes each payload and
 // applies it to a live snapshot. Throughput = timed deltas / wall time
-// from first timed send to the last apply (the join is the barrier).
+// of the engine-side send loop (first timed send to the last send); the
+// clock stops before the drain thread is joined, so the rate is what the
+// viewer keeps up with, not an end-to-end apply time.
 //
 // Distinct-pair scheme: with V nodes and index i < V*(V-1),
 // source = i % V, t = i / V, target = (source + 1 + t) % V is injective
