@@ -46,7 +46,8 @@ Uses `arena.size_mb` and `arena.entity_capacity`. A warning about `TopologyCompo
 
 ```text
 aprn ingest FILE|DIR|- [-o PATH] [--dim N] [--mapping FILE] [--text-col NAME]
-                       [--ext LIST] [--dry-run] [--chunk-size N]
+                       [--ext LIST] [--dry-run] [--partial] [--resume]
+                       [--chunk-size N]
                        [--chunk-overlap N] [--graph-k N]
                        [--embeddings MATRIX | --embed-cmd COMMAND]
                        [--emodel NAME] [--hnsw-params K=V,...]
@@ -62,6 +63,7 @@ aprn ingest FILE|DIR|- [-o PATH] [--dim N] [--mapping FILE] [--text-col NAME]
 | `--ext` | unset | Comma-separated extension filter for directory ingestion |
 | `--dry-run` | off | Validate and summarize without writing |
 | `--partial` | off | Ingest the rows that can be read and record the rest. By default a JSONL line that is not a record with a text field fails the whole ingest before anything is written, naming the line. With `--partial` such rows are skipped, a warning names the first, and the lineage run is marked `"partial": true` with one `rejection` line per row (source, `line N`, stage, reason). Refused with `--embeddings`, whose rows would shift onto the wrong text |
+| `--resume` | off | Continue an interrupted or repeated ingest into an existing arena. The [lineage ledger](../guides/ingestion.md#trace-passages-to-their-sources) is the checkpoint: sources whose digest a compatible earlier run recorded are skipped and the rest are ingested. A changed chunker or representation profile is refused. When every source is already recorded, the run prints which runs hold them and writes nothing. Refused with `--embeddings`, whose rows would shift |
 | `--chunk-size` | 512 | Target bytes per chunk |
 | `--chunk-overlap` | 64 | Reuse bytes from the preceding chunk |
 | `--graph-k` | 10 | HNSW hits requested per node when constructing the ingestion graph |

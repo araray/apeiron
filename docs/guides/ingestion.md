@@ -70,6 +70,8 @@ Every ingest appends one run to a companion file beside the arena, `PATH.lineage
 ./build/bin/aprn cite "$work/chunks.aprn" 0 3 --check-source
 ```
 
+A run publishes all or nothing, so a stopped or failed run leaves the arena as it was. To continue a large ingest in parts, ingest into the same arena with `--resume` (spec ING-03): the ledger serves as the checkpoint. A source whose digest an earlier run recorded is skipped when that run used the same chunker settings and a compatible representation profile; the others are ingested as a new run. If the arena's last run used another chunker or profile, resume is refused rather than mixing the two. An input already fully recorded is a receipt: `aprn ingest` names the runs that hold it and writes nothing. Matching is by content digest, so a renamed or reordered file is still recognized, and an edited one is ingested again as a new revision.
+
 `aprn cite` reports, per entity, `verified` when the arena text still matches the recorded digest. It reports `stale` when it does not, for example after the entity was deleted and its id reused, and `unknown` when no lineage exists. `--check-source` re-reads a plain-text source and reports `matches`, `changed` or `missing`. `--json` prints one object per entity. The exit status is 0 only when every citation is verified.
 
 The companion is optional: without it the arena reads as before, and citations are `unknown`. Copy it with the arena. Arenas ingested before lineage existed have none; re-ingest their sources to obtain citations.
