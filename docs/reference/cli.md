@@ -273,10 +273,19 @@ Reuses an executor until exit. `--automata` steps link-prediction scans on the d
 ## render
 
 ```text
-aprn render [PATH] [-w N | --width N] [-h N | --height N] [--no-color]
+aprn render [PATH] [-w N | --width N] [-h N | --height N] [--no-color] [--legend] [--describe]
 ```
 
 Supply the path positionally. Width and height are **dot** counts, default 160 × 80. Use multiples of 2 and 4 respectively. ANSI colors are on by default. This command opens a session with default settings, It skips `--config`. The graph comes from the arena's persisted [edge store](../design/storage.md#edge-store); only an arena without one falls back to an HNSW rebuild with the default `graph_k = 10`.
+
+Edge types read without color: an HNSW proximity edge or a Physarum route is a solid line, a declared relation (`Original`, `Manual`) is drawn as paired marks, and a proposed link (`Hallucinated`) as dots. `--legend` prints these meanings under the canvas. Canvas distance comes from a force layout and is not a measured distance.
+
+`--describe` prints a plain-text equivalent instead of the canvas, readable by a screen reader:
+
+- node and edge counts, and edges by relation with their line shape;
+- components, the largest sizes and isolated nodes;
+- community sizes and the highest-degree nodes;
+- up to 50 edges, one per line, as `node A and node B: TYPE, shape, weight W`. A one-sided edge reads `node A to node B`.
 
 ## resize
 
