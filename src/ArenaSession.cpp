@@ -518,7 +518,61 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
             &session.arena_->components());
     }
 
+    // Identity (ARC-01): every result the session's executor returns is
+    // stamped with the generation it was admitted at.
+    session.identity_ = std::make_unique<IdentityState>();
+    session.identity_->graph = session.graph_.get();
+    session.identity_->committed = session.committed_.get();
+    session.identity_->labels = session.communities_.get();
+    session.identity_->index = session.entity_index_.get();
+    session.identity_->source = graph_source_name(session.graph_source_);
+    IdentityState* id_state = session.identity_.get();
+    session.exec_ctx_.generation = [id_state] { return id_state->refresh().generation; };
+
     return session;
+}
+
+SessionIdentity ArenaSession::IdentityState::refresh() {
+    SessionIdentity now;
+    now.graph_source = source;
+    now.graph_revision = graph ? graph->revision() : 0;
+    now.committed_revision = committed ? committed->revision() + 1 : 0;
+    now.labels_digest = labels ? identity_digest(*labels) : 0;
+    if (index) {
+        now.live_rows = index->live.size();
+        now.live_digest = identity_digest(index->live);
+        now.vector_base = index->vector_base;
+    }
+    if (last.generation == 0 || !now.same_state(last)) {
+        now.generation = last.generation + 1;
+        last = now;
+    }
+    return last;
+}
+
+SessionIdentity ArenaSession::identity() const {
+    return identity_ ? identity_->refresh() : SessionIdentity{};
+}
+
+std::shared_ptr<const PinnedView> ArenaSession::pin() const {
+    if (!identity_) return nullptr;
+    const SessionIdentity id = identity_->refresh();
+    if (identity_->pinned && identity_->pinned->generation() == id.generation) {
+        return identity_->pinned;
+    }
+    auto data = std::make_shared<PinnedView::Data>();
+    data->identity = id;
+    data->graph = *graph_;
+    data->communities = *communities_;
+    data->live = entity_index_->live;
+    data->to_node = entity_index_->to_node;
+    data->text_table = *text_offsets_;
+    data->text_entry_for_node = *text_entry_for_node_;
+    data->text_base = entity_index_->text_base;
+    data->embed_dim = embed_dim_;
+    data->arena = arena_.get();
+    identity_->pinned = std::make_shared<const PinnedView>(std::move(data));
+    return identity_->pinned;
 }
 
 // ---------------------------------------------------------------------------

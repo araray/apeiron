@@ -1141,6 +1141,10 @@ NB_MODULE(_native, m) {
         .def_prop_ro("message", [](const aq::QueryResult& r) {
             return r.message;
         })
+        .def_prop_ro("generation", [](const aq::QueryResult& r) {
+            return r.generation;
+        }, "Generation of the session state the statement read (spec "
+           "ARC-01); 0 when the executor does not track one")
         .def("format", &aq::QueryResult::format,
              "Human-rendered result text (the TUI formatting)")
         .def("format_json", &aq::QueryResult::format_json,
@@ -1478,6 +1482,28 @@ NB_MODULE(_native, m) {
             return &*s.exec;
         }, "Lazy CQL executor over the session context",
             nb::rv_policy::reference_internal)
+        .def("identity", [](PySession& s) {
+            const auto id = s.get().identity();
+            nb::dict d;
+            d["generation"] = id.generation;
+            d["graph_source"] = id.graph_source;
+            d["graph_revision"] = id.graph_revision;
+            d["committed_revision"] = id.committed_revision;
+            d["labels_digest"] = id.labels_digest;
+            d["live_rows"] = id.live_rows;
+            d["live_digest"] = id.live_digest;
+            d["vector_base"] = id.vector_base;
+            return d;
+        }, "The identity of the session's readable state (spec ARC-01): "
+           "the generation advances whenever the graph, labels or live "
+           "rows change")
+        .def("pinned_executor", [](PySession& s) {
+            return new aq::Executor(s.get().pin()->read_context());
+        }, nb::keep_alive<0, 1>(),
+           "A read-only executor over an immutable copy of the session's "
+           "current state (spec ARC-01, T05): later changes never alter "
+           "its answers, every effect is refused, and results carry the "
+           "pinned generation. Keeps the session alive")
         .def("run", [](PySession& s, std::string_view query) {
             if (!s.exec) {
                 s.exec.emplace(s.get().executor_context());

@@ -88,6 +88,16 @@ public:
     /// Construct a graph with the given number of nodes (no edges).
     explicit Graph(uint32_t num_nodes);
 
+    // A copy or move keeps the source's revision. Assigning INTO a graph
+    // replaces its content, so its revision moves past both its own and
+    // the source's: equal revisions of one object always mean equal
+    // content (ARC-01; e.g. the session's committed = working publish).
+    Graph(const Graph&) = default;
+    Graph(Graph&&) noexcept = default;
+    Graph& operator=(const Graph& other);
+    Graph& operator=(Graph&& other) noexcept;
+    ~Graph() = default;
+
     // -- Node management ------------------------------------------------------
 
     /// Current number of nodes.
@@ -184,6 +194,13 @@ public:
     /// Clear all edges (keep nodes).
     void clear_edges();
 
+    /// Revision (spec ARC-01): bumped by every call that changes, or hands
+    /// out mutable access to, nodes or edges (add/remove/update, clear,
+    /// neighbors_mut, for_each_edge_mut, set_entity_map). Equal revisions
+    /// of one graph object mean equal content; a copy keeps the revision
+    /// it was taken at. Pinned views key their copies on it.
+    [[nodiscard]] uint64_t revision() const noexcept { return revision_; }
+
     /// Clear everything (nodes and edges).
     void clear();
 
@@ -200,6 +217,9 @@ private:
 
     /// Total number of directed half-edges.
     std::size_t edge_count_ = 0;
+
+    /// See revision().
+    uint64_t revision_ = 0;
 
     /// Optional node→entity ID mapping (sized to num_nodes or empty).
     std::vector<EntityId> entity_map_;

@@ -27,6 +27,7 @@
 #include "apeiron/core/HNSWIndex.hpp"
 #include "apeiron/core/HyperArena.hpp"
 #include "apeiron/core/Types.hpp"
+#include "apeiron/PinnedView.hpp"
 #include "apeiron/query/Executor.hpp"
 #include "apeiron/systems/Ingest.hpp"
 #include "apeiron/systems/Louvain.hpp"
@@ -247,6 +248,16 @@ public:
 
     /// Short name of a GraphSource ("loaded", "committed-empty", ...).
     [[nodiscard]] static const char* graph_source_name(GraphSource s) noexcept;
+
+    /// The identity of the readable state now (spec ARC-01): advances the
+    /// generation when the graph, committed set, labels or live rows
+    /// changed since the last call. See PinnedView.hpp.
+    [[nodiscard]] SessionIdentity identity() const;
+
+    /// An immutable copy of the readable state for read-only work off the
+    /// owner (spec ARC-01, T05). Reused while the generation is unchanged.
+    /// Must not outlive the session (vector/text bytes stay in its arena).
+    [[nodiscard]] std::shared_ptr<const PinnedView> pin() const;
 
     /// The committed relation set, or nullptr on a read-only session.
     [[nodiscard]] const core::Graph* committed_graph() const noexcept {
@@ -488,6 +499,21 @@ private:
     Options opts_;
 
     query::ExecutorContext exec_ctx_;
+
+    // Identity tracking (ARC-01). Heap-indirected like graph_: the
+    // executor context's generation callback captures its address.
+    struct IdentityState {
+        const core::Graph* graph = nullptr;
+        const core::Graph* committed = nullptr;
+        const std::vector<uint32_t>* labels = nullptr;
+        const EntityIndex* index = nullptr;
+        const char* source = "";
+        SessionIdentity last{};          ///< generation 0 = never computed
+        std::shared_ptr<const PinnedView> pinned;  ///< Cache for pin()
+
+        SessionIdentity refresh();
+    };
+    std::unique_ptr<IdentityState> identity_;
 };
 
 // ---------------------------------------------------------------------------

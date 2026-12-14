@@ -184,6 +184,10 @@ struct QueryResult {
         LayoutResult                ///< LAYOUT coordinates
     > data;
 
+    /// Generation of the state the statement was admitted against (spec
+    /// ARC-01); 0 when the context does not track one.
+    uint64_t generation = 0;
+
     /// Format the result as a human-readable string for the TUI.
     [[nodiscard]] std::string format() const;
 
@@ -327,6 +331,11 @@ struct ExecutorContext {
     std::stop_token stop{};
     uint64_t deadline_ms = 0;
 
+    /// The generation of the state a statement reads (spec ARC-01), read
+    /// at admission and stamped on QueryResult::generation. Sessions and
+    /// pinned views set it; unset leaves results at 0 ("unknown").
+    std::function<uint64_t()> generation;
+
     /// Graph-structure rerank weight for NEAREST (T1B-11 CH→HNSW feedback
     /// loop): adjusted score = distance − weight·bonus(edge type from
     /// the query node), Hallucinated links weighted highest. Wired from
@@ -466,6 +475,9 @@ public:
 
 private:
     ExecutorContext ctx_;
+
+    /// execute() minus the generation stamp.
+    [[nodiscard]] QueryResult execute_admitted(const Statement& stmt);
 
     /// The running statement's control (set by execute()).
     core::OpControl op_{};

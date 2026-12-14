@@ -375,6 +375,7 @@ add_library(apeiron_core_obj OBJECT
 
     # v0.9.0: Audit remediation — shared init helper, background automata
     src/ArenaSession.cpp
+    src/PinnedView.cpp
     src/systems/AutomataRunner.cpp
 )
 

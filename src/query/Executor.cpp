@@ -1100,6 +1100,10 @@ std::string QueryResult::format_json() const {
     w.end_array();
     w.key("message");
     w.value(message);
+    if (generation != 0) {  // ARC-01: only contexts that track state
+        w.key("generation");
+        w.value(generation);
+    }
     w.end_object();
     return w.take();
 }
@@ -1115,6 +1119,15 @@ QueryResult Executor::run(std::string_view query) {
 }
 
 QueryResult Executor::execute(const Statement& stmt) {
+    // ARC-01: the generation is read at admission, before the statement
+    // runs, so a result names the state it read even if it then changed it.
+    const uint64_t generation = ctx_.generation ? ctx_.generation() : 0;
+    QueryResult result = execute_admitted(stmt);
+    result.generation = generation;
+    return result;
+}
+
+QueryResult Executor::execute_admitted(const Statement& stmt) {
     const EffectMask denied = statement_effects(stmt) &
                               static_cast<EffectMask>(~ctx_.permitted_effects);
     if (denied != kNoEffects) {

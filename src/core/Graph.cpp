@@ -14,17 +14,47 @@ namespace apeiron::core {
 
 Graph::Graph(uint32_t num_nodes) : adj_(num_nodes) {}
 
+Graph &Graph::operator=(const Graph &other) {
+  if (this != &other) {
+    const uint64_t next = std::max(revision_, other.revision_) + 1;
+    adj_ = other.adj_;
+    edge_count_ = other.edge_count_;
+    entity_map_ = other.entity_map_;
+    cn_stamp_.clear();
+    cn_stamp_seq_ = 0;
+    revision_ = next;
+  }
+  return *this;
+}
+
+Graph &Graph::operator=(Graph &&other) noexcept {
+  if (this != &other) {
+    const uint64_t next = std::max(revision_, other.revision_) + 1;
+    adj_ = std::move(other.adj_);
+    edge_count_ = other.edge_count_;
+    entity_map_ = std::move(other.entity_map_);
+    cn_stamp_.clear();
+    cn_stamp_seq_ = 0;
+    revision_ = next;
+    other.edge_count_ = 0;
+    ++other.revision_;
+  }
+  return *this;
+}
+
 // ---- Node management --------------------------------------------------------
 
 uint32_t Graph::add_node() {
   auto id = static_cast<uint32_t>(adj_.size());
   adj_.emplace_back();
+  ++revision_;
   return id;
 }
 
 void Graph::ensure_nodes(uint32_t n) {
   if (n > adj_.size()) {
     adj_.resize(n);
+    ++revision_;
   }
 }
 
@@ -72,6 +102,7 @@ bool Graph::add_directed_edge(uint32_t u, uint32_t v, float weight,
     match->conductivity = conductivity;
     match->length = length;
     match->type = type;
+    ++revision_;
     return true;
   }
   // Insert new half-edge
@@ -83,6 +114,7 @@ bool Graph::add_directed_edge(uint32_t u, uint32_t v, float weight,
       .type = type,
   });
   ++edge_count_;
+  ++revision_;
   return true;
 }
 
@@ -114,6 +146,7 @@ bool Graph::remove_directed_edge(uint32_t u, uint32_t v) {
   }
   adj_[u].pop_back();
   --edge_count_;
+  ++revision_;
   return true;
 }
 
@@ -136,6 +169,7 @@ std::span<HalfEdge> Graph::neighbors_mut(uint32_t node) {
   if (node >= adj_.size()) {
     throw std::out_of_range("Graph::neighbors_mut: node ID out of range");
   }
+  ++revision_;  // the caller may write through the span
   return adj_[node];
 }
 
@@ -157,6 +191,7 @@ void Graph::for_each_edge(
 }
 
 void Graph::for_each_edge_mut(std::function<void(uint32_t, HalfEdge &)> fn) {
+  ++revision_;
   for (uint32_t u = 0; u < adj_.size(); ++u) {
     for (auto &e : adj_[u]) {
       fn(u, e);
@@ -207,6 +242,7 @@ std::vector<uint32_t> Graph::common_neighbors(uint32_t u, uint32_t v) const {
 }
 
 void Graph::clear_edges() {
+  ++revision_;
   for (auto &adj : adj_) {
     adj.clear();
   }
@@ -214,6 +250,7 @@ void Graph::clear_edges() {
 }
 
 void Graph::clear() {
+  ++revision_;
   adj_.clear();
   edge_count_ = 0;
   entity_map_.clear();
@@ -222,6 +259,7 @@ void Graph::clear() {
 // ---- Entity mapping ---------------------------------------------------------
 
 void Graph::set_entity_map(uint32_t node, EntityId eid) {
+  ++revision_;
   if (node >= entity_map_.size()) {
     entity_map_.resize(node + 1, kInvalidEntity);
   }
