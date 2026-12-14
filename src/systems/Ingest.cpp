@@ -2346,6 +2346,13 @@ IngestPipeline::ingest_structured(
                (why == core::StopReason::Cancelled ? "cancelled" : "deadline") +
                ") " + where + "; the arena is unchanged";
     };
+    // A failure before the text table publishes rewinds this run's blobs
+    // the same way, so a failed run leaves the heap counter where it was
+    // (review 7fea3c6 finding 01: a failed append must not change the file).
+    const auto abandon = [&](std::string why) -> std::string {
+        arena_.blob_rewind(blob_used_at_start);
+        return why + "; the arena is unchanged";
+    };
     if (auto s = stopped("after chunking")) return std::unexpected(*s);
 
     const std::size_t vec_bytes =
@@ -2426,8 +2433,8 @@ IngestPipeline::ingest_structured(
             failed_chunk.load(std::memory_order_relaxed);
         if (auto s = stopped("while embedding")) return std::unexpected(*s);
         if (failed != std::numeric_limits<uint32_t>::max()) {
-            return std::unexpected("Embedding failed at chunk " +
-                                   std::to_string(failed));
+            return std::unexpected(abandon("Embedding failed at chunk " +
+                                           std::to_string(failed)));
         }
         result.structured_vectors = structured_chunks;
 
@@ -2440,8 +2447,8 @@ IngestPipeline::ingest_structured(
                 std::span<const float>{vec, static_cast<std::size_t>(dim)});
             auto vec_off = arena_.blob_append(vec_span);
             if (!vec_off) {
-                return std::unexpected("Blob heap full at chunk " +
-                                       std::to_string(i) + " (vector)");
+                return std::unexpected(abandon("Blob heap full at chunk " +
+                                       std::to_string(i) + " (vector)"));
             }
         }
     } else {
@@ -2460,8 +2467,8 @@ IngestPipeline::ingest_structured(
                 std::memcpy(vec_buf.data(), doc.embedding.data(), vec_bytes);
                 ++result.structured_vectors;
             } else if (!embedder_->embed(all_chunks[i].text, vec_buf)) {
-                return std::unexpected("Embedding failed at chunk " +
-                                       std::to_string(i));
+                return std::unexpected(abandon("Embedding failed at chunk " +
+                                               std::to_string(i)));
             }
 
             // Store the vector in the blob heap
@@ -2469,8 +2476,8 @@ IngestPipeline::ingest_structured(
                 std::span<const float>{vec_buf.data(), dim});
             auto vec_off = arena_.blob_append(vec_span);
             if (!vec_off) {
-                return std::unexpected("Blob heap full at chunk " +
-                                       std::to_string(i) + " (vector)");
+                return std::unexpected(abandon("Blob heap full at chunk " +
+                                       std::to_string(i) + " (vector)"));
             }
         }
     }
@@ -2491,8 +2498,8 @@ IngestPipeline::ingest_structured(
         auto text_len = static_cast<uint32_t>(all_chunks[i].text.size());
         auto text_off = arena_.blob_append(all_chunks[i].text);
         if (!text_off) {
-            return std::unexpected("Blob heap full at chunk " +
-                                   std::to_string(i) + " (text)");
+            return std::unexpected(abandon("Blob heap full at chunk " +
+                                   std::to_string(i) + " (text)"));
         }
         text_offsets.push_back({rel_offset, text_len, 0});
     }
@@ -2506,7 +2513,7 @@ IngestPipeline::ingest_structured(
             text_offsets.data(), text_offsets.size()});
         auto table_off = arena_.blob_append(table_bytes);
         if (!table_off) {
-            return std::unexpected("Blob heap full (text offset table)");
+            return std::unexpected(abandon("Blob heap full (text offset table)"));
         }
         auto& sb = arena_.superblock();
         sb.embedding_dim = dim;
