@@ -1205,6 +1205,8 @@ NB_MODULE(_native, m) {
                             d["conductivity"] = row.conductivity;
                             d["type"] = apeiron::util::edge_type_name(
                                 row.type);
+                            d["key"] = aq::relation_key_hex(row.key);
+                            d["suppressed"] = row.suppressed;
                             out.append(d);
                         }
                         return out;

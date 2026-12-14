@@ -323,9 +323,9 @@ CurationResult link(ArenaSession& session, EntityId a, EntityId b,
         return std::unexpected(nodes.error());
     }
 
-    // A same-target half-edge carrying a DIFFERENT type (e.g. the HNSW
-    // k-NN edge) is replaced in place by the graph's update-in-place
-    // rule — the manual link overrides a derived edge of the same pair.
+    // A derived relation on the same pair (e.g. the HNSW k-NN edge) is kept
+    // underneath (spec v1.1 GRA-01): the manual link outranks it and is
+    // the visible half-edge, and UNLINK severs both.
     const float length = 1.0f / (1.0f + weight);
     bool inserted = false;
     session.apply_relation_delta([&](core::Graph& g, bool is_committed) {

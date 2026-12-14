@@ -218,10 +218,12 @@ EdgeStore::SaveResult EdgeStore::save_graph(HyperArena& arena,
         return res;
     }
 
-    // 1. Collect every directed half-edge, deduplicated by (src, dst, type).
+    // 1. Collect every directed relation, visible and suppressed (spec
+    //    v1.1 GRA-01: coexisting relations persist), deduplicated by
+    //    (src, dst, type).
     std::vector<Record> recs;
-    recs.reserve(graph.num_edges());
-    graph.for_each_edge([&recs](uint32_t src, const HalfEdge& e) {
+    recs.reserve(graph.num_edges() + graph.num_suppressed());
+    const auto collect = [&recs](uint32_t src, const HalfEdge& e) {
         recs.push_back(Record{
             .src = src,
             .dst = e.target,
@@ -231,12 +233,17 @@ EdgeStore::SaveResult EdgeStore::save_graph(HyperArena& arena,
             .type = e.type,
             ._pad = {},
         });
-    });
+    };
+    graph.for_each_edge(collect);
+    graph.for_each_suppressed(collect);
     const auto raw = static_cast<uint64_t>(recs.size());
+    // Within a pair, ascending precedence: the visible relation is written
+    // last, so a reader whose last record wins (builds before GRA-01) still
+    // sees the relation this build shows.
     const auto by_triple = [](const Record& a, const Record& b) {
         if (a.src != b.src) return a.src < b.src;
         if (a.dst != b.dst) return a.dst < b.dst;
-        return static_cast<uint8_t>(a.type) < static_cast<uint8_t>(b.type);
+        return relation_precedence(a.type) < relation_precedence(b.type);
     };
     std::sort(recs.begin(), recs.end(), by_triple);
     const auto same_triple = [](const Record& a, const Record& b) {

@@ -67,7 +67,24 @@ struct EdgeRow {
     float    weight     = 0.0f;
     float    conductivity = 0.0f;
     uint8_t  type       = 0;      ///< EdgeType enum value
+    uint64_t key        = 0;      ///< Stable relation key (spec v1.1 GRA-01)
+    std::string suppressed{};     ///< Other relation types on the arc, '+'-joined
 };
+
+/// The row for one relation arc: its stable key (entity ids when both
+/// endpoints map to entities, symmetric when the reverse arc carries the
+/// same relation type) and, for a visible arc, the relation types it
+/// suppresses, highest precedence first ("manual+hnsw"); for a suppressed
+/// relation, "by " and the visible type.
+/// A relation key as 16 lowercase hex digits.
+[[nodiscard]] std::string relation_key_hex(uint64_t key);
+
+[[nodiscard]] EdgeRow make_edge_row(const core::Graph& g, uint32_t src, const core::HalfEdge& e,
+                                    bool visible = true);
+
+/// Whether a table lists the arc src -> e.target: a symmetric relation
+/// once, from its lower endpoint; a one-sided relation always.
+[[nodiscard]] bool lists_arc(const core::Graph& g, uint32_t src, const core::HalfEdge& e);
 
 /// A cluster/Reeb node result row.
 struct ClusterRow {

@@ -36,6 +36,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <span>
 #include <vector>
 
@@ -54,6 +55,32 @@ enum class EdgeType : uint8_t {
     Physarum     = 3,  ///< Emerged as high-conductivity path from Physarum solver
     Manual       = 4,  ///< Human curation link (`aprn link`, T2-11)
 };
+
+/// Which relation of a directed pair the analytic view sees (spec v1.1
+/// GRA-01 and "Typed composition"): relations of different types on one
+/// pair coexist, and the highest precedence is visible. Curated links
+/// outrank declared input relations, which outrank solver-reinforced,
+/// geometric and proposed ones: Manual 4, Original 3, Physarum 2, HNSW 1,
+/// Hallucinated 0.
+[[nodiscard]] constexpr int relation_precedence(EdgeType t) noexcept {
+    switch (t) {
+        case EdgeType::Manual:       return 4;
+        case EdgeType::Original:     return 3;
+        case EdgeType::Physarum:     return 2;
+        case EdgeType::HNSW:         return 1;
+        case EdgeType::Hallucinated: return 0;
+    }
+    return 0;
+}
+
+/// Stable relation key (spec v1.1 GRA-01): 64-bit FNV-1a over a versioned
+/// tuple of scope, endpoints, relation type and direction. A symmetric
+/// relation canonicalizes its endpoints (smaller first), so both arcs get
+/// one key; a directed relation keeps its order. The scope says whether
+/// the endpoints are entity ids (stable across rebuilds) or graph node
+/// ids. The same inputs give the same key in every build.
+[[nodiscard]] uint64_t relation_key(uint64_t a, uint64_t b, EdgeType type, bool symmetric,
+                                    bool entity_scope) noexcept;
 
 // ---- Edge and neighbor entries ---------------------------------------------
 
@@ -140,10 +167,14 @@ public:
     /// Add a directed half-edge from u to v.
     /// Use add_edge() for undirected graphs (adds both directions).
     ///
-    /// Duplicate guard: an exact (u, v, type) match skips the call.
-    /// @returns true when the half-edge was inserted or updated (a
-    ///          same-target entry with a different type got the new
-    ///          metadata), false when it was an exact duplicate.
+    /// Relations of different types on one pair coexist (spec v1.1
+    /// GRA-01): the one with the highest relation_precedence() is the
+    /// visible half-edge, and the others are kept as suppressed relations
+    /// (see suppressed()). A repeat of a (u, v, type) relation already
+    /// present, visible or suppressed, changes nothing: a repeated
+    /// observation never overwrites a relation.
+    /// @returns true when a relation was added (visible or suppressed),
+    ///          false when it was a repeat.
     bool add_directed_edge(uint32_t u, uint32_t v,
                            float weight = 1.0f,
                            float length = 1.0f,
@@ -153,9 +184,29 @@ public:
     /// Check if a directed edge from u to v exists.
     [[nodiscard]] bool has_edge(uint32_t u, uint32_t v) const;
 
-    /// Remove a directed edge from u to v (if exists).
-    /// Returns true if the edge was found and removed.
+    /// Remove the visible directed relation from u to v, if any. When the
+    /// pair holds suppressed relations, the one with the highest precedence
+    /// becomes visible, so a loop until false removes every relation.
+    /// Returns true if a relation was removed.
     bool remove_directed_edge(uint32_t u, uint32_t v);
+
+    /// Remove the (u, v, type) relation, visible or suppressed; a removed
+    /// visible relation is replaced as in remove_directed_edge().
+    /// Returns true if it was present.
+    bool remove_relation(uint32_t u, uint32_t v, EdgeType type);
+
+    /// The relations on the directed pair (u, v) that the visible half-edge
+    /// suppresses, in no particular order; empty when there are none.
+    [[nodiscard]] std::span<const HalfEdge> suppressed(uint32_t u, uint32_t v) const;
+
+    /// Number of suppressed relations in the whole graph (not counted by
+    /// num_edges(), which counts visible half-edges).
+    [[nodiscard]] std::size_t num_suppressed() const noexcept { return suppressed_count_; }
+
+    /// Visit every suppressed relation as (source, half_edge), in
+    /// (source, target) order.
+    void for_each_suppressed(
+        const std::function<void(uint32_t src, const HalfEdge& e)>& fn) const;
 
     /// Remove an undirected edge between u and v (both directions).
     /// Returns true if at least one direction was found and removed.
@@ -217,6 +268,11 @@ private:
 
     /// Total number of directed half-edges.
     std::size_t edge_count_ = 0;
+
+    /// Suppressed relations per directed pair, keyed (u << 32) | v. A pair
+    /// has an entry only while it also has a visible half-edge.
+    std::map<uint64_t, std::vector<HalfEdge>> suppressed_;
+    std::size_t suppressed_count_ = 0;
 
     /// See revision().
     uint64_t revision_ = 0;

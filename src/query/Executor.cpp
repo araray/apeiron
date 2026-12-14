@@ -691,7 +691,7 @@ std::vector<std::string> csv_row(const NodeRow& r) {
 std::vector<std::string> csv_row(const EdgeRow& r) {
     return {std::to_string(r.source), std::to_string(r.target),
             util::json_number(r.weight), util::json_number(r.conductivity),
-            util::edge_type_name(r.type)};
+            util::edge_type_name(r.type), relation_key_hex(r.key), r.suppressed};
 }
 
 /// CSV cells of a cluster row (members joined with ';').
@@ -771,6 +771,7 @@ std::string QueryResult::format() const {
                     << std::setw(8) << d[i].target
                     << std::setw(10) << std::fixed << std::setprecision(3) << d[i].weight
                     << std::setw(12) << edge_type_str(static_cast<core::EdgeType>(d[i].type))
+                    << (d[i].suppressed.empty() ? "" : "suppresses " + d[i].suppressed)
                     << "\n";
             if (d.size() > shown)
                 oss << "  ... and " << (d.size() - shown) << " more\n";
@@ -851,6 +852,7 @@ std::string QueryResult::format() const {
                         << std::setw(8) << d.edges[i].target
                         << std::setw(10) << std::fixed << std::setprecision(3) << d.edges[i].weight
                         << std::setw(12) << edge_type_str(static_cast<core::EdgeType>(d.edges[i].type))
+                        << (d.edges[i].suppressed.empty() ? "" : "suppresses " + d.edges[i].suppressed)
                         << "\n";
                 if (d.edges.size() > shown_e)
                     oss << "  ... and " << (d.edges.size() - shown_e) << " more\n";
@@ -900,6 +902,8 @@ std::string edge_row_json(const EdgeRow& r) {
     w.value(r.weight);
     w.value(r.conductivity);
     w.value(util::edge_type_name(r.type));
+    w.value(relation_key_hex(r.key));
+    w.value(r.suppressed);
     w.end_array();
     return w.take();
 }
@@ -1052,7 +1056,7 @@ std::string QueryResult::format_json() const {
             for (const auto& r : d) rows.push_back(node_row_json(r));
         } else if constexpr (std::is_same_v<T, std::vector<EdgeRow>>) {
             columns = {"source", "target", "weight", "conductivity",
-                       "type"};
+                       "type", "key", "suppressed"};
             rows.reserve(d.size());
             for (const auto& r : d) rows.push_back(edge_row_json(r));
         } else if constexpr (std::is_same_v<T, std::vector<ClusterRow>>) {
@@ -1229,6 +1233,70 @@ uint64_t requested_rows(const Statement& stmt) {
 }
 
 } // namespace
+
+namespace {
+
+bool reverse_has_type(const core::Graph& g, uint32_t src, const core::HalfEdge& e) {
+    if (src == e.target) return true;
+    for (const auto& r : g.neighbors(e.target)) {
+        if (r.target == src) {
+            if (r.type == e.type) return true;
+            break;
+        }
+    }
+    for (const auto& r : g.suppressed(e.target, src)) {
+        if (r.type == e.type) return true;
+    }
+    return false;
+}
+
+} // namespace
+
+std::string relation_key_hex(uint64_t key) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(16, '0');
+    for (int i = 15; i >= 0; --i, key >>= 4) out[static_cast<std::size_t>(i)] = kHex[key & 0xf];
+    return out;
+}
+
+bool lists_arc(const core::Graph& g, uint32_t src, const core::HalfEdge& e) {
+    return src <= e.target || !reverse_has_type(g, src, e);
+}
+
+EdgeRow make_edge_row(const core::Graph& g, uint32_t src, const core::HalfEdge& e,
+                      bool visible) {
+    const bool symmetric = reverse_has_type(g, src, e);
+    const EntityId a = g.node_entity(src);
+    const EntityId b = g.node_entity(e.target);
+    const bool entity_scope = a != kInvalidEntity && b != kInvalidEntity;
+    EdgeRow row{.source = src, .target = e.target,
+                .weight = e.weight, .conductivity = e.conductivity,
+                .type = static_cast<uint8_t>(e.type),
+                .key = core::relation_key(entity_scope ? a : src,
+                                          entity_scope ? b : e.target, e.type,
+                                          symmetric, entity_scope),
+                .suppressed = {}};
+    if (!visible) {
+        // A suppressed relation names the visible one above it.
+        for (const auto& v : g.neighbors(src)) {
+            if (v.target == e.target) {
+                row.suppressed = "by " + util::edge_type_name(static_cast<uint8_t>(v.type));
+                break;
+            }
+        }
+        return row;
+    }
+    std::vector<core::EdgeType> hidden;
+    for (const auto& h : g.suppressed(src, e.target)) hidden.push_back(h.type);
+    std::sort(hidden.begin(), hidden.end(), [](core::EdgeType x, core::EdgeType y) {
+        return core::relation_precedence(x) > core::relation_precedence(y);
+    });
+    for (const auto t : hidden) {
+        if (!row.suppressed.empty()) row.suppressed += '+';
+        row.suppressed += util::edge_type_name(static_cast<uint8_t>(t));
+    }
+    return row;
+}
 
 QueryResult Executor::limit_refusal(std::string_view query, uint32_t begin, uint32_t end,
                                     std::string message, std::string expected,
@@ -1433,11 +1501,9 @@ QueryResult Executor::exec_select(const SelectStmt& stmt) {
     if (stmt.source == SelectSource::Edges) {
         std::vector<EdgeRow> rows;
         g.for_each_edge([&](uint32_t src, const core::HalfEdge& e) {
-            if (src > e.target) return;
+            if (!lists_arc(g, src, e)) return;
             if (stmt.where && !eval_edge_condition(*stmt.where, src, e)) return;
-            rows.push_back(EdgeRow{.source = src, .target = e.target,
-                                   .weight = e.weight, .conductivity = e.conductivity,
-                                   .type = static_cast<uint8_t>(e.type)});
+            rows.push_back(make_edge_row(g, src, e));
         });
         if (stmt.has_aggregates() || !stmt.group_by.empty()) {
             if (auto err = validate_agg_items(
@@ -2379,9 +2445,11 @@ QueryResult Executor::exec_match(const MatchStmt& stmt) {
     // Rows reuse the edge table: SRC DST WEIGHT TYPE. Directed patterns list
     // every half-edge; undirected patterns show each pair once with the
     // lower endpoint first (the SELECT FROM edges rule).
+    // A typed pattern also reaches relations that a higher-precedence
+    // relation on the same arc suppresses (spec v1.1 GRA-01: they coexist).
     std::vector<EdgeRow> rows;
-    g.for_each_edge([&](uint32_t src, const core::HalfEdge& e) {
-        if (!stmt.directed && src > e.target) return;
+    const auto consider = [&](uint32_t src, const core::HalfEdge& e, bool visible) {
+        if (!stmt.directed && !lists_arc(g, src, e)) return;
         if (stmt.has_type && !ascii_iequals(edge_type_str(e.type), stmt.edge_type)) {
             return;
         }
@@ -2390,11 +2458,13 @@ QueryResult Executor::exec_match(const MatchStmt& stmt) {
                 stmt.src_var, stmt.dst_var, stmt.edge_var)) {
             return;
         }
-        rows.push_back(EdgeRow{
-            .source = src, .target = e.target,
-            .weight = e.weight, .conductivity = e.conductivity,
-            .type = static_cast<uint8_t>(e.type)});
-    });
+        rows.push_back(make_edge_row(g, src, e, visible));
+    };
+    g.for_each_edge([&](uint32_t src, const core::HalfEdge& e) { consider(src, e, true); });
+    if (stmt.has_type) {
+        g.for_each_suppressed(
+            [&](uint32_t src, const core::HalfEdge& e) { consider(src, e, false); });
+    }
     apply_paging(rows, stmt.limit, 0);
 
     return QueryResult{.success = true,
@@ -2442,7 +2512,7 @@ QueryResult Executor::exec_export(const ExportStmt& stmt) {
                 for (const auto& r : d) csv_rows.push_back(csv_row(r));
             } else if constexpr (std::is_same_v<T, std::vector<EdgeRow>>) {
                 header = {"source", "target", "weight", "conductivity",
-                           "type"};
+                           "type", "key", "suppressed"};
                 csv_rows.reserve(d.size());
                 for (const auto& r : d) csv_rows.push_back(csv_row(r));
             } else if constexpr (std::is_same_v<T, std::vector<ClusterRow>>) {
@@ -2566,11 +2636,8 @@ QueryResult Executor::exec_subgraph(const SubgraphStmt& stmt) {
     for (uint32_t u = 0; u < n; ++u) {
         if (!in_sub[u]) continue;
         for (const auto& e : g.neighbors(u)) {
-            if (!in_sub[e.target] || u > e.target) continue;
-            sg.edges.push_back(EdgeRow{
-                .source = u, .target = e.target,
-                .weight = e.weight, .conductivity = e.conductivity,
-                .type = static_cast<uint8_t>(e.type)});
+            if (!in_sub[e.target] || !lists_arc(g, u, e)) continue;
+            sg.edges.push_back(make_edge_row(g, u, e));
         }
     }
 

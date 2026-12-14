@@ -58,6 +58,28 @@ void Graph::ensure_nodes(uint32_t n) {
   }
 }
 
+// ---- Relation keys ----------------------------------------------------------
+
+uint64_t relation_key(uint64_t a, uint64_t b, EdgeType type, bool symmetric,
+                      bool entity_scope) noexcept {
+  if (symmetric && b < a) std::swap(a, b);
+  // FNV-1a 64 over: version, scope, direction, type, a, b (little-endian).
+  uint64_t h = 0xcbf29ce484222325ull;
+  const auto mix = [&h](uint64_t x, int bytes) {
+    for (int i = 0; i < bytes; ++i) {
+      h ^= (x >> (8 * i)) & 0xffu;
+      h *= 0x100000001b3ull;
+    }
+  };
+  mix(1, 1);  // key derivation version
+  mix(entity_scope ? 1 : 0, 1);
+  mix(symmetric ? 0 : 1, 1);
+  mix(static_cast<uint8_t>(type), 1);
+  mix(a, 8);
+  mix(b, 8);
+  return h;
+}
+
 // ---- Edge find helper -------------------------------------------------------
 
 auto Graph::find_edge(uint32_t u,
@@ -79,41 +101,41 @@ bool Graph::add_directed_edge(uint32_t u, uint32_t v, float weight,
   if (u >= adj_.size() || v >= adj_.size()) {
     throw std::out_of_range("Graph::add_directed_edge: node ID out of range");
   }
-
-  // Duplicate guard (T2-11 precondition): an exact (u, v, type) match is
-  // skipped outright. A same-target half-edge with a different type keeps
-  // the historical update-in-place behaviour (first match wins).
-  auto match = adj_[u].end();
-  for (auto it = adj_[u].begin(); it != adj_[u].end(); ++it) {
-    if (it->target != v) {
-      continue;
-    }
-    if (it->type == type) {
-      return false; // Exact (src, dst, type) duplicate
-    }
-    if (match == adj_[u].end()) {
-      match = it;
-    }
-  }
-
-  if (match != adj_[u].end()) {
-    // Update existing edge
-    match->weight = weight;
-    match->conductivity = conductivity;
-    match->length = length;
-    match->type = type;
-    ++revision_;
-    return true;
-  }
-  // Insert new half-edge
-  adj_[u].push_back(HalfEdge{
+  const HalfEdge fresh{
       .target = v,
       .weight = weight,
       .conductivity = conductivity,
       .length = length,
       .type = type,
-  });
-  ++edge_count_;
+  };
+  auto visible = find_edge(u, v);
+  if (visible == adj_[u].end()) {
+    adj_[u].push_back(fresh);
+    ++edge_count_;
+    ++revision_;
+    return true;
+  }
+  // GRA-01: a repeat of a present relation, visible or suppressed, is a
+  // repeated observation and changes nothing.
+  if (visible->type == type) {
+    return false;
+  }
+  const uint64_t key = (static_cast<uint64_t>(u) << 32) | v;
+  auto& hidden = suppressed_[key];
+  for (const HalfEdge& h : hidden) {
+    if (h.type == type) {
+      return false;
+    }
+  }
+  // Another type on the same pair coexists: the higher precedence is
+  // visible, the other is kept suppressed.
+  if (relation_precedence(type) > relation_precedence(visible->type)) {
+    hidden.push_back(*visible);
+    *visible = fresh;
+  } else {
+    hidden.push_back(fresh);
+  }
+  ++suppressed_count_;
   ++revision_;
   return true;
 }
@@ -140,6 +162,23 @@ bool Graph::remove_directed_edge(uint32_t u, uint32_t v) {
   if (it == adj_[u].end())
     return false;
 
+  // A suppressed relation of the pair takes the visible place.
+  const uint64_t key = (static_cast<uint64_t>(u) << 32) | v;
+  if (auto hit = suppressed_.find(key); hit != suppressed_.end()) {
+    auto& hidden = hit->second;
+    auto best = std::max_element(hidden.begin(), hidden.end(),
+                                 [](const HalfEdge& x, const HalfEdge& y) {
+                                   return relation_precedence(x.type) <
+                                          relation_precedence(y.type);
+                                 });
+    *it = *best;
+    hidden.erase(best);
+    --suppressed_count_;
+    if (hidden.empty()) suppressed_.erase(hit);
+    ++revision_;
+    return true;
+  }
+
   // Swap-and-pop for O(1) removal
   if (it != adj_[u].end() - 1) {
     *it = adj_[u].back();
@@ -148,6 +187,47 @@ bool Graph::remove_directed_edge(uint32_t u, uint32_t v) {
   --edge_count_;
   ++revision_;
   return true;
+}
+
+bool Graph::remove_relation(uint32_t u, uint32_t v, EdgeType type) {
+  if (u >= adj_.size())
+    return false;
+  auto it = find_edge(u, v);
+  if (it == adj_[u].end())
+    return false;
+  if (it->type == type)
+    return remove_directed_edge(u, v);
+  const uint64_t key = (static_cast<uint64_t>(u) << 32) | v;
+  auto hit = suppressed_.find(key);
+  if (hit == suppressed_.end())
+    return false;
+  auto& hidden = hit->second;
+  auto h = std::find_if(hidden.begin(), hidden.end(),
+                        [type](const HalfEdge& e) { return e.type == type; });
+  if (h == hidden.end())
+    return false;
+  hidden.erase(h);
+  --suppressed_count_;
+  if (hidden.empty()) suppressed_.erase(hit);
+  ++revision_;
+  return true;
+}
+
+std::span<const HalfEdge> Graph::suppressed(uint32_t u, uint32_t v) const {
+  const uint64_t key = (static_cast<uint64_t>(u) << 32) | v;
+  auto hit = suppressed_.find(key);
+  if (hit == suppressed_.end())
+    return {};
+  return hit->second;
+}
+
+void Graph::for_each_suppressed(
+    const std::function<void(uint32_t src, const HalfEdge& e)>& fn) const {
+  for (const auto& [key, hidden] : suppressed_) {
+    for (const HalfEdge& h : hidden) {
+      fn(static_cast<uint32_t>(key >> 32), h);
+    }
+  }
 }
 
 bool Graph::remove_edge(uint32_t u, uint32_t v) {
@@ -247,12 +327,16 @@ void Graph::clear_edges() {
     adj.clear();
   }
   edge_count_ = 0;
+  suppressed_.clear();
+  suppressed_count_ = 0;
 }
 
 void Graph::clear() {
   ++revision_;
   adj_.clear();
   edge_count_ = 0;
+  suppressed_.clear();
+  suppressed_count_ = 0;
   entity_map_.clear();
 }
 
