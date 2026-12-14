@@ -1442,7 +1442,9 @@ NB_MODULE(_native, m) {
     nb::class_<PySession>(m, "ArenaSession",
             "One-shot loader wiring arena + HNSW + graph + executor context "
             "over an existing .aprn file. ArenaSession.open(path) is the "
-            "entry point; embed= accepts a Python callable that becomes the "
+            "entry point and opens read-only (spec v1.1 STO-01: inspection "
+            "never repairs or migrates a file); pass read_only=False to "
+            "write. embed= accepts a Python callable that becomes the "
             "CQL SEARCH embedding provider (ArenaSession::Options::embed_fn).")
         .def_static("open",
             [](const std::string& path, bool read_only, uint32_t graph_k,
@@ -1483,7 +1485,7 @@ NB_MODULE(_native, m) {
                     std::move(*opened));
                 return ps;
             },
-            "path"_a, "read_only"_a = false, "graph_k"_a = 10,
+            "path"_a, "read_only"_a = true, "graph_k"_a = 10,
             "embed"_a = nb::none(), "embed_cmd"_a = "",
             "snippet_max_len"_a = std::size_t{120},
             "homology_sample_cap"_a = std::size_t{500},
