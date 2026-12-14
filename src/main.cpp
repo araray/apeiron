@@ -728,6 +728,8 @@ int cmd_recall(int argc, char *argv[]) {
   uint64_t seed = 1;
   std::vector<std::size_t> efs = {16, 32, 64, 128};
   bool json_out = false;
+  double target = -1.0;  // --target R: recommend the smallest width reaching R
+  bool write = false;    // --write: store that width in the index header
   try {
     for (int i = 2; i < argc; ++i) {
       const std::string arg = argv[i];
@@ -743,6 +745,11 @@ int cmd_recall(int argc, char *argv[]) {
         for (std::string item; std::getline(list, item, ',');) efs.push_back(std::stoul(item));
       } else if (arg == "--json") {
         json_out = true;
+      } else if (arg == "--write") {
+        write = true;
+      } else if (arg == "--target" && i + 1 < argc) {
+        target = std::stod(argv[++i]);
+        if (!(target > 0.0 && target <= 1.0)) throw std::invalid_argument("--target must be in (0, 1]");
       } else if (arg == "--config") {
         ++i;
       } else if (arena_path.empty()) {
@@ -755,22 +762,48 @@ int cmd_recall(int argc, char *argv[]) {
     std::cerr << "Error: bad argument (" << e.what() << ")\n";
     return 1;
   }
-  if (arena_path.empty() || k == 0 || efs.empty()) {
+  if (arena_path.empty() || k == 0 || efs.empty() || (write && target <= 0.0)) {
     std::cerr << "Usage: aprn recall ARENA [-k N] [--ef A,B,...] [--samples N] "
-                 "[--seed S] [--json]\n";
+                 "[--seed S] [--target R [--write]] [--json]\n";
     return 1;
   }
+  for (const std::size_t ef : efs) {
+    if (ef == 0 || ef > UINT16_MAX) {
+      std::cerr << "Error: --ef widths must be 1.." << UINT16_MAX << "\n";
+      return 1;
+    }
+  }
   apeiron::ArenaSession::Options opts;
-  opts.read_only = true;
+  opts.read_only = !write;
   auto session = apeiron::ArenaSession::open(arena_path, opts);
   if (!session) {
     std::cerr << "Error: cannot open " << arena_path << "\n";
     return 1;
   }
   const auto report = apeiron::core::recall_curve(session->hnsw(), k, efs, samples, seed);
+  const auto op = target > 0.0 ? apeiron::core::choose_operating_point(report, target)
+                               : apeiron::core::OperatingPoint{};
+  // --write stores the chosen width as the index's default search width
+  // (the header's ef_search, which sessions use when a query names none).
+  // Nothing is written when no measured width reached the target.
+  const uint16_t previous_ef = session->hnsw().ef_search();
+  bool written = false;
+  if (write && op.found) {
+    session->hnsw().set_ef_search(static_cast<uint16_t>(op.ef));
+    session->arena().flush();
+    written = true;
+  }
   if (json_out) {
-    std::cout << apeiron::core::recall_report_json(report) << "\n";
-    return 0;
+    std::string out = apeiron::core::recall_report_json(report);
+    if (target > 0.0 && !out.empty() && out.back() == '}') {
+      out.pop_back();
+      out += ",\"target\":" + apeiron::util::json_number(target) +
+             ",\"recommended_ef\":" + (op.found ? std::to_string(op.ef) : std::string("null")) +
+             ",\"best_recall\":" + apeiron::util::json_number(op.best_recall) +
+             ",\"written\":" + (written ? "true" : "false") + "}";
+    }
+    std::cout << out << "\n";
+    return write && !op.found ? 2 : 0;
   }
   std::cout << "Recall@" << report.k << " against exact search, " << report.queries
             << " in-corpus queries (seed " << report.seed << ", metric " << report.metric
@@ -779,10 +812,10 @@ int cmd_recall(int argc, char *argv[]) {
             << report.nodes << " nodes reachable at layer 0 from the entry point; links "
             << (report.link_problem.empty() ? std::string("sound") : report.link_problem) << "\n"
             << "  exact: " << report.exact_mean_evaluations << " distances/query\n"
-            << "      ef   recall  min_recall  distances/query  underfilled\n";
+            << "      ef   recall  min_recall  below_0.90  distances/query  underfilled\n";
   for (const auto &p : report.curve) {
-    std::printf("  %6zu  %7.4f  %10.4f  %15.1f  %11zu\n", p.ef, p.recall, p.min_recall,
-                p.mean_evaluations, p.underfilled);
+    std::printf("  %6zu  %7.4f  %10.4f  %10zu  %15.1f  %11zu\n", p.ef, p.recall, p.min_recall,
+                p.below_090, p.mean_evaluations, p.underfilled);
   }
   for (const auto &p : report.curve) {
     if (p.min_recall < 1.0) {
@@ -794,10 +827,31 @@ int cmd_recall(int argc, char *argv[]) {
   std::cout << "Latency (wall clock, this host): exact " << report.exact_mean_latency_us
             << " us/query";
   for (const auto &p : report.curve) {
-    std::cout << "; ef " << p.ef << " mean " << p.mean_latency_us << " us, p95 "
-              << p.p95_latency_us << " us";
+    std::cout << "; ef " << p.ef << " mean " << p.mean_latency_us << " us, p50 "
+              << p.p50_latency_us << ", p95 " << p.p95_latency_us << ", p99 "
+              << p.p99_latency_us << " us";
   }
   std::cout << "\n";
+  if (target > 0.0) {
+    if (op.found) {
+      std::cout << "Operating point: ef " << op.ef
+                << " is the smallest measured width with mean recall@" << report.k
+                << " >= " << target << " (" << op.recall << "; p95 " << op.p95_latency_us
+                << " us on this host). ";
+      if (written) {
+        std::cout << "Stored as the index's search width (was " << previous_ef << ").\n";
+      } else {
+        std::cout << "The index searches at " << previous_ef
+                  << " by default; --write stores " << op.ef << ".\n";
+      }
+    } else {
+      std::cout << "Operating point: no measured width reached mean recall@" << report.k
+                << " >= " << target << " (best " << op.best_recall
+                << "). Widen --ef, or use exact search for strict requests"
+                << (write ? "; nothing written" : "") << ".\n";
+      if (write) return 2;
+    }
+  }
   return 0;
 }
 
@@ -969,9 +1023,12 @@ int cmd_query(const std::string &arena_path, const std::string &query_path,
     config.dim = vf.dim;
     apeiron::core::HNSWIndex idx(arena, config, get_vec);
 
-    // hnsw.ef_search from config (search-time only — does not persist)
+    // Search width: hnsw.ef_search from config (search-time only), but
+    // never below the width stored with the index (`aprn recall --target R
+    // --write` puts a measured operating point there, spec RET-02).
     auto cfg = load_config(config_path);
-    const auto ef = static_cast<std::size_t>(cfg.get<int>("hnsw.ef_search", 50));
+    const auto ef = std::max(static_cast<std::size_t>(cfg.get<int>("hnsw.ef_search", 50)),
+                             static_cast<std::size_t>(idx.ef_search()));
 
     // --json: one object per query row (NDJSON when the file holds several
     // rows); the preamble below would break line-oriented parsing.

@@ -120,6 +120,7 @@ RecallReport recall_curve(const HNSWIndex& index, std::size_t k, const std::vect
                                               : static_cast<double>(hit) /
                                                     static_cast<double>(exact[q].size());
             recall_sum += r;
+            if (r < 0.90) ++point.below_090;
             if (r < point.min_recall) {
                 point.min_recall = r;
                 point.witness = RankWitness{.query = pool[q],
@@ -134,11 +135,34 @@ RecallReport recall_curve(const HNSWIndex& index, std::size_t k, const std::vect
         point.mean_evaluations = evals / n;
         point.mean_latency_us = std::accumulate(latencies.begin(), latencies.end(), 0.0) / n;
         std::sort(latencies.begin(), latencies.end());
-        point.p95_latency_us = latencies[std::min(latencies.size() - 1,
-                                                  (latencies.size() * 95) / 100)];
+        const auto pct = [&latencies](std::size_t p) {
+            return latencies[std::min(latencies.size() - 1, (latencies.size() * p) / 100)];
+        };
+        point.p50_latency_us = pct(50);
+        point.p95_latency_us = pct(95);
+        point.p99_latency_us = pct(99);
         report.curve.push_back(point);
     }
     return report;
+}
+
+OperatingPoint choose_operating_point(const RecallReport& report, double target)
+{
+    OperatingPoint op;
+    std::vector<const RecallPoint*> by_ef;
+    for (const auto& p : report.curve) by_ef.push_back(&p);
+    std::sort(by_ef.begin(), by_ef.end(),
+              [](const RecallPoint* a, const RecallPoint* b) { return a->ef < b->ef; });
+    for (const RecallPoint* p : by_ef) {
+        op.best_recall = std::max(op.best_recall, p->recall);
+        if (!op.found && p->recall >= target) {
+            op.found = true;
+            op.ef = p->ef;
+            op.recall = p->recall;
+            op.p95_latency_us = p->p95_latency_us;
+        }
+    }
+    return op;
 }
 
 std::string recall_report_json(const RecallReport& report)
@@ -168,7 +192,10 @@ std::string recall_report_json(const RecallReport& report)
         w.key("mean_evaluations"); w.value(p.mean_evaluations);
         w.key("underfilled");      w.value(static_cast<uint64_t>(p.underfilled));
         w.key("mean_latency_us");  w.value(p.mean_latency_us);
+        w.key("p50_latency_us");   w.value(p.p50_latency_us);
         w.key("p95_latency_us");   w.value(p.p95_latency_us);
+        w.key("p99_latency_us");   w.value(p.p99_latency_us);
+        w.key("below_090");        w.value(p.below_090);
         if (p.min_recall < 1.0) {
             w.key("witness");
             w.begin_object();

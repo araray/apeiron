@@ -46,7 +46,10 @@ struct RecallPoint {
     double mean_evaluations = 0.0;    ///< Distance evaluations per query
     std::size_t underfilled = 0;      ///< Queries with fewer than k results
     double mean_latency_us = 0.0;     ///< Wall clock; host dependent
+    double p50_latency_us = 0.0;
     double p95_latency_us = 0.0;
+    double p99_latency_us = 0.0;
+    std::size_t below_090 = 0;        ///< Queries with recall < 0.90 (Part 20 floor)
     RankWitness witness;              ///< Valid when min_recall < 1
 };
 
@@ -69,6 +72,20 @@ struct RecallReport {
 [[nodiscard]] RecallReport recall_curve(const HNSWIndex& index, std::size_t k,
                                         const std::vector<std::size_t>& efs,
                                         std::size_t samples, uint64_t seed);
+
+/// An operating point chosen from a curve (spec RET-02, Part 20): the
+/// smallest measured beam width whose mean recall@k reaches `target`.
+/// found is false when no measured width does; the caller should widen
+/// the sweep or use exact search, not take the widest as good enough.
+struct OperatingPoint {
+    bool found = false;
+    std::size_t ef = 0;
+    double recall = 0.0;
+    double p95_latency_us = 0.0;
+    double best_recall = 0.0;         ///< Highest measured mean recall
+};
+[[nodiscard]] OperatingPoint choose_operating_point(const RecallReport& report,
+                                                    double target);
 
 /// The report as one JSON object.
 [[nodiscard]] std::string recall_report_json(const RecallReport& report);
