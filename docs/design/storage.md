@@ -29,7 +29,7 @@ The first 4,096 bytes contain an [aligned Superblock](../../include/apeiron/core
 | 160, 168 | `edge_store_offset`, `edge_store_capacity` | File-absolute [edge store](#edge-store) start and byte budget; zero on a legacy arena |
 | 176, 184 | `edge_store_used`, `edge_count` | Edge-store bytes in use and record count |
 | 192, 200, 208 | `sb_epoch`, `sb_checksum`, `backup_sb_offset` | [Copy-on-write](#copy-on-write-publication) epoch, checksum and backup page offset |
-| 216, 220 | `edge_record_size`, `sb_flags` (both u32) | Edge record width (24 while a store exists, else 0); reserved flags (0) |
+| 216, 220 | `edge_record_size`, `sb_flags` (both u32) | Edge record width (24 while a store exists, else 0); flags: bit 0 `kSbFlagEdgeStoreCommitted` (see [store states](#store-states)), other bits 0 |
 | 224–4095 | `reserved` | Remaining 3,872 bytes |
 
 Region offsets are file-absolute. `text_offset_table` and `vector_base_offset` are blob-relative. On older arenas a zero width can trigger lookup in the HNSW header, a zero text count means no table, and vector base zero addresses the start of the blob. The extended fields at bytes 160–223 occupy previously reserved space. A zeroed extension is valid.
@@ -68,7 +68,21 @@ Creation budgets 80% of the post-header region for slots and leaves the rest for
 
 A nonzero `edge_store_offset` marks an active store, carved at the tail of the graph region with `edge_store_offset = graph_offset + graph_size - edge_store_capacity` and a capacity of `max(1 MiB, 25% of graph_size)` bytes. [EdgeStore](../../include/apeiron/core/EdgeStore.hpp) appends 24-byte records: `src` and `dst` (u32 node IDs), `weight` and `conductivity` (float32), `length` (float32), `type` (u8, an `EdgeType` value), and three pad bytes. `aprn ingest` writes the built graph's edges before flushing, and a writable `ArenaSession::persist_edges()` does the same for an existing graph.
 
-On open, a populated store is loaded directly into the heap `Graph`, so weights, conductivities, lengths and type tags round-trip exactly instead of being rebuilt from HNSW neighbors. Legacy arenas with a zeroed extension keep working: the first writable open that builds a graph carves the store at the tail and writes the current edges once. When the graph region has no room below the HNSW data, the arena stays legacy and keeps the rebuild path.
+On open, a populated store is checked in full and then loaded directly into the heap `Graph`, so weights, conductivities, lengths and type tags round-trip exactly instead of being rebuilt from HNSW neighbors. Legacy arenas with a zeroed extension keep working: the first writable open that builds a graph carves the store at the tail, writes the derived edges once, flushes and reports the migration on standard error. When the graph region has no room below the HNSW data, the arena stays legacy and keeps the rebuild path.
+
+### Store states
+
+Every `EdgeStore::save_graph` sets bit 0 of `sb_flags` (`kSbFlagEdgeStoreCommitted`). With the bit set, a zero record count means the relations were committed empty. Files written before the bit existed keep their old meaning: their zero count stays ambiguous. Builds that predate the bit copy the superblock whole, so the bit survives their flushes. `EdgeStore::classify` and `ArenaSession::graph_source()` report the result:
+
+| Store | `classify` | Session graph (`graph_source`) | Writes |
+|---|---|---|---|
+| No store carved | `Absent` | k-NN derived from HNSW (`derived`) | The first writable open migrates and commits it |
+| Carved, zero records, bit clear | `Unsaved` | k-NN derived from HNSW (`derived`) | Nothing is saved until an explicit write |
+| Zero records, bit set | `CommittedEmpty` | The declared nodes with zero arcs (`committed-empty`) | Only an explicit operation adds an edge; the ingest merge derives edges for new rows only |
+| One or more records, all valid | `Populated` | The stored records (`loaded`) | Declared changes only |
+| A record fails, or the header is inconsistent | `Populated` or `Invalid` | Zero arcs (`withheld`), with the failing record and reason in `graph_source_detail()` and on standard error | Link, unlink, delete, `INSERT`/`LOAD`, `persist_edges`, the ingest merge and `save_graph` refuse to overwrite the store. Notes, tags and metadata edits still work |
+
+A record is valid when both endpoints are below the live node count, weight, length and conductivity are finite, and the type is a known `EdgeType`. The header is consistent when the record size is 24, the store lies inside the graph region, and `edge_store_used` equals `edge_count × 24` within the capacity. `save_graph` cannot know the live count during a delete, so it bounds endpoints by `entity_capacity` only; the session and ingest-merge checks use the exact count.
 
 Curation commands also mutate this store: `EdgeType::Manual` (value 4) records manual links. A writable session keeps the committed relations separately from its working graph; link, unlink and delete apply their change to both and then rewrite the store in place from the committed relations alone, so predicted links and path conductivities never reach the file as a side effect. Notes, tags and metadata edits do not touch the store. Only an explicit `persist_edges()` call saves the whole working graph — deletions leave no tombstone rows behind, they are only recorded in the [provenance log](../guides/operations.md#curation-and-the-provenance-log).
 

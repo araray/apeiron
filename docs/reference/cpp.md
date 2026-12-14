@@ -41,7 +41,8 @@ Look for `persisted to TopologyComponent` on the first run. The second reads the
 | `get_text(node)` | Copied string, empty if unavailable |
 | `vec_bytes()`, `vector_base_offset()` | Row width in bytes and blob-relative base |
 | `executor_context()` | Graph and callback bundle. Create `query::Executor` while its session is alive. |
-| `committed_graph()` | The committed relations the edge store holds; `nullptr` on a read-only session |
+| `graph_source()`, `graph_source_detail()` | Where the graph came from at open: `Loaded`, `CommittedEmpty`, `Derived` or `Withheld` ([store states](../design/storage.md#store-states)), with a one-line explanation |
+| `committed_graph()` | The committed relations the edge store holds; `nullptr` on a read-only session or a withheld store |
 | `apply_relation_delta(fn)`, `persist_committed()` | Apply a declared relation change to the committed relations and the working graph; save the committed relations |
 | `persist_edges()` | Explicitly saves the whole working graph, predictions included, and makes it the committed relations |
 | `forget_entity(eid)` | Re-indexes the session after a destroyed entity; false when alive or no node |

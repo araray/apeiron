@@ -45,7 +45,7 @@ graph_k = 10
 
 ## Rebuild and recovery
 
-A writable mapping can change the arena before a command finishes. `flush` requests synchronization of mapped bytes. This revision has no transactional rollback or CLI repair command. The superblock itself is copy-on-write: each flush writes the data, then a checksummed backup superblock with a bumped epoch, then flips the primary, so an interrupted flush leaves at least one valid copy and the next open selects it.
+A writable mapping can change the arena before a command finishes. `flush` requests synchronization of mapped bytes. This revision has no transactional rollback or CLI repair command. An edge store whose records fail verification is withheld rather than rebuilt: the session shows zero edges, prints the first failing record, and refuses every write that would overwrite the store, so the records stay available for recovery. See [store states](../design/storage.md#store-states). The superblock itself is copy-on-write: each flush writes the data, then a checksummed backup superblock with a bumped epoch, then flips the primary, so an interrupted flush leaves at least one valid copy and the next open selects it.
 
 - Keep one writer. Stop writers and close active mappings before copying a dataset. Preserve the original until a replacement passes the checks above.
 - For a different model, dimension, corpus or chunking strategy, build a separate file. Reusing a path is not a clean rebuild: `ingest` merges the new rows into what is already there, and `index` publishes a new canonical vector base.
