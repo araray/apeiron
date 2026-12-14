@@ -31,7 +31,10 @@ public:
     }
 
     ~TempFile() {
-        std::filesystem::remove(path_);
+        std::error_code ec;
+        std::filesystem::remove(path_, ec);
+        // Companion written beside an arena by every ingest (Lineage.hpp).
+        std::filesystem::remove(path_.string() + ".lineage.jsonl", ec);
     }
 
     TempFile(const TempFile&) = delete;
