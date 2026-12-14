@@ -991,6 +991,12 @@ std::string consistency_row_json(const ConsistencyQueryResult& r) {
     w.value(r.metadata_no_shared_edges);
     w.value(r.metadata_conflict_fields);
     w.value(r.report_text);
+    w.value(r.field);
+    w.value(r.active_rows);
+    w.value(r.rank_method);
+    w.value(r.parity_classes);
+    w.value(r.parity_fields);
+    w.value(r.skipped_fields);
     w.end_array();
     return w.take();
 }
@@ -1075,7 +1081,9 @@ std::string QueryResult::format_json() const {
                        "frobenius_norm", "threshold", "restriction_mode",
                        "h1_dimension", "metadata_disagree_edges",
                        "metadata_no_shared_edges",
-                       "metadata_conflict_fields", "report_text"};
+                       "metadata_conflict_fields", "report_text", "field",
+                       "active_rows", "rank_method", "parity_classes",
+                       "parity_fields", "skipped_fields"};
             rows.push_back(consistency_row_json(d));
         } else if constexpr (std::is_same_v<T, SubgraphResult>) {
             columns = {"nodes", "edges"};
@@ -2025,7 +2033,20 @@ QueryResult Executor::exec_consistency(const ConsistencyStmt& stmt) {
     auto result = systems::compute_consistency(
         vec_fn, nbr_fn, n, ctx_.embed_dim, cfg, meta_fn, ctx_.event_log);
 
+    if (!result.error.empty()) {
+        return QueryResult{.success = false,
+                           .message = "CONSISTENCY: " + result.error,
+                           .data = {}};
+    }
     auto report = systems::format_consistency(result, /*verbose=*/true);
+    const auto join = [](const std::vector<std::string>& names) {
+        std::string joined;
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            if (i > 0) joined += ", ";
+            joined += names[i];
+        }
+        return joined;
+    };
 
     ConsistencyQueryResult cqr;
     cqr.nodes_examined = result.num_nodes();
@@ -2042,15 +2063,14 @@ QueryResult Executor::exec_consistency(const ConsistencyStmt& stmt) {
     cqr.h1_dimension = result.h1_dimension;
     cqr.metadata_disagree_edges = result.metadata_edges_with_disagreement;
     cqr.metadata_no_shared_edges = result.metadata_edges_without_shared_fields;
-    {
-        std::string joined;
-        for (std::size_t i = 0; i < result.metadata_conflict_fields.size(); ++i) {
-            if (i > 0) joined += ", ";
-            joined += result.metadata_conflict_fields[i];
-        }
-        cqr.metadata_conflict_fields = std::move(joined);
-    }
+    cqr.metadata_conflict_fields = join(result.metadata_conflict_fields);
     cqr.report_text = std::move(report);
+    cqr.field = result.field;
+    cqr.active_rows = result.active_rows;
+    cqr.rank_method = result.rank_method;
+    cqr.parity_classes = result.parity_classes;
+    cqr.parity_fields = join(result.parity_fields);
+    cqr.skipped_fields = join(result.skipped_fields);
 
     return QueryResult{
         .success = true,

@@ -141,11 +141,19 @@ struct ConsistencyQueryResult {
     float    frobenius_norm        = 0.0f;
     float    threshold             = 1.0f;
     std::string restriction_mode;         ///< "identity", "coordinates[k]" or "metadata"
-    uint32_t h1_dimension             = 0; ///< True H¹: gluing obstructions (T2-20)
+    uint32_t h1_dimension             = 0; ///< dim H¹ of graph and maps: room for obstructions, not data (STR-03)
     uint32_t metadata_disagree_edges    = 0; ///< Metadata mode: edges with ≥1 differing shared field
     uint32_t metadata_no_shared_edges = 0; ///< Metadata mode: edges sharing no comparable field
-    std::string metadata_conflict_fields;  ///< Comma-joined fields with parity-conflicting cycles
+    std::string metadata_conflict_fields;  ///< v1 name of parity_fields (comma-joined)
     std::string report_text;          ///< Full formatted report
+    // STR-03 (appended after the v1 columns): what was computed, and the
+    // parity reported apart from the dimension.
+    std::string field;                 ///< "real" or "Z2"
+    uint64_t    active_rows = 0;       ///< dim C¹ (zero-weight rows absent)
+    std::string rank_method;           ///< How rank δ₀ was obtained
+    uint32_t    parity_classes = 0;    ///< Metadata: nonzero Z₂ classes (≥3 values on a cycle)
+    std::string parity_fields;         ///< Comma-joined fields with a nonzero class
+    std::string skipped_fields;        ///< Comma-joined non-comparable (nested) fields
 };
 
 /// SUBGRAPH result (Apeiron-Viz spec §5.2): the k-hop neighborhood

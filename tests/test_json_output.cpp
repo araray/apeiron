@@ -667,9 +667,11 @@ TEST(FormatJson, ConsistencyRow) {
               "\"mean_delta\",\"max_delta\",\"frobenius_norm\","
               "\"threshold\",\"restriction_mode\",\"h1_dimension\","
               "\"metadata_disagree_edges\",\"metadata_no_shared_edges\","
-              "\"metadata_conflict_fields\",\"report_text\"],"
+              "\"metadata_conflict_fields\",\"report_text\",\"field\","
+              "\"active_rows\",\"rank_method\",\"parity_classes\","
+              "\"parity_fields\",\"skipped_fields\"],"
               "\"rows\":[[6,5,1,2,3,0,0.25,0.5,1.5,0.5,"
-              "\"identity\",2,0,0,\"\",\"OK\"]],"
+              "\"identity\",2,0,0,\"\",\"OK\",\"\",0,\"\",0,\"\",\"\"]],"
               "\"message\":\"consistency\",\"status\":\"ok\"}");
 }
 

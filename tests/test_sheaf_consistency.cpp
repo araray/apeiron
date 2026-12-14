@@ -34,6 +34,7 @@
 #include <cstring>
 #include <numeric>
 #include <string>
+#include <limits>
 #include <vector>
 
 using namespace apeiron;
@@ -1048,9 +1049,36 @@ TEST(SheafRestriction, ZeroWeightDropsCoordinate) {
     EXPECT_EQ(result.h1_dimension, 0u);
 }
 
+TEST(SheafRestriction, InvalidSpecIsRefusedUnderStrict) {
+    // STR-03: an out-of-range coordinate (5 for d=2), mismatched
+    // lengths or a non-finite weight are refused by default.
+    Graph g(2);
+    g.add_edge(0, 1, 1.0f, 1.0f, EdgeType::HNSW);
+    std::vector<std::vector<float>> vecs = {{1.0f, 0.0f}, {4.0f, 7.0f}};
+    auto va = table_vec_accessor(&vecs);
+    auto na = graph_nbr_accessor(&g);
+
+    std::vector<RestrictionSpec> bad(3);
+    for (auto& b : bad) b.kind = RestrictionSpec::Kind::Coordinates;
+    bad[0].source_indices = {5};
+    bad[1].source_indices = {0, 1};
+    bad[1].target_indices = {0};
+    bad[2].source_indices = {0};
+    bad[2].weights = {std::numeric_limits<float>::quiet_NaN()};
+    for (const auto& spec : bad) {
+        SheafConfig cfg;
+        cfg.restriction = spec;
+        const auto result = compute_consistency(va, na, 2, 2, cfg);
+        EXPECT_FALSE(result.error.empty());
+        EXPECT_EQ(result.total_edges, 0u);
+        EXPECT_NE(format_consistency(result, false).find("Refused"), std::string::npos);
+    }
+}
+
 TEST(SheafRestriction, InvalidSpecFallsBackToIdentity) {
-    // Coordinate index 5 is out of range for d=2 → identity fallback,
-    // reported in restriction_mode, results equal to plain identity.
+    // Legacy (strict = false): coordinate index 5 is out of range for
+    // d=2 → identity fallback, reported in restriction_mode, results
+    // equal to plain identity.
     Graph g(2);
     g.add_edge(0, 1, 1.0f, 1.0f, EdgeType::HNSW);
     std::vector<std::vector<float>> vecs = {{1.0f, 0.0f}, {4.0f, 7.0f}};
@@ -1063,8 +1091,10 @@ TEST(SheafRestriction, InvalidSpecFallsBackToIdentity) {
 
     SheafConfig cfg;
     cfg.restriction = bad;
+    cfg.strict = false;
     auto result = compute_consistency(va, na, 2, 2, cfg);
 
+    EXPECT_TRUE(result.error.empty());
     EXPECT_NE(result.restriction_mode.find("fallback"), std::string::npos);
     auto ident = compute_consistency(va, na, 2, 2, {});
     // The fallback note is informational only; normalize it away before
@@ -1132,11 +1162,14 @@ SheafConfig metadata_config() {
 
 } // anonymous namespace
 
-TEST(SheafMetadata, TriangleContradictionStory) {
+TEST(SheafMetadata, TriangleOfThreeDatesIsParityNotContradiction) {
     // Three documents, three different dates: every edge carries a date
-    // disagreement (labels 1,1,1), and around the triangle the parities
-    // sum to 1 → H¹ = 1, exactly the "no way to choose a single
-    // truth" obstruction.
+    // disagreement (labels 1,1,1) and the parities sum to 1 around the
+    // triangle. That is a nonzero Z₂ class, which only says the field
+    // takes three values around the cycle — the dates themselves glue
+    // (STR-03: report parity apart from dimension, never as a
+    // contradiction). dim H¹ is structural: one cycle per field, two
+    // fields (date, author) → 2.
     ContradictionGraph cg;
     auto cfg = metadata_config();
 
@@ -1150,9 +1183,13 @@ TEST(SheafMetadata, TriangleContradictionStory) {
     EXPECT_EQ(result.metadata_edges_with_disagreement, 3u);
     EXPECT_EQ(result.metadata_edges_without_shared_fields, 0u);
     EXPECT_EQ(result.inconsistent_edges, 3u);
-    EXPECT_EQ(result.h1_dimension, 1u);
-    ASSERT_EQ(result.metadata_conflict_fields.size(), 1u);
-    EXPECT_EQ(result.metadata_conflict_fields[0], "date");
+    EXPECT_EQ(result.h1_dimension, 2u);
+    EXPECT_EQ(result.active_rows, 6u);  // 3 edges × 2 fields
+    EXPECT_EQ(result.field, "Z2");
+    EXPECT_EQ(result.parity_classes, 1u);
+    ASSERT_EQ(result.parity_fields.size(), 1u);
+    EXPECT_EQ(result.parity_fields[0], "date");
+    EXPECT_EQ(result.metadata_conflict_fields, result.parity_fields);  // v1 name
     // The component contains a disagreeing edge → zero-disagreement
     // rule counts no consistent component.
     EXPECT_EQ(result.total_components, 1u);
@@ -1165,9 +1202,8 @@ TEST(SheafMetadata, TriangleContradictionStory) {
     // Metadata mode keeps H¹ detail on the field list, not per component.
     EXPECT_TRUE(result.h1_components.empty());
 
-    // Gluable variant: A and B claim the same date, C a different one.
-    // Labels 0,1,1 — parity 0 — the pairwise disagreement is
-    // explicable (A=B=x, C=y), so H¹ = 0 and no field is in conflict.
+    // Two dates: A and B claim the same date, C a different one. Labels
+    // 0,1,1 — parity 0. The dimension does not change with the data.
     ContradictionGraph gluable;
     gluable.blobs = {
         R"({"date":"2024-01-01","author":"X"})",
@@ -1181,7 +1217,9 @@ TEST(SheafMetadata, TriangleContradictionStory) {
     EXPECT_EQ(res.metadata_fields_compared, 2u);
     EXPECT_EQ(res.metadata_edges_with_disagreement, 2u);
     EXPECT_EQ(res.inconsistent_edges, 2u);
-    EXPECT_EQ(res.h1_dimension, 0u);
+    EXPECT_EQ(res.h1_dimension, 2u);
+    EXPECT_EQ(res.parity_classes, 0u);
+    EXPECT_TRUE(res.parity_fields.empty());
     EXPECT_TRUE(res.metadata_conflict_fields.empty());
     EXPECT_EQ(res.total_components, 1u);
     EXPECT_EQ(res.consistent_components, 0u);
@@ -1300,6 +1338,10 @@ TEST(SheafMetadata, NestedAndNullSkipped) {
     EXPECT_EQ(result.metadata_fields_compared, 1u);
     EXPECT_EQ(result.metadata_edges_with_disagreement, 0u);
     EXPECT_EQ(result.h1_dimension, 0u);
+    // STR-03: the nested fields are named as skipped, not silently lost.
+    EXPECT_EQ(result.skipped_fields, (std::vector<std::string>{"nested", "tags"}));
+    EXPECT_NE(format_consistency(result, false).find("Skipped (not comparable): nested, tags"),
+              std::string::npos);
 
     blobs = {R"({"ok":true})", R"({"ok":false})"};
     auto flags = compute_consistency(
@@ -1323,7 +1365,8 @@ TEST(SheafMetadata, ExplicitFieldFilterIgnoresOthers) {
     EXPECT_EQ(result.metadata_fields_compared, 1u);
     EXPECT_EQ(result.metadata_edges_with_disagreement, 0u);
     EXPECT_EQ(result.inconsistent_edges, 0u);
-    EXPECT_EQ(result.h1_dimension, 0u);
+    EXPECT_EQ(result.h1_dimension, 1u);  // the author triangle's cycle
+    EXPECT_EQ(result.parity_classes, 0u);
     EXPECT_TRUE(result.metadata_conflict_fields.empty());
     EXPECT_EQ(result.consistent_components, 1u);
 }
@@ -1463,7 +1506,10 @@ TEST(SheafCQL, ExecuteMetadataModeWithoutVectors) {
     EXPECT_EQ(cqr.consistent_components, 0u);
     EXPECT_NE(cqr.report_text.find("Metadata Sheaf"), std::string::npos);
     EXPECT_NE(cqr.report_text.find("H¹ dimension:"), std::string::npos);
-    EXPECT_NE(cqr.report_text.find("Parity-conflict fields"), std::string::npos);
+    EXPECT_NE(cqr.report_text.find("Odd-parity fields"), std::string::npos);
+    EXPECT_EQ(cqr.field, "Z2");
+    EXPECT_EQ(cqr.parity_classes, 1u);
+    EXPECT_EQ(cqr.parity_fields, "date");
 
     // mode=embedding still demands vectors (none in this context).
     auto emb = exec.run("CONSISTENCY mode=embedding");
@@ -1521,10 +1567,12 @@ TEST(SheafFormat, ReportIncludesNewSections) {
         tg.make_vec_accessor(), tg.make_nbr_accessor(), 4, tg.dim, {});
 
     auto report = format_consistency(result, false);
-    EXPECT_NE(report.find("Restriction Maps"), std::string::npos);
-    EXPECT_NE(report.find("Mode:"), std::string::npos);
+    EXPECT_NE(report.find("Restriction maps:"), std::string::npos);
+    EXPECT_NE(report.find("Base space:"), std::string::npos);
+    EXPECT_NE(report.find("Rank method:"), std::string::npos);
     EXPECT_NE(report.find("identity"), std::string::npos);
-    EXPECT_NE(report.find("True H¹ (gluing obstructions)"), std::string::npos);
+    EXPECT_NE(report.find("Residual"), std::string::npos);
+    EXPECT_NE(report.find("H¹ (structure of graph and maps"), std::string::npos);
     EXPECT_NE(report.find("H¹ dimension:"), std::string::npos);
 
     auto verbose = format_consistency(result, true);

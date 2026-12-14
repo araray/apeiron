@@ -18,9 +18,12 @@
 //   under the sheaf structure. The cohomology H⁰ = ker(δ₀) captures
 //   globally consistent sections. The base space is a graph (no
 //   2-simplices), so C² = 0 and H¹ = C¹/im(δ₀) exactly: its dimension
-//   is dim C¹ − rank(δ₀), the number of independent edge measurements
-//   that no assignment of node data can explain — the "A matches B,
-//   B matches C, A conflicts C" obstruction.
+//   is dim C¹ − rank(δ₀): how many independent edge measurements no
+//   assignment of node data could explain. That is a property of the
+//   graph and the maps; it says nothing about the actual data, whose
+//   coboundary δ₀F is by construction explained by F. The data enter
+//   through the residual ‖δ₀F‖ (spec v1.1 STR-03: report residual,
+//   dimension and parity separately).
 //
 // Two sheaves are supported (SheafMode):
 //
@@ -40,11 +43,12 @@
 //     strings; nested objects/arrays are skipped). An edge's coboundary
 //     is a disagreement indicator: 1 iff any shared selected field
 //     differs. A field present at only one endpoint imposes no
-//     comparison (skip policy). H¹ counts parity-conflicting cycles:
-//     a spanning forest plus back-edge parity over each field's
-//     constraint graph (fundamental-cycle basis over Z₂) flags exactly
-//     the cycles whose measured disagreements cannot be explained by any
-//     assignment of field values to nodes.
+//     comparison (skip policy). dim H¹ = Σ_f β₁ of each field's
+//     constraint graph. A spanning forest plus back-edge parity
+//     (fundamental-cycle basis over Z₂) finds the cycles with an odd
+//     number of disagreements: a nonzero Z₂ class of the indicator, which
+//     for node-valued fields means three or more values around the cycle.
+//     That is reported as parity, not as a contradiction.
 //
 // Practical implementation:
 //   - Per-edge coboundary norm δ (or indicator), per-node mean score.
@@ -128,9 +132,10 @@ struct RestrictionSpec {
             : static_cast<uint32_t>(source_indices.size());
     }
 
-    /// True when this spec is usable with stalks of dimension embed_dim.
-    /// An invalid Coordinates spec makes compute_consistency fall back to
-    /// identity (reported as such in ConsistencyResult::restriction_mode).
+    /// True when this spec is usable with stalks of dimension embed_dim:
+    /// nonempty, matching lengths, indices below embed_dim, finite weights.
+    /// An invalid spec is refused (SheafConfig::strict, the default); the
+    /// legacy identity fallback needs strict = false.
     [[nodiscard]] bool valid(uint32_t embed_dim) const noexcept;
 };
 
@@ -160,6 +165,11 @@ struct SheafConfig {
     /// Any value gives identical results: chunks are fixed by the input
     /// size and combined in a deterministic order.
     uint32_t threads = 0;
+
+    /// Spec v1.1 STR-03: refuse an invalid restriction spec
+    /// (ConsistencyResult::error) instead of silently comparing whole
+    /// embeddings. false reproduces the historical identity fallback.
+    bool strict = true;
 };
 
 // ---- Result types -----------------------------------------------------------
@@ -189,7 +199,39 @@ struct ComponentH1 {
 };
 
 /// Full result of a sheaf consistency computation.
+///
+/// Three different quantities, never to be conflated (spec v1.1 STR-03,
+/// "one triangle, three answers"):
+///   - residual (global_frobenius): ‖δ₀F‖ for THIS data — zero when the
+///     node data agree under the restriction maps;
+///   - dimension (h1_dimension): dim H¹ = dim C¹ − rank δ₀, a property
+///     of the base graph and the maps, independent of the data — the
+///     room for obstructions, not evidence of one;
+///   - parity (parity_classes, metadata mode): the Z₂ class of the
+///     disagreement indicator. Node-valued data always glue; an odd cycle
+///     only says the field takes three or more values around it.
+/// Persistent homology of a filled complex (HOMOLOGY) is a fourth,
+/// unrelated number.
 struct ConsistencyResult {
+    /// Non-empty when the computation was refused (e.g. an invalid
+    /// restriction spec under strict mode); nothing else is meaningful.
+    std::string error;
+
+    // -- What was computed (STR-03 provenance) --
+    std::string base_space = "graph";   ///< 1-dimensional: no 2-cells, so H¹ = C¹ / im δ₀
+    std::string field;                  ///< "real" (embedding) or "Z2" (metadata)
+    std::string normalization = "none"; ///< Stalk data are compared as stored
+    std::string rank_method;            ///< How rank δ₀ was obtained (exact, combinatorial)
+    /// Comparison coordinates actually used (source side, zero-weight rows
+    /// removed); empty under identity (= every coordinate).
+    std::vector<uint32_t> selected_coordinates;
+    /// Metadata fields present but not comparable (nested objects and
+    /// arrays), sorted.
+    std::vector<std::string> skipped_fields;
+    /// dim C¹: comparison rows that entered δ₀ (zero-weight rows absent;
+    /// repeated comparisons count separately).
+    uint64_t active_rows = 0;
+
     // -- Per-node scores --
     std::vector<NodeConsistency> node_scores;
 
@@ -217,11 +259,16 @@ struct ConsistencyResult {
     /// "coordinates[k]" or "metadata".
     std::string restriction_mode;
 
-    // -- True H¹ (T2-20): obstructions to gluing --
-    /// Embedding mode: dim C¹ − rank δ₀ (identity: d·β₁ summed over
-    /// components). Metadata mode: number of Z₂ parity-conflicting
-    /// field components (see metadata_conflict_fields).
+    // -- H¹ (T2-20, STR-03): dimension, and parity apart from it --
+    /// dim C¹ − rank δ₀. Embedding identity: d·β₁ summed over components;
+    /// metadata: Σ over fields of β₁ of the field's constraint graph.
     uint32_t h1_dimension = 0;
+
+    /// Metadata mode: (field, component) pairs whose disagreement
+    /// indicator has a nonzero Z₂ class (an odd cycle of disagreements).
+    uint32_t parity_classes = 0;
+    /// Sorted names of the fields with a nonzero parity class.
+    std::vector<std::string> parity_fields;
     /// Per-connected-component detail (embedding mode only).
     std::vector<ComponentH1> h1_components;
 
@@ -229,9 +276,8 @@ struct ConsistencyResult {
     uint32_t metadata_fields_compared        = 0;  ///< Selected comparable fields (auto-detected or configured)
     uint32_t metadata_edges_with_disagreement = 0;  ///< Edges where ≥1 shared field differs
     uint32_t metadata_edges_without_shared_fields = 0; ///< Edges sharing no comparable field (no constraint)
-    /// Sorted names of fields that have a parity-conflicting cycle:
-    /// measured disagreements around a loop that no assignment of field
-    /// values can explain.
+    /// v1 name of parity_fields (same list). Not a contradiction: see
+    /// parity_classes.
     std::vector<std::string> metadata_conflict_fields;
 
     /// Number of nodes examined.

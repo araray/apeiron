@@ -22,10 +22,12 @@
 //          only touched vertices cost memory.
 //   5. Metadata sheaf over Z₂: per comparable field, edges where both
 //      endpoints carry the field form a constraint graph labeled by the
-//      measured disagreement bit. A spanning forest with parity-weighted
-//      union-find exposes every fundamental cycle's parity; an odd cycle
-//      is a contradiction no assignment of field values can explain.
-//      H¹ counts the parity-conflicting field components.
+//      measured disagreement bit. dim H¹ = Σ_f β₁(G_f) (structural). A
+//      spanning forest with parity-weighted union-find exposes each
+//      fundamental cycle's parity: an odd cycle means the indicator is not
+//      a Z₂ coboundary, i.e. the field takes three or more values around
+//      that cycle. Node-valued data always glue, so this is reported as
+//      parity, never as a contradiction (spec v1.1 STR-03).
 //
 // Edge statistics are computed per fixed chunk of the active-node list via
 // util::parallel_reduce: the chunk count depends only on the input size
@@ -106,7 +108,7 @@ private:
 /// Union-find with Z₂ parity weights: records the relation
 /// "parity(a) ⊕ parity(b) == label" per edge. When both endpoints already
 /// share a root, the edge closes a fundamental cycle and the mismatch
-/// parity (odd cycle = gluing obstruction) is reported instead.
+/// parity is reported instead (odd cycle = nonzero Z₂ class).
 /// Roots additionally carry a sticky conflict flag for odd-cycle counting.
 class ParityUnionFind {
 public:
@@ -255,7 +257,7 @@ float restricted_delta(
 
 /// A comparable metadata value, with the JSON literal's kind retained.
 struct MetaValue {
-    enum class Kind : uint8_t { Number, Text, Boolean };
+    enum class Kind : uint8_t { Number, Text, Boolean, Composite };
     Kind kind = Kind::Text;
     double number = 0.0;  ///< Valid when kind == Number
     std::string text;     ///< Valid when kind == Text or Boolean
@@ -373,8 +375,11 @@ void parse_metadata_blob(std::string_view json, MetaMap& out) {
                                  MetaValue{MetaValue::Kind::Text, 0.0,
                                           std::move(*s)});
             } else if (c == '{' || c == '[') {
-                // Nested containers are not comparable fields — skip them.
+                // Nested containers are not comparable fields: recorded as
+                // Composite so the caller can report them as skipped.
                 if (!json_skip_composite(json, pos)) break;
+                out.emplace_back(std::move(*key),
+                                 MetaValue{MetaValue::Kind::Composite, 0.0, {}});
             } else if (json.compare(pos, 4, "true") == 0) {
                 out.emplace_back(std::move(*key),
                                  MetaValue{MetaValue::Kind::Boolean, 0.0,
@@ -522,6 +527,9 @@ bool RestrictionSpec::valid(uint32_t embed_dim) const noexcept {
     for (uint32_t i : target_indices) {
         if (i >= embed_dim) return false;
     }
+    for (const float w : weights) {
+        if (!std::isfinite(w)) return false;
+    }
     return true;
 }
 
@@ -643,6 +651,24 @@ ConsistencyResult compute_consistency(
         meta_mode ? ResolvedRestriction{}
                   : resolve_restriction(config.restriction, embed_dim,
                                          restriction_fallback);
+    if (restriction_fallback && config.strict) {
+        // STR-03: an invalid coordinate set is refused, not silently
+        // replaced by a whole-embedding comparison.
+        result.error =
+            "invalid restriction spec for stalk dimension " + std::to_string(embed_dim) +
+            ": coordinates must be nonempty and below the dimension, with "
+            "matching target and weight lengths and finite weights (strict "
+            "mode; strict = false reproduces the identity fallback)";
+        return result;
+    }
+    result.field = meta_mode ? "Z2" : "real";
+    result.rank_method =
+        meta_mode ? "exact: Z2 spanning forest per field"
+        : restriction.identity ? "exact: d x (edges - nodes + components) per component"
+                               : "exact: signed incidence on (node, coordinate) pairs";
+    if (!meta_mode && !restriction.identity) {
+        result.selected_coordinates = restriction.src;
+    }
 
     // -- Collect edge coboundaries (undirected: source < target) --
     std::vector<EdgeCoboundary> all_edges;
@@ -738,6 +764,27 @@ ConsistencyResult compute_consistency(
                     return part;
                 });
 
+        // Nested containers are not comparable: report their names once
+        // and drop them before any comparison.
+        {
+            std::vector<std::string> skipped;
+            for (auto& entry : metas) {
+                auto& fields = entry.fields;
+                for (const auto& [key, value] : fields) {
+                    if (value.kind == MetaValue::Kind::Composite) skipped.push_back(key);
+                }
+                fields.erase(std::remove_if(fields.begin(), fields.end(),
+                                            [](const auto& kv) {
+                                                return kv.second.kind ==
+                                                       MetaValue::Kind::Composite;
+                                            }),
+                             fields.end());
+            }
+            std::sort(skipped.begin(), skipped.end());
+            skipped.erase(std::unique(skipped.begin(), skipped.end()), skipped.end());
+            result.skipped_fields = std::move(skipped);
+        }
+
         // 2) Sequential edge labeling (cheap map lookups).
         //    Edge δ = disagreement indicator: 1 iff any shared comparable
         //    field differs. A field present at only one endpoint imposes
@@ -811,15 +858,20 @@ ConsistencyResult compute_consistency(
         result.metadata_fields_compared =
             static_cast<uint32_t>(field_names.size());
 
-        // 4) True H¹ over Z₂: per-field constraint graphs, spanning
-        //    forest + back-edge parity (fundamental-cycle basis). An odd
-        //    cycle is a contradiction no assignment of values glues.
+        // 4) H¹ over Z₂ per field constraint graph G_f: its dimension
+        //    β₁(G_f) = E_f − V_f + C_f, and the parity class of the
+        //    disagreement indicator (spanning forest + back-edge parity).
+        //    An odd cycle needs three or more values around it; it is
+        //    parity, not a contradiction.
         std::vector<uint32_t> root_seen(num_nodes, 0);
+        std::vector<uint32_t> node_seen(num_nodes, 0);
         uint32_t total_conflicts = 0;
+        uint64_t total_dimension = 0;
         for (std::size_t fi = 0; fi < field_names.size(); ++fi) {
             const std::string& field = field_names[fi];
             ParityUnionFind puf(num_nodes);
             std::vector<uint32_t> touched;
+            uint64_t field_edges = 0;
             for (const auto& e : all_edges) {
                 const MetaMap* mu = find_meta(metas, e.source);
                 const MetaMap* mv = find_meta(metas, e.target);
@@ -832,23 +884,36 @@ ConsistencyResult compute_consistency(
                 if (cycle != 0) puf.mark_conflict(e.source);
                 touched.push_back(e.source);
                 touched.push_back(e.target);
+                ++field_edges;
             }
             // Count distinct conflicted roots among touched nodes.
             const uint32_t stamp =
                 static_cast<uint32_t>(fi) + 1u;
             uint32_t field_conflicts = 0;
+            uint64_t field_nodes = 0;
+            uint64_t field_components = 0;
             for (uint32_t node : touched) {
+                if (node_seen[node] != stamp) {
+                    node_seen[node] = stamp;
+                    ++field_nodes;
+                }
                 const uint32_t root = puf.find(node);
                 if (root_seen[root] == stamp) continue;
                 root_seen[root] = stamp;
+                ++field_components;
                 if (puf.root_conflict(root)) ++field_conflicts;
             }
+            result.active_rows += field_edges;
+            total_dimension += field_edges + field_components - field_nodes;
             if (field_conflicts > 0) {
                 total_conflicts += field_conflicts;
-                result.metadata_conflict_fields.push_back(field);
+                result.parity_fields.push_back(field);
             }
         }
-        result.h1_dimension = total_conflicts;
+        result.h1_dimension = static_cast<uint32_t>(
+            std::min<uint64_t>(total_dimension, UINT32_MAX));
+        result.parity_classes = total_conflicts;
+        result.metadata_conflict_fields = result.parity_fields;  // v1 name
         result.metadata_edges_with_disagreement = inconsistent_count;
         result.metadata_edges_without_shared_fields =
             edges_without_shared_fields;
@@ -987,6 +1052,7 @@ ConsistencyResult compute_consistency(
 
     // -- True H¹ (embedding sheaf) --
     if (!meta_mode) {
+        result.active_rows = static_cast<uint64_t>(all_edges.size()) * restriction.k;
         result.h1_components.resize(ncomps);
         if (restriction.identity) {
             // Closed form: rank δ₀ per component = d·(n_c − 1), so
@@ -1115,6 +1181,12 @@ std::string format_consistency(
 {
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(4);
+    if (!result.error.empty()) {
+        oss << "Sheaf Consistency Report\n"
+            << "========================\n"
+            << "  Refused: " << result.error << "\n";
+        return oss.str();
+    }
 
     const bool meta_mode = (result.restriction_mode == "metadata");
 
@@ -1128,18 +1200,32 @@ std::string format_consistency(
         << "  Mean δ:                " << result.mean_delta << "\n"
         << "  Median δ:              " << result.median_delta << "\n"
         << "  Max δ:                 " << result.max_delta << "\n"
-        << "  Frobenius ‖δ₀‖_F:     " << result.global_frobenius << "\n"
+        << "  Residual ‖δ₀F‖_F:     " << result.global_frobenius
+        << "   (this data; 0 = the stalks agree)\n"
         << "\n"
-        << "Restriction Maps:\n"
-        << "  Mode:                  " << result.restriction_mode << "\n"
-        << "\n"
+        << "Sheaf:\n"
+        << "  Base space:            " << result.base_space << " (no 2-cells)\n"
+        << "  Field:                 " << result.field << "\n"
+        << "  Restriction maps:      " << result.restriction_mode << "\n"
+        << "  Normalization:         " << result.normalization << "\n"
+        << "  Active rows (dim C¹):  " << result.active_rows << "\n"
+        << "  Rank method:           " << result.rank_method << "\n";
+    if (!result.selected_coordinates.empty()) {
+        oss << "  Coordinates:           ";
+        for (std::size_t i = 0; i < result.selected_coordinates.size(); ++i) {
+            if (i > 0) oss << ", ";
+            oss << result.selected_coordinates[i];
+        }
+        oss << "\n";
+    }
+    oss << "\n"
         << "Cohomology Approximation:\n"
         << "  H⁰ (consistent comp):  " << result.consistent_components << "\n"
         << "  Total components:       " << result.total_components << "\n"
         << "  Inconsistent edges:     " << result.inconsistent_edges
         << " / " << result.total_edges << "\n"
         << "\n"
-        << "True H¹ (gluing obstructions):\n"
+        << "H¹ (structure of graph and maps, not of the data):\n"
         << "  H¹ dimension:           " << result.h1_dimension << "\n";
 
     // Per-component H¹ detail (embedding mode, verbose only)
@@ -1168,17 +1254,27 @@ std::string format_consistency(
             << " / " << result.total_edges << "\n"
             << "  Edges w/o shared fields:  "
             << result.metadata_edges_without_shared_fields << "\n"
-            << "  Parity-conflict fields:   ";
-        if (result.metadata_conflict_fields.empty()) {
+            << "  Odd-parity fields:        ";
+        if (result.parity_fields.empty()) {
             oss << "(none)";
         } else {
-            for (std::size_t i = 0;
-                 i < result.metadata_conflict_fields.size(); ++i) {
+            for (std::size_t i = 0; i < result.parity_fields.size(); ++i) {
                 if (i > 0) oss << ", ";
-                oss << result.metadata_conflict_fields[i];
+                oss << result.parity_fields[i];
             }
+            oss << "  (" << result.parity_classes
+                << " class(es): three or more values around a cycle; not a contradiction)";
         }
-        oss << "\n"
+        oss << "\n";
+        if (!result.skipped_fields.empty()) {
+            oss << "  Skipped (not comparable): ";
+            for (std::size_t i = 0; i < result.skipped_fields.size(); ++i) {
+                if (i > 0) oss << ", ";
+                oss << result.skipped_fields[i];
+            }
+            oss << "\n";
+        }
+        oss
             << "  Note: edge consistency uses the zero-disagreement rule "
                "(threshold not applied)\n";
     }
