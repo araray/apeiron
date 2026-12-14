@@ -1204,3 +1204,68 @@ TEST(TuiApp, CommandPane_HandlerQuitResponseExits) {
     EXPECT_TRUE(app.exit_requested());
     EXPECT_EQ(app.exit_mode(), ExitMode::Quit);
 }
+
+// ---------------------------------------------------------------------------
+// Accessible output (spec v1.1 "Visual language"): shape, legend, text
+// ---------------------------------------------------------------------------
+
+TEST(AccessibleRender, LinePatternsSetTheirShareOfSteps)
+{
+    const auto lit = [](BrailleCanvas::LinePattern pattern) {
+        BrailleCanvas canvas(64, 8);
+        canvas.draw_line(0, 0, 29, 0, colors::kWhite, pattern);
+        std::vector<uint32_t> on;
+        for (uint32_t x = 0; x < 64; ++x) {
+            if (canvas.get(x, 0)) on.push_back(x);
+        }
+        return on;
+    };
+    EXPECT_EQ(lit(BrailleCanvas::LinePattern::Solid).size(), 30u);
+    const auto paired = lit(BrailleCanvas::LinePattern::Paired);
+    EXPECT_EQ(paired.size(), 20u);
+    EXPECT_EQ(paired[0], 0u);
+    EXPECT_EQ(paired[1], 1u);
+    EXPECT_EQ(paired[2], 3u);  // the third step is the gap
+    const auto dotted = lit(BrailleCanvas::LinePattern::Dotted);
+    EXPECT_EQ(dotted.size(), 10u);
+    for (const uint32_t x : dotted) EXPECT_EQ(x % 3, 0u);
+}
+
+TEST(AccessibleRender, EdgeTypesReadWithoutColor)
+{
+    using P = BrailleCanvas::LinePattern;
+    EXPECT_EQ(edge_pattern(EdgeType::HNSW), P::Solid);
+    EXPECT_EQ(edge_pattern(EdgeType::Physarum), P::Solid);
+    EXPECT_EQ(edge_pattern(EdgeType::Original), P::Paired);
+    EXPECT_EQ(edge_pattern(EdgeType::Manual), P::Paired);
+    EXPECT_EQ(edge_pattern(EdgeType::Hallucinated), P::Dotted);
+    // The same two-node graph renders differently by type, colors off.
+    Graph solid(2), dots(2);
+    ASSERT_TRUE(solid.add_edge(0, 1, 1.0f, 1.0f, EdgeType::HNSW));
+    ASSERT_TRUE(dots.add_edge(0, 1, 1.0f, 1.0f, EdgeType::Hallucinated));
+    EXPECT_NE(render_graph(solid, 80, 40, {}, false), render_graph(dots, 80, 40, {}, false));
+    const std::string legend = render_legend();
+    EXPECT_NE(legend.find("dots = Hallucinated"), std::string::npos);
+    EXPECT_NE(legend.find("not a measured distance"), std::string::npos);
+}
+
+TEST(AccessibleRender, DescriptionIsAPlainTextEquivalent)
+{
+    Graph g(6);
+    ASSERT_TRUE(g.add_edge(0, 1, 0.5f, 1.0f, EdgeType::HNSW));
+    ASSERT_TRUE(g.add_edge(1, 2, 0.25f, 1.0f, EdgeType::Manual));
+    ASSERT_TRUE(g.add_directed_edge(4, 3, 0.75f, 1.0f, EdgeType::Hallucinated));
+    const std::string d = describe_graph(g, {0, 0, 0, 1, 1, 2});
+    EXPECT_NE(d.find("6 nodes, 3 edges"), std::string::npos) << d;
+    EXPECT_NE(d.find("1 HNSW (solid line"), std::string::npos) << d;
+    EXPECT_NE(d.find("1 Manual (paired marks"), std::string::npos) << d;
+    EXPECT_NE(d.find("1 Hallucinated (dots, proposed link"), std::string::npos) << d;
+    EXPECT_NE(d.find("Components: 3"), std::string::npos) << d;
+    EXPECT_NE(d.find("isolated nodes: 1"), std::string::npos) << d;
+    EXPECT_NE(d.find("Communities: 3"), std::string::npos) << d;
+    EXPECT_NE(d.find("node 0 and node 1: HNSW, solid line, weight 0.50"), std::string::npos) << d;
+    EXPECT_NE(d.find("node 4 to node 3: Hallucinated"), std::string::npos) << d;
+    EXPECT_NE(d.find("not a measured distance"), std::string::npos);
+    // The edge list is capped with a count of the rest.
+    EXPECT_NE(describe_graph(g, {}, 1).find("and 2 more"), std::string::npos);
+}
