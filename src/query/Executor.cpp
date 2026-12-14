@@ -796,6 +796,8 @@ std::string QueryResult::format() const {
                 << std::setprecision(2) << d.conservation_error << std::defaultfloat;
         } else if constexpr (std::is_same_v<T, PredictionResult>) {
             oss << message << "\n  Candidates evaluated: " << d.candidates_evaluated
+                << "  |  At or above threshold: " << d.candidates_above_threshold
+                << "  |  Proposals: " << d.proposals.size()
                 << "  |  Links inserted: " << d.links_inserted << "\n";
             if (!d.proposals.empty()) {
                 oss << "  Top proposals:\n";
@@ -944,6 +946,10 @@ std::string prediction_row_json(const PredictionResult& r) {
     w.end_array();
     w.value(r.candidates_evaluated);
     w.value(r.links_inserted);
+    w.value(r.algorithm);
+    w.value(r.status);
+    w.value(r.candidates_above_threshold);
+    w.value(r.next_source);
     w.end_array();
     return w.take();
 }
@@ -1053,7 +1059,8 @@ std::string QueryResult::format_json() const {
             rows.push_back(path_row_json(d));
         } else if constexpr (std::is_same_v<T, PredictionResult>) {
             columns = {"proposals", "candidates_evaluated",
-                       "links_inserted"};
+                       "links_inserted", "algorithm", "status",
+                       "candidates_above_threshold", "next_source"};
             rows.push_back(prediction_row_json(d));
         } else if constexpr (std::is_same_v<T, HomologyResult>) {
             columns = {"betti_0", "betti_1", "total_intervals",
@@ -1108,6 +1115,16 @@ QueryResult Executor::run(std::string_view query) {
 }
 
 QueryResult Executor::execute(const Statement& stmt) {
+    const EffectMask denied = statement_effects(stmt) &
+                              static_cast<EffectMask>(~ctx_.permitted_effects);
+    if (denied != kNoEffects) {
+        return QueryResult{.success = false,
+                           .message = "Statement not permitted in this session: it would "
+                                      "have effect(s) " + effect_names(denied) +
+                                      " (permitted: " + effect_names(ctx_.permitted_effects) +
+                                      ")",
+                           .data = {}};
+    }
     return std::visit([this](auto& s) -> QueryResult {
         using T = std::decay_t<decltype(s)>;
         if constexpr (std::is_same_v<T, SelectStmt>)   return exec_select(s);
@@ -1268,21 +1285,54 @@ template<> std::string Executor::get_arg(
 
 QueryResult Executor::exec_predict(const PredictStmt& stmt) {
     if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded", .data = {}};
+    auto refuse = [](std::string msg) {
+        return QueryResult{.success = false, .message = "PREDICT: " + std::move(msg), .data = {}};
+    };
     systems::CannistraciHebbConfig cfg;
-    cfg.threshold = get_arg(stmt.params, "threshold", 0.1f);  // spec §9.3
-    cfg.max_proposals = static_cast<uint32_t>(
-        get_arg(stmt.params, "max", static_cast<int64_t>(cfg.max_proposals)));
+    const double threshold =
+        get_arg(stmt.params, "threshold", static_cast<double>(cfg.threshold));
+    if (!std::isfinite(threshold) || threshold < 0.0) {
+        return refuse("threshold must be a finite number >= 0");
+    }
+    cfg.threshold = static_cast<float>(threshold);
+    const int64_t max = get_arg(stmt.params, "max", static_cast<int64_t>(cfg.max_proposals));
+    if (max < 0) return refuse("max must be >= 0");
+    cfg.max_proposals = static_cast<uint32_t>(std::min<int64_t>(max, UINT32_MAX));
+    const bool has_work = std::any_of(stmt.params.begin(), stmt.params.end(),
+                                      [](const NamedArg& a) { return a.name == "max_work"; });
+    if (has_work) {
+        const int64_t work = get_arg(stmt.params, "max_work", int64_t{0});
+        if (work < 0) return refuse("max_work must be >= 0");
+        cfg.max_work = static_cast<uint64_t>(work);
+    }
+
+    // predict_and_insert inserts only a COMPLETE top-k: a partial scan
+    // makes no global claim, so its proposals are reported, never applied
+    // (spec LNK-02). max=0 scans nothing and inserts nothing.
     systems::CannistraciHebbSystem ch(cfg);
     auto result = ch.predict_and_insert(*ctx_.graph, ctx_.event_log);
     PredictionResult pr;
     pr.candidates_evaluated = result.candidates_evaluated;
     pr.links_inserted = result.links_inserted;
+    pr.algorithm = result.algorithm;
+    pr.status = systems::predict_status_name(result.status);
+    pr.candidates_above_threshold = result.candidates_above_threshold;
+    pr.next_source = result.next_source;
+    pr.wedge_estimate = result.wedge_estimate;
     for (auto& p : result.proposals)
         pr.proposals.push_back({p.source, p.target, p.ch_score});
-    return QueryResult{.success = true,
-                       .message = "CH link prediction (threshold=" +
-                                  std::to_string(cfg.threshold) + ")",
-                       .data = std::move(pr)};
+
+    std::ostringstream msg;
+    msg << "Link prediction (" << pr.algorithm << ", threshold=" << cfg.threshold
+        << ") [" << pr.status << "]";
+    if (cfg.max_proposals == 0) {
+        msg << ": max=0, nothing scanned, no links inserted";
+    } else if (result.status == systems::PredictStatus::Partial) {
+        msg << ": max_work=" << cfg.max_work << " reached; sources from "
+            << result.next_source << " were not examined, so these are not the "
+            << "global top " << cfg.max_proposals << " and nothing was inserted";
+    }
+    return QueryResult{.success = true, .message = msg.str(), .data = std::move(pr)};
 }
 
 QueryResult Executor::exec_pathfind(const PathfindStmt& stmt) {
@@ -1543,8 +1593,14 @@ QueryResult Executor::exec_homology(const HomologyStmt& stmt) {
     uint32_t sample = 0;  // 0 → AUTO: min(n, homology_sample_cap)
     for (auto& arg : stmt.params) {
         if (arg.name == "max_dim" || arg.name == "dim") {
-            if (auto* v = std::get_if<int64_t>(&arg.value))
-                max_dim = static_cast<uint8_t>(std::clamp(*v, int64_t{0}, int64_t{1}));
+            if (auto* v = std::get_if<int64_t>(&arg.value)) {
+                if (*v < 0 || *v > 1) {
+                    return QueryResult{.success = false,
+                                       .message = "HOMOLOGY: max_dim must be 0 or 1",
+                                       .data = {}};
+                }
+                max_dim = static_cast<uint8_t>(*v);
+            }
         } else if (arg.name == "threshold") {
             if (auto* v = std::get_if<double>(&arg.value))
                 threshold = static_cast<float>(*v);
@@ -1552,6 +1608,11 @@ QueryResult Executor::exec_homology(const HomologyStmt& stmt) {
                 threshold = static_cast<float>(*vi);
         } else if (arg.name == "sample") {
             if (auto* v = std::get_if<int64_t>(&arg.value)) {
+                if (*v < 0) {
+                    return QueryResult{.success = false,
+                                       .message = "HOMOLOGY: sample must be >= 0 (0 = auto)",
+                                       .data = {}};
+                }
                 if (*v > 0)
                     sample = static_cast<uint32_t>(std::clamp(*v, int64_t{2}, int64_t{5000}));
             }
@@ -1684,6 +1745,13 @@ QueryResult Executor::exec_consistency(const ConsistencyStmt& stmt) {
                            .data = {}};
     }
     const bool metadata_mode = (mode_str == "metadata");
+    if (!metadata_mode &&
+        std::any_of(stmt.params.begin(), stmt.params.end(),
+                    [](const NamedArg& a) { return a.name == "fields"; })) {
+        return QueryResult{.success = false,
+                           .message = "CONSISTENCY: fields= applies only to mode=metadata",
+                           .data = {}};
+    }
 
     if (metadata_mode) {
         if (!ctx_.get_metadata) {
@@ -1708,8 +1776,13 @@ QueryResult Executor::exec_consistency(const ConsistencyStmt& stmt) {
     // Parse parameters
     systems::SheafConfig cfg;
     cfg.threshold = get_arg(stmt.params, "threshold", cfg.threshold);
-    cfg.sample = static_cast<uint32_t>(
-        get_arg(stmt.params, "sample", static_cast<int64_t>(0)));
+    const int64_t sample_arg = get_arg(stmt.params, "sample", static_cast<int64_t>(0));
+    if (sample_arg < 0) {
+        return QueryResult{.success = false,
+                           .message = "CONSISTENCY: sample must be >= 0 (0 = all nodes)",
+                           .data = {}};
+    }
+    cfg.sample = static_cast<uint32_t>(std::min<int64_t>(sample_arg, UINT32_MAX));
     cfg.mode = metadata_mode ? systems::SheafMode::Metadata
                             : systems::SheafMode::Embedding;
     if (metadata_mode) {
@@ -1734,9 +1807,15 @@ QueryResult Executor::exec_consistency(const ConsistencyStmt& stmt) {
         }
     }
 
-    // scope= is accepted for forward compatibility but reserved: the
-    // sheaf implementation does not currently read the scope setting.
-    [[maybe_unused]] auto scope_str = get_arg(stmt.params, "scope", std::string{"global"});
+    // scope=: only the global computation exists. A key that would be
+    // accepted and then ignored is refused (spec T17: no unused keys).
+    const auto scope_str = get_arg(stmt.params, "scope", std::string{"global"});
+    if (scope_str != "global") {
+        return QueryResult{.success = false,
+                           .message = "CONSISTENCY: scope=" + scope_str +
+                                      " is not implemented (only scope=global)",
+                           .data = {}};
+    }
 
     // Build accessors that bridge ExecutorContext → SheafConsistency API
     systems::VectorAccessor vec_fn = [this](uint32_t nid) -> const float* {
@@ -1808,10 +1887,24 @@ QueryResult Executor::exec_community(const CommunityStmt& stmt) {
 
     // Context config is the base; CQL named args override when provided.
     systems::LouvainConfig cfg = ctx_.community;
-    cfg.max_iterations = static_cast<uint32_t>(
-        get_arg(stmt.params, "iterations", static_cast<int64_t>(cfg.max_iterations)));
-    cfg.seed = static_cast<uint64_t>(
-        get_arg(stmt.params, "seed", static_cast<int64_t>(cfg.seed)));
+    const int64_t iterations =
+        get_arg(stmt.params, "iterations", static_cast<int64_t>(cfg.max_iterations));
+    const int64_t seed = get_arg(stmt.params, "seed", static_cast<int64_t>(cfg.seed));
+    if (iterations < 0 || seed < 0) {
+        return QueryResult{.success = false,
+                           .message = "COMMUNITY: iterations and seed must be >= 0",
+                           .data = {}};
+    }
+    // Zero means zero (spec T17): no pass runs, so no label changes —
+    // not a fresh singleton partition written over the current one.
+    if (iterations == 0) {
+        return QueryResult{.success = true,
+                           .message = "Louvain: iterations=0, nothing computed; "
+                                      "community labels unchanged",
+                           .data = {}};
+    }
+    cfg.max_iterations = static_cast<uint32_t>(std::min<int64_t>(iterations, UINT32_MAX));
+    cfg.seed = static_cast<uint64_t>(seed);
 
     auto result = systems::louvain(g, cfg);
 
@@ -1884,12 +1977,12 @@ QueryResult Executor::exec_help([[maybe_unused]] const HelpStmt& stmt) {
         "                                            Query rows or aggregates\n"
         "  SELECT COUNT(*), community FROM nodes GROUP BY community\n"
         "  SELECT AVG(weight) FROM edges LIMIT 5\n"
-        "  PREDICT [threshold=F] [max=N]             CH link prediction (threshold=0.1, max=1000)\n"
+        "  PREDICT [threshold=F] [max=N] [max_work=N]  legacy_cn_v1 link proposals: exact top max (threshold=0.1, max=1000; max=0 scans nothing)\n"
         "  PATHFIND src TO dst [iterations=N] [eta=F]    Unit-flow Physarum route (defaults: physarum.* config)\n"
         "  NEAREST node_id [k=N]                     k-NN with graph-link rerank (k=5)\n"
         "  SEARCH \"text\" [k=N] [FILTER IN community[M]]  Semantic search (k=10)\n"
         "  HOMOLOGY [max_dim=N] [threshold=F] [sample=N]  Persistence barcodes (sample=0 = auto)\n"
-        "  CONSISTENCY [threshold=F] [sample=N] [scope=global|local]  Sheaf check (scope reserved)\n"
+        "  CONSISTENCY [threshold=F] [sample=N] [mode=embedding|metadata] [fields=a,b]  Sheaf check\n"
         "  MAPPER [intervals=N] [overlap=F] [eps=F] [min_pts=N] [lens=degree|eccentricity|density|component]\n"
         "                                            TDA Mapper (intervals=10, overlap=0.3, eps=0.5, min_pts=3)\n"
         "  COMMUNITY [iterations=N] [seed=N]            Louvain communities (persisted when arena writable)\n"

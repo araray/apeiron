@@ -86,7 +86,10 @@
 #include "apeiron/query/AST.hpp"
 #include "apeiron/query/Token.hpp"
 
+#include <cstdint>
 #include <expected>
+#include <initializer_list>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -218,6 +221,30 @@ private:
 
     [[nodiscard]] std::expected<Value, ParseError> parse_value();
     [[nodiscard]] std::expected<std::vector<NamedArg>, ParseError> parse_named_args();
+
+    /// Accepted value shape of one named argument.
+    enum class ArgKind : uint8_t {
+        Integer,  ///< int64 literal
+        Number,   ///< int64 or float literal
+        Text,     ///< string literal or identifier
+    };
+
+    /// One accepted named argument (name and optional alias, both
+    /// case-insensitive; the alias is rewritten to the name).
+    struct ArgSpec {
+        std::string_view name;
+        ArgKind          kind;
+        std::string_view alias = {};
+    };
+
+    /// Spec v1.1 T17 / CQL-03: reject unknown option names, repeated
+    /// options and values of the wrong shape, naming the statement and the
+    /// accepted set. Normalizes every accepted name to its canonical
+    /// lower-case spelling so the executor's lookups match. Value RANGES
+    /// stay with the executor, which knows the context's defaults.
+    [[nodiscard]] std::optional<ParseError> check_args(
+        std::string_view statement, std::vector<NamedArg>& args,
+        std::initializer_list<ArgSpec> specs) const;
 };
 
 } // namespace apeiron::query

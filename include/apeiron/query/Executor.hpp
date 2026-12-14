@@ -97,6 +97,12 @@ struct PredictionResult {
     std::vector<Link> proposals;
     std::size_t candidates_evaluated = 0;
     std::size_t links_inserted       = 0;
+    // Spec v1.1 LNK-02 (wave 19): what was scored and how far.
+    std::string algorithm = "legacy_cn_v1";  ///< Score's algorithm id
+    std::string status = "complete";         ///< complete | partial
+    std::size_t candidates_above_threshold = 0;
+    uint32_t    next_source = 0;             ///< partial: first unexamined source
+    uint64_t    wedge_estimate = 0;          ///< Σ C(d,2): enumeration bound
 };
 
 /// Persistent homology result.
@@ -305,6 +311,12 @@ struct ExecutorContext {
     /// Max nodes HOMOLOGY samples when sample=0 / auto (spec §13 default).
     /// A later CLI/config wave may override this.
     std::size_t homology_sample_cap = 500;
+
+    /// Effects a statement may have here (spec T17 / INT-02). execute()
+    /// refuses, before running, any statement whose statement_effects()
+    /// fall outside this mask — e.g. kAllEffects minus FileExport lets a
+    /// session curate the arena but not create files. Default: all.
+    EffectMask permitted_effects = kAllEffects;
 
     /// Graph-structure rerank weight for NEAREST (T1B-11 CH→HNSW feedback
     /// loop): adjusted score = distance − weight·bonus(edge type from

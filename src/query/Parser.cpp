@@ -558,6 +558,12 @@ ParseResult Parser::parse_predict() {
     PredictStmt stmt;
     auto args = parse_named_args();
     if (!args) return std::unexpected(args.error());
+    if (auto e = check_args("PREDICT", *args,
+                            {{"threshold", ArgKind::Number},
+                             {"max", ArgKind::Integer},
+                             {"max_work", ArgKind::Integer}})) {
+        return std::unexpected(*e);
+    }
     stmt.params = std::move(*args);
 
     return Statement{std::move(stmt)};
@@ -582,9 +588,22 @@ ParseResult Parser::parse_pathfind() {
     if (!dst) return std::unexpected(dst.error());
     stmt.target = static_cast<uint32_t>(std::stoul(dst->lexeme));
 
-    // Optional named args
+    // Optional named args. decay= belonged to the retired fixed-pressure
+    // model (spec PTH-02): name its replacement rather than "unknown".
     auto args = parse_named_args();
     if (!args) return std::unexpected(args.error());
+    for (const auto& a : *args) {
+        if (ascii_iequals(a.name, "decay")) {
+            return std::unexpected(error(
+                "PATHFIND: decay= was retired with the fixed-pressure model; "
+                "use eta= (0 < eta <= 1)"));
+        }
+    }
+    if (auto e = check_args("PATHFIND", *args,
+                            {{"iterations", ArgKind::Integer},
+                             {"eta", ArgKind::Number}})) {
+        return std::unexpected(*e);
+    }
     stmt.params = std::move(*args);
 
     return Statement{std::move(stmt)};
@@ -603,12 +622,13 @@ ParseResult Parser::parse_nearest() {
     // Optional k= parameter
     auto args = parse_named_args();
     if (!args) return std::unexpected(args.error());
+    if (auto e = check_args("NEAREST", *args, {{"k", ArgKind::Integer}})) {
+        return std::unexpected(*e);
+    }
     for (auto& arg : *args) {
-        if (arg.name == "k") {
-            if (auto* v = std::get_if<int64_t>(&arg.value)) {
-                stmt.k = static_cast<uint32_t>(*v);
-            }
-        }
+        const int64_t v = std::get<int64_t>(arg.value);
+        if (v < 0) return std::unexpected(error("k must be non-negative"));
+        stmt.k = static_cast<uint32_t>(std::min<int64_t>(v, UINT32_MAX));
     }
 
     return Statement{std::move(stmt)};
@@ -620,6 +640,14 @@ ParseResult Parser::parse_mapper() {
     MapperStmt stmt;
     auto args = parse_named_args();
     if (!args) return std::unexpected(args.error());
+    if (auto e = check_args("MAPPER", *args,
+                            {{"intervals", ArgKind::Integer},
+                             {"overlap", ArgKind::Number},
+                             {"eps", ArgKind::Number},
+                             {"min_pts", ArgKind::Integer},
+                             {"lens", ArgKind::Text}})) {
+        return std::unexpected(*e);
+    }
     for (auto& arg : *args) {
         if (arg.name == "lens") {
             if (auto* s = std::get_if<std::string>(&arg.value))
@@ -649,6 +677,9 @@ ParseResult Parser::parse_search() {
             peek(1).type == TokenType::Eq) {
             auto args = parse_named_args();
             if (!args) return std::unexpected(args.error());
+            if (auto e = check_args("SEARCH", *args, {{"k", ArgKind::Integer}})) {
+                return std::unexpected(*e);
+            }
             for (auto& arg : *args) {
                 if (arg.name == "k") {
                     if (auto* v = std::get_if<int64_t>(&arg.value)) {
@@ -692,9 +723,15 @@ ParseResult Parser::parse_homology() {
 
     HomologyStmt stmt;
 
-    // Optional named parameters: max_dim=N, threshold=F, sample=N
+    // Optional named parameters: max_dim=N (alias dim), threshold=F, sample=N
     auto args = parse_named_args();
     if (!args) return std::unexpected(args.error());
+    if (auto e = check_args("HOMOLOGY", *args,
+                            {{"max_dim", ArgKind::Integer, "dim"},
+                             {"threshold", ArgKind::Number},
+                             {"sample", ArgKind::Integer}})) {
+        return std::unexpected(*e);
+    }
     stmt.params = std::move(*args);
 
     return Statement{std::move(stmt)};
@@ -705,9 +742,18 @@ ParseResult Parser::parse_consistency() {
 
     ConsistencyStmt stmt;
 
-    // Optional named parameters: threshold=F, scope=global|local, sample=N
+    // Optional named parameters: threshold=F, scope=global, sample=N,
+    // mode=embedding|metadata, fields=a,b (metadata mode only)
     auto args = parse_named_args();
     if (!args) return std::unexpected(args.error());
+    if (auto e = check_args("CONSISTENCY", *args,
+                            {{"threshold", ArgKind::Number},
+                             {"scope", ArgKind::Text},
+                             {"sample", ArgKind::Integer},
+                             {"mode", ArgKind::Text},
+                             {"fields", ArgKind::Text}})) {
+        return std::unexpected(*e);
+    }
     stmt.params = std::move(*args);
 
     return Statement{std::move(stmt)};
@@ -721,6 +767,11 @@ ParseResult Parser::parse_community() {
     // Optional named parameters: iterations=N, seed=N
     auto args = parse_named_args();
     if (!args) return std::unexpected(args.error());
+    if (auto e = check_args("COMMUNITY", *args,
+                            {{"iterations", ArgKind::Integer},
+                             {"seed", ArgKind::Integer}})) {
+        return std::unexpected(*e);
+    }
     stmt.params = std::move(*args);
 
     return Statement{std::move(stmt)};
@@ -1537,7 +1588,102 @@ std::expected<std::vector<NamedArg>, ParseError> Parser::parse_named_args() {
     return args;
 }
 
+std::optional<ParseError> Parser::check_args(
+    std::string_view statement, std::vector<NamedArg>& args,
+    std::initializer_list<ArgSpec> specs) const {
+    auto expected_list = [&specs]() {
+        std::string out;
+        std::size_t i = 0;
+        for (const auto& s : specs) {
+            if (i > 0) out += (i + 1 == specs.size()) ? " or " : ", ";
+            out += s.name;
+            ++i;
+        }
+        return out;
+    };
+    std::vector<std::string_view> seen;
+    for (auto& arg : args) {
+        const ArgSpec* match_spec = nullptr;
+        for (const auto& s : specs) {
+            if (ascii_iequals(arg.name, s.name) ||
+                (!s.alias.empty() && ascii_iequals(arg.name, s.alias))) {
+                match_spec = &s;
+                break;
+            }
+        }
+        if (!match_spec) {
+            return error("unknown " + std::string(statement) + " argument '" +
+                         arg.name + "' (expected " + expected_list() + ")");
+        }
+        if (std::find(seen.begin(), seen.end(), match_spec->name) != seen.end()) {
+            return error("duplicate " + std::string(statement) + " argument '" +
+                         std::string(match_spec->name) + "'");
+        }
+        seen.push_back(match_spec->name);
+        arg.name = std::string(match_spec->name);
+        const bool ok = [&] {
+            switch (match_spec->kind) {
+            case ArgKind::Integer: return std::holds_alternative<int64_t>(arg.value);
+            case ArgKind::Number:
+                return std::holds_alternative<int64_t>(arg.value) ||
+                       std::holds_alternative<double>(arg.value);
+            case ArgKind::Text: return std::holds_alternative<std::string>(arg.value);
+            }
+            return false;
+        }();
+        if (!ok) {
+            static constexpr const char* kKind[] = {"an integer", "a number", "text"};
+            return error(std::string(statement) + " argument '" + arg.name + "' must be " +
+                         kKind[static_cast<int>(match_spec->kind)] + ", got '" +
+                         dump_value(arg.value) + "'");
+        }
+    }
+    return std::nullopt;
+}
+
 // ---- Free functions ---------------------------------------------------------
+
+EffectMask statement_effects(const Statement& stmt) noexcept {
+    return std::visit([](const auto& s) -> EffectMask {
+        using T = std::decay_t<decltype(s)>;
+        if constexpr (std::is_same_v<T, PredictStmt>) {
+            return effect_bit(Effect::SessionGraph);
+        } else if constexpr (std::is_same_v<T, CommunityStmt> ||
+                             std::is_same_v<T, MapperStmt> ||
+                             std::is_same_v<T, HomologyStmt>) {
+            return effect_bit(Effect::Labels);
+        } else if constexpr (std::is_same_v<T, ExportStmt> ||
+                             std::is_same_v<T, SnapshotExportStmt>) {
+            return effect_bit(Effect::FileExport);
+        } else if constexpr (std::is_same_v<T, LoadStmt> || std::is_same_v<T, LinkStmt> ||
+                             std::is_same_v<T, UnlinkStmt> ||
+                             std::is_same_v<T, DeleteStmt> ||
+                             std::is_same_v<T, InsertStmt> ||
+                             std::is_same_v<T, UpdateStmt>) {
+            return effect_bit(Effect::ArenaWrite);
+        } else {
+            // SELECT, PATHFIND (read-only since wave 18), NEAREST, SEARCH,
+            // CONSISTENCY, STATS, HELP, DESCRIBE, MATCH, SUBGRAPH, LAYOUT.
+            return kNoEffects;
+        }
+    }, stmt);
+}
+
+std::string effect_names(EffectMask mask) {
+    static constexpr std::pair<Effect, const char*> kNames[] = {
+        {Effect::SessionGraph, "session_graph"},
+        {Effect::Labels, "labels"},
+        {Effect::ArenaWrite, "arena_write"},
+        {Effect::FileExport, "file_export"},
+    };
+    std::string out;
+    for (const auto& [e, name] : kNames) {
+        if ((mask & effect_bit(e)) == 0) continue;
+        if (!out.empty()) out += ", ";
+        out += name;
+    }
+    return out.empty() ? std::string{"none"} : out;
+}
 
 ParseResult parse(std::string_view input) {
     auto tokens = tokenize(input);

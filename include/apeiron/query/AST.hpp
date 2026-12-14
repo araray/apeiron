@@ -390,4 +390,35 @@ using Statement = std::variant<
 /// Human-readable dump of an AST statement (for debugging/testing).
 [[nodiscard]] std::string dump_ast(const Statement& stmt);
 
+// ---- Statement effects (spec v1.1 T17 / INT-02) -----------------------------
+//
+// What a statement may change, resolved from the statement alone before it
+// runs, so a caller can permit or refuse it up front. Writing the arena and
+// exporting a file are DIFFERENT effects: a read-only session may export,
+// and a session that may write the arena need not be allowed to create
+// files. The mask is an upper bound: Labels effects reach the arena only
+// in a writable context, and a statement that fails changes nothing.
+
+enum class Effect : uint8_t {
+    SessionGraph = 1u << 0,  ///< Changes the in-memory working graph (PREDICT)
+    Labels       = 1u << 1,  ///< Replaces derived labels (COMMUNITY, MAPPER,
+                             ///< HOMOLOGY); saved to the arena when writable
+    ArenaWrite   = 1u << 2,  ///< Curation / DML on the arena (LINK, INSERT, …)
+    FileExport   = 1u << 3,  ///< Creates or overwrites a file (EXPORT … INTO)
+};
+
+using EffectMask = uint8_t;
+inline constexpr EffectMask kNoEffects = 0;
+inline constexpr EffectMask kAllEffects = 0x0F;
+
+[[nodiscard]] constexpr EffectMask effect_bit(Effect e) noexcept {
+    return static_cast<EffectMask>(e);
+}
+
+/// Effects `stmt` may have.
+[[nodiscard]] EffectMask statement_effects(const Statement& stmt) noexcept;
+
+/// Comma-separated effect names ("session_graph, file_export"), or "none".
+[[nodiscard]] std::string effect_names(EffectMask mask);
+
 } // namespace apeiron::query
