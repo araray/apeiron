@@ -893,6 +893,15 @@ NB_MODULE(_native, m) {
             return out;  // list of (entity_id, distance) tuples
         }, "query"_a, "k"_a, "ef"_a = std::size_t{0},
             "k nearest neighbours as (entity_id, distance), ascending")
+        .def("retire_entity", [](PyHnsw& h, EntityId eid) {
+            return h.get().retire_entity(eid);
+        }, "eid"_a,
+            "Mark the entity's node(s) retired so search never returns them, "
+            "even after the id is recycled; call before destroying the "
+            "entity. Returns the number of nodes newly retired")
+        .def("node_retired", [](PyHnsw& h, uint32_t node) {
+            return h.get().node_retired(node);
+        }, "node"_a)
         .def("node_entity", [](PyHnsw& h, uint32_t node) {
             return h.get().node_entity(node);
         }, "node"_a)

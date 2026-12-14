@@ -327,8 +327,12 @@ protected:
                 return it == vectors_.end() ? nullptr : it->second.data();
             });
         index_->seed(42);
-        for (uint32_t i = 0; i < kNodes; ++i)
+        // Index rows must be live entities: search() emits only those
+        // (spec v1.1 RET-03), so allocate before inserting.
+        for (uint32_t i = 0; i < kNodes; ++i) {
+            ASSERT_EQ(arena_->entities().allocate(), std::optional<EntityId>{i});
             ASSERT_TRUE(index_->insert(i).has_value());
+        }
 
         graph_ = std::make_unique<Graph>(kNodes);
         graph_->add_edge(0, 1, 1.0f, 1.0f, EdgeType::Original);

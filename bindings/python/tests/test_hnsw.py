@@ -144,3 +144,28 @@ def test_index_tuning_props(tmp_path):
     assert idx.ef_search == 17
     idx.seed(1234)
     del arena
+
+
+def test_search_skips_destroyed_entities(tmp_path):
+    """Spec v1.1 T15 through the Python adapter: a destroyed entity is
+    excluded before the top-k cut, at k=1 and k=4, and stays excluded
+    when its id is recycled (the vector slot still holds the old row)."""
+    arena = ap.HyperArena(str(tmp_path / "del.aprn"), size_mb=8)
+    em = arena.entities()
+    for _ in range(8):
+        em.allocate()
+    idx = ap.HNSWIndex(arena, dim=8, get_vector=lambda eid: _unit(eid))
+    for eid in range(8):
+        idx.insert(eid)
+    q = _unit(0).tolist()
+    assert idx.search(q, 1)[0][0] == 0
+    assert idx.retire_entity(0) == 1
+    assert idx.node_retired(0)
+    assert em.destroy(0)
+    for k in (1, 4):
+        hits = [eid for eid, _ in idx.search(q, k)]
+        assert len(hits) == k
+        assert 0 not in hits
+    assert em.allocate() == 0  # the slot is recycled ...
+    assert 0 not in [eid for eid, _ in idx.search(q, 4)]  # ... not the node
+    del arena
