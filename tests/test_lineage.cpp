@@ -860,6 +860,62 @@ TEST(UnknownLineage, ExtensionWithoutALedgerIsRefusedUnlessAccepted)
     EXPECT_TRUE(run("the third note talks about snow for a while", false).has_value());
 }
 
+TEST(UnknownLineage, ALedgerFromAnotherArenaOrEditedIsNotThisArenasLineage)
+{
+    // Review 7fea3c6 finding 06: the same 12-note file copied twice, one
+    // copy with a ledger that is not its own, accepted an append under a
+    // different encoder. The superblock now binds the ledger.
+    TempFile a_file(".aprn"), b_file(".aprn");
+    systems::IngestConfig cfg;
+    cfg.hnsw.dim = kDim;
+    const auto make = [&](const std::filesystem::path& p) {
+        core::ArenaOptions opts;
+        opts.path = p;
+        opts.size_mb = 8;
+        opts.entity_capacity = 1024;
+        return std::make_unique<core::HyperArena>(opts);
+    };
+    auto a = make(a_file.path());
+    auto b = make(b_file.path());
+    const auto run = [&](core::HyperArena& arena, const std::string& text, bool accept) {
+        auto c = cfg;
+        c.accept_unknown_lineage = accept;
+        // A declares another model: its ledger, read as B's, would drift.
+        if (&arena == a.get()) c.embed_model = "model-of-arena-a";
+        systems::IngestPipeline pipeline(
+            arena, std::make_unique<systems::StubEmbeddingProvider>(kDim, 1), c);
+        return pipeline.ingest_structured({{text, {}, ""}});
+    };
+    ASSERT_TRUE(run(*a, "arena a holds a note about rivers and their deltas", false).has_value());
+    ASSERT_TRUE(run(*b, "arena b holds a note about mountains and their passes", false).has_value());
+    EXPECT_NE(a->superblock().lineage_digest, 0u);
+    EXPECT_EQ(a->superblock().lineage_digest, systems::ledger_digest(a_file.path()));
+
+    // B's companion replaced by A's: a valid ledger, but not B's.
+    std::filesystem::copy_file(systems::lineage_path(a_file.path()),
+                               systems::lineage_path(b_file.path()),
+                               std::filesystem::copy_options::overwrite_existing);
+    const uint64_t before = b->superblock().entity_count;
+    const auto refused = run(*b, "a further note about glaciers on the passes", false);
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_NE(refused.error().find("does not match"), std::string::npos) << refused.error();
+    EXPECT_EQ(b->superblock().entity_count, before);
+
+    // An edited ledger is refused the same way; A's own still extends A.
+    {
+        std::ofstream out(systems::lineage_path(a_file.path()), std::ios::app);
+        out << "\n";
+    }
+    EXPECT_FALSE(run(*a, "another note about rivers and their floods", false).has_value());
+
+    // Accepting rebinds: the run is recorded and later runs check it.
+    ASSERT_TRUE(run(*b, "a further note about glaciers on the passes", true).has_value());
+    EXPECT_EQ(b->superblock().lineage_digest, systems::ledger_digest(b_file.path()));
+    EXPECT_TRUE(run(*b, "and one about the snow line in spring", false).has_value());
+    std::filesystem::remove(systems::lineage_path(a_file.path()));
+    std::filesystem::remove(systems::lineage_path(b_file.path()));
+}
+
 // ---- Field edits advance the result generation (finding 05, ARC-01) --------
 
 TEST(SourceRevision, FieldEditAdvancesTheGeneration)

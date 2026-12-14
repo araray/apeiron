@@ -42,7 +42,8 @@ TEST(Superblock, VectorBaseOffsetLayout) {
     EXPECT_EQ(offsetof(Superblock, backup_sb_offset), 208u);
     EXPECT_EQ(offsetof(Superblock, edge_record_size), 216u);
     EXPECT_EQ(offsetof(Superblock, sb_flags), 220u);
-    EXPECT_EQ(offsetof(Superblock, reserved), 224u);
+    EXPECT_EQ(offsetof(Superblock, lineage_digest), 224u);
+    EXPECT_EQ(offsetof(Superblock, reserved), 232u);
     EXPECT_EQ(sizeof(Superblock), 4096u);
 }
 
