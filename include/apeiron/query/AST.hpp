@@ -67,6 +67,8 @@ using Value = std::variant<int64_t, double, std::string>;
 struct NamedArg {
     std::string name;
     Value       value;
+    uint32_t    begin = 0;  ///< Byte range of `name=value` in the statement
+    uint32_t    end = 0;
 };
 
 // ---- Comparison operators --------------------------------------------------

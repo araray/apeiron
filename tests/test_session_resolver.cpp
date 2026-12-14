@@ -99,7 +99,7 @@ TEST_F(SessionResolverTest, CSessionMatchesTheCppSession)
     const std::string c_stats = take(aprn_session_cql(c, "STATS", APRN_EFFECTS_NONE, 1));
     query::Executor ex(cpp->executor_context());
     EXPECT_EQ(c_stats, ex.run("STATS").format_json());
-    EXPECT_NE(c_stats.find("\"generation\":1}"), std::string::npos) << c_stats;
+    EXPECT_NE(c_stats.find("\"generation\":1,"), std::string::npos) << c_stats;
     EXPECT_EQ(take(aprn_session_cql(c, "SELECT * FROM edges", APRN_EFFECTS_NONE, 1)),
               ex.run("SELECT * FROM edges").format_json());
 

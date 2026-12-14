@@ -129,7 +129,7 @@ TEST_F(PinnedViewTest, ResultsCarryTheGenerationTheyWereAdmittedAt)
     const uint64_t g0 = session_->identity().generation;
     const auto stats = ex.run("STATS");
     EXPECT_EQ(stats.generation, g0);
-    EXPECT_NE(stats.format_json().find("\"generation\":" + std::to_string(g0) + "}"),
+    EXPECT_NE(stats.format_json().find("\"generation\":" + std::to_string(g0) + ","),
               std::string::npos) << stats.format_json();
 
     // PREDICT reads g0 and inserts: its result names g0, the next read g1.

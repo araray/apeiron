@@ -475,7 +475,7 @@ TEST(FormatJson, NodesExact) {
               "\"columns\":[\"node_id\",\"degree\",\"community\","
               "\"ch_score\",\"text_snippet\"],"
               "\"rows\":[[0,1,5,0,\"\"],[1,2,7,0,\"\"],[2,1,9,0,\"\"]],"
-              "\"message\":\"3 node(s) matched\"}");
+              "\"message\":\"3 node(s) matched\",\"status\":\"ok\"}");
 }
 
 TEST(FormatJson, EdgesExact) {
@@ -500,7 +500,7 @@ TEST(FormatJson, EdgesExact) {
               "\"rows\":[[0,1,0.5,1,\"Original\"],"
               "[0,2,0.75,1,\"Hallucinated\"],"
               "[1,2,0.25,1,\"Original\"]],"
-              "\"message\":\"3 edge(s) matched\"}");
+              "\"message\":\"3 edge(s) matched\",\"status\":\"ok\"}");
 }
 
 TEST(FormatJson, EmptyNodeRows) {
@@ -517,7 +517,7 @@ TEST(FormatJson, EmptyNodeRows) {
               "{\"success\":true,"
               "\"columns\":[\"node_id\",\"degree\",\"community\","
               "\"ch_score\",\"text_snippet\"],"
-              "\"rows\":[],\"message\":\"0 node(s) matched\"}");
+              "\"rows\":[],\"message\":\"0 node(s) matched\",\"status\":\"ok\"}");
 }
 
 TEST(FormatJson, FailureStillValidObject) {
@@ -530,7 +530,9 @@ TEST(FormatJson, FailureStillValidObject) {
 
     EXPECT_EQ(res.format_json(),
               "{\"success\":false,\"columns\":[],\"rows\":[],"
-              "\"message\":\"No Mapper result. Run MAPPER first.\"}");
+              "\"message\":\"No Mapper result. Run MAPPER first.\",\"status\":\"unavailable\","
+              "\"error\":{\"code\":-2,\"stage\":\"execute\",\"begin\":0,\"end\":0,"
+              "\"line\":0,\"column\":0,\"expected\":\"\",\"hint\":\"\",\"operation\":1}}");
 }
 
 TEST(FormatJson, FailureEscapesMessage) {
@@ -541,7 +543,7 @@ TEST(FormatJson, FailureEscapesMessage) {
     EXPECT_EQ(js,
               "{\"success\":false,\"columns\":[],\"rows\":[],"
               "\"message\":\"boom \\\"quoted\\\" and back\\\\slash, "
-              "line\\nbreak\"}");
+              "line\\nbreak\",\"status\":\"internal\"}");
     // Round-trip: the parser recovers the original message bytes. (Bind the
     // parsed document to a named variable — find() returns a pointer into
     // it, so a temporary would dangle.)
@@ -566,7 +568,7 @@ TEST(FormatJson, PathResultRow) {
               "\"columns\":[\"path\",\"total_conductivity\","
               "\"alive_edges\",\"iterations\",\"status\",\"hops\",\"length\"],"
               "\"rows\":[[[1,2,3],0.5,4,10,\"found\",2,2.5]],"
-              "\"message\":\"Path found\"}");
+              "\"message\":\"Path found\",\"status\":\"ok\"}");
 }
 
 TEST(FormatJson, NoPathRowCarriesTheStatus) {
@@ -583,7 +585,7 @@ TEST(FormatJson, NoPathRowCarriesTheStatus) {
               "{\"success\":true,"
               "\"columns\":[\"path\",\"total_conductivity\","
               "\"alive_edges\",\"iterations\",\"status\",\"hops\",\"length\"],"
-              "\"rows\":[[[],0,0,0,\"no_path\",0,0]],\"message\":\"No path found\"}");
+              "\"rows\":[[[],0,0,0,\"no_path\",0,0]],\"message\":\"No path found\",\"status\":\"ok\"}");
 }
 
 TEST(FormatJson, PredictionResultRow) {
@@ -601,7 +603,7 @@ TEST(FormatJson, PredictionResultRow) {
               "\"links_inserted\",\"algorithm\",\"status\","
               "\"candidates_above_threshold\",\"next_source\"],"
               "\"rows\":[[[[2,5,0.75]],42,1,\"legacy_cn_v1\",\"complete\",3,9]],"
-              "\"message\":\"predicted\"}");
+              "\"message\":\"predicted\",\"status\":\"ok\"}");
 }
 
 TEST(FormatJson, MonostateMessageIsPayload) {
@@ -610,7 +612,7 @@ TEST(FormatJson, MonostateMessageIsPayload) {
                          .data = {}};
     EXPECT_EQ(r.format_json(),
               "{\"success\":true,\"columns\":[],\"rows\":[],"
-              "\"message\":\"Nodes: 10\\nEdges: 20\"}");
+              "\"message\":\"Nodes: 10\\nEdges: 20\",\"status\":\"ok\"}");
 }
 
 TEST(FormatJson, HomologyRow) {
@@ -634,7 +636,7 @@ TEST(FormatJson, HomologyRow) {
               "\"barcode_text\",\"status\",\"completed_radius\",\"edges\","
               "\"triangles\",\"suggested_radius\"],"
               "\"rows\":[[2,1,3,0.5,0.25,\"B0: 2\\nB1: 1\",\"complete\",1.5,6,4,0]],"
-              "\"message\":\"homology\"}");
+              "\"message\":\"homology\",\"status\":\"ok\"}");
 }
 
 TEST(FormatJson, ConsistencyRow) {
@@ -668,7 +670,7 @@ TEST(FormatJson, ConsistencyRow) {
               "\"metadata_conflict_fields\",\"report_text\"],"
               "\"rows\":[[6,5,1,2,3,0,0.25,0.5,1.5,0.5,"
               "\"identity\",2,0,0,\"\",\"OK\"]],"
-              "\"message\":\"consistency\"}");
+              "\"message\":\"consistency\",\"status\":\"ok\"}");
 }
 
 TEST(FormatJson, NoTruncationUnlikeText) {

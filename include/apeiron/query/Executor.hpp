@@ -23,6 +23,7 @@
 
 #include "apeiron/core/OpControl.hpp"
 #include "apeiron/query/AST.hpp"
+#include "apeiron/query/Status.hpp"
 #include "apeiron/core/ComponentRegistry.hpp"
 #include "apeiron/core/EventLog.hpp"
 #include "apeiron/core/Graph.hpp"
@@ -188,6 +189,14 @@ struct QueryResult {
     /// ARC-01); 0 when the context does not track one.
     uint64_t generation = 0;
 
+    /// Outcome or error class (spec S1-13): what a client branches on.
+    /// Executor::run/execute always set it; `success` mirrors
+    /// status_ok(status) for v1 callers.
+    Status status = Status::Ok;
+
+    /// Set on every failure that went through Executor::run/execute.
+    std::optional<QueryError> error{};
+
     /// Format the result as a human-readable string for the TUI.
     [[nodiscard]] std::string format() const;
 
@@ -200,6 +209,9 @@ struct QueryResult {
     /// 50 rows and the PREDICT proposal list at 20, the JSON path emits
     /// every row without truncation. Failures still produce a valid
     /// object with "success":false and the error in "message".
+    /// S1-13 adds "status" (status_name) to every object and, on a
+    /// failure, "error":{"code","stage","begin","end","line","column",
+    /// "expected","hint","operation"}.
     [[nodiscard]] std::string format_json() const;
 };
 
@@ -492,9 +504,12 @@ private:
 
     /// execute() minus the generation stamp.
     [[nodiscard]] QueryResult execute_admitted(const Statement& stmt);
+    /// Status and error for a finished statement (S1-13).
+    void classify(QueryResult& result, uint64_t operation) const;
 
     /// The running statement's control (set by execute()).
     core::OpControl op_{};
+    uint64_t operations_ = 0;  ///< Statements admitted so far (QueryError::operation)
 
     // -- Per-statement executors ----------------------------------------------
 

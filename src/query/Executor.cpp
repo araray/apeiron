@@ -101,7 +101,7 @@ QueryResult read_only_error() {
     return QueryResult{
         .success = false,
         .message = "arena opened read-only: use --write to enable DML",
-        .data = {}};
+        .data = {}, .status = Status::Unavailable};
 }
 
 /// Pinned refusal for EXPORT SNAPSHOT in a context with no snapshot hook
@@ -113,7 +113,7 @@ QueryResult snapshot_unavailable_error() {
         .success = false,
         .message = "Snapshot export unavailable in this context: "
                     "EXPORT SNAPSHOT requires a live arena session",
-        .data = {}};
+        .data = {}, .status = Status::Unavailable};
 }
 
 /// Does `s` end with `suffix`? (std::string(_view)::ends_with is C++20;
@@ -1104,6 +1104,24 @@ std::string QueryResult::format_json() const {
         w.key("generation");
         w.value(generation);
     }
+    w.key("status");  // S1-13: branch on this, never on message text
+    // A failure that never went through Executor::run/execute carries no
+    // classification; it is reported as a defect rather than as success.
+    w.value(status_name(!success && status_ok(status) ? Status::Internal : status));
+    if (error) {
+        w.key("error");
+        w.begin_object();
+        w.key("code");      w.value(static_cast<int32_t>(status));
+        w.key("stage");     w.value(error->stage);
+        w.key("begin");     w.value(error->begin);
+        w.key("end");       w.value(error->end);
+        w.key("line");      w.value(error->line);
+        w.key("column");    w.value(error->column);
+        w.key("expected");  w.value(error->expected);
+        w.key("hint");      w.value(error->hint);
+        w.key("operation"); w.value(error->operation);
+        w.end_object();
+    }
     w.end_object();
     return w.take();
 }
@@ -1145,9 +1163,64 @@ std::vector<std::string> context_capabilities(const ExecutorContext& ctx) {
 
 Executor::Executor(ExecutorContext ctx) : ctx_(std::move(ctx)) {}
 
+namespace {
+
+/// 1-based line and column (in code points) of byte `offset` in `text`.
+std::pair<uint32_t, uint32_t> line_column(std::string_view text, uint32_t offset) {
+    uint32_t line = 1, column = 1;
+    const std::size_t stop = std::min<std::size_t>(offset, text.size());
+    for (std::size_t i = 0; i < stop; ++i) {
+        const auto c = static_cast<unsigned char>(text[i]);
+        if (c == '\n') {
+            ++line;
+            column = 1;
+        } else if ((c & 0xC0u) != 0x80u) {
+            ++column;  // continuation bytes do not start a code point
+        }
+    }
+    return {line, column};
+}
+
+} // namespace
+
+const char* status_name(Status s) noexcept {
+    switch (s) {
+        case Status::Ok:                 return "ok";
+        case Status::Degraded:           return "degraded";
+        case Status::Partial:            return "partial";
+        case Status::InvalidInput:       return "invalid_input";
+        case Status::Unavailable:        return "unavailable";
+        case Status::Io:                 return "io";
+        case Status::Limit:              return "limit";
+        case Status::Canceled:           return "canceled";
+        case Status::Stale:              return "stale";
+        case Status::Numerical:          return "numerical";
+        case Status::Internal:           return "internal";
+        case Status::UnsupportedVersion: return "unsupported_version";
+    }
+    return "internal";
+}
+
 QueryResult Executor::run(std::string_view query) {
     auto result = parse(query);
-    if (!result) return QueryResult{.success = false, .message = result.error().format(), .data = {}};
+    if (!result) {
+        // CQL-02: the refusal carries its bytes, a human position, what
+        // was expected and a hint, under one status code.
+        const ParseError& pe = result.error();
+        const auto [line, column] = line_column(query, pe.offset);
+        return QueryResult{.success = false,
+                           .message = pe.format(),
+                           .data = {},
+                           .status = Status::InvalidInput,
+                           .error = QueryError{.stage = "parse",
+                                               .begin = pe.offset,
+                                               .end = std::max(pe.offset, pe.end),
+                                               .line = line,
+                                               .column = column,
+                                               .expected = pe.expected,
+                                               .hint = pe.hint,
+                                               .operation = ++operations_}};
+    }
     return execute(*result);
 }
 
@@ -1155,9 +1228,51 @@ QueryResult Executor::execute(const Statement& stmt) {
     // ARC-01: the generation is read at admission, before the statement
     // runs, so a result names the state it read even if it then changed it.
     const uint64_t generation = ctx_.generation ? ctx_.generation() : 0;
+    const uint64_t operation = ++operations_;
     QueryResult result = execute_admitted(stmt);
     result.generation = generation;
+    classify(result, operation);
     return result;
+}
+
+void Executor::classify(QueryResult& result, uint64_t operation) const {
+    // S1-13: one status per result, derived here so the many exec_* paths
+    // only name the classes a message alone cannot (unavailable, io).
+    if (result.success) {
+        if (result.status == Status::Ok) {
+            std::visit([&](const auto& d) {
+                using T = std::decay_t<decltype(d)>;
+                if constexpr (std::is_same_v<T, PathResult>) {
+                    if (d.status == "not_converged") result.status = Status::Degraded;
+                } else if constexpr (std::is_same_v<T, HomologyResult>) {
+                    if (d.status == "truncated" || d.status == "h1_refused") {
+                        result.status = Status::Partial;
+                    }
+                } else if constexpr (std::is_same_v<T, PredictionResult>) {
+                    if (d.status == "partial") result.status = Status::Partial;
+                }
+            }, result.data);
+        }
+        return;
+    }
+    if (status_ok(result.status)) {
+        const core::StopReason stop = op_.check();
+        if (stop == core::StopReason::Cancelled) {
+            result.status = Status::Canceled;
+        } else if (stop == core::StopReason::Deadline) {
+            result.status = Status::Limit;
+        } else if (const auto* path = std::get_if<PathResult>(&result.data);
+                   path != nullptr && path->status == "numerical_failure") {
+            result.status = Status::Numerical;
+        } else {
+            result.status = Status::InvalidInput;
+        }
+    }
+    if (!result.error) result.error = QueryError{.stage = "execute"};
+    if (result.status == Status::Limit && result.error->hint.empty()) {
+        result.error->hint = "raise query.deadline_ms (0 = none) or narrow the statement";
+    }
+    result.error->operation = operation;
 }
 
 QueryResult Executor::execute_admitted(const Statement& stmt) {
@@ -1169,7 +1284,13 @@ QueryResult Executor::execute_admitted(const Statement& stmt) {
                                       "have effect(s) " + effect_names(denied) +
                                       " (permitted: " + effect_names(ctx_.permitted_effects) +
                                       ")",
-                           .data = {}};
+                           .data = {},
+                           .status = Status::Unavailable,
+                           .error = QueryError{
+                               .stage = "authorize",
+                               .expected = effect_names(ctx_.permitted_effects),
+                               .hint = "open the session writable, or run it where " +
+                                       effect_names(denied) + " is permitted"}};
     }
     op_ = core::OpControl::with_deadline_ms(ctx_.deadline_ms, ctx_.stop);
     return std::visit([this](auto& s) -> QueryResult {
@@ -1201,7 +1322,7 @@ QueryResult Executor::execute_admitted(const Statement& stmt) {
 }
 
 QueryResult Executor::exec_select(const SelectStmt& stmt) {
-    if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded", .data = {}};
+    if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded", .data = {}, .status = Status::Unavailable};
     auto& g = *ctx_.graph;
 
     if (stmt.source == SelectSource::Nodes || stmt.source == SelectSource::Graph) {
@@ -1261,7 +1382,7 @@ QueryResult Executor::exec_select(const SelectStmt& stmt) {
         }
         if (!mr)
             return QueryResult{.success = false,
-                               .message = "No Mapper result. Run MAPPER first.", .data = {}};
+                               .message = "No Mapper result. Run MAPPER first.", .data = {}, .status = Status::Unavailable};
         std::vector<ClusterRow> rows;
         for (auto& rn : mr->nodes)
             rows.push_back(ClusterRow{.cluster_id = rn.id,
@@ -1331,7 +1452,7 @@ template<> std::string Executor::get_arg(
 // ---- Statement executors ----------------------------------------------------
 
 QueryResult Executor::exec_predict(const PredictStmt& stmt) {
-    if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded", .data = {}};
+    if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded", .data = {}, .status = Status::Unavailable};
     auto refuse = [](std::string msg) {
         return QueryResult{.success = false, .message = "PREDICT: " + std::move(msg), .data = {}};
     };
@@ -1389,7 +1510,7 @@ QueryResult Executor::exec_predict(const PredictStmt& stmt) {
 }
 
 QueryResult Executor::exec_pathfind(const PathfindStmt& stmt) {
-    if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded", .data = {}};
+    if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded", .data = {}, .status = Status::Unavailable};
     auto& g = *ctx_.graph;
     if (stmt.source >= g.num_nodes() || stmt.target >= g.num_nodes())
         return QueryResult{.success = false,
@@ -1436,7 +1557,7 @@ QueryResult Executor::exec_pathfind(const PathfindStmt& stmt) {
 }
 
 QueryResult Executor::exec_nearest(const NearestStmt& stmt) {
-    if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded", .data = {}};
+    if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded", .data = {}, .status = Status::Unavailable};
     auto& g = *ctx_.graph;
     if (stmt.node_id >= g.num_nodes())
         return QueryResult{.success = false, .message = "Node out of range", .data = {}};
@@ -1504,7 +1625,7 @@ QueryResult Executor::exec_nearest(const NearestStmt& stmt) {
 }
 
 QueryResult Executor::exec_mapper(const MapperStmt& stmt) {
-    if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded", .data = {}};
+    if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded", .data = {}, .status = Status::Unavailable};
     systems::MapperConfig cfg;
     cfg.num_intervals = static_cast<uint32_t>(
         get_arg(stmt.params, "intervals", static_cast<int64_t>(cfg.num_intervals)));
@@ -1550,18 +1671,18 @@ QueryResult Executor::exec_search(const SearchStmt& stmt) {
     // SEARCH requires: HNSW index + embedding callback
     if (!ctx_.hnsw_index) {
         return QueryResult{.success = false,
-                           .message = "No HNSW index available. Load data first.", .data = {}};
+                           .message = "No HNSW index available. Load data first.", .data = {}, .status = Status::Unavailable};
     }
     if (!ctx_.embed_text || ctx_.embed_dim == 0) {
         return QueryResult{.success = false,
-                           .message = "No embedding provider available.", .data = {}};
+                           .message = "No embedding provider available.", .data = {}, .status = Status::Unavailable};
     }
 
     // Embed the query text
     std::vector<float> query_vec(ctx_.embed_dim);
     if (!ctx_.embed_text(stmt.query_text, query_vec)) {
         return QueryResult{.success = false,
-                           .message = "Failed to embed query text.", .data = {}};
+                           .message = "Failed to embed query text.", .data = {}, .status = Status::Unavailable};
     }
 
     // Search the HNSW index
@@ -1613,7 +1734,7 @@ QueryResult Executor::exec_search(const SearchStmt& stmt) {
         if (!ctx_.communities) {
             return QueryResult{.success = false,
                                .message = "No community labels available. "
-                                          "Run COMMUNITY first.", .data = {}};
+                                          "Run COMMUNITY first.", .data = {}, .status = Status::Unavailable};
         }
         std::erase_if(rows, [this, &stmt](const NodeRow& row) {
             const uint32_t label =
@@ -1631,7 +1752,7 @@ QueryResult Executor::exec_search(const SearchStmt& stmt) {
 
 QueryResult Executor::exec_homology(const HomologyStmt& stmt) {
     if (!ctx_.graph) {
-        return QueryResult{.success = false, .message = "No graph loaded", .data = {}};
+        return QueryResult{.success = false, .message = "No graph loaded", .data = {}, .status = Status::Unavailable};
     }
 
     auto& g = *ctx_.graph;
@@ -1791,7 +1912,7 @@ QueryResult Executor::exec_homology(const HomologyStmt& stmt) {
 
 QueryResult Executor::exec_consistency(const ConsistencyStmt& stmt) {
     if (!ctx_.graph) {
-        return QueryResult{.success = false, .message = "No graph loaded", .data = {}};
+        return QueryResult{.success = false, .message = "No graph loaded", .data = {}, .status = Status::Unavailable};
     }
 
     // T2-20: mode= selects the sheaf's stalks and restriction maps
@@ -1819,12 +1940,12 @@ QueryResult Executor::exec_consistency(const ConsistencyStmt& stmt) {
             return QueryResult{.success = false,
                                .message = "mode=metadata requires metadata "
                                           "(ingest data with metadata first)",
-                               .data = {}};
+                               .data = {}, .status = Status::Unavailable};
         }
     } else if (!ctx_.get_vector || ctx_.embed_dim == 0) {
         return QueryResult{.success = false,
                            .message = "No embedding vectors available. "
-                                      "CONSISTENCY requires vectors (load data with embeddings first).", .data = {}};
+                                      "CONSISTENCY requires vectors (load data with embeddings first).", .data = {}, .status = Status::Unavailable};
     }
 
     auto& g = *ctx_.graph;
@@ -1875,7 +1996,7 @@ QueryResult Executor::exec_consistency(const ConsistencyStmt& stmt) {
         return QueryResult{.success = false,
                            .message = "CONSISTENCY: scope=" + scope_str +
                                       " is not implemented (only scope=global)",
-                           .data = {}};
+                           .data = {}, .status = Status::Unavailable};
     }
 
     // Build accessors that bridge ExecutorContext → SheafConsistency API
@@ -1939,7 +2060,7 @@ QueryResult Executor::exec_consistency(const ConsistencyStmt& stmt) {
 
 QueryResult Executor::exec_community(const CommunityStmt& stmt) {
     if (!ctx_.graph) {
-        return QueryResult{.success = false, .message = "No graph loaded", .data = {}};
+        return QueryResult{.success = false, .message = "No graph loaded", .data = {}, .status = Status::Unavailable};
     }
     auto& g = *ctx_.graph;
     if (g.num_nodes() == 0) {
@@ -1997,7 +2118,7 @@ QueryResult Executor::exec_community(const CommunityStmt& stmt) {
 }
 
 QueryResult Executor::exec_stats([[maybe_unused]] const StatsStmt& stmt) {
-    if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded", .data = {}};
+    if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded", .data = {}, .status = Status::Unavailable};
     auto& g = *ctx_.graph;
     uint32_t n = g.num_nodes();
     auto m = g.num_edges() / 2;
@@ -2105,7 +2226,7 @@ QueryResult Executor::exec_describe([[maybe_unused]] const DescribeStmt& stmt) {
     if (!ctx_.graph && !ctx_.registry && !census)
         return QueryResult{.success = false,
             .message = "Nothing to describe: no graph or arena schema loaded",
-            .data = {}};
+            .data = {}, .status = Status::Unavailable};
 
     std::ostringstream oss;
     oss << "Schema:";
@@ -2157,7 +2278,7 @@ QueryResult Executor::exec_describe([[maybe_unused]] const DescribeStmt& stmt) {
 
 QueryResult Executor::exec_match(const MatchStmt& stmt) {
     if (!ctx_.graph) {
-        return QueryResult{.success = false, .message = "No graph loaded", .data = {}};
+        return QueryResult{.success = false, .message = "No graph loaded", .data = {}, .status = Status::Unavailable};
     }
     auto& g = *ctx_.graph;
 
@@ -2251,14 +2372,14 @@ QueryResult Executor::exec_export(const ExportStmt& stmt) {
     if (!out) {
         return QueryResult{.success = false,
                            .message = "cannot write '" + stmt.path + "'",
-                           .data = {}};
+                           .data = {}, .status = Status::Io};
     }
     out << payload;
     out.flush();
     if (!out.good()) {
         return QueryResult{.success = false,
                            .message = "failed writing '" + stmt.path + "'",
-                           .data = {}};
+                           .data = {}, .status = Status::Io};
     }
 
     std::string note;
@@ -2310,7 +2431,7 @@ QueryResult Executor::exec_snapshot_export(const SnapshotExportStmt& stmt) {
 }
 
 QueryResult Executor::exec_subgraph(const SubgraphStmt& stmt) {
-    if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded", .data = {}};
+    if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded", .data = {}, .status = Status::Unavailable};
     auto& g = *ctx_.graph;
     if (stmt.node_id >= g.num_nodes()) {
         return QueryResult{.success = false,
@@ -2369,7 +2490,7 @@ QueryResult Executor::exec_subgraph(const SubgraphStmt& stmt) {
 }
 
 QueryResult Executor::exec_layout(const LayoutStmt& stmt) {
-    if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded", .data = {}};
+    if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded", .data = {}, .status = Status::Unavailable};
     auto& g = *ctx_.graph;
     if (g.num_nodes() == 0) {
         return QueryResult{.success = false,

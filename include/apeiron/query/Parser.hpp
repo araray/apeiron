@@ -101,7 +101,10 @@ namespace apeiron::query {
 /// A parse error with location and message.
 struct ParseError {
     std::string message;
-    uint32_t    offset = 0;   ///< Character offset in the input
+    uint32_t    offset = 0;   ///< Byte offset in the input where the error starts
+    uint32_t    end = 0;      ///< One past the offending bytes (== offset at the end)
+    std::string expected;     ///< What would have been accepted there, if known
+    std::string hint;         ///< A corrective suggestion, if one is known
 
     /// Format as "error at offset N: message".
     [[nodiscard]] std::string format() const;

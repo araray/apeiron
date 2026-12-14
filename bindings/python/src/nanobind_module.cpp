@@ -1149,6 +1149,28 @@ NB_MODULE(_native, m) {
             return r.generation;
         }, "Generation of the session state the statement read (spec "
            "ARC-01); 0 when the executor does not track one")
+        .def_prop_ro("status", [](const aq::QueryResult& r) {
+            return std::string(aq::status_name(
+                !r.success && aq::status_ok(r.status) ? aq::Status::Internal : r.status));
+        }, "Outcome or error class (spec S1-13): ok, degraded, partial, "
+           "invalid_input, unavailable, io, limit, canceled, stale, "
+           "numerical, internal or unsupported_version. Branch on this, "
+           "not on message text")
+        .def_prop_ro("error", [](const aq::QueryResult& r) -> nb::object {
+            if (!r.error) return nb::none();
+            nb::dict d;
+            d["code"] = static_cast<int>(r.status);
+            d["stage"] = r.error->stage;
+            d["begin"] = r.error->begin;
+            d["end"] = r.error->end;
+            d["line"] = r.error->line;
+            d["column"] = r.error->column;
+            d["expected"] = r.error->expected;
+            d["hint"] = r.error->hint;
+            d["operation"] = r.error->operation;
+            return d;
+        }, "None on success; else code, stage, begin/end (bytes), line, "
+           "column, expected, hint and operation (spec CQL-02)")
         .def("format", &aq::QueryResult::format,
              "Human-rendered result text (the TUI formatting)")
         .def("format_json", &aq::QueryResult::format_json,

@@ -119,6 +119,26 @@ std::string source_str(SelectSource s) {
     return "?";
 }
 
+/// ASCII case-insensitive edit distance (Levenshtein), for "did you mean".
+std::size_t ascii_edit_distance(std::string_view a, std::string_view b) {
+    const auto lower = [](char c) {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+    };
+    std::vector<std::size_t> row(b.size() + 1);
+    for (std::size_t j = 0; j <= b.size(); ++j) row[j] = j;
+    for (std::size_t i = 1; i <= a.size(); ++i) {
+        std::size_t diag = row[0];
+        row[0] = i;
+        for (std::size_t j = 1; j <= b.size(); ++j) {
+            const std::size_t up = row[j];
+            row[j] = std::min({row[j] + 1, row[j - 1] + 1,
+                               diag + (lower(a[i - 1]) == lower(b[j - 1]) ? 0u : 1u)});
+            diag = up;
+        }
+    }
+    return row[b.size()];
+}
+
 /// ASCII case-insensitive equality (manual, no locale dependency).
 bool ascii_iequals(std::string_view a, std::string_view b) {
     if (a.size() != b.size()) {
@@ -312,10 +332,12 @@ std::expected<Token, ParseError> Parser::expect(TokenType type) {
     if (current().type == type) {
         return advance();
     }
-    return std::unexpected(error(
+    auto e = error(
         "expected " + std::string(token_type_name(type)) +
         ", got " + std::string(token_type_name(current().type)) +
-        " '" + current().lexeme + "'"));
+        " '" + current().lexeme + "'");
+    e.expected = token_type_name(type);
+    return std::unexpected(std::move(e));
 }
 
 bool Parser::check(TokenType type) const {
@@ -335,7 +357,8 @@ bool Parser::at_end() const {
 }
 
 ParseError Parser::error(const std::string& msg) const {
-    return ParseError{.message = msg, .offset = current().offset};
+    return ParseError{.message = msg, .offset = current().offset,
+                      .end = std::max(current().offset, current().end)};
 }
 
 // ---- Statement parsers ------------------------------------------------------
@@ -1576,13 +1599,17 @@ std::expected<std::vector<NamedArg>, ParseError> Parser::parse_named_args() {
     while ((check(TokenType::Identifier) || current().is_keyword()) &&
            peek(1).type == TokenType::Eq) {
         std::string name = current().lexeme;
+        const uint32_t begin = current().offset;
         advance();  // consume identifier
         advance();  // consume '='
 
         auto val = parse_value();
         if (!val) return std::unexpected(val.error());
 
-        args.push_back(NamedArg{.name = std::move(name), .value = std::move(*val)});
+        // CQL-02: the argument keeps its bytes, so a refusal points at it.
+        const uint32_t end = pos_ > 0 ? tokens_[pos_ - 1].end : current().offset;
+        args.push_back(NamedArg{.name = std::move(name), .value = std::move(*val),
+                                .begin = begin, .end = std::max(begin, end)});
     }
 
     return args;
@@ -1612,12 +1639,29 @@ std::optional<ParseError> Parser::check_args(
             }
         }
         if (!match_spec) {
-            return error("unknown " + std::string(statement) + " argument '" +
-                         arg.name + "' (expected " + expected_list() + ")");
+            auto e = error("unknown " + std::string(statement) + " argument '" +
+                           arg.name + "' (expected " + expected_list() + ")");
+            e.offset = arg.begin;
+            e.end = arg.end;
+            e.expected = expected_list();
+            // The closest accepted name, when the given one is a near miss.
+            std::size_t best = 3;
+            for (const auto& s : specs) {
+                const std::size_t d = ascii_edit_distance(arg.name, s.name);
+                if (d < best) {
+                    best = d;
+                    e.hint = "did you mean " + std::string(s.name) + "?";
+                }
+            }
+            return e;
         }
         if (std::find(seen.begin(), seen.end(), match_spec->name) != seen.end()) {
-            return error("duplicate " + std::string(statement) + " argument '" +
-                         std::string(match_spec->name) + "'");
+            auto e = error("duplicate " + std::string(statement) + " argument '" +
+                           std::string(match_spec->name) + "'");
+            e.offset = arg.begin;
+            e.end = arg.end;
+            e.hint = "give " + std::string(match_spec->name) + "= once";
+            return e;
         }
         seen.push_back(match_spec->name);
         arg.name = std::string(match_spec->name);
@@ -1633,9 +1677,13 @@ std::optional<ParseError> Parser::check_args(
         }();
         if (!ok) {
             static constexpr const char* kKind[] = {"an integer", "a number", "text"};
-            return error(std::string(statement) + " argument '" + arg.name + "' must be " +
-                         kKind[static_cast<int>(match_spec->kind)] + ", got '" +
-                         dump_value(arg.value) + "'");
+            auto e = error(std::string(statement) + " argument '" + arg.name + "' must be " +
+                           kKind[static_cast<int>(match_spec->kind)] + ", got '" +
+                           dump_value(arg.value) + "'");
+            e.offset = arg.begin;
+            e.end = arg.end;
+            e.expected = kKind[static_cast<int>(match_spec->kind)];
+            return e;
         }
     }
     return std::nullopt;

@@ -393,6 +393,7 @@ std::vector<Token> tokenize(std::string_view input) {
 
     while (true) {
         Token tok = lex.next_token();
+        tok.end = std::max(tok.offset, lex.offset());  // the bytes this token spans
         tokens.push_back(tok);
         if (tok.type == TokenType::End || tok.type == TokenType::Error) {
             // If error, continue scanning to collect all tokens
@@ -407,7 +408,8 @@ std::vector<Token> tokenize(std::string_view input) {
     if (tokens.empty() || tokens.back().type != TokenType::End) {
         tokens.push_back(Token{.type = TokenType::End,
                                .lexeme = "",
-                               .offset = static_cast<uint32_t>(input.size())});
+                               .offset = static_cast<uint32_t>(input.size()),
+                               .end = static_cast<uint32_t>(input.size())});
     }
 
     return tokens;

@@ -8,6 +8,7 @@
 //
 // ============================================================================
 
+#include "apeiron/ConfigKeys.hpp"
 #include "apeiron/core/SearchHarness.hpp"
 #include "apeiron/systems/Lineage.hpp"
 #include "apeiron/Apeiron.hpp"
@@ -2234,7 +2235,9 @@ int cmd_pipeline(int argc, char *argv[]) {
 /// Build a PhysarumConfig from the [physarum] config section: the outer
 /// update cap and the update rate eta of the unit-flow model. The
 /// fixed-pressure keys decay_rate and adaptation_step were retired in
-/// wave 18 (spec PTH-02); a config that still sets them gets a warning.
+/// wave 18 (spec PTH-02). A config file that sets them is refused before
+/// dispatch (apeiron/ConfigKeys.hpp); an APRN_PHYSARUM_* environment
+/// override, which the registry does not check, still gets this warning.
 apeiron::systems::PhysarumConfig physarum_from_config(
     const confy::Config &cfg) {
   apeiron::systems::PhysarumConfig p;
@@ -3881,6 +3884,26 @@ int main(int argc, char *argv[]) {  if (argc < 2) {
   if (cmd == "--help" || cmd == "-h") {
     print_usage();
     return 0;
+  }
+
+  // T17: a config file is read whole and every key in it must be one some
+  // command reads. A typo, or a --config path that does not exist, used to
+  // fall back to the defaults without a word.
+  {
+    if (!global_config_path.empty() &&
+        !std::filesystem::exists(global_config_path)) {
+      std::cerr << "Error: config file not found: " << global_config_path
+                << "\n";
+      return 1;
+    }
+    const std::string resolved = find_config_path(global_config_path);
+    if (!resolved.empty()) {
+      if (const auto problem = apeiron::check_config_file(resolved);
+          !problem.empty()) {
+        std::cerr << problem << "\n";
+        return 1;
+      }
+    }
   }
 
   // T2-16: plugin autoload (drop-in .so discovery, spec v1r1 §Plug-in

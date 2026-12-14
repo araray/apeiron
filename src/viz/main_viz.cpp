@@ -76,6 +76,7 @@
 // ============================================================================
 
 #include "apeiron/Apeiron.hpp"
+#include "apeiron/ConfigKeys.hpp"
 #include "apeiron/ipc/IpcClient.hpp"
 
 #include "apeiron/viz/CommandBar.hpp"
@@ -1505,6 +1506,15 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    // T17: unknown keys in the config file stop the viewer before a window
+    // opens, as they stop aprn (one registry, apeiron/ConfigKeys.hpp).
+    if (const std::string resolved = find_config_path(config_path_arg);
+        !resolved.empty() && std::filesystem::exists(resolved)) {
+        if (const auto problem = apeiron::check_config_file(resolved); !problem.empty()) {
+            std::fprintf(stderr, "aprn-viz: %s\n", problem.c_str());
+            return 1;
+        }
+    }
     const VizConfig cfg = load_viz_config(config_path_arg);
 
     AppState app;

@@ -327,6 +327,7 @@ add_library(apeiron_core_obj OBJECT
     src/core/SearchHarness.cpp
     src/core/Graph.cpp
     src/core/Digest.cpp
+    src/ConfigKeys.cpp
     # T2-01: persisted graph-edge store
     src/core/EdgeStore.cpp
     # Tier-3: viz interchange snapshot (viz spec §2.2; seeded stub —

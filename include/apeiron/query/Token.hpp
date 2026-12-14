@@ -134,7 +134,8 @@ enum class TokenType : uint8_t {
 struct Token {
     TokenType   type   = TokenType::End;
     std::string lexeme;             ///< The raw text of this token
-    uint32_t    offset = 0;         ///< Character offset in the input string
+    uint32_t    offset = 0;         ///< Byte offset of the first byte in the input
+    uint32_t    end    = 0;         ///< Byte offset one past the last byte (set by tokenize)
 
     /// Convenience: is this token one of the given types?
     [[nodiscard]] bool is(TokenType t) const noexcept { return type == t; }
