@@ -187,6 +187,16 @@ FetchContent_MakeAvailable(confy)
 # declares cmake_minimum_required(3.1), which CMake >= 4.0 refuses unless
 # CMAKE_POLICY_VERSION_MINIMUM is raised; the variable is scoped to the
 # FetchContent'd project's own minimum-required call, not ours (3.25).
+#
+# MSGPACK_USE_BOOST defaults ON upstream, which makes the subproject's
+# configure call find_package(Boost REQUIRED) — a hard failure on any
+# machine without Boost headers (every CI runner, a clean checkout). We use
+# none of msgpack's Boost-only adaptors (boost::optional/variant/fusion/
+# string_ref), so it is forced OFF; msgpack-cxx then carries the
+# MSGPACK_NO_BOOST interface definition and stays pure header-only. It has
+# to be a FORCEd cache entry, not a plain variable: msgpack's old
+# cmake_minimum_required leaves CMP0077 at OLD, so its option() would
+# ignore a normal variable of the same name.
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 FetchContent_Declare(
     msgpack
@@ -195,6 +205,7 @@ FetchContent_Declare(
     GIT_SHALLOW    TRUE
 )
 set(MSGPACK_BUILD_DOCS OFF CACHE BOOL "" FORCE)
+set(MSGPACK_USE_BOOST OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(msgpack)
 unset(CMAKE_POLICY_VERSION_MINIMUM)
 
