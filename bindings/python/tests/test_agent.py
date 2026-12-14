@@ -418,7 +418,7 @@ def test_aprn_cli_ask_end_to_end(aprn_cli, tmp_path):
     assert "COUNT(*)" in out.stdout
 
 
-def test_aprn_shell_routes_nl_lines_to_agent(aprn_cli, tmp_path):
+def test_aprn_shell_routes_only_ask_lines_to_agent(aprn_cli, tmp_path):
     if aprn_cli is None:
         pytest.skip("aprn binary not built")
     arena = str(tmp_path / "fieldnotes.aprn")
@@ -429,12 +429,21 @@ def test_aprn_shell_routes_nl_lines_to_agent(aprn_cli, tmp_path):
     assert ingest.returncode == 0, ingest.stderr
     env = dict(os.environ)
     env["APRN_AGENT_CQL"] = "SELECT COUNT(*) FROM nodes"
+    # CQL-03: a line that does not parse stays a parse error ...
     out = subprocess.run(
         [str(aprn_cli), "shell", "-f", arena],
         input="what lives in this graph?\n:quit\n",
         capture_output=True, text=True, env=env, timeout=300)
     assert out.returncode == 0, out.stderr
-    # The parse error is still reported, then the NL hook's answer.
     assert "parse error at offset" in out.stdout
+    assert ":ask what lives in this graph?" in out.stdout
+    assert "(aprn ask: answered above)" not in out.stdout
+    # ... and :ask is the route to the agent.
+    out = subprocess.run(
+        [str(aprn_cli), "shell", "-f", arena],
+        input=":ask what lives in this graph?\n:quit\n",
+        capture_output=True, text=True, env=env, timeout=300)
+    assert out.returncode == 0, out.stderr
+    assert "parse error" not in out.stdout
     assert "(aprn ask: answered above)" in out.stdout
     assert "COUNT(*)" in out.stdout
