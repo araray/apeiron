@@ -292,9 +292,11 @@ Adds an edge between two node ids — default `WEIGHT 1`, `TYPE Manual`. The typ
 
 ```sql
 UNLINK 3 7
+UNLINK 3 7 TYPE Physarum
+UNLINK 3 7 ALL
 ```
 
-Severs every relation between the two nodes, visible or suppressed, of all types and in both directions. It reports how many half-edges went. Unlinking a pair with no edge changes nothing.
+Removes one relation between the two nodes, in both directions: by default the `Manual` one that `LINK` adds, or the one named by `TYPE`. Relations of other types on the pair stay, and the one with the highest precedence left becomes visible again, so removing a manual link over a proximity edge brings the proximity edge back. The message reports the half-edges removed and how many other relations remain. `ALL` severs every relation on the pair, visible or suppressed, of all types. Unlinking a relation that is not there changes nothing; an unknown type name fails.
 
 ### DELETE
 
@@ -365,7 +367,7 @@ subgraph    = "SUBGRAPH" integer {named_arg}
 layout_cmd  = "LAYOUT" {named_arg}
 load        = "LOAD" string ["AS" identifier] ["MAPPING" string] ["DIM" integer]
 link        = "LINK" integer integer ["WEIGHT" float] ["TYPE" identifier]
-unlink      = "UNLINK" integer integer
+unlink      = "UNLINK" integer integer [ "TYPE" identifier | "ALL" ]
 delete      = "DELETE" integer
 insert      = "INSERT" "NODE" string ["VECTOR" "[" float {"," float} "]"] ["METADATA" string]
 update      = "UPDATE" integer "SET" ("METADATA" | "TAG" | "NOTE") string

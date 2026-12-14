@@ -323,15 +323,15 @@ Reads a data file, not an arena. It samples the first 1,000 rows, widens each co
 aprn link PATH A B [--weight W]
 ```
 
-Adds an undirected `Manual` edge between entities A and B, both directions, one row each in the persisted edge store. `--weight` (default 1) must be positive and finite; the stored length is `1/(1+weight)`. An exact duplicate reports nothing changed. A manual link overrides a derived edge of the same pair in place. Every successful operation appends one line to the [provenance log](../guides/operations.md#curation-and-the-provenance-log).
+Adds an undirected `Manual` edge between entities A and B, both directions, one row each in the persisted edge store. `--weight` (default 1) must be positive and finite; the stored length is `1/(1+weight)`. An exact duplicate reports nothing changed. A manual link sits over a derived edge of the same pair: it becomes the visible relation and the derived one is kept underneath, so `aprn unlink` brings it back. Every successful operation appends one line to the [provenance log](../guides/operations.md#curation-and-the-provenance-log).
 
 ## unlink
 
 ```text
-aprn unlink PATH A B
+aprn unlink PATH A B [--type TYPE | --all]
 ```
 
-Severs every edge between A and B — both directions and every type, manual and derived — and rewrites the store. With no shared edge it reports nothing changed. Logged with the number of half-edges severed. See the [provenance log](../guides/operations.md#curation-and-the-provenance-log).
+Removes the `Manual` relation between A and B (the one `aprn link` adds), both directions, and rewrites the store. A derived relation on the same pair stays and becomes visible again. `--type` removes a different single relation (`Original`, `HNSW`, `Hallucinated`, `Physarum` or `Manual`); `--all` severs every relation on the pair, of every type. With nothing to remove it reports nothing changed. Logged with the type (absent for `--all`) and the number of half-edges severed. See the [provenance log](../guides/operations.md#curation-and-the-provenance-log).
 
 ## delete
 
