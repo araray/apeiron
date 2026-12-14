@@ -14,10 +14,12 @@ Apeiron uses two kinds of neighborhood. The first answers “which vectors are c
 | Persistent state | Superblock, live bits, component metadata, dense storage, index and blob regions | [HyperArena](../../src/core/HyperArena.cpp), [Superblock](../../include/apeiron/core/Superblock.hpp) |
 | Index | Search layers and entity references in the mapped graph region. A callback resolves vectors. | [HNSWIndex](../../src/core/HNSWIndex.cpp), [SIMD kernels](../../src/core/SimdVec.cpp) |
 | Working graph | Adjacency lists, edge properties, node-to-entity mapping and mutable scratch | [Graph](../../src/core/Graph.cpp) |
+| Stored edges | Fixed-size edge records persisted in the arena, loaded into the working graph on open | [EdgeStore](../../src/core/EdgeStore.cpp) |
 | Systems | Ingestion, graph updates, clustering, persistence intervals and consistency reports | [Systems headers](../../include/apeiron/systems/) |
 | Session | Arena, attached index, graph, ID maps, text table, community labels and embedding provider | [ArenaSession](../../src/ArenaSession.cpp) |
 | Query | Token stream, typed statement, dispatch and formatted or structured result | [Query implementation](../../src/query/) |
-| Clients | Configuration, handle lifetime, rendering and interaction | [CLI](../../src/main.cpp), [TUI](../../src/ui/TuiApp.cpp), [C boundary](../../src/bindings/apeiron_c.cpp) |
+| Clients | Configuration, handle lifetime, rendering and interaction | [CLI](../../src/main.cpp), [TUI](../../src/ui/TuiApp.cpp), [C boundary](../../src/bindings/apeiron_c.cpp), [viewer](../../src/viz/main_viz.cpp) |
+| IPC | Engine-to-viewer stream of snapshots, deltas and events | [IpcServer](../../src/ipc/IpcServer.cpp), [Protocol](../../include/apeiron/ipc/Protocol.hpp) |
 
 The public C++ namespace is `apeiron`. The [umbrella header](../../include/apeiron/Apeiron.hpp) includes the core, systems, query, session and UI types. C consumers include a separate [C header](../../include/apeiron/bindings/apeiron_c.h).
 
@@ -26,7 +28,7 @@ The public C++ namespace is `apeiron`. The [umbrella header](../../include/apeir
 1. `cmd_ingest` resolves settings, opens or creates an arena and chooses a provider. `read_documents` selects a reader by extension. `DocumentChunker` emits ordered byte slices.
 2. `IngestPipeline` embeds chunks in order and appends contiguous float rows. A second pass appends text, then its offset table. Publishing the table, width and vector base makes them discoverable on reopen.
 3. The entity manager allocates IDs. The pipeline tracks the association between allocated IDs and insertion slots. When possible, it shifts the published vector base to preserve direct addressing.
-4. HNSW inserts references to the allocated IDs and obtains vector data through a callback. The pipeline optionally builds a graph to report connectivity. The CLI finishes with a flush.
+4. HNSW inserts references to the allocated IDs and obtains vector data through a callback. The pipeline builds the kNN graph from `graph_k` HNSW hits per passage, and the run saves it to the persisted [edge store](storage.md#edge-store). The CLI finishes with a flush.
 
 The ordering favors consecutive vector reads and small, simple address calculations. It also means a failure after appending vectors can precede any entity allocation. Counts alone cannot roll back partial writes. See [recovery](../guides/operations.md#rebuild-and-recovery).
 
@@ -36,9 +38,9 @@ The binary `index` path starts with entity allocation, writes a matrix and publi
 
 **Binary query.** `cmd_query` attaches directly to the stored HNSW index and supplies a blob-backed vector accessor. It issues a search for each input row. This avoids building a full analysis graph and returns arena entity IDs.
 
-**Arena-backed CQL, dashboard and rendering.** `ArenaSession::open` maps the existing file, resolves the dimension from the header or HNSW fallback and attaches to the index. It enumerates live entities in ascending order. For each available vector, it requests `graph_k` hits, translates the results, removes self-matches and adds undirected links. It reads available community labels and reconstructs text lookup. Opening a session therefore incurs roughly one search per available live vector. Reuse it for multiple questions.
+**Arena-backed CQL, dashboard and rendering.** `ArenaSession::open` maps the existing file, resolves the dimension from the header or HNSW fallback and attaches to the index. It enumerates live entities in ascending order and loads the graph from the persisted edge store. Only an arena without stored edges falls back to the historical rebuild: for each available vector it requests `graph_k` hits, translates the results, removes self-matches and adds undirected links (a writable open of such a legacy arena then saves the rebuilt edges once). It reads available community labels and reconstructs text lookup. Reuse a session for multiple questions.
 
-**C ABI.** `aprn_cql_execute` constructs a temporary context around handles supplied by the caller. It can attach vector and text callbacks through an index. It does not perform the session's graph reconstruction or attach a text encoder. An empty graph with N allocated nodes has N isolated nodes. A caller wanting graph analysis must supply edges.
+**C ABI.** `aprn_cql_execute` constructs a temporary context around handles supplied by the caller. It can attach vector and text callbacks through an index. It does not load the session's stored graph or attach a text encoder. An empty graph with N allocated nodes has N isolated nodes. A caller wanting graph analysis must supply edges.
 
 ## Three identities for one passage
 
@@ -69,7 +71,8 @@ The executor copies the context. It retains the latest Mapper result inside that
 | Community labels | Session vector, optionally a typed column | Loaded if previously written |
 | Mapper memberships | Executor | Recompute. Only one cluster ID per entity can be saved. |
 | Dimension-zero merge heights | Optional topology column | Available to component readers |
-| Predicted links, path conductivities and session graph | Heap | Rebuilt from HNSW without session mutations |
+| Session graph | Edge store in the file; edits in memory | Loaded from the edge store. `graph_k` matters only for the HNSW rebuild of an arena without one |
+| Predicted links and path conductivities | Session graph in memory | Not reloaded by themselves; see [curation](../guides/operations.md#curation-and-the-provenance-log) for what writable operations save |
 | Force positions and sheaf highlighting | UI | Recomputed at launch |
 
 **One writer.** The arena provides no general transaction or reader/writer coordination. Synchronize externally. Keep mappings alive while any attached index, borrowed span or callback may access them. Session resources held through owning pointers keep their addresses stable when the session moves. Destroy executors and stop workers before releasing their backing resources.
@@ -78,8 +81,8 @@ The executor copies the context. It retains the latest Mapper result inside that
 
 ## Implementation boundary
 
-The original design called for a knowledge engine that could infer connections and feed them back into discovery. In 0.9.0, prediction changes a working graph and the graph can change `NEAREST` ranking. This preserves the distance-based HNSW structure and limits each experiment to the current session.
+The original design called for a knowledge engine that could infer connections and feed them back into discovery. In 0.9.0, prediction changes a working graph and the graph can change `NEAREST` ranking. This preserves the distance-based HNSW structure.
 
-The file header already reserves offsets for a persistent edge store, epoch, checksum and backup superblock. The 0.9.0 baseline documented here validates parts of that layout. Active edge serialization, copy-on-write publication and crash recovery remain separate implementation work. The header fields alone provide no durability guarantee.
+The persistent [edge store](storage.md#edge-store) is active: ingestion writes the kNN graph into it, curation operations update it, and every session loads it on open. The superblock is published copy-on-write with an epoch, a checksum and a backup copy, so an interrupted flush leaves a valid header for the next open. The arena still has no transactional rollback and no coordination between writers.
 
-The current Python package uses ctypes and NumPy. Rust uses a hand-written C ABI mirror. A native nanobind layer, a natural-language agent and the separate graphical observatory described in design proposals are outside this baseline. Use the CLI, CQL or programmatic interfaces described in this manual.
+The Python package has a ctypes layer with NumPy views and a nanobind extension (`apeiron_native._native`) with in-process sessions and callbacks; Rust uses a hand-written C ABI mirror. The `apeiron.agent` natural-language agent backs `aprn ask` and needs an llmcore provider for real questions. The graphical viewer `aprn-viz` reads snapshots or attaches to `aprn tui` over [IPC](../reference/cli.md#live-view-over-ipc).

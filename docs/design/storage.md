@@ -26,10 +26,10 @@ The first 4,096 bytes contain an [aligned Superblock](../../include/apeiron/core
 | 136, 140 | `embedding_dim`, `text_offset_count` (both u32) | Vector width and number of text records |
 | 144 | `text_offset_table` | Table start relative to blob heap |
 | 152 | `vector_base_offset` | Canonical entity-indexed base relative to blob heap |
-| 160, 168 | `edge_store_offset`, `edge_store_capacity` | Reserved file-absolute edge start and byte budget |
-| 176, 184 | `edge_store_used`, `edge_count` | Reserved bytes in use and record count |
-| 192, 200, 208 | `sb_epoch`, `sb_checksum`, `backup_sb_offset` | Reserved publication and backup metadata |
-| 216, 220 | `edge_record_size`, `sb_flags` (both u32) | Reserved record width and flags |
+| 160, 168 | `edge_store_offset`, `edge_store_capacity` | File-absolute [edge store](#edge-store) start and byte budget; zero on a legacy arena |
+| 176, 184 | `edge_store_used`, `edge_count` | Edge-store bytes in use and record count |
+| 192, 200, 208 | `sb_epoch`, `sb_checksum`, `backup_sb_offset` | [Copy-on-write](#copy-on-write-publication) epoch, checksum and backup page offset |
+| 216, 220 | `edge_record_size`, `sb_flags` (both u32) | Edge record width (24 while a store exists, else 0); reserved flags (0) |
 | 224–4095 | `reserved` | Remaining 3,872 bytes |
 
 Region offsets are file-absolute. `text_offset_table` and `vector_base_offset` are blob-relative. On older arenas a zero width can trigger lookup in the HNSW header, a zero text count means no table, and vector base zero addresses the start of the blob. The extended fields at bytes 160–223 occupy previously reserved space. A zeroed extension is valid.
@@ -86,7 +86,7 @@ text(slot)     = text_start + entry(slot).offset
 
 Each text entry is a u64 relative offset, a u32 byte length and four padding bytes. Read the indicated number of bytes. No terminating zero is required. Derive `text_start` only for a nonempty matching table. The [session](../../src/ArenaSession.cpp) derives it from the last entry so a later change of vector base does not move the text.
 
-A table slot follows **HNSW insertion order**. Resolve its entity from index metadata before translating to a graph node. `vector_base_offset` can be shifted backward by `first_entity × row_bytes` when a new run has contiguous IDs and enough prior blob bytes. With recycled, noncontiguous IDs or insufficient space for that shift, the pipeline's slot map may be needed. A single base cannot represent every sparse assignment. Multiple runs also replace the text-table pointer. Prefer fresh files when building a complete searchable corpus.
+A table slot follows **HNSW insertion order**. Resolve its entity from index metadata before translating to a graph node. `vector_base_offset` can be shifted backward by `first_entity × row_bytes` when a new run has contiguous IDs and enough prior blob bytes. With recycled, noncontiguous IDs or insufficient space for that shift, the pipeline's slot map may be needed. A single base cannot represent every sparse assignment. An ingest into an occupied arena repacks the vectors and rewrites the text table to cover every run, so the merged arena stays searchable as one corpus; see [ingest](../reference/cli.md#ingest).
 
 ## Persisted topology
 

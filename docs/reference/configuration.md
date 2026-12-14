@@ -33,7 +33,7 @@ Look for `Iterations: 37`. Adding `iterations=12` to the statement should produc
 | `ingest.chunk_size` | 512 | Positive target width in bytes |
 | `ingest.chunk_overlap` | 64 | Prefer a value smaller than the shortest typical chunk |
 | `ingest.min_chunk_len` | 32 | Minimum for intermediate chunks. A nonempty final piece is retained. |
-| `ingest.graph_k` | 10 | Number of index hits used to build the graph in `ingest`, `cql` and `tui` |
+| `ingest.graph_k` | 10 | Index hits per passage when `ingest` builds the stored graph. Sessions (`cql`, `shell`, `tui`) load the stored edges and use this only to rebuild the graph of an arena without an edge store. |
 | `ingest.threads` | 1 | Worker threads for the parallel ingest stages. Values above 1 keep the arena content identical to a sequential run; clamped to hardware concurrency (16 at most). |
 
 `--dim` applies after the runtime fallback. A file provider takes its dimension from the file header. `APEIRON_EMBED_DIM` is a separate CMake setting for the typed C++ `VectorComponent`. It does not choose an embedding model or resize the blob vectors.
@@ -67,8 +67,9 @@ An attached HNSW index uses the persisted header. Rebuild into a fresh arena to 
 | `query.homology_sample_cap` | 500 | Maximum automatic sample. A positive explicit `sample` uses its own clamp. |
 | `query.graph_rerank_weight` | 0.15 | Bonus strength for index-backed `NEAREST`. Use 0 to disable. |
 | `tui.command_history_lines` | 4 | Recent history entries, minimum 1. Prompts and responses are separate entries. |
+| `tui.refresh_rate_ms` | 16 | Dashboard redraw interval in milliseconds (`tui` and the shell's `:tui`) |
 
-`community.algorithm` defaults to `"louvain"`. Louvain is the only implementation. The CLI reserves `tui.braille_enabled` (true), `tui.color_mode` (`"truecolor"`), `tui.refresh_rate_ms` (16), `dbscan.auto_epsilon_k` (5) and `dbscan.auto_epsilon_percentile` (0.9). Changing these keys currently has no effect on the CLI. Point-mode DBSCAN exposes its own C++ options.
+`community.algorithm` defaults to `"louvain"`. Louvain is the only implementation. The CLI reserves `tui.braille_enabled` (true), `tui.color_mode` (`"truecolor"`), `dbscan.auto_epsilon_k` (5) and `dbscan.auto_epsilon_percentile` (0.9). Changing these keys currently has no effect on the CLI. Point-mode DBSCAN exposes its own C++ options.
 
 ## Plugins
 
@@ -89,13 +90,30 @@ libraries = ["/opt/apeiron/special.so"]
 
 Plugins register component columns through the runtime `ComponentRegistry`. When no arena is open yet at autoload time, the registration is deferred and replayed once a registry is bound. Loading Python modules as plugins is planned follow-up work; the C++ contract and in-tree examples are documented in the [C++ reference](cpp.md#plugin-architecture).
 
-## Compare graph density without rewriting the arena
+## IPC
 
-With the [walkthrough variables](../../USAGE.md) still set, run the two commands against the same file.
+The engine side of the viewer's [live view](cli.md#live-view-over-ipc). Only `aprn tui -f PATH` reads this section and starts the listener; `aprn-viz` never reads it and takes the socket path from `--connect`.
+
+| TOML key | Default | Consumer and behavior |
+| --- | --- | --- |
+| `ipc.enabled` | false | Start the listener when an arena is open |
+| `ipc.socket_path` | `"/tmp/aprn-{pid}.sock"` (`"\\.\pipe\aprn-{pid}"` on Windows) | Socket path; `{pid}` expands to the engine's process id |
+| `ipc.max_clients` | 4 | Viewers served at once |
+| `ipc.buffer_size_kb` | 1024 | Per-frame payload ceiling, in KiB |
+| `ipc.heartbeat_interval_ms` | 5000 | Keep-alive cadence, in milliseconds |
+
+## Viewer
+
+`aprn-viz` reads a `[viz]` section from its own `--config` file or the same two discovery paths. Its keys and defaults are listed in the [viewer configuration](cli.md#configuration).
+
+## Compare graph density
+
+The graph is built once, at ingestion, and stored in the arena; every later session loads it, so changing `graph_k` for a `cql` run does not change an ingested file. With the [walkthrough variables](../../USAGE.md) still set, build a second arena with a wider search and compare.
 
 ```sh
-APRN_INGEST_GRAPH_K=4 "$aprn" cql -f "$arena" --config "$cfg" STATS
-APRN_INGEST_GRAPH_K=8 "$aprn" cql -f "$arena" --config "$cfg" STATS
+"$aprn" ingest docs/examples/fieldnotes.jsonl -o "$work/k8.aprn" --config "$cfg" --embed-cmd "$embed" --graph-k 8
+"$aprn" cql -f "$arena" --config "$cfg" STATS
+"$aprn" cql -f "$work/k8.aprn" --config "$cfg" STATS
 ```
 
-On the sample run this changed the number of undirected edges from 22 to 47. Each open reconstructs the graph. Raising the width can add incoming links as well as outgoing ones. For comparisons across sessions, save the setting and supply the same file on every open.
+On the sample run this changed the number of undirected edges from 22 to 48. Raising the width can add incoming links as well as outgoing ones.

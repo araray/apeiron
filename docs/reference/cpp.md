@@ -14,7 +14,7 @@ c++ -std=c++23 -Iinclude docs/examples/session.cpp -Lbuild -lapeiron \
 "$work/session" "$arena"
 ```
 
-For a CMake application that adds this source tree as a subdirectory, link the `apeiron_core` target for the static core or `apeiron` for the shared build. Enable C++23 in the application too. The targets propagate include paths and component dimension definitions. If compiling by hand, match the library's `APEIRON_EMBED_DIM` when using typed vector components.
+For a CMake application that adds this source tree as a subdirectory, link the `apeiron_core` target for the static core or `apeiron` for the shared build. Enable C++23 in the application too. The targets propagate include paths and component dimension definitions. If compiling by hand, match the library's `APEIRON_EMBED_DIM` when using typed vector components. The dashboard (`ui::TuiApp`) is not in either library: link the separate `apeiron_tui` target, built when `APEIRON_BUILD_TUI` is on.
 
 ### Save community labels
 
@@ -52,11 +52,14 @@ Set `graph_k`, `embed_cmd`, `snippet_max_len`, `homology_sample_cap`, `graph_rer
 
 | CQL | `QueryResult::data` alternative |
 | --- | --- |
-| `SELECT`, `NEAREST`, `SEARCH` | `std::vector<NodeRow>`, `std::vector<EdgeRow>` or `std::vector<ClusterRow>` according to the source. Indexed search stores raw distance in `NodeRow::ch_score`. |
+| `SELECT`, `NEAREST`, `SEARCH` | `std::vector<NodeRow>`, `std::vector<EdgeRow>` or `std::vector<ClusterRow>` according to the source. Indexed search stores raw distance in `NodeRow::ch_score`. An aggregate `SELECT` (`COUNT`, `GROUP BY`, …) returns its table as text in `message` with `std::monostate`. |
+| `MATCH` | `std::vector<EdgeRow>` |
 | `MAPPER` | `std::vector<ClusterRow>` with member IDs |
 | `PATHFIND`, `PREDICT` | `PathResult` or `PredictionResult` |
 | `HOMOLOGY`, `CONSISTENCY` | `HomologyResult` or `ConsistencyQueryResult` |
-| `STATS`, `HELP`, `COMMUNITY` | `std::monostate` with a message. Community detection also updates attached labels. |
+| `SUBGRAPH`, `LAYOUT` | `SubgraphResult` or `LayoutResult` |
+| `STATS`, `HELP`, `DESCRIBE`, `COMMUNITY` | `std::monostate` with a message. Community detection also updates attached labels. |
+| `EXPORT`, `EXPORT SNAPSHOT`, `LOAD`, `LINK`, `UNLINK`, `DELETE`, `INSERT`, `UPDATE` | `std::monostate` with a status message |
 
 ## Create an arena and a custom column
 
@@ -177,7 +180,7 @@ int main() {
 | Communities | [louvain](../../include/apeiron/systems/Louvain.hpp) returns labels and modularity. Use [topology writers](../../include/apeiron/systems/TopologyPersistence.hpp) to save reductions with node-to-entity translation. |
 | Clustering | [DBSCAN](../../include/apeiron/systems/DBSCAN.hpp) provides point, graph and subset modes. [Mapper](../../include/apeiron/systems/Mapper.hpp) takes a graph and scalar lens. |
 | Topology | [PersistentHomology](../../include/apeiron/systems/PersistentHomology.hpp) accepts vectors or distances. [SheafConsistency](../../include/apeiron/systems/SheafConsistency.hpp) accepts vector and neighbor callbacks. |
-| Terminal | [BrailleCanvas](../../include/apeiron/ui/BrailleCanvas.hpp) draws dots and lines. [ForceLayout](../../include/apeiron/ui/ForceLayout.hpp) computes positions. [TuiApp](../../include/apeiron/ui/TuiApp.hpp) binds graph, labels, node resolver and command handler. Keep their owners alive through `run`. |
+| Terminal | [BrailleCanvas](../../include/apeiron/ui/BrailleCanvas.hpp) draws dots and lines. [ForceLayout](../../include/apeiron/ui/ForceLayout.hpp) computes positions. [TuiApp](../../include/apeiron/ui/TuiApp.hpp), in the `apeiron_tui` target, binds graph, labels, node resolver and command handler. Keep their owners alive through `run`. |
 
 ## Persisted edges, durability and resize
 
@@ -193,7 +196,7 @@ arena.resize(512 * 1024 * 1024);   // blob heap only; throws on a clipping shrin
 
 ## Curation
 
-The free functions in [systems/Curation.hpp](../../include/apeiron/systems/Curation.hpp) curate an open, writable session. Each mutator returns `CurationResult`, a `std::expected<std::string, std::string>` holding a human-readable summary or an error; the read helpers return the same shape. A read-only session refuses every mutation with an error.
+The free functions in [systems/Curation.hpp](../../include/apeiron/systems/Curation.hpp) curate an open, writable session. Each mutator returns `CurationResult`, a `std::expected<std::string, std::string>` holding a human-readable summary or an error. The read helpers return plain values: `get_tags` and `get_notes` a `std::vector<std::string>`, `read_meta` a `std::optional<std::string>`. A read-only session refuses every mutation with an error.
 
 ```cpp
 if (auto r = apeiron::systems::link(session, 3, 7, 0.75f))

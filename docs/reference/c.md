@@ -57,8 +57,8 @@ Each `aprn_search_result_t` contains `uint64_t entity_id` and `float distance`. 
 | Call | Contract |
 | --- | --- |
 | `aprn_graph_create(n)` | Owned `aprn_graph_t*` with n nodes and no edges |
-| `aprn_graph_add_edge(g, u, v, weight, length)` | Add or replace an undirected link. Require both endpoints below n. The function has no status return. |
-| `aprn_graph_add_edge_full(g, u, v, weight, length, conductivity, type)` | Add or replace an undirected link carrying explicit conductivity and a persisted edge type code: 0 Original, 1 HNSW, 2 Hallucinated, 3 Physarum, 4 Manual. Any other type value is ignored. |
+| `aprn_graph_add_edge(g, u, v, weight, length)` | Add an undirected `Original` link, per direction: an existing half-edge to the same node with the same type is left untouched (the repeat is skipped), one with a different type is overwritten in place. Require both endpoints below n. The function has no status return. |
+| `aprn_graph_add_edge_full(g, u, v, weight, length, conductivity, type)` | Add an undirected link with the same skip-or-overwrite rule, carrying explicit conductivity and a persisted edge type code: 0 Original, 1 HNSW, 2 Hallucinated, 3 Physarum, 4 Manual. Any other type value is ignored. |
 | `aprn_graph_degree(g, node)` | u32 outgoing adjacency count |
 | `aprn_graph_num_nodes(g)` | u32 node count |
 | `aprn_graph_num_edges(g)` | `size_t` half-edge count. An ordinary undirected pair contributes two. |

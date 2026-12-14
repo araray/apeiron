@@ -20,7 +20,7 @@ Prefer a single file? [Build the offline handbook](guides/maintenance.md#offline
 | --- | --- |
 | [Command line](reference/cli.md) | Positional arguments, flags, defaults, outputs and fallback behavior |
 | [Configuration](reference/configuration.md) | TOML, environment overrides, build settings and reserved keys |
-| [Categorical Query Language](CQL_USAGE.md) | All 11 statements, predicates, grammar, session effects and defaults |
+| [Categorical Query Language](CQL_USAGE.md) | All 23 statements, predicates, grammar, session effects and defaults |
 | [Cheat sheet](cheat-sheet.md) | Copyable recipes and a [single-page SVG](assets/reference-card.svg) |
 | [C++ manual](reference/cpp.md) | Ownership, persistent analysis, custom components and subsystem entry points |
 | [C ABI](reference/c.md) | Handles, function contracts, memory ownership and return values |
@@ -37,4 +37,4 @@ Prefer a single file? [Build the offline handbook](guides/maintenance.md#offline
 
 Commands assume a POSIX shell in the repository root. Unless a page says otherwise, `build` is the CMake output directory. Use `./build/bin/aprn` wherever examples abbreviate it to `aprn`. CQL blocks contain separate statements to enter one at a time. Commands that reuse prior state explicitly call for a single session.
 
-The manuals describe the 0.9.0 source at `5a10b51`. Example measurements illustrate one build. For reproducible changes, keep the build revision, input order, configuration, model and commands together. [Maintenance notes](guides/maintenance.md) explain how to recheck the examples and figures.
+The manuals describe the 0.9.0 source; their last full review against the tree was at `4c632ec`. Example measurements illustrate one build. For reproducible changes, keep the build revision, input order, configuration, model and commands together. [Maintenance notes](guides/maintenance.md) explain how to recheck the examples and figures.

@@ -15,7 +15,7 @@ The [reader](../../src/systems/Ingest.cpp) lowercases the filename extension. Ea
 | `.txt` or an unrecognized extension | Entire nonempty file | Binary data is unsuitable for the fallback reader. |
 | `.csv` | Each nonempty `text` field, or the first column if absent | The first line is a header. Quote commas and double embedded quotes. Physical lines delimit rows. |
 | `.tsv` | Routed to the same CSV parser | Convert tabs to CSV first. The parser splits on commas. |
-| `.jsonl`, `.ndjson` | First matching quoted `"text"` string on each line | Use simple flat records with literal UTF-8. This reader supports limited escapes. |
+| `.jsonl`, `.ndjson` | One record per line: its top-level `text` field (or the mapping's text column). Other top-level scalars become metadata and an `embedding` number array a precomputed vector. | A line that does not parse as a JSON object with that field falls back to the first quoted `"text"` string anywhere on the line, decoded with limited escapes. |
 | `.json` | String values under `text`, `content`, `body`, `description`, `title` or `message` at any depth | `text` matches come first. One object can produce several documents. |
 | `.md`, `.markdown` | Markdown stripped to text | Inspect extracted text when formatting or code carries meaning. |
 | `.html`, `.htm` | Stripped page text | Prepare dynamic page content separately. |
@@ -39,7 +39,7 @@ printf '%s\n' \
   --mapping "$work/mapping.toml" --dim 4
 ```
 
-The mapped embedding column flows through the same contiguous vector block as provider embeddings — HNSW and graph included — and mapped metadata persists as one compact JSON blob per document, readable through the `MetadataRef` component. Dimensions are validated against each other, against the provider, and against an existing output arena before anything is written; a conflict aborts with a touched arena. See [ingest options](../reference/cli.md#ingest) for the exact contract, the auto conventions without a mapping, and `--dry-run`.
+The mapped embedding column flows through the same contiguous vector block as provider embeddings — HNSW and graph included — and mapped metadata persists as one compact JSON blob per document, readable through the `MetadataRef` component. Dimensions are validated against each other, against the provider, and against an existing output arena before anything is written; a conflict aborts and leaves the arena untouched. See [ingest options](../reference/cli.md#ingest) for the exact contract, the auto conventions without a mapping, and `--dry-run`.
 
 ## Tune chunking
 
