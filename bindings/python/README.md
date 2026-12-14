@@ -78,7 +78,7 @@ mutation.
 | `ArenaSession` | `ArenaSession.open(path, read_only=True, graph_k=10, embed=None, embed_cmd='', …)` — the facade. It opens read-only, like the ctypes `Session`, so inspecting a legacy arena never migrates it; pass `read_only=False` to write (a writable open of a legacy arena commits its derived edges once, a write effect reported on stderr); `arena()`, `hnsw()`, `graph()`, `executor()`, `run(cql)`, `identity()` (dict with `generation` and the state it summarizes), `introspect()` (graph source, generation, counts, edge types, capabilities — as `aprn cql --introspect` prints), `pinned_executor()` (read-only executor over an immutable copy; effects refused; survives `close()`), `close()` / `closed` (later calls raise "session is closed"); props `embed_dim`, `vec_bytes`, `node_count`, `vector_layout`, `vector_base_offset`; `vector_view(eid)`, `vector_block()`, `vector_rows()`, `get_vector(eid)`, `get_text(node)`, `node_of(eid)`, `entity_of(node)`, `live_entities()`, `persist_edges()`, `forget_entity(eid)` |
 
 CQL row shapes: `SELECT … FROM nodes` / `NEAREST` / `SEARCH` return
-`{node_id, degree, community, ch_score, text_snippet}` dicts; edge rows
+`{node_id, degree, community, ch_score, text_snippet, ref}` dicts (`ref` is the protected reference `E@I` for `SELECT` rows in an arena session, else `None`); edge rows
 are `{source, target, weight, conductivity, type}`; `STATS` has no row
 payload (report text in `message`); a parse error is `success=False`
 with the offset in `message`, never an exception.

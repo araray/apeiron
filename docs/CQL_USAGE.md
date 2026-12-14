@@ -47,6 +47,19 @@ These use a demo graph. To work with your own index, use `aprn cql -f FILE 'STAT
 
 `aprn cql -f FILE` and `aprn shell -f FILE` open the arena read-only by default; pass `--write` on the command line to enable mutation. `LOAD`, `LINK`, `UNLINK`, `DELETE`, `INSERT` and `UPDATE` then run through the Curation system, which appends a JSON provenance line for every operation to the arena's `.log` file. Without `--write` each of them fails with `arena opened read-only: use --write to enable DML`. Reading statements — including `MATCH`, `EXPORT` and `EXPORT SNAPSHOT`, which write only their target files — never need `--write`. Deletion is a rewrite in place: destroying an entity that is not the highest live id leaves a gap in the id range. `LOAD` into such an arena is refused before anything is written: the message names the first free id, and the arena is unchanged. `INSERT` adds exactly one row, so it may fill a single gap; with more than one gap it is refused the same way. Deleting from the top of the range leaves no gap, whatever the order: new rows take the lowest free id. To add to an arena with gaps, ingest its sources and the new input into a new arena.
 
+#### Protected references
+
+A bare integer in `LINK`, `UNLINK`, `DELETE` and `UPDATE` is a node ordinal, local to the current view: a delete shifts later ordinals, and a deleted id can be recycled by `INSERT`. A protected reference `E@I` names entity `E` at incarnation `I` instead. `SELECT * FROM nodes` gives each row's reference in its `ref` column (`null` outside an arena session or for a row without an indexed vector). The incarnation counts the earlier rows that held the same id, so it starts at 0 and changes when the id is recycled. A statement with a reference whose entity is deleted, or whose id now holds a different row, fails with status `stale` and writes nothing:
+
+```sql
+SELECT * FROM nodes            -- row 0 has ref 0@0
+DELETE 0@0
+INSERT NODE "unrelated text"   -- takes id 0 again, now 0@1
+UPDATE 0@0 SET NOTE "old"      -- stale: entity 0 is now a different row
+```
+
+Use references for anything saved or delayed: a selection, agent output, a replayed edit. Outside an arena session a reference fails with status `unavailable`. The reference does not yet carry the arena identity and generation; a reference from another arena is checked against this one's ids.
+
 ### SELECT
 
 ```sql
@@ -57,7 +70,7 @@ SELECT * FROM nodes WHERE has_type(Hallucinated)
 SELECT * FROM nodes LIMIT 20 OFFSET 40
 ```
 
-Use `*` for full rows. The parser also accepts `nodes`, `edges` or `clusters` as targets. The **FROM source** controls the returned row type. `graph` behaves like `nodes`. A symmetric relation (both arcs carry the same type) is shown once with the lower endpoint first; a one-sided arc is always shown, from its own source.
+Use `*` for full rows. The parser also accepts `nodes`, `edges` or `clusters` as targets. The **FROM source** controls the returned row type. `graph` behaves like `nodes`. In an arena session a node row also carries `ref`, its [protected reference](#protected-references) `E@I`. A symmetric relation (both arcs carry the same type) is shown once with the lower endpoint first; a one-sided arc is always shown, from its own source.
 
 Edge rows carry seven columns: `source`, `target`, `weight`, `conductivity`, `type`, `key` and `suppressed`.
 
@@ -233,7 +246,7 @@ EXPORT SELECT * FROM edges INTO "edges.csv"
 EXPORT SELECT * FROM nodes WHERE degree >= 3 INTO "nodes.json" FORMAT json
 ```
 
-Runs the embedded `SELECT` and writes its rows to the given path. An explicit `FORMAT` wins; otherwise a `.csv` extension means CSV and any other extension means JSON. CSV carries the table headers — `source,target,weight,conductivity,type` for edges, `node_id,degree,community,ch_score,text_snippet` for nodes — and JSON is the structured result in compact form. Aggregate output carries no rows and exports as its message text. The path must open for writing; a failure reports `cannot write '<path>'`. `EXPORT` reads the session only, so it needs no `--write`.
+Runs the embedded `SELECT` and writes its rows to the given path. An explicit `FORMAT` wins; otherwise a `.csv` extension means CSV and any other extension means JSON. CSV carries the table headers — `source,target,weight,conductivity,type` for edges, `node_id,degree,community,ch_score,text_snippet,ref` for nodes — and JSON is the structured result in compact form. Aggregate output carries no rows and exports as its message text. The path must open for writing; a failure reports `cannot write '<path>'`. `EXPORT` reads the session only, so it needs no `--write`.
 
 ### EXPORT SNAPSHOT
 
@@ -366,11 +379,12 @@ snapshot_export = "EXPORT" "SNAPSHOT" ["INTO" string] {named_arg}
 subgraph    = "SUBGRAPH" integer {named_arg}
 layout_cmd  = "LAYOUT" {named_arg}
 load        = "LOAD" string ["AS" identifier] ["MAPPING" string] ["DIM" integer]
-link        = "LINK" integer integer ["WEIGHT" float] ["TYPE" identifier]
-unlink      = "UNLINK" integer integer [ "TYPE" identifier | "ALL" ]
-delete      = "DELETE" integer
+ref         = integer ["@" integer]
+link        = "LINK" ref ref ["WEIGHT" float] ["TYPE" identifier]
+unlink      = "UNLINK" ref ref [ "TYPE" identifier | "ALL" ]
+delete      = "DELETE" ref
 insert      = "INSERT" "NODE" string ["VECTOR" "[" float {"," float} "]"] ["METADATA" string]
-update      = "UPDATE" integer "SET" ("METADATA" | "TAG" | "NOTE") string
+update      = "UPDATE" ref "SET" ("METADATA" | "TAG" | "NOTE") string
 describe      = "DESCRIBE"
 named_arg     = (identifier | keyword) "=" value
 condition     = conjunction {"OR" conjunction}
