@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cstdio>
 #include <exception>
+#include <random>
 #include <utility>
 
 namespace apeiron::ipc {
@@ -23,6 +24,17 @@ namespace {
 
 /// Accept-poll cadence; also the reaping cadence for dead clients.
 constexpr uint32_t kAcceptPollMs = 50;
+
+/// A nonzero id for this server run (spec v1.1 UX-04): random bits mixed
+/// with the clock, so two runs in one second still differ.
+uint64_t make_stream_id()
+{
+    std::random_device rd;
+    uint64_t id = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+    id ^= static_cast<uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    return id == 0 ? 1 : id;
+}
 
 } // namespace
 
@@ -36,6 +48,8 @@ IpcServer::IpcServer(const IpcConfig& cfg, Delegates&& delegates)
       max_clients_(
           static_cast<std::size_t>(std::max(0, cfg.max_clients))),
       tick_ms_(server_tick_ms(cfg)),
+      queue_budget_bytes_(4u * max_payload_bytes_),
+      stream_id_(make_stream_id()),
       delegates_(std::move(delegates))
 {
     // The hook contract makes the push the only allocation on the
@@ -269,6 +283,7 @@ void IpcServer::broadcast_loop()
             case core::EventType::EdgeRemoved: {
                 EdgeDelta delta{};
                 delta.seq = seq;
+                delta.stream_id = stream_id_;
                 delta.kind = event.type == core::EventType::EdgeAdded
                                  ? EdgeDeltaKind::Add
                                  : EdgeDeltaKind::Remove;
@@ -285,6 +300,7 @@ void IpcServer::broadcast_loop()
                 // node keeps its label (review gap G4).
                 NodeDelta delta{};
                 delta.seq = seq;
+                delta.stream_id = stream_id_;
                 delta.id = event.source;
                 delta.has_community = false;
                 delta.sheaf_score = event.value;
@@ -303,8 +319,10 @@ void IpcServer::broadcast_loop()
                 break;
             }
         }
-        frames.push_back({encode_event_batch(batch, sequenced ? first_seq : 0),
+        frames.push_back({encode_event_batch(batch, sequenced ? first_seq : 0, stream_id_),
                           sequenced ? last_seq : 0});
+        std::size_t frame_bytes = 0;
+        for (const auto& frame : frames) frame_bytes += frame.bytes.size();
 
         // Fan the same encoded bytes out to every client queue.
         std::vector<std::shared_ptr<Client>> targets;
@@ -314,10 +332,28 @@ void IpcServer::broadcast_loop()
         }
         for (const auto& client : targets) {
             if (client->dead.load(std::memory_order_relaxed)) continue;
+            // A pending resync covers these events: its snapshot is
+            // captured after the flag clears, so its watermark is past them.
+            if (client->resync_pending.load(std::memory_order_acquire)) continue;
             std::lock_guard<std::mutex> out_lock(client->out_mutex);
+            if (client->queued_bytes + frame_bytes > queue_budget_bytes_) {
+                // Slow subscriber (UX-04 step 3): drop the queued event
+                // frames, keep replies and snapshots, and resync.
+                auto& q = client->out_queue;
+                std::size_t kept = 0;
+                q.erase(std::remove_if(q.begin(), q.end(),
+                                       [](const Outbound& o) { return o.max_seq != 0; }),
+                        q.end());
+                for (const auto& o : q) kept += o.bytes.size();
+                client->queued_bytes = kept;
+                client->resync_pending.store(true, std::memory_order_release);
+                overflows_.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
             for (const auto& frame : frames) {
                 client->out_queue.push_back(frame);
             }
+            client->queued_bytes += frame_bytes;
         }
     }
 }
@@ -355,6 +391,12 @@ void IpcServer::service_loop(const std::shared_ptr<Client>& client)
                     FrameStatus::Oversized ||
                 client->recv_buffer.size() < buffered_before;
             if (violation) break;
+        }
+
+        // Overflowed queue: clear the flag first, then capture, so every
+        // event skipped while it was set is at or below the watermark.
+        if (client->resync_pending.exchange(false, std::memory_order_acq_rel)) {
+            if (!send_snapshot(*client)) break;
         }
 
         // Outbound half: FIFO drain (connect snapshot, replies, broadcasts,
@@ -441,6 +483,7 @@ bool IpcServer::drain_outbound(Client& client)
     {
         std::lock_guard<std::mutex> lock(client.out_mutex);
         out.swap(client.out_queue);
+        client.queued_bytes = 0;
     }
     for (const auto& payload : out) {
         if (!send_frame(*client.conn, payload.bytes)) return false;
@@ -452,6 +495,7 @@ void IpcServer::enqueue_outbound(Client& client, std::vector<std::byte> payload,
                                  uint64_t max_seq)
 {
     std::lock_guard<std::mutex> lock(client.out_mutex);
+    client.queued_bytes += payload.size();
     client.out_queue.push_back(Outbound{std::move(payload), max_seq});
 }
 
@@ -474,6 +518,7 @@ IpcServer::SnapshotCapture IpcServer::capture_snapshot() const
 bool IpcServer::send_snapshot(Client& client)
 {
     SnapshotCapture cap = capture_snapshot();
+    cap.snapshot.stream_id = stream_id_;
     std::vector<std::byte> bytes = encode_full_snapshot(cap.snapshot, cap.watermark);
     if (bytes.size() > max_payload_bytes_) {
         // G3: embeddings dominate the image; drop them before giving up.
@@ -497,6 +542,7 @@ bool IpcServer::send_snapshot(Client& client)
 
     std::lock_guard<std::mutex> lock(client.out_mutex);
     auto& q = client.out_queue;
+    client.queued_bytes += bytes.size();
     if (cap.watermark == 0) {
         q.push_back(Outbound{std::move(bytes), 0});
         return true;
@@ -512,6 +558,9 @@ bool IpcServer::send_snapshot(Client& client)
                                return o.max_seq != 0 && o.max_seq <= cap.watermark;
                            }),
             at);
+    std::size_t total = 0;
+    for (const auto& o : q) total += o.bytes.size();
+    client.queued_bytes = total;
     return true;
 }
 

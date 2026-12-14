@@ -61,6 +61,20 @@ struct GraphEvent {
     uint8_t   edge_type;     ///< EdgeType (if edge event)
 };
 
+/// The sequence numbers of the events an image holds (spec v1.1 UX-04):
+/// [first, last], both 0 when it holds none. `recorded` is the log's
+/// sequence at the same instant, so `first > 1` (or an empty image of a
+/// log that has recorded something) means earlier events exist but are
+/// not in the image: the history is truncated.
+struct EventSeqRange {
+    uint64_t first = 0;
+    uint64_t last = 0;
+    uint64_t recorded = 0;
+    [[nodiscard]] bool truncated() const noexcept {
+        return first > 1 || (first == 0 && recorded > 0);
+    }
+};
+
 /// Append-only event log for graph evolution tracking.
 /// Enables time-lapse replay in the visualizer.
 class EventLog {
@@ -133,8 +147,11 @@ public:
     // its declared count is rejected with the log left untouched.
     // Field values (incl. EventType) are not validated.
     void write_to(std::vector<std::byte>& buffer) const;
-    void write_recent_to(std::vector<std::byte>& buffer,
-                         std::size_t budget_bytes) const;
+    /// Returns the sequence range it wrote, read under the same lock as
+    /// the events (the events of this log are always the contiguous run
+    /// ending at recorded_total(); clear() drops a prefix of it).
+    EventSeqRange write_recent_to(std::vector<std::byte>& buffer,
+                                  std::size_t budget_bytes) const;
     void read_from(std::span<const std::byte> buffer);
 
 private:

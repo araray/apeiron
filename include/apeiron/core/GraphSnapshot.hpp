@@ -114,6 +114,23 @@ struct GraphSnapshot {
     // field empty when the member is absent.
     std::vector<std::byte> event_log_image;
 
+    // --- Origin and history range (spec v1.1 UX-03/UX-04, wave 32) ---
+    //
+    // stream_id names the engine run a live frame came from (a new run is
+    // a new stream; 0 = a file written offline or an older engine). The
+    // history range says which events event_log_image holds: sequences
+    // [history_first_seq, history_last_seq], with the state reflecting
+    // every event through history_last_seq. history_truncated marks that
+    // earlier events exist and are not in the image. history_known is
+    // false for files and frames without these fields: their empty or
+    // short event list says nothing about what happened before capture.
+    // Serialized as the optional "stream_id" and "history" members.
+    uint64_t stream_id = 0;
+    bool     history_known = false;
+    uint64_t history_first_seq = 0;
+    uint64_t history_last_seq = 0;
+    bool     history_truncated = false;
+
     // --- Serialization ---
     //
     // Map-based encodings with string keys, one nested map per node/edge/bar

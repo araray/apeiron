@@ -83,8 +83,11 @@ void ReplayPanel::render(const ReplayTimeline& timeline,
     }
 
     // -- honest empty state: nothing was ever recorded ---------------------
+    if (!state.history_note.empty()) {
+        ImGui::TextWrapped("%s", state.history_note.c_str());
+    }
     if (timeline.empty()) {
-        ImGui::TextUnformatted("No events recorded.");
+        if (state.history_note.empty()) ImGui::TextUnformatted("No events recorded.");
         ImGui::TextWrapped(
             "The replay timeline fills as a connected engine "
             "broadcasts event batches; drive a computation (PREDICT, "

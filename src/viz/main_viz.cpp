@@ -901,6 +901,17 @@ void draw_graph_canvas(AppState& app, int pw, int ph) {
                        replay_inserts_arg, app.replay_head_us);
 }
 
+/// The sequencer that describes the current view: the engine link's once
+/// it has installed a frame, else a file view of the loaded snapshot.
+apeiron::ipc::LiveSequencer origin_sequencer(const AppState& app) {
+    if (app.ipc && app.ipc->sequencer().state() != apeiron::ipc::LiveState::Empty) {
+        return app.ipc->sequencer();
+    }
+    apeiron::ipc::LiveSequencer file;
+    file.open_file(app.snap);
+    return file;
+}
+
 /// Status overlay: live layout/theme/pacing state (8c item 5). It sits
 /// top-center — clear of the 8d docks (lens left, inspector right).
 void draw_status_overlay(const AppState& app, const VizConfig& cfg,
@@ -916,13 +927,14 @@ void draw_status_overlay(const AppState& app, const VizConfig& cfg,
         ImGui::Text("%zu nodes, %zu edges",
                     app.snap.nodes.size(), app.snap.edges.size());
 
-        // §6.4 (9c): the engine link state — live, offline, or absent
-        // (no --connect: no line at all).
+        // Spec v1.1 UX-03: the origin of the view stays visible — file,
+        // live through a sequence, resynchronizing, or the last live frame.
         if (!app.connect_path.empty()) {
             ImGui::Text("IPC: %s (%s)", app.connect_path.c_str(),
-                        app.ipc && app.ipc->is_connected() ? "live"
-                                                            : "offline");
+                        app.ipc && app.ipc->is_connected() ? "connected"
+                                                            : "not connected");
         }
+        ImGui::TextUnformatted(origin_sequencer(app).origin_label().c_str());
 
         if (app.layout.active) {
             ImGui::Text("layout: converging — iter %u/%u (%.2f ms)",
@@ -1218,6 +1230,8 @@ bool frame(AppState& app, apeiron::viz::VizEngine& engine,
     // reconstruction block above the layout step reads the head each
     // frame. An empty log draws the pane's honest "no events" state —
     // always rendered.
+    app.replay_state.history_note =
+        origin_sequencer(app).history_label(app.replay_timeline->event_count());
     app.replay_panel.render(*app.replay_timeline, app.replay_state,
                             kLensWidth + 10.0f,
                             10.0f + kPersistenceHeight + 10.0f,
@@ -1268,6 +1282,16 @@ bool frame(AppState& app, apeiron::viz::VizEngine& engine,
         // PINNED (9c): connected results are text-only — the §4.4
         // overlay never arms on this path, so a connected PATHFIND
         // draws nothing.
+        if (app.ipc && app.ipc->is_connected() &&
+            !app.ipc->sequencer().edits_allowed()) {
+            // UX-03: no command while the view is resynchronizing; nothing
+            // is queued or resubmitted later.
+            apeiron::query::QueryResult held;
+            held.success = false;
+            held.message = "view is resynchronizing; command not sent";
+            apeiron::viz::append_result_lines(app.command_bar, held);
+            return;
+        }
         if (app.ipc && app.ipc->is_connected()) {
             const uint32_t id = app.next_cmd_id++;
             if (app.ipc->send_command(id, std::string(cql))) {

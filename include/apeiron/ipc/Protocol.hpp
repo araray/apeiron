@@ -28,8 +28,18 @@
 // watermark of the state it captured: every event with seq <= watermark is
 // already reflected in it. A client drops deltas and replay events at or
 // below the last watermark. Sequence 0 means "unsequenced" and is never
-// dropped. All three keys are optional on decode (older peers omit them). This header is msgpack-free (the
-// ImGui-free precedent): consumers see plain structs and byte buffers.
+// dropped. All three keys are optional on decode (older peers omit them).
+//
+// Stream (spec v1.1 UX-04, wave 32): an event is identified by
+// (stream_id, sequence). The engine draws a fresh nonzero stream id each
+// time its server starts, so sequence 1 after a restart is not confused
+// with sequence 1 before it. Deltas and batches carry it as "stream", a
+// FullSnapshot inside the snapshot image (GraphSnapshot::stream_id, with
+// the history range). 0 = a legacy peer: the client then reports legacy
+// ordering instead of claiming gap detection (LiveSequencer.hpp).
+//
+// This header is msgpack-free (the ImGui-free precedent): consumers see
+// plain structs and byte buffers.
 //
 // ============================================================================
 
@@ -83,6 +93,7 @@ struct EdgeDelta {
     uint8_t edge_type = 0;    ///< core::EdgeType
     uint64_t seq = 0;          ///< Event sequence (0 = unsequenced); last so
                                ///< positional initializers stay valid
+    uint64_t stream_id = 0;    ///< Engine stream (0 = legacy peer)
 };
 
 /// A node change. Only the fields flagged present are carried and applied:
@@ -95,6 +106,7 @@ struct NodeDelta {
     bool has_community = true;
     bool has_sheaf_score = true;
     uint64_t seq = 0;          ///< Event sequence (0 = unsequenced)
+    uint64_t stream_id = 0;    ///< Engine stream (0 = legacy peer)
 };
 
 /// A decoded FullSnapshot with its watermark.
@@ -107,6 +119,7 @@ struct SnapshotFrame {
 struct EventBatchFrame {
     std::vector<core::GraphEvent> events;
     uint64_t first_seq = 0;  ///< 0 = unsequenced
+    uint64_t stream_id = 0;  ///< 0 = legacy peer
 };
 
 struct LayoutUpdate {
@@ -171,7 +184,8 @@ std::expected<CommandResult, std::string>
 decode_command_result(std::span<const std::byte> payload);
 
 std::vector<std::byte> encode_event_batch(std::span<const core::GraphEvent> events,
-                                          uint64_t first_seq = 0);
+                                          uint64_t first_seq = 0,
+                                          uint64_t stream_id = 0);
 /// EventBatch with its first sequence (decode_event_batch drops it).
 std::expected<EventBatchFrame, std::string>
 decode_event_batch_frame(std::span<const std::byte> payload);

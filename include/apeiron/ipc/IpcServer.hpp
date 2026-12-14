@@ -64,6 +64,15 @@
 //     request that arrived but never ran. Replies already queued are
 //     flushed on shutdown. A client that disconnects does not cancel a
 //     command already admitted; nothing is ever retried.
+//   - Stream (spec v1.1 UX-04, wave 32): each server draws a nonzero
+//     stream id at start; every snapshot, delta and batch carries it, so
+//     a viewer never compares sequence numbers across an engine restart.
+//   - Slow subscriber (UX-04 step 3): a client's queue is bounded
+//     (4 × the frame cap). When a fan-out would overflow it, the queued
+//     event frames are dropped (command replies and snapshots stay), the
+//     client stops receiving event frames, and its service thread sends a
+//     fresh FullSnapshot, whose watermark covers everything dropped. The
+//     recorder and the other clients never wait on a slow viewer.
 //   - Frame size (review gap G3): a snapshot larger than the frame cap is
 //     re-encoded without node embeddings; if it still does not fit, the
 //     client is dropped with a stderr line naming the sizes, never sent a
@@ -132,6 +141,14 @@ public:
     /// hook); 0 means unsequenced.
     void enqueue(const core::GraphEvent& event, uint64_t seq = 0);
 
+    /// This run's stream id (nonzero; a new server is a new stream).
+    [[nodiscard]] uint64_t stream_id() const noexcept { return stream_id_; }
+
+    /// Times a client's queue overflowed and was resynchronized.
+    [[nodiscard]] uint64_t queue_overflows() const noexcept {
+        return overflows_.load(std::memory_order_relaxed);
+    }
+
     /// Joins every thread, closes all clients and unlinks the socket
     /// file (the listener destructor's job on POSIX; on Windows the
     /// pipe name dies with its last instance handle). Idempotent; the
@@ -166,6 +183,10 @@ private:
         std::vector<std::byte> recv_buffer;  ///< partial-frame stitching
         std::mutex out_mutex;                 ///< guards out_queue
         std::deque<Outbound> out_queue;       ///< framed payloads, FIFO
+        std::size_t queued_bytes = 0;         ///< guarded by out_mutex
+        /// Event frames were dropped: send a fresh snapshot, and queue no
+        /// event frames until then (UX-04 step 3).
+        std::atomic<bool> resync_pending{false};
         std::thread service;
         std::atomic<bool> dead{false};
     };
@@ -227,6 +248,9 @@ private:
     const std::size_t max_payload_bytes_ = 0;
     const std::size_t max_clients_ = 0;
     const uint32_t tick_ms_ = 50;
+    const std::size_t queue_budget_bytes_ = 0;  ///< per client
+    const uint64_t stream_id_ = 0;
+    std::atomic<uint64_t> overflows_{0};
 
     Delegates delegates_;
 

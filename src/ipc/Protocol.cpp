@@ -231,11 +231,13 @@ std::vector<std::byte> encode_edge_delta(const EdgeDelta& delta)
 {
     msgpack::sbuffer buf;
     msgpack::packer<msgpack::sbuffer> pk(buf);
-    pk.pack_map(9);
+    pk.pack_map(10);
     pk.pack("type");
     pk.pack(static_cast<uint8_t>(MessageType::EdgeDelta));
     pk.pack("seq");
     pk.pack(delta.seq);
+    pk.pack("stream");
+    pk.pack(delta.stream_id);
     pk.pack("kind");
     pk.pack(static_cast<uint8_t>(delta.kind));
     pk.pack("source");
@@ -292,6 +294,10 @@ decode_edge_delta(std::span<const std::byte> payload)
                                             d.seq = required_field<uint64_t>(
                                                 root, "seq", kWhat);
                                         }
+                                        if (find_field(root, "stream")) {
+                                            d.stream_id = required_field<uint64_t>(
+                                                root, "stream", kWhat);
+                                        }
                                     });
 }
 
@@ -301,12 +307,14 @@ std::vector<std::byte> encode_node_delta(const NodeDelta& delta)
 {
     msgpack::sbuffer buf;
     msgpack::packer<msgpack::sbuffer> pk(buf);
-    pk.pack_map(3u + (delta.has_community ? 1u : 0u) +
+    pk.pack_map(4u + (delta.has_community ? 1u : 0u) +
                 (delta.has_sheaf_score ? 1u : 0u));
     pk.pack("type");
     pk.pack(static_cast<uint8_t>(MessageType::NodeDelta));
     pk.pack("seq");
     pk.pack(delta.seq);
+    pk.pack("stream");
+    pk.pack(delta.stream_id);
     pk.pack("id");
     pk.pack(delta.id);
     // Absent fields are omitted, never sent as zero (review gap G4).
@@ -345,6 +353,10 @@ decode_node_delta(std::span<const std::byte> payload)
                                         if (find_field(root, "seq")) {
                                             d.seq = required_field<uint64_t>(
                                                 root, "seq", kWhat);
+                                        }
+                                        if (find_field(root, "stream")) {
+                                            d.stream_id = required_field<uint64_t>(
+                                                root, "stream", kWhat);
                                         }
                                     });
 }
@@ -460,7 +472,8 @@ decode_command_request(std::span<const std::byte> payload)
 // ---- EventBatch --------------------------------------------------------------
 
 std::vector<std::byte>
-encode_event_batch(std::span<const core::GraphEvent> events, uint64_t first_seq)
+encode_event_batch(std::span<const core::GraphEvent> events, uint64_t first_seq,
+                   uint64_t stream_id)
 {
     // The batch image is exactly what EventLog::write_to produces: fill a
     // scratch log (hook unset, so recording is a plain append), serialize
@@ -474,13 +487,15 @@ encode_event_batch(std::span<const core::GraphEvent> events, uint64_t first_seq)
 
     msgpack::sbuffer buf;
     msgpack::packer<msgpack::sbuffer> pk(buf);
-    pk.pack_map(3);
+    pk.pack_map(4);
     pk.pack("type");
     pk.pack(static_cast<uint8_t>(MessageType::EventBatch));
     pk.pack("events");
     pack_bin(pk, image);
     pk.pack("first_seq");
     pk.pack(first_seq);
+    pk.pack("stream");
+    pk.pack(stream_id);
     return to_bytes(buf);
 }
 
@@ -500,6 +515,14 @@ decode_event_batch_frame(std::span<const std::byte> payload)
             } catch (const std::exception& e) {
                 return std::unexpected(std::string("ipc::decode_event_batch_frame: bad "
                                                    "field 'first_seq': ") + e.what());
+            }
+        }
+        if (const msgpack::object* s = find_field(unpacked->root, "stream")) {
+            try {
+                frame.stream_id = s->as<uint64_t>();
+            } catch (const std::exception& e) {
+                return std::unexpected(std::string("ipc::decode_event_batch_frame: bad "
+                                                   "field 'stream': ") + e.what());
             }
         }
     }

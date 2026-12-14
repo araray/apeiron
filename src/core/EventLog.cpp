@@ -124,16 +124,24 @@ void EventLog::write_to(std::vector<std::byte>& buffer) const {
     }
 }
 
-void EventLog::write_recent_to(std::vector<std::byte>& buffer,
-                              std::size_t budget_bytes) const {
+EventSeqRange EventLog::write_recent_to(std::vector<std::byte>& buffer,
+                                        std::size_t budget_bytes) const {
     std::lock_guard<std::mutex> lock(mutex_);
+    EventSeqRange range;
+    range.recorded = recorded_total_.load(std::memory_order_acquire);
     if (budget_bytes < kCountBytes) {
-        return; // Not even the count header fits: no image at all.
+        return range; // Not even the count header fits: no image at all.
     }
     const std::size_t fit = (budget_bytes - kCountBytes) / kEventBytes;
     const std::size_t keep = events_.size() < fit ? events_.size() : fit;
     if (keep == 0) {
-        return; // No history: zero bytes is the snapshot's "empty" image.
+        return range; // No history: zero bytes is the snapshot's "empty" image.
+    }
+    // A log filled by read_from holds events it never recorded; its
+    // range is unknown rather than invented.
+    if (range.recorded >= keep) {
+        range.last = range.recorded;
+        range.first = range.recorded - keep + 1;
     }
     append_field(buffer, static_cast<uint64_t>(keep));
     for (std::size_t i = events_.size() - keep; i < events_.size(); ++i) {
@@ -145,6 +153,7 @@ void EventLog::write_recent_to(std::vector<std::byte>& buffer,
         append_field(buffer, e.value);
         append_field(buffer, e.edge_type);
     }
+    return range;
 }
 
 void EventLog::read_from(std::span<const std::byte> buffer) {

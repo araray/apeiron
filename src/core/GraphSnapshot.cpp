@@ -964,6 +964,29 @@ template <typename Value>
         return std::unexpected(*event_log_error);
     }
 
+    // Wave 32 (UX-03/UX-04): origin and history range, optional.
+    if (!f.uint_field(root, "stream_id", snap.stream_id)) {
+        return std::unexpected(f.error());
+    }
+    if (const Value* history = find_member(root, "history")) {
+        if (!is_object(*history)) {
+            return std::unexpected("snapshot.history: expected a map, got " +
+                                   type_name(*history));
+        }
+        FieldDecoder<Value> h("snapshot.history");
+        uint32_t truncated = 0;
+        if (!h.uint_field(*history, "first", snap.history_first_seq) ||
+            !h.uint_field(*history, "last", snap.history_last_seq) ||
+            !h.uint_field(*history, "truncated", truncated)) {
+            return std::unexpected(h.error());
+        }
+        if (snap.history_first_seq > snap.history_last_seq) {
+            return std::unexpected("snapshot.history: first after last");
+        }
+        snap.history_known = true;
+        snap.history_truncated = truncated != 0;
+    }
+
     return snap;
 }
 
@@ -1039,8 +1062,12 @@ GraphSnapshot GraphSnapshot::from_session(
     // Wave 13 (viz spec §5.5): carry the session's recorded history
     // (the bounded tail) so a viz attaching after the event burst — a
     // converged automaton that no longer inserts — still replays it.
-    session.event_log().write_recent_to(snap.event_log_image,
-                                      kSnapshotEventBudgetBytes);
+    const EventSeqRange range = session.event_log().write_recent_to(
+        snap.event_log_image, kSnapshotEventBudgetBytes);
+    snap.history_known = true;
+    snap.history_first_seq = range.first;
+    snap.history_last_seq = range.first == 0 ? range.recorded : range.last;
+    snap.history_truncated = range.truncated();
     return snap;
 }
 
@@ -1073,7 +1100,7 @@ void GraphSnapshot::write_msgpack_bytes(std::vector<std::byte>& out) const {
     msgpack::sbuffer buf;
     msgpack::packer<msgpack::sbuffer> pk(buf);
 
-    pk.pack_map(11);
+    pk.pack_map(12u + (history_known ? 1u : 0u));
     pk.pack("version");
     pk.pack(version);
     pk.pack("arena_path");
@@ -1195,6 +1222,19 @@ void GraphSnapshot::write_msgpack_bytes(std::vector<std::byte>& out) const {
     pk.pack_bin_body(
         reinterpret_cast<const char*>(event_log_image.data()),
         static_cast<uint32_t>(event_log_image.size()));
+
+    pk.pack("stream_id");
+    pk.pack(stream_id);
+    if (history_known) {
+        pk.pack("history");
+        pk.pack_map(3);
+        pk.pack("first");
+        pk.pack(history_first_seq);
+        pk.pack("last");
+        pk.pack(history_last_seq);
+        pk.pack("truncated");
+        pk.pack(static_cast<uint32_t>(history_truncated ? 1 : 0));
+    }
 
     const auto* raw = reinterpret_cast<const std::byte*>(buf.data());
     out.insert(out.end(), raw, raw + buf.size());
@@ -1444,6 +1484,20 @@ void GraphSnapshot::write_json(const std::filesystem::path& path) const {
         }
     }
     w.end_array();
+
+    w.key("stream_id");
+    w.value(stream_id);
+    if (history_known) {
+        w.key("history");
+        w.begin_object();
+        w.key("first");
+        w.value(history_first_seq);
+        w.key("last");
+        w.value(history_last_seq);
+        w.key("truncated");
+        w.value(static_cast<uint32_t>(history_truncated ? 1 : 0));
+        w.end_object();
+    }
 
     w.end_object();
 

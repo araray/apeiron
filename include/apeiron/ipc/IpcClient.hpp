@@ -46,6 +46,7 @@
 #include "apeiron/core/EventLog.hpp"
 #include "apeiron/core/GraphSnapshot.hpp"
 #include "apeiron/ipc/Connection.hpp"
+#include "apeiron/ipc/LiveSequencer.hpp"
 #include "apeiron/ipc/Protocol.hpp"
 
 #include <algorithm>
@@ -253,6 +254,9 @@ public:
 
     [[nodiscard]] const std::string& socket_path() const noexcept;
 
+    /// The live view's sequencing state and UX-03 origin label.
+    [[nodiscard]] const LiveSequencer& sequencer() const noexcept { return sequencer_; }
+
 private:
     std::string path_;
     /// Platform transport (the make_client_connection() factory's pick —
@@ -264,10 +268,11 @@ private:
     /// §6.2 partial frames stitched across receive calls; one buffer
     /// per connection, cleared on (re)connect and on disconnect.
     std::vector<std::byte> buffered_;
-    /// Watermark of the last FullSnapshot applied (spec ARC-04): deltas
-    /// and replay events with a sequence at or below it are dropped.
-    /// Reset with the connection.
-    uint64_t watermark_ = 0;
+    /// Spec v1.1 UX-04: what has been applied, from which stream, and the
+    /// view's origin label (LiveSequencer.hpp). Kept across reconnects.
+    LiveSequencer sequencer_;
+    /// Sequence of the replay log's first event (0 = unknown).
+    uint64_t timeline_base_ = 0;
     /// §6.4 step 4 auto-reconnect: enabled by default for the
     /// path-constructed client; see set_auto_reconnect().
     bool auto_reconnect_ = true;

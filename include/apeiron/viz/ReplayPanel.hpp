@@ -91,6 +91,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -363,6 +364,11 @@ struct ReplayPanelState {
     /// so the slider stays precise by working in span units and
     /// time_at() maps back to µs.
     float t_normalized = 0.0f;
+
+    /// The timeline's left boundary in words (spec v1.1 UX-03, EXP-03),
+    /// set by the app each frame from LiveSequencer::history_label: a
+    /// partial history never reads as the beginning of the timeline.
+    std::string history_note;
 };
 
 /// The replay pane. Stateless — every per-frame value lives in the
