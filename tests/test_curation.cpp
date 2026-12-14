@@ -37,6 +37,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <functional>
 #include <map>
 #include <optional>
@@ -353,6 +354,44 @@ TEST_F(CurationTest, UnlinkSeversAllTypesBothDirections) {
                                snapshot_edges(reloaded->graph())));
     EXPECT_FALSE(reloaded->graph().has_edge(0, 1));
     EXPECT_FALSE(reloaded->graph().has_edge(1, 0));
+}
+
+TEST_F(CurationTest, UnlinkRelationRemovesOnlyTheManualOverlay) {
+    // A pair joined by a derived relation, then by a manual link: removing
+    // only the Manual relation recovers the original typed arc, and the
+    // recovery survives a reopen (spec GRA-04, review 7fea3c6 finding 07).
+    auto session = open_writable();
+    ASSERT_TRUE(session.has_value());
+    ASSERT_TRUE(systems::link_typed(*session, 0, 1, 0.4f,
+                                    static_cast<uint8_t>(core::EdgeType::Physarum))
+                    .has_value());
+    ASSERT_TRUE(systems::link(*session, 0, 1, 0.9f).has_value());
+    const auto visible_type = [&](const core::Graph& g) {
+        for (const auto& e : g.neighbors(0))
+            if (e.target == 1) return static_cast<int>(e.type);
+        return -1;
+    };
+    EXPECT_EQ(visible_type(session->graph()), static_cast<int>(core::EdgeType::Manual));
+
+    auto r = systems::unlink_relation(*session, 0, 1,
+                                      static_cast<uint8_t>(core::EdgeType::Manual));
+    ASSERT_TRUE(r.has_value()) << r.error();
+    EXPECT_NE(r->find("2 half-edges removed"), std::string::npos) << *r;
+    EXPECT_EQ(visible_type(session->graph()), static_cast<int>(core::EdgeType::Physarum));
+    EXPECT_TRUE(session->graph().suppressed(0, 1).empty());
+
+    auto again = systems::unlink_relation(*session, 0, 1,
+                                          static_cast<uint8_t>(core::EdgeType::Manual));
+    ASSERT_TRUE(again.has_value());
+    EXPECT_NE(again->find("nothing changed"), std::string::npos) << *again;
+
+    session.reset();
+    auto reloaded = open_read_only();
+    ASSERT_TRUE(reloaded.has_value());
+    EXPECT_EQ(visible_type(reloaded->graph()), static_cast<int>(core::EdgeType::Physarum));
+    std::ifstream in(systems::provenance_log_path(arena_file_.path()));
+    const std::string log((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    EXPECT_NE(log.find("\"type\":\"Manual\",\"severed\":2"), std::string::npos) << log;
 }
 
 TEST_F(CurationTest, UnlinkWithoutAnyEdgeReportsNothingChanged) {

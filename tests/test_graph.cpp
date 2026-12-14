@@ -385,3 +385,23 @@ TEST(GraphTest, TriangleGraph) {
     EXPECT_EQ(g.degree(1), 2u);
     EXPECT_EQ(g.degree(2), 2u);
 }
+
+// Assignment keeps the relations under a visible one (spec GRA-01; review
+// 7fea3c6 finding 07: a session's committed/working copies lost them).
+TEST(GraphRelations, AssignmentKeepsSuppressedRelations) {
+    apeiron::core::Graph g(2);
+    g.add_edge(0, 1, 0.5f, 1.0f, apeiron::core::EdgeType::HNSW);
+    g.add_edge(0, 1, 1.0f, 0.5f, apeiron::core::EdgeType::Manual);
+    ASSERT_EQ(g.num_suppressed(), 2u);
+
+    apeiron::core::Graph copy(0);
+    copy = g;
+    EXPECT_EQ(copy.num_suppressed(), 2u);
+    ASSERT_TRUE(copy.remove_relation(0, 1, apeiron::core::EdgeType::Manual));
+    EXPECT_TRUE(copy.has_edge(0, 1));  // the HNSW edge comes back
+
+    apeiron::core::Graph moved(0);
+    moved = std::move(g);
+    EXPECT_EQ(moved.num_suppressed(), 2u);
+    EXPECT_EQ(g.num_suppressed(), 0u);  // NOLINT(bugprone-use-after-move)
+}

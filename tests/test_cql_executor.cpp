@@ -1386,8 +1386,10 @@ protected:
             -> ExecutorContext::MutationResult {
             return systems::link_typed(session, a, b, weight, type);
         };
-        ctx.unlink = [&session](EntityId a, EntityId b) -> ExecutorContext::MutationResult {
-            return systems::unlink(session, a, b);
+        ctx.unlink = [&session](EntityId a, EntityId b, int type)
+            -> ExecutorContext::MutationResult {
+            if (type == ExecutorContext::kUnlinkAll) return systems::unlink(session, a, b);
+            return systems::unlink_relation(session, a, b, static_cast<uint8_t>(type));
         };
         ctx.delete_entity = [&session](EntityId id) -> ExecutorContext::MutationResult {
             return systems::delete_entity(session, id);
@@ -1497,8 +1499,27 @@ TEST_F(CQLDmlTest, DmlFlowWithProvenance) {
     EXPECT_TRUE(
         exec.run("UPDATE 2 SET METADATA \"{\\\"edited\\\": true}\"").success);
 
-    // UNLINK severs every (0,1) half-edge of every type.
-    auto un = exec.run("UNLINK 0 1");
+    // UNLINK removes only the Manual relation (what LINK added): the
+    // Physarum and HNSW relations underneath remain, Physarum visible (spec GRA-04,
+    // review 7fea3c6 finding 07).
+    auto manual_only = exec.run("UNLINK 0 1");
+    ASSERT_TRUE(manual_only.success) << manual_only.message;
+    EXPECT_NE(manual_only.message.find("2 other relation(s) remain"), std::string::npos)
+        << manual_only.message;
+    {
+        auto m = exec.run("MATCH (a)-[e:Manual]-(b)");
+        ASSERT_EQ(std::get_if<std::vector<EdgeRow>>(&m.data)->size(), 0u);
+        auto p = exec.run("MATCH (a)-[e:Physarum]-(b)");
+        const auto* rows = std::get_if<std::vector<EdgeRow>>(&p.data);
+        ASSERT_EQ(rows->size(), 1u);
+        // Visible again, over the HNSW edge INSERT's neighbour pass added.
+        EXPECT_EQ(rows->front().suppressed, "HNSW");
+    }
+    EXPECT_FALSE(exec.run("UNLINK 0 1 TYPE Nonsense").success);
+
+    // UNLINK ... ALL severs every (0,1) half-edge of every type.
+    EXPECT_TRUE(exec.run("LINK 0 1").success);
+    auto un = exec.run("UNLINK 0 1 ALL");
     EXPECT_TRUE(un.success);
     EXPECT_NE(un.message.find("unlinked 0 <-> 1"), std::string::npos);
     for (const char* q : {"MATCH (a)-[e:Manual]-(b)",

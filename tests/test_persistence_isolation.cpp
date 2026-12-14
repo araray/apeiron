@@ -448,3 +448,69 @@ TEST_F(PersistenceIsolationTest, SecondWriterIsRefusedAndNoAcknowledgedLinkIsLos
         EXPECT_EQ(after.count({src, 7, manual}), 1u) << src << "-7 lost";
     }
 }
+
+// ---- Removing only the manual overlay (review 7fea3c6 finding 07; GRA-04) --
+
+TEST_F(PersistenceIsolationTest, CliUnlinkRemovesOnlyTheManualOverlay) {
+    if (aprn_binary().empty()) {
+        GTEST_SKIP() << "build/bin/aprn not found next to the test binary";
+    }
+    // A pair already joined by proximity, as in the review's reproduction.
+    const auto first = original_.begin()->first;
+    const EntityId a = std::get<0>(first), b = std::get<1>(first);
+    const std::string arena = "\"" + arena_file_.string() + "\" ";
+    const std::string pair = std::to_string(a) + " " + std::to_string(b);
+
+    auto [rc1, out1] = run_cli("link " + arena + pair);
+    ASSERT_EQ(rc1, 0) << out1;
+    EXPECT_NE(reopened_edges(), original_);  // the manual link is visible
+    auto [rc2, out2] = run_cli("unlink " + arena + pair);
+    ASSERT_EQ(rc2, 0) << out2;
+    EXPECT_EQ(reopened_edges(), original_) << out2;  // proximity arc recovered
+
+    // The same through a CQL shell session (the session's unlink hook).
+    TempFile script(".cql");
+    {
+        std::ofstream out(script.path());
+        out << "LINK " << pair << "\nUNLINK " << pair << "\n";
+    }
+    auto [rc3, out3] = run_cli("shell --write -f " + arena + "< \"" + script.string() + "\"");
+    ASSERT_EQ(rc3, 0) << out3;
+    EXPECT_EQ(reopened_edges(), original_) << out3;
+
+    // --all severs every relation on the pair.
+    auto [rc4, out4] = run_cli("unlink " + arena + pair + " --all");
+    ASSERT_EQ(rc4, 0) << out4;
+    auto expected = original_;
+    std::erase_if(expected, [&](const auto& kv) {
+        const auto [u, v, t] = kv.first;
+        return (u == a && v == b) || (u == b && v == a);
+    });
+    EXPECT_EQ(reopened_edges(), expected);
+}
+
+TEST_F(PersistenceIsolationTest, DeleteKeepsRelationsUnderAManualLink) {
+    // Link over a proximity pair, delete an unrelated entity, then remove
+    // the manual link: the proximity arc must still be there.
+    const auto first = original_.begin()->first;
+    const EntityId a = std::get<0>(first), b = std::get<1>(first);
+    EntityId victim = 0;
+    {
+        auto s = open_writable();
+        ASSERT_TRUE(s.has_value());
+        ASSERT_TRUE(systems::link(*s, a, b, 0.5f).has_value());
+        for (uint32_t node = s->graph().num_nodes(); node-- > 0;) {
+            const EntityId e = s->entity_of(node);
+            if (e != a && e != b) { victim = e; break; }
+        }
+        ASSERT_TRUE(systems::delete_entity(*s, victim).has_value());
+        ASSERT_TRUE(systems::unlink_relation(*s, a, b,
+                                             static_cast<uint8_t>(core::EdgeType::Manual))
+                        .has_value());
+    }
+    auto expected = original_;
+    std::erase_if(expected, [&](const auto& kv) {
+        return std::get<0>(kv.first) == victim || std::get<1>(kv.first) == victim;
+    });
+    EXPECT_EQ(reopened_edges(), expected);
+}
