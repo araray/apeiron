@@ -93,6 +93,20 @@ void BrailleCanvas::clear() {
 
 void BrailleCanvas::draw_line(int32_t x0, int32_t y0, int32_t x1, int32_t y1,
                               Color color) {
+  draw_line(x0, y0, x1, y1, color, LinePattern::Solid);
+}
+
+void BrailleCanvas::draw_line(int32_t x0, int32_t y0, int32_t x1, int32_t y1,
+                              Color color, LinePattern pattern) {
+  const auto on = [pattern](uint32_t step) {
+    switch (pattern) {
+    case LinePattern::Solid:  return true;
+    case LinePattern::Paired: return step % 3 != 2;
+    case LinePattern::Dotted: return step % 3 == 0;
+    }
+    return true;
+  };
+  uint32_t step = 0;
   // Bresenham's line algorithm (all-octant)
   const int32_t dx = std::abs(x1 - x0);
   const int32_t dy = -std::abs(y1 - y0);
@@ -101,9 +115,10 @@ void BrailleCanvas::draw_line(int32_t x0, int32_t y0, int32_t x1, int32_t y1,
   int32_t err = dx + dy;
 
   for (;;) {
-    if (x0 >= 0 && y0 >= 0) {
+    if (x0 >= 0 && y0 >= 0 && on(step)) {
       set(static_cast<uint32_t>(x0), static_cast<uint32_t>(y0), color);
     }
+    ++step;
     if (x0 == x1 && y0 == y1)
       break;
     const int32_t e2 = 2 * err;

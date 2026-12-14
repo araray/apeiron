@@ -61,6 +61,23 @@ void draw_map(BrailleCanvas &canvas, const core::Graph &graph,
 /// @param ansi_color  Include ANSI 24-bit color escapes.
 /// @param params      Layout parameters (pass default for auto).
 /// @return UTF-8 string with Braille rendering.
+/// The line shape of an edge type: HNSW proximity and Physarum flow are
+/// solid, declared relations (Original, Manual) are paired marks, and a
+/// proposal (Hallucinated) is dotted, so the type reads without color.
+[[nodiscard]] BrailleCanvas::LinePattern edge_pattern(core::EdgeType type) noexcept;
+
+/// The legend for render output: each line shape and what it means.
+[[nodiscard]] std::string render_legend();
+
+/// A plain-text equivalent of the rendered view (spec v1.1 "Render
+/// equivalent descriptions in plain text"): counts, relations by type with
+/// their line shape, components, communities, the highest-degree nodes and
+/// a list of up to `max_edges` edges, one per line, readable by a screen
+/// reader. It states that canvas distance is not a measured distance.
+[[nodiscard]] std::string describe_graph(const core::Graph &graph,
+                                         const std::vector<uint32_t> &communities = {},
+                                         std::size_t max_edges = 50);
+
 [[nodiscard]] std::string render_graph(
     const core::Graph &graph,
     uint32_t canvas_w = 160,

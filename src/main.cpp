@@ -154,6 +154,8 @@ void print_usage() {
          "(stdout);\n"
       << "                                        with <path>, renders the "
          "arena graph\n"
+      << "                                        --legend explains line shapes; "
+         "--describe prints a text equivalent\n"
       << "  aprn analyze <file> [-o mapping.toml]  Infer schema; emit mapping "
          "TOML\n"
       << "  aprn link <path> <a> <b> [--weight W]  Manually link two "
@@ -4031,6 +4033,8 @@ int cmd_render(int argc, char *argv[]) {
   uint32_t canvas_w = 160;
   uint32_t canvas_h = 80;
   bool use_color = true;
+  bool describe = false;
+  bool legend = false;
   std::string arena_path;
 
   // Parse optional flags + optional arena path
@@ -4042,6 +4046,10 @@ int cmd_render(int argc, char *argv[]) {
       canvas_h = static_cast<uint32_t>(std::atoi(argv[++i]));
     } else if (arg == "--no-color") {
       use_color = false;
+    } else if (arg == "--describe") {
+      describe = true;
+    } else if (arg == "--legend") {
+      legend = true;
     } else if (arg == "--config") {
       ++i; // Handled globally in main()
     } else if (arena_path.empty() && !arg.empty() && arg[0] != '-') {
@@ -4083,9 +4091,16 @@ int cmd_render(int argc, char *argv[]) {
   const std::vector<uint32_t> &communities =
       session_opt ? session_opt->communities() : demo_communities;
 
+  // Spec v1.1 "Visual language": a plain-text equivalent of the view,
+  // readable by a screen reader, instead of the canvas.
+  if (describe) {
+    std::cout << apeiron::ui::describe_graph(graph, communities) << "\n";
+    return 0;
+  }
   auto output = apeiron::ui::render_graph(graph, canvas_w, canvas_h,
                                           communities, use_color);
   std::cout << output << "\n";
+  if (legend) std::cout << apeiron::ui::render_legend() << "\n";
   return 0;
 }
 

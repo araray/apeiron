@@ -12,6 +12,8 @@
 #include "apeiron/ui/GraphRender.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <functional>
 #include <cstdint>
 
 namespace apeiron::ui {
@@ -77,7 +79,7 @@ void draw_map(BrailleCanvas &canvas, const core::Graph &graph,
                        static_cast<int32_t>(pixels[u].second),
                        static_cast<int32_t>(pixels[e.target].first),
                        static_cast<int32_t>(pixels[e.target].second),
-                       edge_color);
+                       edge_color, edge_pattern(e.type));
     }
   }
 
@@ -116,6 +118,187 @@ void draw_map(BrailleCanvas &canvas, const core::Graph &graph,
       }
     }
   }
+}
+
+BrailleCanvas::LinePattern edge_pattern(core::EdgeType type) noexcept {
+  switch (type) {
+  case core::EdgeType::HNSW:
+  case core::EdgeType::Physarum:
+    return BrailleCanvas::LinePattern::Solid;
+  case core::EdgeType::Original:
+  case core::EdgeType::Manual:
+    return BrailleCanvas::LinePattern::Paired;
+  case core::EdgeType::Hallucinated:
+    return BrailleCanvas::LinePattern::Dotted;
+  }
+  return BrailleCanvas::LinePattern::Solid;
+}
+
+namespace {
+
+const char *type_label(core::EdgeType t) {
+  switch (t) {
+  case core::EdgeType::Original:     return "Original";
+  case core::EdgeType::HNSW:         return "HNSW";
+  case core::EdgeType::Hallucinated: return "Hallucinated";
+  case core::EdgeType::Physarum:     return "Physarum";
+  case core::EdgeType::Manual:       return "Manual";
+  }
+  return "unknown";
+}
+
+const char *shape_words(core::EdgeType t) {
+  switch (edge_pattern(t)) {
+  case BrailleCanvas::LinePattern::Solid:  return "solid line";
+  case BrailleCanvas::LinePattern::Paired: return "paired marks";
+  case BrailleCanvas::LinePattern::Dotted: return "dots";
+  }
+  return "solid line";
+}
+
+const char *meaning(core::EdgeType t) {
+  switch (t) {
+  case core::EdgeType::HNSW:         return "nearest-neighbor proximity";
+  case core::EdgeType::Physarum:     return "flow route";
+  case core::EdgeType::Original:     return "declared input relation";
+  case core::EdgeType::Manual:       return "curated link";
+  case core::EdgeType::Hallucinated: return "proposed link (a hypothesis)";
+  }
+  return "";
+}
+
+constexpr core::EdgeType kTypes[] = {core::EdgeType::HNSW, core::EdgeType::Physarum,
+                                     core::EdgeType::Original, core::EdgeType::Manual,
+                                     core::EdgeType::Hallucinated};
+
+std::string fixed2(double v) {
+  char buf[32];
+  std::snprintf(buf, sizeof buf, "%.2f", v);
+  return buf;
+}
+
+} // namespace
+
+std::string render_legend() {
+  std::string out = "Legend: ";
+  bool first = true;
+  for (const auto t : kTypes) {
+    if (!first) out += "; ";
+    first = false;
+    out += std::string(shape_words(t)) + " = " + type_label(t) + " (" + meaning(t) + ")";
+  }
+  out += ". Canvas distance comes from a force layout and is not a measured distance.";
+  return out;
+}
+
+std::string describe_graph(const core::Graph &graph, const std::vector<uint32_t> &communities,
+                           std::size_t max_edges) {
+  const uint32_t n = graph.num_nodes();
+  // Each symmetric pair once (lower id first); one-sided arcs from their source.
+  struct Row { uint32_t a, b; core::EdgeType type; float weight; bool directed; };
+  std::vector<Row> rows;
+  std::size_t by_type[5] = {0, 0, 0, 0, 0};
+  for (uint32_t u = 0; u < n; ++u) {
+    for (const auto &e : graph.neighbors(u)) {
+      bool reverse = false;
+      if (u != e.target) {
+        for (const auto &r : graph.neighbors(e.target)) {
+          if (r.target == u && r.type == e.type) { reverse = true; break; }
+        }
+      }
+      if (reverse && u > e.target) continue;
+      rows.push_back(Row{u, e.target, e.type, e.weight, !reverse && u != e.target});
+      ++by_type[static_cast<uint8_t>(e.type) % 5];
+    }
+  }
+
+  std::string out = "Graph view, text equivalent: " + std::to_string(n) + " nodes, " +
+                    std::to_string(rows.size()) + " edges.\n";
+  out += "Edges by relation:";
+  bool any = false;
+  for (const auto t : kTypes) {
+    const std::size_t c = by_type[static_cast<uint8_t>(t) % 5];
+    if (c == 0) continue;
+    out += std::string(any ? ";" : "") + " " + std::to_string(c) + " " + type_label(t) + " (" +
+           shape_words(t) + ", " + meaning(t) + ")";
+    any = true;
+  }
+  out += any ? ".\n" : " none.\n";
+
+  // Components over arcs taken as undirected.
+  std::vector<std::vector<uint32_t>> und(n);
+  for (const auto &r : rows) {
+    if (r.a == r.b) continue;
+    und[r.a].push_back(r.b);
+    und[r.b].push_back(r.a);
+  }
+  std::vector<uint32_t> comp(n, UINT32_MAX);
+  std::vector<uint32_t> sizes;
+  uint32_t isolated = 0;
+  for (uint32_t s = 0; s < n; ++s) {
+    if (und[s].empty() && graph.degree(s) == 0) ++isolated;
+    if (comp[s] != UINT32_MAX) continue;
+    const auto id = static_cast<uint32_t>(sizes.size());
+    sizes.push_back(0);
+    std::vector<uint32_t> stack{s};
+    comp[s] = id;
+    while (!stack.empty()) {
+      const uint32_t u = stack.back();
+      stack.pop_back();
+      ++sizes[id];
+      for (const uint32_t v : und[u]) {
+        if (comp[v] == UINT32_MAX) { comp[v] = id; stack.push_back(v); }
+      }
+    }
+  }
+  std::sort(sizes.begin(), sizes.end(), std::greater<>());
+  const auto list_sizes = [](const std::vector<uint32_t> &v) {
+    std::string s;
+    const std::size_t shown = std::min<std::size_t>(v.size(), 8);
+    for (std::size_t i = 0; i < shown; ++i) s += (i ? ", " : "") + std::to_string(v[i]);
+    if (v.size() > shown) s += ", ...";
+    return s;
+  };
+  out += "Components: " + std::to_string(sizes.size()) + " (largest sizes " + list_sizes(sizes) +
+         "); isolated nodes: " + std::to_string(isolated) + ".\n";
+
+  if (!communities.empty()) {
+    std::vector<uint32_t> members;
+    for (const uint32_t c : communities) {
+      if (c >= members.size()) members.resize(c + 1, 0);
+      ++members[c];
+    }
+    std::erase(members, 0u);
+    std::sort(members.begin(), members.end(), std::greater<>());
+    out += "Communities: " + std::to_string(members.size()) + " (largest sizes " +
+           list_sizes(members) + ").\n";
+  }
+
+  std::vector<uint32_t> order(n);
+  for (uint32_t i = 0; i < n; ++i) order[i] = i;
+  std::stable_sort(order.begin(), order.end(),
+                   [&](uint32_t a, uint32_t b) { return graph.degree(a) > graph.degree(b); });
+  out += "Highest degree:";
+  for (std::size_t i = 0; i < std::min<std::size_t>(order.size(), 5); ++i) {
+    out += std::string(i ? "," : "") + " node " + std::to_string(order[i]) + " (" +
+           std::to_string(graph.degree(order[i])) + ")";
+  }
+  out += order.empty() ? " none.\n" : ".\n";
+
+  out += "Edges:\n";
+  const std::size_t shown = std::min(rows.size(), max_edges);
+  for (std::size_t i = 0; i < shown; ++i) {
+    const auto &r = rows[i];
+    out += "  node " + std::to_string(r.a) + (r.directed ? " to " : " and ") + "node " +
+           std::to_string(r.b) + ": " + type_label(r.type) + ", " + shape_words(r.type) +
+           ", weight " + fixed2(r.weight) + "\n";
+  }
+  if (rows.size() > shown) {
+    out += "  and " + std::to_string(rows.size() - shown) + " more\n";
+  }
+  out += "Canvas positions come from a force layout; distance on the canvas is not a "
+         "measured distance.";
+  return out;
 }
 
 std::string render_graph(const core::Graph &graph, uint32_t canvas_w,

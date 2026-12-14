@@ -108,6 +108,15 @@ public:
     void draw_line(int32_t x0, int32_t y0, int32_t x1, int32_t y1,
                    Color color = colors::kWhite);
 
+    /// Line shape (spec v1.1 "Visual language": shape in addition to
+    /// color). Solid sets every step; Paired sets two steps of every three
+    /// ("pairs of marks"); Dotted sets one step of every three.
+    enum class LinePattern : uint8_t { Solid, Paired, Dotted };
+
+    /// Draw a line with a pattern counted in Bresenham steps from (x0,y0).
+    void draw_line(int32_t x0, int32_t y0, int32_t x1, int32_t y1, Color color,
+                   LinePattern pattern);
+
     /// Draw a circle outline centered at (cx,cy) with radius r
     /// using the midpoint circle algorithm.
     void draw_circle(int32_t cx, int32_t cy, int32_t r,
