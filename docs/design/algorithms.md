@@ -26,14 +26,14 @@ In the [sample](../examples/fieldnotes.jsonl), notes 0 and 1 have equal vectors.
 
 ## Prediction and reranking
 
-[Cannistraci-Hebb prediction](../../src/systems/CannistraciHebb.cpp) scans two-hop candidates, skipping self, existing neighbors and duplicate unordered pairs. For a candidate pair `u, v`, let `C` be their common neighbors. The implemented contribution from each `x` in `C` is
+[Link prediction](../../src/systems/CannistraciHebb.cpp) scores two-hop candidates on the graph's simple projection: parallel links count once, self-loops are ignored, and each unordered non-adjacent pair is scored once. The score is the spec's `legacy_cn_v1`, which is not a reference CH3-L2 or CH3-L3 score. For a candidate pair `u, v`, let `C` be their common neighbors. Each `x` in `C` contributes
 
 ```text
 external(x) = max(0, degree(x) - count(C))
 score(u,v)  = sum over x in C of 1 / (1 + external(x))
 ```
 
-A shared neighbor with relatively few external links contributes more. Candidates meeting the cutoff become proposals. `predict_and_insert` tags new links `Hallucinated`, with default weight 0.1, conductivity 0.5 and length `1 / (1 + score)`. The CH score is not itself the new edge weight. A bounded scan can stop before considering every pair.
+Sums run in double precision in ascending `x` order. A shared neighbor with relatively few external links contributes more; on the path 0–1–2–3 the pair (0, 2) scores 0.5. The proposal list is the exact top `max` of the candidates meeting the cutoff, ordered by descending score and then ascending node IDs, and every worker count produces the same list. A work limit (`max_work`) cuts the scan at a whole source node and marks the result partial; a partial list is never inserted. `predict_and_insert` tags new links `Hallucinated`, with default weight 0.1, conductivity 0.5 and length `1 / (1 + score)`. The score is not itself the new edge weight.
 
 **Why rerank?** Inserting a topical shortcut into the navigation index would change the search paths used for unrelated queries. [GraphReranker](../../include/apeiron/core/GraphReranker.hpp) instead changes the ordering of an already retrieved candidate set.
 

@@ -24,7 +24,7 @@ iterations = 200             # Outer conductivity updates (PATHFIND stops early 
 eta = 0.2                    # Update rate: D <- clip((1-eta) D + eta |q|), 0 < eta <= 1
 
 [automata]
-ch_threshold = 0.3           # Minimum CH-score to hallucinate a link
+ch_threshold = 0.3           # Minimum legacy_cn_v1 score for background proposals
 scan_interval_ms = 1000      # Background scan interval
 auto_insert = true           # Insert predicted links into the session graph
                              # (background scans run only under `aprn tui --automata`)

@@ -62,6 +62,8 @@ Set `graph_k`, `embed_cmd`, `snippet_max_len`, `homology_sample_cap`, `graph_rer
 | `STATS`, `HELP`, `DESCRIBE`, `COMMUNITY` | `std::monostate` with a message. Community detection also updates attached labels. |
 | `EXPORT`, `EXPORT SNAPSHOT`, `LOAD`, `LINK`, `UNLINK`, `DELETE`, `INSERT`, `UPDATE` | `std::monostate` with a status message |
 
+Each statement declares its possible effects: `query::statement_effects(stmt)` returns a mask of `SessionGraph`, `Labels`, `ArenaWrite` and `FileExport`. Set `ExecutorContext::permitted_effects` to refuse, before execution, anything outside the mask — for example, allow curation without file exports.
+
 ## Create an arena and a custom column
 
 This standalone example stores a numeric source key alongside a text blob. It demonstrates storage only. No HNSW index is created. Supply a fresh filename to the program.
@@ -177,7 +179,7 @@ int main() {
 | Need | Entry points |
 | --- | --- |
 | Distance kernels | [SimdVec](../../include/apeiron/core/SimdVec.hpp) exposes `distance_l2`, `distance_l2_sq`, `distance_cosine`, `distance_ip`, `dot_product`, `norm_sq`, `normalize` and `active_backend`. Pass matching float arrays and the element count. Kernels dispatch at runtime to the best SIMD tier the host CPU offers (scalar, AVX2, AVX-512 on x86-64; NEON on ARM64); `active_backend()` names the tier in use. |
-| Proposals and routes | [CannistraciHebbSystem](../../include/apeiron/systems/CannistraciHebb.hpp) separates `predict` and `predict_and_insert`. [PhysarumSolver](../../include/apeiron/systems/PhysarumSolver.hpp) `solve` takes the graph by const reference and never changes it; check `result.status` (`ok()` is true for `Found` and `Identical`) before reading `primary_path`. |
+| Proposals and routes | [CannistraciHebbSystem](../../include/apeiron/systems/CannistraciHebb.hpp) separates `predict` and `predict_and_insert`; it computes `legacy_cn_v1` (`result.algorithm`), returns the exact top `max_proposals`, and reports `status` (`Partial` when `max_work` stopped it, in which case nothing is inserted). [PhysarumSolver](../../include/apeiron/systems/PhysarumSolver.hpp) `solve` takes the graph by const reference and never changes it; check `result.status` (`ok()` is true for `Found` and `Identical`) before reading `primary_path`. |
 | Background scans | [AutomataRunner](../../include/apeiron/systems/AutomataRunner.hpp) borrows the graph. Use `run_once` or `start`, `last_result`, `scan_count` and `stop`. Coordinate all other graph access. |
 | Communities | [louvain](../../include/apeiron/systems/Louvain.hpp) returns labels and modularity. Use [topology writers](../../include/apeiron/systems/TopologyPersistence.hpp) to save reductions with node-to-entity translation. |
 | Clustering | [DBSCAN](../../include/apeiron/systems/DBSCAN.hpp) provides point, graph and subset modes. [Mapper](../../include/apeiron/systems/Mapper.hpp) takes a graph and scalar lens. |

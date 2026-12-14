@@ -77,7 +77,7 @@ The executor copies the context. It retains the latest Mapper result inside that
 
 **One writer.** The arena provides no general transaction or reader/writer coordination. Synchronize externally. Keep mappings alive while any attached index, borrowed span or callback may access them. Session resources held through owning pointers keep their addresses stable when the session moves. Destroy executors and stop workers before releasing their backing resources.
 
-**Parallel prediction.** A scan can distribute scoring across workers with per-thread scratch. The reduction restores scan order before insertion. Insertion is sequential. The runner serializes its own scans, while unrelated readers and writers still require coordination. Even `Graph::common_neighbors` uses mutable scratch. See [benchmark design](../../benchmarks/README.md).
+**Parallel prediction.** A scan can distribute scoring across workers with per-thread scratch over a shared, read-only simple projection. The merge runs in source order, so the top-k, counters and partial cut are identical for every worker count. Insertion is sequential. The runner serializes its own scans, while unrelated readers and writers still require coordination. Even `Graph::common_neighbors` uses mutable scratch. See [benchmark design](../../benchmarks/README.md).
 
 ## Implementation boundary
 

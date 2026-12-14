@@ -59,7 +59,7 @@ An attached HNSW index uses the persisted header. Rebuild into a fresh arena to 
 | `community.max_iterations` | 20 | Louvain passes and level bound |
 | `community.convergence_theta` | 1e-7 | Minimum gain for continuing aggregation |
 | `community.seed` | 0 | Node visit order seed |
-| `automata.ch_threshold` | 0.3 | Background prediction score cutoff with `tui --automata` |
+| `automata.ch_threshold` | 0.3 | Background `legacy_cn_v1` score cutoff with `tui --automata` (the CQL `PREDICT` default is 0.1) |
 | `automata.scan_interval_ms` | 1000 | Background scan interval in milliseconds |
 | `automata.auto_insert` | true | Insert proposals in the session graph |
 | `query.snippet_max_len` | 120 | `SEARCH` byte budget including ellipsis. Values below 3 skip truncation. |

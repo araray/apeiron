@@ -46,7 +46,7 @@ NEAREST 0 k=5
 STATS
 ```
 
-On one run, the predictor suggested 0–11. The notes share a term, salt, and have common neighbors in the graph. An inserted edge can promote an existing search candidate. A change in rank requires a candidate close enough to benefit from the bonus. Compare with a fresh session using `query.graph_rerank_weight = 0.0`. Hold the corpus, graph width and prediction sequence fixed.
+On the field notes the top three were 2–10 (score 2.5), 5–7 and 4–6, from 28 candidates. Ocean spray (2) and ice crystals in a cloud (10) are not adjacent but share several neighbors, each with few links outside the pair's neighborhood. The score reflects graph structure, not meaning: read both passages before keeping the link. An inserted edge can promote an existing search candidate. A change in rank requires a candidate close enough to benefit from the bonus. Compare with a fresh session using `query.graph_rerank_weight = 0.0`. Hold the corpus, graph width and prediction sequence fixed.
 
 ## 3. Compare two definitions of a group
 

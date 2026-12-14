@@ -128,7 +128,7 @@ PREDICT threshold=0.2 max=3
 SELECT * FROM edges WHERE type = "Hallucinated"
 ```
 
-Defaults `threshold=0.1` and `max=1000`. Inserts Cannistraci-Hebb proposals into the session's working graph. They are not saved to the arena, even when a later write such as `UPDATE … SET NOTE` or `LINK` runs in the same `--write` session. The cutoff is inclusive. The cap can stop the scan early, so the list need not contain the globally highest scores. Use the C++ `predict` method to score without inserting. A predicted link is a suggestion for inspection.
+Defaults `threshold=0.1` and `max=1000`; `max_work` is unlimited unless given. The score is `legacy_cn_v1`, a common-neighbor sum with a Cannistraci-Hebb-style external-degree discount, and the message names it; it is not a reference CH3 score, and values above 1 are normal. Every candidate pair is examined, and `max` keeps the exact top `max` at or above the inclusive cutoff, ordered by score, then by the smaller node IDs. `max=0` examines nothing and inserts nothing. `max_work=N` stops before the source whose candidates would take the count past N: the first line then reads `[partial]`, names the first unexamined source, and nothing is inserted, because the list is not a global top `max`. A complete run inserts its proposals into the session's working graph. They are not saved to the arena, even when a later write such as `UPDATE … SET NOTE` or `LINK` runs in the same `--write` session. Use the C++ `predict` method to score without inserting. A predicted link is a suggestion for inspection.
 
 ### PATHFIND
 
@@ -170,16 +170,16 @@ A cluster row contains an ID, member count, interval center and members in the s
 HOMOLOGY max_dim=1 threshold=-1 sample=100
 ```
 
-`max_dim` (alias `dim`) clamps to 0 or 1, default 1. `threshold=-1` selects the automatic filtration bound. `sample=0` uses the smaller of the node count and `query.homology_sample_cap` (500). A positive explicit sample clamps to 2–5000, then to the node count. The sample takes the first nodes, and the message says so (`the first 12 of 40`). Vectors use Euclidean distances; a sampled node with no vector makes the query fail rather than being read as the origin. Without vectors the graph is a flag complex: an edge enters at its length and a missing edge stays missing. The first line reports a status — `complete`, `truncated` (the edge cap stopped the filtration; it is exact through the reported completed radius), `h1_refused` (more triangles than `max_triangles`; H₀ is still exact and the detail suggests a threshold that fits) or, for NaN or negative distances, a failed query. The second line gives the completed radius, edge and triangle counts and the field (Z/2). See [interpretation and limits](design/algorithms.md#persistent-homology).
+`max_dim` (alias `dim`) is 0 or 1, default 1; other values are refused. `threshold=-1` selects the automatic filtration bound. `sample=0` uses the smaller of the node count and `query.homology_sample_cap` (500). A positive explicit sample clamps to 2–5000, then to the node count. The sample takes the first nodes, and the message says so (`the first 12 of 40`). Vectors use Euclidean distances; a sampled node with no vector makes the query fail rather than being read as the origin. Without vectors the graph is a flag complex: an edge enters at its length and a missing edge stays missing. The first line reports a status — `complete`, `truncated` (the edge cap stopped the filtration; it is exact through the reported completed radius), `h1_refused` (more triangles than `max_triangles`; H₀ is still exact and the detail suggests a threshold that fits) or, for NaN or negative distances, a failed query. The second line gives the completed radius, edge and triangle counts and the field (Z/2). See [interpretation and limits](design/algorithms.md#persistent-homology).
 
 ### CONSISTENCY
 
 ```sql
 CONSISTENCY threshold=1.0 sample=0
-CONSISTENCY mode=metadata fields=year,author
+CONSISTENCY mode=metadata fields="year,author"
 ```
 
-Defaults shown. A zero sample examines all nodes. A positive smaller sample selects evenly spaced nodes. `scope=global` and `scope=local` are reserved and currently give the same computation.
+Defaults shown. A zero sample examines all nodes. A positive smaller sample selects evenly spaced nodes. `mode=metadata` compares metadata fields instead of vectors; `fields=` takes a quoted, comma-separated list and applies only in that mode. `scope=global` is the only scope; `scope=local` is refused as not implemented.
 
 `mode=embedding` (the default) scores Euclidean disagreement across incident links; a high score is a reason to inspect the passages. `mode=metadata` compares the entities' metadata JSON blobs instead — no vectors are needed, but the arena must carry a metadata component (see [ingestion](guides/ingestion.md)) or the statement fails. `fields=` (metadata mode) restricts the comparison to a comma-separated list of comparable fields; without it every shared scalar or string field participates. A field present on only one endpoint imposes no constraint. The report's metadata section counts disagreeing edges and lists fields with a parity conflict — a cycle of documents whose pairwise agreements cannot be explained by any single assignment, the spec's "A matches B, B matches C, A conflicts C" case.
 
@@ -366,5 +366,7 @@ field         = identifier {"." identifier}
 op            = "=" | "!=" | "<" | ">" | "<=" | ">=" | "<>" | "CONTAINS"
 value         = integer | float | string | identifier
 ```
+
+Named options are checked against each command's list. An unknown name, a repeated option or a value of the wrong kind (`max=1.5`) is a parse error naming the accepted options; names are case-insensitive. Out-of-range values are refused when the statement runs, and `iterations=0` for `COMMUNITY` changes nothing.
 
 The words `count`, `avg`, `sum`, `min`, `max`, `group`, `by`, `limit`, `offset`, `contains`, `filter`, `in`, `describe`, `match`, `export`, `into`, `format`, `load`, `as`, `mapping`, `dim`, `link`, `unlink`, `delete`, `insert`, `node`, `vector`, `update`, `set`, `tag`, `note`, `type`, `weight`, `snapshot`, `subgraph`, `layout`, `depth`, `algorithm`, `iterations`, `theta` and `persistence` are reserved keywords. They still parse wherever a name is expected — field names, function names, MATCH variables and named-argument names — so `PREDICT max=100`, `SELECT * FROM edges WHERE type = "HNSW"` and `MATCH (type)-[e]->(m)` keep working; `metadata` deliberately stays a plain identifier and doubles as a field name. A legacy lone `*` or target word still parses as a one-item select list. Dotted names other than the `metadata.key` synonym parse but have no field resolver. The implementation is split across the [lexer](../src/query/Lexer.cpp), [parser](../src/query/Parser.cpp), [statement types](../include/apeiron/query/AST.hpp) and [executor](../src/query/Executor.cpp).
