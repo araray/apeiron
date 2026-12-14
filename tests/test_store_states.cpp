@@ -329,19 +329,22 @@ TEST_P(WithheldStoreTest, ViewIsWithheldAndNoWriterOverwritesTheStore) {
             auto note = systems::add_note(*s, a, "recovery note");
             EXPECT_TRUE(note.has_value()) << note.error();
         }
-
-        core::Graph g(s->graph().num_nodes());
-        auto saved = core::EdgeStore::save_graph(s->arena(), g);
-        if (GetParam() != 1) {
-            // Out-of-range ids below entity_capacity pass the save backstop
-            // (see save_graph); every other corruption is refused there too.
-            EXPECT_FALSE(saved.ok);
-        } else if (saved.ok) {
-            GTEST_SKIP() << "endpoint corruption is caught by the session "
-                            "and merge gates, not the save backstop";
-        }
     }
+    // No session writer touched the store.
     EXPECT_EQ(snapshot_store(), before);
+
+    // The raw save_graph backstop is bounded by entity_capacity (a delete
+    // retires its entity before the rewrite), so an endpoint corruption
+    // below capacity is caught by the session and merge gates instead.
+    if (GetParam() != 1) {
+        core::ArenaOptions opts;
+        opts.path = arena_file_.path();
+        opts.create_if_missing = false;
+        core::HyperArena arena(opts);
+        core::Graph g(n_);
+        EXPECT_FALSE(core::EdgeStore::save_graph(arena, g).ok);
+        EXPECT_EQ(store_bytes(arena), before);
+    }
 }
 
 TEST_P(WithheldStoreTest, RawIngestMergeRefusesBeforeWriting) {
