@@ -598,6 +598,7 @@ if(BUILD_TESTING)
         tests/test_lineage.cpp
         tests/test_search_harness.cpp
         tests/test_typed_reads.cpp
+        tests/test_sheaf_triangle.cpp
         # 9b: MapperPanel §4.5 model helpers (header-inline)
         tests/test_mapper_panel.cpp
         tests/test_ingest.cpp
