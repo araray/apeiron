@@ -113,8 +113,11 @@ public:
     /// (min,max) index pair → length; first stored edge wins, corrupt
     /// edges and self-loops skipped — a self-loop can never match an
     /// i<j query), wrap it in the parity distance, and run
-    /// systems::compute_persistence over the FULL snapshot node set.
-    [[nodiscard]] static std::vector<systems::PersistenceInterval>
+    /// systems::compute_persistence_report over the FULL snapshot node set.
+    /// The whole report is returned, not only its intervals (review
+    /// 7fea3c6 finding 09): a refused H1 has no dimension-1 bars, which
+    /// must not read as "no loops".
+    [[nodiscard]] static systems::PersistenceReport
         compute_from_snapshot(const core::GraphSnapshot& snap,
                               const systems::HomologyConfig& config = {}) {
         const std::size_t n = snap.nodes.size();
@@ -140,7 +143,7 @@ public:
                        ? it->second
                        : std::numeric_limits<float>::infinity();
         };
-        return systems::compute_persistence(
+        return systems::compute_persistence_report(
             dist, static_cast<uint32_t>(n), config);
     }
 
@@ -355,6 +358,7 @@ private:
     /// slider/toggle/plot widgets own their values, and the highlight
     /// is the cross-panel output the app reads back every frame.
     mutable std::vector<systems::PersistenceInterval> intervals_;
+    mutable systems::PersistenceReport report_;  ///< Status of intervals_
     mutable bool computed_ = false;
     mutable float min_persistence_ = 0.0f;
     mutable bool barcode_view_ = false;

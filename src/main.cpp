@@ -3989,8 +3989,8 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
                 auto access = owner_lane.acquire();
                 if (!access) return cap;  // shutting down: empty snapshot
                 cap.snapshot = apeiron::core::GraphSnapshot::from_session(
-                    session, /*include_persistence=*/true,
-                    /*include_mapper=*/true, /*include_layout=*/false);
+                    session, /*include_persistence=*/false,
+                    /*include_mapper=*/false, /*include_layout=*/false);
                 cap.watermark = session.event_log().recorded_total();
               }
               cap.snapshot.apply_force_layout();

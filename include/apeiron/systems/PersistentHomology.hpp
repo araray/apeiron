@@ -99,7 +99,7 @@ struct PersistenceStats {
 /// Configuration for persistent homology computation.
 struct HomologyConfig {
     uint8_t  max_dimension = 1;       ///< Maximum homological dimension (0 or 1)
-    float    max_threshold = -1.0f;   ///< Max filtration value (-1 = auto from data)
+    float    max_threshold = -1.0f;   ///< Max filtration radius: >= 0 is a request (0 = grade zero), < 0 the full range
     uint32_t max_edges     = 500000;  ///< Safety limit on edges to process
     uint32_t max_triangles = 200000;  ///< Safety limit on triangles to enumerate
 

@@ -815,7 +815,7 @@ std::string QueryResult::format() const {
         } else if constexpr (std::is_same_v<T, HomologyResult>) {
             oss << message << "\n"
                 << "  Completed radius: " << d.completed_radius
-                << (d.requested_radius > 0.0f
+                << (d.requested_radius >= 0.0f
                         ? " of " + std::to_string(d.requested_radius) + " requested"
                         : std::string{" (automatic)"})
                 << "  |  Edges: " << d.edges << "  |  Triangles: " << d.triangles
@@ -962,11 +962,15 @@ std::string prediction_row_json(const PredictionResult& r) {
 std::string homology_row_json(const HomologyResult& r) {
     util::JsonWriter w;
     w.begin_array();
+    // H1 not computed (refused, or stopped before it): its numbers are
+    // unknown, so they are null rather than a zero that reads as "no loops"
+    // (review 7fea3c6 finding 09).
+    const bool h1_known = r.status == "complete" || r.status == "truncated";
     w.value(r.betti_0);
-    w.value(r.betti_1);
+    if (h1_known) w.value(r.betti_1); else w.null_value();
     w.value(r.total_intervals);
     w.value(r.max_persistence_0);
-    w.value(r.max_persistence_1);
+    if (h1_known) w.value(r.max_persistence_1); else w.null_value();
     w.value(r.barcode_text);
     w.value(r.status);
     w.value(r.completed_radius);
@@ -2047,6 +2051,16 @@ QueryResult Executor::exec_homology(const HomologyStmt& stmt) {
             }
         }
     }
+    // Radius (spec TDA-01, Part 15; review 7fea3c6 finding 09): omitted is
+    // the full range, 0 is grade zero, a positive value bounds the
+    // filtration. -1 stays the documented v1 spelling of the full range;
+    // any other negative or a NaN is refused rather than read as "full".
+    if (!(threshold >= 0.0f) && threshold != -1.0f) {
+        return QueryResult{.success = false,
+                           .message = "HOMOLOGY: threshold must be >= 0 (a radius; 0 = grade "
+                                      "zero) or omitted for the full range",
+                           .data = {}};
+    }
     if (sample == 0)
         sample = std::min<uint32_t>(n, static_cast<uint32_t>(ctx_.homology_sample_cap));
     else
@@ -2146,7 +2160,7 @@ QueryResult Executor::exec_homology(const HomologyStmt& stmt) {
     hr.input_space = input_space;
     hr.sample = sample;
     hr.nodes = n;
-    hr.requested_radius = threshold > 0.0f ? threshold : 0.0f;
+    hr.requested_radius = threshold >= 0.0f ? threshold : -1.0f;
     hr.completed_radius = report.completed_radius;
     hr.edges = report.edges;
     hr.triangles = report.triangles;
@@ -2693,6 +2707,22 @@ QueryResult Executor::exec_snapshot_export(const SnapshotExportStmt& stmt) {
             .data = {}};
     }
 
+    // The snapshot cannot carry persistence or Mapper results yet; asking
+    // for them is refused rather than answered with empty arrays that read
+    // as "none found" (review 7fea3c6 finding 09).
+    if (stmt.persistence || stmt.mapper) {
+        QueryResult r{.success = false,
+                      .message = std::string("EXPORT SNAPSHOT: ") +
+                                 (stmt.persistence ? "persistence=" : "mapper=") +
+                                 "true is not supported yet; the snapshot would hold an empty "
+                                 "array that reads as a computed result",
+                      .data = {}, .status = Status::Unavailable};
+        r.error = QueryError{.stage = "execute",
+                             .expected = "persistence=false and mapper=false",
+                             .hint = "run HOMOLOGY or MAPPER and export their results, or "
+                                     "compute persistence in the viewer's panel"};
+        return r;
+    }
     auto r = ctx_.export_snapshot(path, stmt.format,
                                 stmt.layout, stmt.persistence, stmt.mapper);
     if (!r) {

@@ -139,7 +139,7 @@ struct HomologyResult {
     std::string input_space;          ///< "vectors (L2)" or "graph edges (flag complex)"
     uint32_t sample = 0;              ///< Rows computed (the first `sample` nodes)
     uint32_t nodes  = 0;              ///< Nodes in the graph
-    float    requested_radius = 0.0f; ///< 0 = automatic (all finite pairs)
+    float    requested_radius = -1.0f; ///< -1 = full range (all finite pairs); 0 = grade zero
     float    completed_radius = 0.0f; ///< Last whole grade processed
     uint64_t edges = 0;
     uint64_t triangles = 0;

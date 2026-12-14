@@ -202,7 +202,7 @@ struct Filtration {
         filt.error = "max_edges is zero";
         return filt;
     }
-    const bool has_request = config.max_threshold > 0.0f;
+    const bool has_request = config.max_threshold >= 0.0f;
     const std::size_t cap = config.max_edges;
     std::priority_queue<FiltEdge> retained;
     for (uint32_t i = 0; i < n; ++i) {
@@ -308,7 +308,7 @@ static std::vector<PersistenceInterval> compute_dim0(
     UnionFind uf(n);
 
     for (auto& e : edges) {
-        if (max_threshold > 0.0f && e.dist > max_threshold) break;
+        if (max_threshold >= 0.0f && e.dist > max_threshold) break;
 
         auto [merged, dead_root] = uf.unite(e.i, e.j);
         if (merged) {
@@ -378,7 +378,7 @@ static std::vector<PersistenceInterval> compute_dim1(
 
     uint32_t num_edges = 0;
     for (auto& e : edges) {
-        if (max_threshold > 0.0f && e.dist > max_threshold) break;
+        if (max_threshold >= 0.0f && e.dist > max_threshold) break;
         edge_idx_map[edge_key(e.i, e.j)] = num_edges;
         ++num_edges;
     }
@@ -392,7 +392,7 @@ static std::vector<PersistenceInterval> compute_dim1(
     std::vector<FiltTriangle> triangles;
     triangles.reserve(max_triangles);
     {
-        const float r = max_threshold > 0.0f ? max_threshold : kInfiniteBar;
+        const float r = max_threshold >= 0.0f ? max_threshold : kInfiniteBar;
         const auto fwd = forward_adjacency(
             std::vector<FiltEdge>(edges.begin(), edges.begin() + num_edges), n, r);
         for (uint32_t a = 0; a < n; ++a) {
@@ -604,7 +604,7 @@ PersistenceReport compute_persistence_report(
     uint32_t n,
     const HomologyConfig& config) {
     PersistenceReport rep;
-    if (config.max_threshold > 0.0f) rep.requested_radius = config.max_threshold;
+    if (config.max_threshold >= 0.0f) rep.requested_radius = config.max_threshold;
     if (n < 2) {
         // Single point or empty: one component, no features
         if (n == 1) {

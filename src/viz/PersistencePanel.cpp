@@ -134,7 +134,8 @@ void PersistencePanel::render(const core::GraphSnapshot& snap,
     if (!computed_) {
         ImGui::TextUnformatted("No persistence data computed.");
         if (ImGui::Button("Compute from graph")) {
-            intervals_ = compute_from_snapshot(snap);
+            report_ = compute_from_snapshot(snap);
+            intervals_ = report_.intervals;
             computed_ = true;
             highlight_ = FeatureHighlight{};
         }
@@ -152,6 +153,15 @@ void PersistencePanel::render(const core::GraphSnapshot& snap,
         if (passes_filter(iv, min_persistence_)) ++shown;
     }
     ImGui::Text("%zu intervals (%zu shown)", intervals_.size(), shown);
+    // The status beside the count: a refused or truncated H1 is not an
+    // empty barcode (spec TDA-01).
+    if (report_.status != systems::HomologyStatus::Complete) {
+        ImGui::TextWrapped("%s: %s", systems::homology_status_name(report_.status),
+                           report_.status == systems::HomologyStatus::H1Refused
+                               ? "H1 was not computed (H0 is exact); no H1 bar here "
+                                 "means unknown, not absent"
+                               : report_.detail.c_str());
+    }
 
     const float remaining = ImGui::GetContentRegionAvail().y;
     if (remaining <= 1.0f) {
