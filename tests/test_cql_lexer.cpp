@@ -278,7 +278,7 @@ TEST(CQLLexer, TokenTypeNameCoverage) {
 // ---- Error handling ---------------------------------------------------------
 
 TEST(CQLLexer, InvalidCharacter) {
-    auto tokens = tokenize("SELECT @ FROM");
+    auto tokens = tokenize("SELECT ` FROM");
     bool has_error = false;
     for (auto& t : tokens) {
         if (t.type == TokenType::Error) has_error = true;

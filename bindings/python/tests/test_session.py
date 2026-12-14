@@ -10,7 +10,7 @@ import apeiron_native as ap
 from conftest import PROSE
 
 NODE_KEYS = {"node_id", "degree", "community", "ch_score",
-            "text_snippet"}
+            "text_snippet", "ref"}
 
 
 def _embed(text):

@@ -473,8 +473,8 @@ TEST(FormatJson, NodesExact) {
     EXPECT_EQ(res.format_json(),
               "{\"success\":true,"
               "\"columns\":[\"node_id\",\"degree\",\"community\","
-              "\"ch_score\",\"text_snippet\"],"
-              "\"rows\":[[0,1,5,0,\"\"],[1,2,7,0,\"\"],[2,1,9,0,\"\"]],"
+              "\"ch_score\",\"text_snippet\",\"ref\"],"
+              "\"rows\":[[0,1,5,0,\"\",null],[1,2,7,0,\"\",null],[2,1,9,0,\"\",null]],"
               "\"message\":\"3 node(s) matched\",\"status\":\"ok\"}");
 }
 
@@ -517,7 +517,7 @@ TEST(FormatJson, EmptyNodeRows) {
     EXPECT_EQ(res.format_json(),
               "{\"success\":true,"
               "\"columns\":[\"node_id\",\"degree\",\"community\","
-              "\"ch_score\",\"text_snippet\"],"
+              "\"ch_score\",\"text_snippet\",\"ref\"],"
               "\"rows\":[],\"message\":\"0 node(s) matched\",\"status\":\"ok\"}");
 }
 

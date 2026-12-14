@@ -1289,7 +1289,7 @@ TEST_F(CQLExecutorTest, ExportNodesJsonRoundTrip) {
     EXPECT_NE(payload.find("\"success\":true"), std::string::npos);
     EXPECT_NE(payload.find(
                   "\"columns\":[\"node_id\",\"degree\",\"community\","
-                  "\"ch_score\",\"text_snippet\"]"),
+                  "\"ch_score\",\"text_snippet\",\"ref\"]"),
               std::string::npos);
     // Compact rows: "[0,2,0,...]", so the row count is one more than the
     // number of "],[" joins.
@@ -2108,4 +2108,69 @@ TEST_F(CQLExecutorTest, SelectExportStillWorksAfterSnapshotAddition) {
         "EXPORT SELECT * FROM edges INTO \"" + out.string() + "\"");
     EXPECT_TRUE(result.success);
     EXPECT_NE(result.message.find("Exported 12 row(s)"), std::string::npos);
+}
+
+// ---- Protected references E@I (spec ID-04; review 7fea3c6 finding 07) ------
+
+TEST_F(CQLDmlTest, StaleProtectedReferenceIsRefusedAndWritesNothing) {
+    auto session = open_writable();
+    ASSERT_TRUE(session.has_value());
+    Executor exec(session->executor_context());
+
+    // SELECT hands out protected references.
+    auto sel = exec.run("SELECT * FROM nodes");
+    ASSERT_TRUE(sel.success) << sel.message;
+    const auto* rows = std::get_if<std::vector<NodeRow>>(&sel.data);
+    ASSERT_GE(rows->size(), 2u);
+    EXPECT_EQ(rows->at(0).ref, "0@0");
+    EXPECT_EQ(rows->at(1).ref, "1@0");
+    EXPECT_NE(sel.format_json().find("\"0@0\""), std::string::npos);
+
+    // A current reference edits; ordinals still work as before.
+    ASSERT_TRUE(exec.run("UPDATE 0@0 SET NOTE \"current\"").success);
+
+    // Delete entity 0: ordinal 0 now points at entity 1, and 0@0 is stale.
+    ASSERT_TRUE(exec.run("DELETE 0@0").success);
+    auto gone = exec.run("UPDATE 0@0 SET NOTE \"old selection\"");
+    EXPECT_FALSE(gone.success);
+    EXPECT_EQ(gone.status, Status::Stale) << gone.message;
+    EXPECT_NE(gone.message.find("is not alive"), std::string::npos) << gone.message;
+    EXPECT_TRUE(exec.run("UPDATE 1@0 SET NOTE \"entity one\"").success);
+
+    // Recycle id 0 with unrelated text: the old reference stays stale.
+    ASSERT_TRUE(exec.run("INSERT NODE \"an unrelated replacement\"").success);
+    ASSERT_TRUE(session->incarnation(0).has_value());
+    EXPECT_EQ(*session->incarnation(0), 1u);
+    for (const char* q : {"UPDATE 0@0 SET NOTE \"old selection\"", "DELETE 0@0",
+                          "LINK 0@0 1@0", "UNLINK 1@0 0@0 ALL",
+                          "UPDATE 0@0 SET TAG \"t\""}) {
+        auto r = exec.run(q);
+        EXPECT_FALSE(r.success) << q;
+        EXPECT_EQ(r.status, Status::Stale) << q << ": " << r.message;
+        EXPECT_NE(r.message.find("incarnation 1"), std::string::npos) << q << ": " << r.message;
+    }
+    EXPECT_TRUE(systems::get_notes(*session, 0).empty());  // nothing written
+
+    // The new row's own reference works.
+    ASSERT_TRUE(exec.run("UPDATE 0@1 SET NOTE \"replacement note\"").success);
+    EXPECT_EQ(systems::get_notes(*session, 0),
+              std::vector<std::string>{"replacement note"});
+    auto again = exec.run("SELECT * FROM nodes");
+    EXPECT_EQ(std::get_if<std::vector<NodeRow>>(&again.data)->at(0).ref, "0@1");
+}
+
+TEST(CQLProtectedRef, ParsesAndDumpsAndNeedsASession) {
+    core::Graph g(2);
+    ExecutorContext ctx;
+    ctx.graph = &g;
+    ctx.add_note = [](EntityId, const std::string&) -> ExecutorContext::MutationResult {
+        return "noted";
+    };
+    Executor exec(ctx);
+    auto r = exec.run("UPDATE 0@0 SET NOTE \"x\"");
+    EXPECT_FALSE(r.success);
+    EXPECT_EQ(r.status, Status::Unavailable) << r.message;
+    EXPECT_TRUE(exec.run("UPDATE 0 SET NOTE \"x\"").success);  // ordinal form unchanged
+    EXPECT_FALSE(exec.run("UPDATE 0@ SET NOTE \"x\"").success);
+    EXPECT_FALSE(exec.run("UPDATE 0@-1 SET NOTE \"x\"").success);
 }
