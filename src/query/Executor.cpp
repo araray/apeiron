@@ -2901,7 +2901,21 @@ QueryResult Executor::exec_unlink(const UnlinkStmt& stmt) {
     if (!ea) return QueryResult{.success = false, .message = ea.error(), .data = {}};
     auto eb = dml_entity_for_node(ctx_, stmt.b);
     if (!eb) return QueryResult{.success = false, .message = eb.error(), .data = {}};
-    auto r = ctx_.unlink(*ea, *eb);
+    int type = static_cast<int>(core::EdgeType::Manual);
+    if (stmt.all) {
+        type = ExecutorContext::kUnlinkAll;
+    } else if (stmt.has_type) {
+        auto t = parse_edge_type(stmt.edge_type);
+        if (!t) {
+            return QueryResult{.success = false,
+                               .message = "Unknown edge type '" + stmt.edge_type +
+                                          "'. Expected Original, HNSW, Hallucinated, "
+                                          "Physarum or Manual",
+                               .data = {}, .status = Status::InvalidInput};
+        }
+        type = *t;
+    }
+    auto r = ctx_.unlink(*ea, *eb, type);
     if (!r) {
         return QueryResult{.success = false, .message = r.error(), .data = {}};
     }

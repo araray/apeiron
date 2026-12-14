@@ -19,6 +19,11 @@ Graph &Graph::operator=(const Graph &other) {
     const uint64_t next = std::max(revision_, other.revision_) + 1;
     adj_ = other.adj_;
     edge_count_ = other.edge_count_;
+    // Relations under a visible one are part of the graph (GRA-01): an
+    // assignment that dropped them lost a proximity edge under a manual
+    // link (review 7fea3c6 finding 07).
+    suppressed_ = other.suppressed_;
+    suppressed_count_ = other.suppressed_count_;
     entity_map_ = other.entity_map_;
     cn_stamp_.clear();
     cn_stamp_seq_ = 0;
@@ -32,6 +37,10 @@ Graph &Graph::operator=(Graph &&other) noexcept {
     const uint64_t next = std::max(revision_, other.revision_) + 1;
     adj_ = std::move(other.adj_);
     edge_count_ = other.edge_count_;
+    suppressed_ = std::move(other.suppressed_);
+    suppressed_count_ = other.suppressed_count_;
+    other.suppressed_.clear();
+    other.suppressed_count_ = 0;
     entity_map_ = std::move(other.entity_map_);
     cn_stamp_.clear();
     cn_stamp_seq_ = 0;

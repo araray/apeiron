@@ -843,13 +843,15 @@ bool ArenaSession::forget_entity(EntityId eid) {
     // node indexing, so both are snapshotted before the shift.
     auto snapshot = [&](const core::Graph& g) {
         std::vector<PairEdge> keep;
-        g.for_each_edge([&](uint32_t src, const core::HalfEdge& e) {
+        const auto take = [&](uint32_t src, const core::HalfEdge& e) {
             const EntityId s = live[src];
             const EntityId d = live[e.target];
             if (s == eid || d == eid) return;
             keep.push_back(
                 PairEdge{s, d, e.weight, e.length, e.type, e.conductivity});
-        });
+        };
+        g.for_each_edge(take);
+        g.for_each_suppressed(take);  // relations under a visible one (GRA-01)
         return keep;
     };
     const std::vector<PairEdge> keep = snapshot(*graph_);
@@ -1038,12 +1040,15 @@ ArenaSession::IngestSnapshot ArenaSession::take_ingest_snapshot()
     // state) must not ride a LOAD / INSERT onto disk (spec T13). A
     // read-only session cannot adopt; the working graph is its fallback.
     const core::Graph& source = committed_ ? *committed_ : *graph_;
-    source.for_each_edge(
-        [&snap, &live](uint32_t src, const core::HalfEdge& e) {
-            snap.edges.push_back(IngestSnapshot::PairEdge{
-                live[src], live[e.target],
-                e.weight, e.length, e.type, e.conductivity});
-        });
+    // Suppressed relations too: a manual link over a proximity edge keeps
+    // both (spec GRA-01/04).
+    const auto take = [&snap, &live](uint32_t src, const core::HalfEdge& e) {
+        snap.edges.push_back(IngestSnapshot::PairEdge{
+            live[src], live[e.target],
+            e.weight, e.length, e.type, e.conductivity});
+    };
+    source.for_each_edge(take);
+    source.for_each_suppressed(take);
     snap.vector_base = entity_index_->vector_base;
     if (text_offsets_) {
         snap.text_table = *text_offsets_;

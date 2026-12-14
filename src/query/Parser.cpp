@@ -272,7 +272,10 @@ std::string dump_ast(const Statement& stmt) {
             if (s.has_type) r += " TYPE " + s.edge_type;
             return r;
         } else if constexpr (std::is_same_v<T, UnlinkStmt>) {
-            return "UNLINK " + std::to_string(s.a) + " " + std::to_string(s.b);
+            std::string r = "UNLINK " + std::to_string(s.a) + " " + std::to_string(s.b);
+            if (s.has_type) r += " TYPE " + s.edge_type;
+            if (s.all) r += " ALL";
+            return r;
         } else if constexpr (std::is_same_v<T, DeleteStmt>) {
             return "DELETE " + std::to_string(s.id);
         } else if constexpr (std::is_same_v<T, InsertStmt>) {
@@ -1210,6 +1213,18 @@ ParseResult Parser::parse_unlink() {
     auto b = parse_node_id();
     if (!b) return std::unexpected(b.error());
     stmt.b = *b;
+
+    // One relation by type (default Manual, the one LINK adds), or ALL.
+    if (check(TokenType::Type)) {
+        advance();
+        auto t = expect_var_name();
+        if (!t) return std::unexpected(t.error());
+        stmt.has_type = true;
+        stmt.edge_type = t->lexeme;
+    } else if (check(TokenType::Identifier) && ascii_iequals(current().lexeme, "ALL")) {
+        advance();
+        stmt.all = true;
+    }
 
     return Statement{std::move(stmt)};
 }

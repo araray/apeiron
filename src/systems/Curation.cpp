@@ -443,6 +443,50 @@ CurationResult unlink(ArenaSession& session, EntityId a, EntityId b) {
     return done;
 }
 
+CurationResult unlink_relation(ArenaSession& session, EntityId a, EntityId b,
+                               uint8_t type) {
+    if (type > static_cast<uint8_t>(core::EdgeType::Manual)) {
+        return std::unexpected("unknown edge type");
+    }
+    if (auto ok = require_relations(session); !ok) {
+        return std::unexpected(ok.error());
+    }
+    auto nodes = resolve_pair(session, a, b);
+    if (!nodes) {
+        return std::unexpected(nodes.error());
+    }
+    const auto t = static_cast<core::EdgeType>(type);
+    uint32_t removed = 0;
+    std::size_t left = 0;  // Relations still on the pair (committed pass)
+    session.apply_relation_delta([&](core::Graph& g, bool is_committed) {
+        uint32_t n = 0;
+        if (g.remove_relation(nodes->a, nodes->b, t)) ++n;
+        if (nodes->a != nodes->b && g.remove_relation(nodes->b, nodes->a, t)) ++n;
+        if (is_committed || session.committed_graph() == nullptr) {
+            removed = n;
+            left = (g.has_edge(nodes->a, nodes->b) ? 1u : 0u) +
+                   g.suppressed(nodes->a, nodes->b).size();
+        }
+    });
+
+    const std::string tname = util::edge_type_name(type);
+    std::string msg =
+        removed > 0
+            ? "unlinked " + std::to_string(a) + " <-> " + std::to_string(b) + " (" + tname +
+                  ", " + std::to_string(removed) + " half-edges removed; " +
+                  std::to_string(left) + " other relation(s) remain)"
+            : "no " + tname + " relation between " + std::to_string(a) + " and " +
+                  std::to_string(b) + " — nothing changed";
+    auto done = finish_relations(session, std::move(msg));
+    if (!done) {
+        return done;
+    }
+    log_op(session, "unlink", a,
+          "{\"a\":" + std::to_string(a) + ",\"b\":" + std::to_string(b) +
+              ",\"type\":\"" + tname + "\",\"severed\":" + std::to_string(removed) + "}");
+    return done;
+}
+
 // ---- Entity deletion --------------------------------------------------------
 
 CurationResult delete_entity(ArenaSession& session, EntityId id) {

@@ -134,6 +134,15 @@ link_typed(ArenaSession& session, EntityId a, EntityId b,
 [[nodiscard]] CurationResult
 unlink(ArenaSession& session, EntityId a, EntityId b);
 
+/// Remove only the `type` relation between `a` and `b`, both directions
+/// (spec GRA-04: a curated link and a proximity edge are independently
+/// removable; conformance review 7fea3c6, finding 07). A relation of
+/// another type on the pair stays, and the highest-precedence one left
+/// becomes visible. Persisted and logged with a "type" field; a missing
+/// relation is success with "nothing changed".
+[[nodiscard]] CurationResult
+unlink_relation(ArenaSession& session, EntityId a, EntityId b, uint8_t type);
+
 // ---- Entity deletion --------------------------------------------------------
 
 /// Destroy entity `id`: sever every half-edge that touches it, clear its

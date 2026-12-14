@@ -438,7 +438,10 @@ struct ExecutorContext {
     LinkHook link = nullptr;
 
     /// UNLINK a b — severs every edge between the pair.
-    using UnlinkHook = std::function<MutationResult(EntityId a, EntityId b)>;
+    /// `type` is the EdgeType byte of the one relation to remove, or
+    /// kUnlinkAll to sever every relation on the pair.
+    using UnlinkHook = std::function<MutationResult(EntityId a, EntityId b, int type)>;
+    static constexpr int kUnlinkAll = -1;
     UnlinkHook unlink = nullptr;
 
     /// DELETE id — destroys an entity and its incident edges.

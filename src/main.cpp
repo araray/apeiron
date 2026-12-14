@@ -165,8 +165,8 @@ void print_usage() {
          "TOML\n"
       << "  aprn link <path> <a> <b> [--weight W]  Manually link two "
          "entities\n"
-      << "  aprn unlink <path> <a> <b>            Sever every edge between "
-         "two entities\n"
+      << "  aprn unlink <path> <a> <b> [--type T|--all]  Remove the manual "
+         "link (or one type, or all)\n"
       << "  aprn delete <path> <id>                Delete an entity (severs "
          "its edges)\n"
       << "  aprn tag <path> <id> [tag...]           Set tags (no tags: list "
@@ -3236,9 +3236,13 @@ void wire_mutation_hooks(apeiron::query::ExecutorContext &ctx,
                         uint8_t type) -> ExecutorContext::MutationResult {
     return apeiron::systems::link_typed(session, a, b, weight, type);
   };
-  ctx.unlink = [&session](apeiron::EntityId a,
-                         apeiron::EntityId b) -> ExecutorContext::MutationResult {
-    return apeiron::systems::unlink(session, a, b);
+  ctx.unlink = [&session](apeiron::EntityId a, apeiron::EntityId b,
+                         int type) -> ExecutorContext::MutationResult {
+    if (type == ExecutorContext::kUnlinkAll) {
+      return apeiron::systems::unlink(session, a, b);
+    }
+    return apeiron::systems::unlink_relation(session, a, b,
+                                             static_cast<uint8_t>(type));
   };
   ctx.delete_entity = [&session](
       apeiron::EntityId id) -> ExecutorContext::MutationResult {
@@ -4711,10 +4715,41 @@ int cmd_link(int argc, char *argv[]) {
 }
 
 int cmd_unlink(int argc, char *argv[]) {
-  auto positional = collect_positional(argc, argv);
-  if (positional.size() < 3) {
-    std::cerr << "Error: usage: aprn unlink <path> <a> <b>\n";
+  // Default: the Manual relation (what `aprn link` adds); --type removes
+  // another single relation, --all every relation (spec GRA-04).
+  std::vector<std::string> positional;
+  bool all = false;
+  std::optional<std::string> type_name;
+  for (int i = 2; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--config" && i + 1 < argc) {
+      ++i;
+    } else if (arg == "--all") {
+      all = true;
+    } else if (arg == "--type" && i + 1 < argc) {
+      type_name = argv[++i];
+    } else {
+      positional.push_back(arg);
+    }
+  }
+  if (positional.size() < 3 || (all && type_name)) {
+    std::cerr << "Error: usage: aprn unlink <path> <a> <b> [--type T | --all]\n";
     return 1;
+  }
+  uint8_t type = static_cast<uint8_t>(apeiron::core::EdgeType::Manual);
+  if (type_name) {
+    bool found = false;
+    for (uint8_t t = 0; t <= static_cast<uint8_t>(apeiron::core::EdgeType::Manual); ++t) {
+      if (apeiron::util::edge_type_name(t) == *type_name) {
+        type = t;
+        found = true;
+      }
+    }
+    if (!found) {
+      std::cerr << "Error: unknown edge type '" << *type_name
+                << "' (Original, HNSW, Hallucinated, Physarum or Manual)\n";
+      return 1;
+    }
   }
   const auto a = parse_entity_id(positional[1]);
   const auto b = parse_entity_id(positional[2]);
@@ -4725,7 +4760,9 @@ int cmd_unlink(int argc, char *argv[]) {
   }
   return with_session(positional[0], false,
                      [&](apeiron::ArenaSession &s) {
-                       return report(apeiron::systems::unlink(s, *a, *b));
+                       return report(
+                           all ? apeiron::systems::unlink(s, *a, *b)
+                               : apeiron::systems::unlink_relation(s, *a, *b, type));
                      });
 }
 

@@ -333,6 +333,9 @@ struct LinkStmt {
 struct UnlinkStmt {
     uint32_t a = 0;
     uint32_t b = 0;
+    bool        all = false;       ///< UNLINK a b ALL: every relation
+    bool        has_type = false;  ///< UNLINK a b TYPE t: that relation
+    std::string edge_type;         ///< Raw name; validated by the executor
 };
 
 /// DELETE id — destroys an entity and its incident edges
