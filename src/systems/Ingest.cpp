@@ -2060,7 +2060,11 @@ IngestPipeline::ingest_structured(
     const RepresentationProfile profile = representation_profile(*embedder_, config_);
     if (arena_.superblock().entity_count > 0) {
         const auto last = last_recorded_run(arena_.path());
-        if (!last && !config_.accept_unknown_lineage) {
+        // Only stored vectors have a profile to conflict with: entities
+        // allocated without an ingest (no embedding dimension recorded)
+        // carry none.
+        if (!last && !config_.accept_unknown_lineage &&
+            arena_.superblock().embedding_dim != 0) {
             return std::unexpected(
                 "unknown lineage: the arena holds " +
                 std::to_string(arena_.superblock().entity_count) + " entities but " +
