@@ -188,6 +188,9 @@ def _bind_prototypes(lib: ctypes.CDLL) -> None:
 
     lib.aprn_cql_execute.argtypes = [ctypes.c_char_p, ptr, ptr]
     lib.aprn_cql_execute.restype = ptr  # malloc'd; freed via aprn_free_string
+    lib.aprn_cql_execute_effects.argtypes = [ctypes.c_char_p, ptr, ptr,
+                                             ctypes.c_uint32]
+    lib.aprn_cql_execute_effects.restype = ptr
     lib.aprn_free_string.argtypes = [ptr]
     lib.aprn_free_string.restype = None
 
@@ -732,9 +735,39 @@ class Pipeline:
 # CQL
 # ============================================================================
 
+#: Effect names accepted by ``cql(effects=...)`` and their C ABI bits
+#: (``APRN_EFFECT_*`` in apeiron_c.h; spec v1.1 INT-02 / T17).
+EFFECTS = {
+    "session_graph": 0x01,   # changes the in-memory graph (PREDICT)
+    "labels": 0x02,          # replaces derived labels (COMMUNITY, MAPPER, HOMOLOGY)
+    "arena_write": 0x04,     # curation / DML on the arena
+    "file_export": 0x08,     # creates or overwrites a file (EXPORT ... INTO)
+}
+
+
+def effect_mask(effects) -> int:
+    """The C ABI bit mask for an iterable of effect names."""
+    if isinstance(effects, str):
+        raise TypeError("effects must be an iterable of names, not a string")
+    mask = 0
+    for name in effects:
+        bit = EFFECTS.get(str(name))
+        if bit is None:
+            raise ValueError(f"unknown effect {name!r}; expected one of "
+                             f"{', '.join(sorted(EFFECTS))}")
+        mask |= bit
+    return mask
+
+
 def cql(query: str, graph: Graph | None = None,
-       hnsw: Hnsw | None = None) -> str:
+       hnsw: Hnsw | None = None, effects=None) -> str:
     """Execute a CQL query string; returns the formatted result text.
+
+    ``effects`` (an iterable of names from ``EFFECTS``) limits what the
+    statement may change: one that may have any other effect is refused
+    before it runs, with an ``"Error: "`` reply. ``None`` (the default)
+    permits every effect, as before; an empty iterable allows inspection
+    only.
 
     ``graph`` may be ``None`` for HELP/STATS. Passing ``hnsw`` (created
     from the same arena the graph describes) wires the executor for the
@@ -748,7 +781,11 @@ def cql(query: str, graph: Graph | None = None,
     """
     gh = graph._handle if graph is not None else None
     hh = hnsw._handle if hnsw is not None else None
-    ptr = _lib().aprn_cql_execute(query.encode("utf-8"), gh, hh)
+    if effects is None:
+        ptr = _lib().aprn_cql_execute(query.encode("utf-8"), gh, hh)
+    else:
+        ptr = _lib().aprn_cql_execute_effects(query.encode("utf-8"), gh, hh,
+                                              effect_mask(effects))
     if ptr is None:
         raise _fail("aprn_cql_execute", query[:60])
     try:

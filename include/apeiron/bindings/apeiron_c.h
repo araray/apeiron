@@ -323,6 +323,26 @@ char* aprn_cql_execute(const char* query,
                        aprn_graph_t* graph,
                        aprn_hnsw_t* hnsw);
 
+/// Effect bits for aprn_cql_execute_effects (spec v1.1 INT-02 / T17); the
+/// values match apeiron::query::Effect.
+#define APRN_EFFECT_SESSION_GRAPH 0x01u  ///< changes the in-memory graph (PREDICT)
+#define APRN_EFFECT_LABELS        0x02u  ///< replaces derived labels (COMMUNITY, …)
+#define APRN_EFFECT_ARENA_WRITE   0x04u  ///< curation / DML on the arena
+#define APRN_EFFECT_FILE_EXPORT   0x08u  ///< creates or overwrites a file
+#define APRN_EFFECTS_NONE         0x00u  ///< inspection only
+#define APRN_EFFECTS_ALL          0x0Fu
+
+/// aprn_cql_execute with a permitted-effect mask: a statement that may have
+/// an effect outside `permitted_effects` is refused before it runs (the
+/// reply starts with "Error: " and names the missing effects), so a caller
+/// such as an agent can grant inspection only. aprn_cql_execute is this
+/// call with APRN_EFFECTS_ALL. Returns NULL (aprn_last_error set) for
+/// bits outside APRN_EFFECTS_ALL.
+char* aprn_cql_execute_effects(const char* query,
+                               aprn_graph_t* graph,
+                               aprn_hnsw_t* hnsw,
+                               uint32_t permitted_effects);
+
 /// Free a string returned by aprn_cql_execute.
 void aprn_free_string(char* str);
 

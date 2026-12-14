@@ -260,6 +260,15 @@ extern "C" {
                             hnsw: *mut aprn_hnsw_t)
                             -> *mut c_char;
 
+    /// `aprn_cql_execute` with a permitted-effect mask (`APRN_EFFECT_*`):
+    /// a statement with an effect outside the mask is refused before it
+    /// runs. NULL for bits outside `APRN_EFFECTS_ALL`.
+    pub fn aprn_cql_execute_effects(query: *const c_char,
+                                    graph: *mut aprn_graph_t,
+                                    hnsw: *mut aprn_hnsw_t,
+                                    permitted_effects: u32)
+                                    -> *mut c_char;
+
     /// Free a string returned by `aprn_cql_execute` (NULL is allowed).
     /// Mirrors `aprn_free_string` (apeiron_c.h:312).
     pub fn aprn_free_string(str: *mut c_char);

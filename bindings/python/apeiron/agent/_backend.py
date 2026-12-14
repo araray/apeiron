@@ -89,7 +89,14 @@ class ArenaBackend:
     """Read-only serving adapter for one arena file."""
 
     def __init__(self, arena_path, *, graph_k: int = 10,
-                 knn_rebuild_cap: int = 20000):
+                 knn_rebuild_cap: int = 20000, effects=()):
+        # Spec v1.1 INT-02: agent turns default to inspection. Anything a
+        # statement may change — the working graph, labels, the arena, a
+        # file — must be granted here by the caller (names from
+        # apeiron_native.ctypes_api.EFFECTS); the engine refuses the rest
+        # before running it. Checked now, so a bad name fails at once.
+        ap.effect_mask(effects)
+        self.effects = frozenset(str(e) for e in effects)
         self.path = str(arena_path)
         self._closed = False
         self._arena = ap.Arena(self.path, read_only=True, create=False)
@@ -392,9 +399,13 @@ class ArenaBackend:
     def cql(self, statement: str) -> str:
         """Execute one CQL statement; returns the executor's text reply.
 
+        Only the effects granted at construction are permitted; a
+        statement that may change anything else is refused before it runs.
+
         Failed statements come back as text starting with ``"Error: "``,
         exactly what the shell prints — the agent's validator loop keys on
         the same prefix.
         """
         self._check_open()
-        return ap.cql(statement, graph=self._graph, hnsw=self._hnsw)
+        return ap.cql(statement, graph=self._graph, hnsw=self._hnsw,
+                      effects=self.effects)

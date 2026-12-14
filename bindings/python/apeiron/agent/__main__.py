@@ -22,6 +22,8 @@ import asyncio
 import os
 import sys
 
+from apeiron_native.ctypes_api import EFFECTS
+
 from . import AgentError, ApeironAgent, ArenaBackend, NoLlmConfigured
 
 _CANNED_ENV = "APRN_AGENT_CQL"
@@ -45,6 +47,12 @@ def build_parser() -> argparse.ArgumentParser:
     ask.add_argument("--max-rounds", type=int, default=3, metavar="N",
                      help="translation attempts before giving up "
                           "(default: 3)")
+    ask.add_argument("--allow-effect", action="append", default=[],
+                     metavar="NAME", dest="effects",
+                     choices=sorted(EFFECTS),
+                     help="permit statements with this effect (repeatable): "
+                          + ", ".join(sorted(EFFECTS))
+                          + ". Default: inspection only")
     ask.add_argument("--llm-config", default=None, metavar="PATH",
                     help="llmcore configuration file (default: "
                          "llmcore's own lookup)")
@@ -65,7 +73,7 @@ def _canned_translator(cql: str):
 
 async def run_ask(args) -> int:
     question = " ".join(args.question).strip()
-    backend = ArenaBackend(args.arena)
+    backend = ArenaBackend(args.arena, effects=args.effects)
     agent = None
     try:
         canned = os.environ.get(_CANNED_ENV, "").strip()

@@ -19,6 +19,17 @@
 #include <unordered_map>
 #include <vector>
 
+// The C effect bits are the engine's own (query/AST.hpp).
+static_assert(APRN_EFFECT_SESSION_GRAPH ==
+              apeiron::query::effect_bit(apeiron::query::Effect::SessionGraph));
+static_assert(APRN_EFFECT_LABELS ==
+              apeiron::query::effect_bit(apeiron::query::Effect::Labels));
+static_assert(APRN_EFFECT_ARENA_WRITE ==
+              apeiron::query::effect_bit(apeiron::query::Effect::ArenaWrite));
+static_assert(APRN_EFFECT_FILE_EXPORT ==
+              apeiron::query::effect_bit(apeiron::query::Effect::FileExport));
+static_assert(APRN_EFFECTS_ALL == apeiron::query::kAllEffects);
+
 // ============================================================================
 // Thread-local error buffer
 // ============================================================================
@@ -447,7 +458,18 @@ void aprn_pipeline_destroy(aprn_pipeline_t* pipeline) {
 char* aprn_cql_execute(const char* query,
                        aprn_graph_t* graph,
                        aprn_hnsw_t* hnsw) {
+    return aprn_cql_execute_effects(query, graph, hnsw, APRN_EFFECTS_ALL);
+}
+
+char* aprn_cql_execute_effects(const char* query,
+                               aprn_graph_t* graph,
+                               aprn_hnsw_t* hnsw,
+                               uint32_t permitted_effects) {
     clear_error();
+    if (permitted_effects & ~static_cast<uint32_t>(APRN_EFFECTS_ALL)) {
+        set_error("unknown effect bits in permitted_effects");
+        return nullptr;
+    }
     if (!query) {
         set_error("NULL query");
         return nullptr;
@@ -602,6 +624,10 @@ char* aprn_cql_execute(const char* query,
             // "No embedding provider available" (see Executor::exec_search).
         }
 
+        // Checked before dispatch: a statement whose effects fall outside
+        // the mask is refused with an "Error: " reply and changes nothing.
+        ctx.permitted_effects =
+            static_cast<apeiron::query::EffectMask>(permitted_effects);
         apeiron::query::Executor executor(ctx);
         auto result = executor.run(query);
         auto formatted = result.format();
