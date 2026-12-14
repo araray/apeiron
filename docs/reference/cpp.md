@@ -47,7 +47,7 @@ Look for `persisted to TopologyComponent` on the first run. The second reads the
 | `persist_edges()` | Explicitly saves the whole working graph, predictions included, and makes it the committed relations |
 | `forget_entity(eid)` | Re-indexes the session after a destroyed entity; false when alive or no node |
 
-Set `graph_k`, `embed_cmd`, `snippet_max_len`, `homology_sample_cap`, `graph_rerank_weight`, `physarum` and `community` on the options before opening. The C++ API does not automatically read the CLI's TOML file.
+Set `graph_k`, `embed_cmd`, `snippet_max_len`, `homology_sample_cap`, `graph_rerank_weight`, `graph_rerank_predicted_bonus` (0 by default), `physarum` and `community` on the options before opening. The C++ API does not automatically read the CLI's TOML file.
 
 `query::parse` yields a statement or a parse error. `Executor::run` parses and executes. `execute` accepts a parsed statement. Inspect `success` before using `data`. The formatted view limits node and edge tables to 50 entries and proposal lists to 20. For complete data use [the result variant](../../include/apeiron/query/Executor.hpp).
 

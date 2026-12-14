@@ -117,7 +117,7 @@ Default `k=10`. Embeds the string, searches HNSW and translates entity IDs to gr
 NEAREST 0 k=5
 ```
 
-Default `k=5`. A session uses the selected node's vector, excludes self and returns up to `k` rows. With positive `query.graph_rerank_weight` it retrieves a wider candidate set and sorts by adjusted distance. Weight 0 disables the bonus. The graph-only fallback takes the first adjacent entries. The C ABI callback can include the query node. Use `SELECT` for community labels, since the index-backed `NEAREST` row builder leaves that column at its default.
+Default `k=5`. A session uses the selected node's vector, excludes self and returns up to `k` rows. With positive `query.graph_rerank_weight` it retrieves a wider candidate set and sorts by adjusted distance, favouring observed links. Predicted links earn nothing unless `query.graph_rerank_predicted_bonus` is set. Weight 0 disables the bonus. The graph-only fallback takes the first adjacent entries. The C ABI callback can include the query node. Use `SELECT` for community labels, since the index-backed `NEAREST` row builder leaves that column at its default.
 
 ![A predicted link promotes a candidate by subtracting a bonus from the sorting distance.](assets/rerank.svg)
 

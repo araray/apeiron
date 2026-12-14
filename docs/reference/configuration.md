@@ -75,6 +75,7 @@ An attached HNSW index uses the persisted header. Rebuild into a fresh arena to 
 | `query.snippet_max_len` | 120 | `SEARCH` byte budget including ellipsis. Values below 3 skip truncation. |
 | `query.homology_sample_cap` | 500 | Maximum automatic sample. A positive explicit `sample` uses its own clamp. |
 | `query.graph_rerank_weight` | 0.15 | Bonus strength for index-backed `NEAREST`. Use 0 to disable. |
+| `query.graph_rerank_predicted_bonus` | 0.0 | Bonus a predicted (`PREDICT`) link earns in that rerank. Observed links earn 0.5. Set 1.0 only to reproduce results from before this default. |
 | `query.deadline_ms` | 0 | Per-statement time limit in milliseconds for `PREDICT`, `PATHFIND`, `HOMOLOGY` and `COMMUNITY`; 0 means none. A statement past its deadline fails and publishes nothing it did not finish. `HOMOLOGY` keeps its exact H0. Use work limits such as `max_work=` and `iterations=` for reproducible runs, because where a deadline lands depends on the machine. |
 | `tui.command_history_lines` | 4 | Recent history entries, minimum 1. Prompts and responses are separate entries. |
 | `tui.refresh_rate_ms` | 16 | Dashboard redraw interval in milliseconds (`tui` and the shell's `:tui`) |

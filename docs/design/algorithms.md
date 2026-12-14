@@ -37,9 +37,9 @@ Sums run in double precision in ascending `x` order. A shared neighbor with rela
 
 **Why rerank?** Inserting a topical shortcut into the navigation index would change the search paths used for unrelated queries. [GraphReranker](../../include/apeiron/core/GraphReranker.hpp) instead changes the ordering of an already retrieved candidate set.
 
-![Candidate C moves from third to first when a predicted link subtracts 0.15 from its sort key.](../assets/rerank.svg)
+![Under the legacy setting, candidate C moves from third to first when a predicted link subtracts 0.15 from its sort key.](../assets/rerank.svg)
 
-For positive weight `w` the executor requests `max(k, ef_search)` candidates in an indexed session. The session asks for one extra hit to remove self. The sort key is `distance − w × bonus`. A predicted link has bonus 1, another direct link 0.5 and no link 0. The example uses `w=0.15`. Candidate C's distance stays 0.290 while its sort key becomes 0.140. Ties preserve incoming order. The final list takes at most k entries.
+For positive weight `w` the executor requests `max(k, ef_search)` candidates in an indexed session. The session asks for one extra hit to remove self. The sort key is `distance − w × bonus`. An observed direct link (original, kNN, Physarum or manual) has bonus 0.5, and no link has bonus 0. A predicted link from `PREDICT` also has bonus 0 by default, because a hypothesis is not evidence for the answer it would promote. `query.graph_rerank_predicted_bonus = 1.0` restores the earlier behaviour for reproduction. The figure shows that legacy setting with `w=0.15`: candidate C's distance stays 0.290 while its sort key becomes 0.140. By default C keeps its place. Ties preserve incoming order. The final list takes at most k entries.
 
 This applies to `NEAREST`. Text `SEARCH` and binary `query` use the index directly. A graph bonus cannot retrieve an item outside the candidate set.
 
