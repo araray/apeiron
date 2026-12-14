@@ -121,6 +121,7 @@ Resolve each entity's citation from the [lineage companion](../guides/ingestion.
 aprn index PATH MATRIX [--config FILE]
 aprn query PATH MATRIX [-k N | --k N] [--exact] [--json] [--config FILE]
 aprn recall PATH [-k N] [--ef A,B,...] [--samples N] [--seed S] [--json]
+aprn graph-quality PATH [-k N] [--samples N] [--seed S] [--json]
 ```
 
 Both expect an existing arena and the [binary matrix format](../guides/ingestion.md#binary-matrices). `index` allocates one entity per row, appends contiguous vector bytes and publishes a new canonical base and dimension. It creates no text. Compare the reported inserted count with the input row count. Allocation and capacity warnings can accompany partial success.
@@ -130,6 +131,24 @@ Both expect an existing arena and the [binary matrix format](../guides/ingestion
 With `--json`, the index preamble is suppressed and each query row prints one compact JSON object on standard output (NDJSON when the matrix holds several rows), using the same `columns`/`rows`/`message` schema as [`cql --json`](#cql). Rows carry **entity IDs** and distances.
 
 `recall` measures the stored index against exact search. Queries are `--samples` live entities (default 200; 0 means all) drawn with `--seed` (default 1). Each query excludes itself on both sides, so a duplicate still counts as a neighbor. For each beam in `--ef` (default 16,32,64,128) it prints recall@k, the worst query's recall, distance evaluations per query and underfilled queries. These are reproducible. Wall-clock latency is printed separately because it depends on the host. A missed neighbor is shown as a witness: the query, the lost entity, its exact rank and distance. The report also names the index's neighbor selection, how many nodes are reachable at layer zero from the entry point, and whether the link lists are sound: within their caps, no self links, no repeated or missing targets. `--json` prints the same report as one object.
+
+`graph-quality` measures the arena's graph rather than its index. The structural part reads the visible view:
+
+- nodes, arcs and logical edges (a symmetric pair counts once, a one-sided arc once) and suppressed relations;
+- density 2m / [n(n−1)] over logical edges, printed as null with a reason below two nodes;
+- connected components and the largest one;
+- the isolate fraction (no arcs in or out);
+- degree quantiles, and the share of arcs held by the top 1% of nodes;
+- edge-length quantiles.
+
+The row part compares each sampled node's geometric row with its exact `-k` nearest other entities (default 10). The row is the node's HNSW relations, visible or suppressed. For each stratum the report gives mean and minimum recall, mean Jaccard, and the worst row as a witness. Up to `--samples` rows are drawn per stratum (default 50) with `--seed` (default 1), so a report repeats exactly. The strata are:
+
+- `random`: every row;
+- `high_degree`: the top tenth by degree;
+- `low_density`: the top tenth by the row's longest geometric edge;
+- `newly_ingested`: the top tenth by entity ID.
+
+`multilingual` is reported as unavailable because the arena records no language per row. Resampling by document family is reported as unavailable because no family IDs are stored. Comparing derived communities and bridge candidates against the exact graph is not part of the report yet. `--json` prints one object.
 
 ## graph
 
