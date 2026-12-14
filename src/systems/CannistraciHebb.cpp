@@ -30,8 +30,8 @@ constexpr uint32_t kParallelPredictMinNodes = 128;
 /// distinct neighbors, no self-loops, in CSR form. Built once per scan;
 /// read concurrently by workers.
 struct Projection {
-    std::vector<uint32_t> offsets;  ///< n + 1 entries
-    std::vector<uint32_t> adj;
+    std::vector<uint32_t> offsets{};  ///< n + 1 entries
+    std::vector<uint32_t> adj{};
     bool stopped = false;           ///< The control stopped the build
 
     [[nodiscard]] uint32_t degree(uint32_t z) const noexcept {
