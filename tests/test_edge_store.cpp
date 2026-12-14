@@ -755,6 +755,101 @@ TEST_F(EdgeStoreTest, ReadOnlyOpenOfLegacyArenaNeverMigrates) {
 }
 
 // ---------------------------------------------------------------------------
+// Projection selection (spec v1.1 S1-12): opening derives nothing it was
+// not asked for; a stored view is used as stored
+// ---------------------------------------------------------------------------
+
+TEST_F(EdgeStoreTest, ReadOnlyLegacyOpenDefersDerivationUntilAsked) {
+    zero_edge_fields();
+    ingest_document(nullptr, false);
+    arena_->flush();
+    arena_.reset();
+
+    ArenaSession::Options ropts;
+    ropts.read_only = true;
+    auto session = ArenaSession::open(arena_file_.string(), ropts);
+    ASSERT_TRUE(session.has_value());
+    EXPECT_EQ(session->graph_source(), ArenaSession::GraphSource::Derived);
+    EXPECT_TRUE(session->graph_deferred());
+    EXPECT_NE(session->graph_source_detail().find("built on first use"), std::string::npos);
+    const uint64_t revision_at_open = session->identity().graph_revision;
+
+    // Index, vector and text reads never derive the graph.
+    const EntityId first = session->live_entities().front();
+    const float* vec = session->get_vector(first);
+    ASSERT_NE(vec, nullptr);
+    EXPECT_FALSE(session->hnsw().search(vec, 3).empty());
+    EXPECT_FALSE(session->get_text(0).empty());
+    query::Executor exec(session->executor_context());
+    EXPECT_TRUE(exec.run("HELP").success);
+    EXPECT_TRUE(session->graph_deferred());
+    EXPECT_EQ(session->identity().graph_revision, revision_at_open);
+
+    // The first statement that reads the graph derives it before
+    // admission: its generation names the derived state.
+    const auto stats = exec.run("STATS");
+    ASSERT_TRUE(stats.success);
+    EXPECT_FALSE(session->graph_deferred());
+    EXPECT_EQ(stats.generation, session->identity().generation);
+    EXPECT_GT(session->graph().num_edges(), 0u);
+
+    // The same projection as asking for graph() directly.
+    auto direct = ArenaSession::open(arena_file_.string(), ropts);
+    ASSERT_TRUE(direct.has_value());
+    EXPECT_TRUE(snapshots_equal(snapshot_edges(direct->graph()),
+                                snapshot_edges(session->graph())));
+}
+
+TEST_F(EdgeStoreTest, PinAndIntrospectionDeriveFirst) {
+    zero_edge_fields();
+    ingest_document(nullptr, false);
+    arena_->flush();
+    arena_.reset();
+
+    ArenaSession::Options ropts;
+    ropts.read_only = true;
+    auto pinned_first = ArenaSession::open(arena_file_.string(), ropts);
+    ASSERT_TRUE(pinned_first.has_value());
+    const auto pin = pinned_first->pin();
+    ASSERT_NE(pin, nullptr);
+    EXPECT_FALSE(pinned_first->graph_deferred());
+    EXPECT_EQ(pin->identity().graph_revision, pinned_first->identity().graph_revision);
+
+    auto introspected = ArenaSession::open(arena_file_.string(), ropts);
+    ASSERT_TRUE(introspected.has_value());
+    const auto json = introspected->introspect_json("test");
+    EXPECT_FALSE(introspected->graph_deferred());
+    EXPECT_EQ(json.find("\"edges\":0,"), std::string::npos) << json;
+}
+
+TEST_F(EdgeStoreTest, StoredViewIsUsedAsStoredWithoutReconstruction) {
+    // A committed store holding one manual link and nothing else: any
+    // k-NN reconstruction would add HNSW edges next to it.
+    ingest_document(nullptr, false);
+    core::Graph g(static_cast<uint32_t>(arena_->entities().count()));
+    ASSERT_TRUE(g.add_edge(0, 1, 1.0f, 1.0f, core::EdgeType::Manual));
+    ASSERT_TRUE(core::EdgeStore::save_graph(*arena_, g).ok);
+    arena_->flush();
+    arena_.reset();
+
+    for (const bool read_only : {true, false}) {
+        SCOPED_TRACE(read_only);
+        ArenaSession::Options opts;
+        opts.read_only = read_only;
+        auto session = ArenaSession::open(arena_file_.string(), opts);
+        ASSERT_TRUE(session.has_value());
+        EXPECT_EQ(session->graph_source(), ArenaSession::GraphSource::Loaded);
+        EXPECT_FALSE(session->graph_deferred());
+        query::Executor exec(session->executor_context());
+        ASSERT_TRUE(exec.run("STATS").success);
+        EXPECT_EQ(session->graph().num_edges(), 2u);  // one pair, two half-edges
+        session->graph().for_each_edge([](uint32_t, const core::HalfEdge& e) {
+            EXPECT_EQ(e.type, core::EdgeType::Manual);
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Graph duplicate-edge guard (T2-11 precondition)
 // ---------------------------------------------------------------------------
 
