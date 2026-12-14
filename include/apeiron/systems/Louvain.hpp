@@ -39,6 +39,7 @@
 
 #pragma once
 
+#include "apeiron/core/OpControl.hpp"
 #include "apeiron/core/Graph.hpp"
 
 #include <cstdint>
@@ -61,6 +62,11 @@ struct LouvainConfig {
     /// RNG seed for the node visit order (splitmix64 stream). The same seed
     /// on the same graph always yields the same partition.
     uint64_t seed = 0;
+
+    /// Stop token and deadline (spec ARC-03), checked before every
+    /// local-moving pass. A stopped run sets stop_reason; its labels are
+    /// not a result and callers must not apply them.
+    core::OpControl control{};
 };
 
 // ---- Result -----------------------------------------------------------------
@@ -79,6 +85,9 @@ struct LouvainResult {
 
     /// Aggregation levels performed (0 = one local-moving level sufficed).
     uint32_t levels = 0;
+
+    /// None unless config.control stopped the run.
+    core::StopReason stop_reason = core::StopReason::None;
 };
 
 // ---- Computation API --------------------------------------------------------

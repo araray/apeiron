@@ -44,6 +44,7 @@
 
 #pragma once
 
+#include "apeiron/core/OpControl.hpp"
 #include "apeiron/core/EventLog.hpp"
 #include "apeiron/core/Graph.hpp"
 
@@ -77,6 +78,11 @@ struct CannistraciHebbConfig {
     /// Every worker count yields the same proposals, order, counters and
     /// status (the merge is in source order; see the top-k contract above).
     uint32_t threads = 0;
+
+    /// Stop token and deadline (spec ARC-03). A stopped scan returns
+    /// status Stopped with no proposals and inserts nothing. Unlike
+    /// max_work, where it lands is not reproducible.
+    core::OpControl control{};
 };
 
 // ---- Proposed link ----------------------------------------------------------
@@ -94,10 +100,16 @@ struct ProposedLink {
 enum class PredictStatus : uint8_t {
     Complete,  ///< Every candidate examined; proposals are the exact top-k
     Partial,   ///< max_work reached; sources [next_source, n) unexamined
+    Stopped,   ///< Cancelled or past its deadline (stop_reason); no proposals
 };
 
 [[nodiscard]] constexpr const char* predict_status_name(PredictStatus s) noexcept {
-    return s == PredictStatus::Complete ? "complete" : "partial";
+    switch (s) {
+    case PredictStatus::Partial: return "partial";
+    case PredictStatus::Stopped: return "stopped";
+    case PredictStatus::Complete: break;
+    }
+    return "complete";
 }
 
 /// Result of a link prediction run.
@@ -127,6 +139,9 @@ struct CannistraciHebbResult {
 
     /// The score's algorithm id.
     const char* algorithm = kLegacyCnAlgorithmId;
+
+    /// Why the scan stopped early (status Stopped); None otherwise.
+    core::StopReason stop_reason = core::StopReason::None;
 };
 
 // ---- Cannistraci-Hebb System ------------------------------------------------

@@ -21,6 +21,7 @@
 
 #pragma once
 
+#include "apeiron/core/OpControl.hpp"
 #include "apeiron/query/AST.hpp"
 #include "apeiron/core/ComponentRegistry.hpp"
 #include "apeiron/core/EventLog.hpp"
@@ -318,6 +319,14 @@ struct ExecutorContext {
     /// session curate the arena but not create files. Default: all.
     EffectMask permitted_effects = kAllEffects;
 
+    /// Stop token and per-statement deadline (spec ARC-03). Each statement
+    /// gets a fresh OpControl: `stop`, and a deadline `deadline_ms` after
+    /// it starts (0 = none). PREDICT, PATHFIND, HOMOLOGY and COMMUNITY
+    /// check it; a stopped statement fails, publishes nothing it did not
+    /// finish (HOMOLOGY keeps completed grades) and names the reason.
+    std::stop_token stop{};
+    uint64_t deadline_ms = 0;
+
     /// Graph-structure rerank weight for NEAREST (T1B-11 CH→HNSW feedback
     /// loop): adjusted score = distance − weight·bonus(edge type from
     /// the query node), Hallucinated links weighted highest. Wired from
@@ -457,6 +466,9 @@ public:
 
 private:
     ExecutorContext ctx_;
+
+    /// The running statement's control (set by execute()).
+    core::OpControl op_{};
 
     // -- Per-statement executors ----------------------------------------------
 

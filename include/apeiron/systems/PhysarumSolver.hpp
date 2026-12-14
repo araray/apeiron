@@ -47,6 +47,7 @@
 
 #include "apeiron/core/EventLog.hpp"
 #include "apeiron/core/Graph.hpp"
+#include "apeiron/core/OpControl.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -70,6 +71,10 @@ struct PhysarumConfig {
     uint32_t cg_max_iterations = 0;    ///< Inner budget (0 = 20·n + 1000)
     double   max_length_range = 1e12;  ///< Refuse wider length ranges
     float    conductivity_threshold = 0.01f; ///< "Alive" diagnostic cutoff
+
+    /// Stop token and deadline (spec ARC-03), checked after each linear
+    /// solve. A stopped solve returns status Stopped with no route or field.
+    core::OpControl control{};
 };
 
 // ---- Result --------------------------------------------------------------------------
@@ -84,6 +89,7 @@ enum class PathStatus : uint8_t {
     NumericalFailure,  ///< Inner solve failed, non-finite or unbalanced
     InvalidInput,      ///< Endpoint out of range, bad length, bad config
     RouteDisconnected, ///< Converged field yields no forward route
+    Stopped,           ///< Cancelled or past its deadline (stop_reason)
 };
 
 /// Stable lowercase name ("found", "no_path", ...).
@@ -118,6 +124,7 @@ struct PhysarumResult {
     bool     converged = false;
     double   conservation_error = 0.0;///< Last normalized ‖Bq − b‖∞
     uint32_t clipped = 0;             ///< Clip events across all updates
+    core::StopReason stop_reason = core::StopReason::None;  ///< Status Stopped only
 
     [[nodiscard]] bool ok() const noexcept {
         return status == PathStatus::Found || status == PathStatus::Identical;

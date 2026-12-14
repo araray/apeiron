@@ -179,6 +179,7 @@ struct Filtration {
     bool truncated = false;         ///< The edge cap dropped a grade.
     float first_excluded = kInfiniteBar;  ///< Smallest dropped distance.
     std::string error;              ///< Non-empty: invalid input.
+    bool stopped = false;           ///< The control stopped the build.
 };
 
 /// Build and sort the edge filtration (shared by the report and
@@ -194,7 +195,8 @@ struct Filtration {
 [[nodiscard]] Filtration build_edge_filtration(
     const std::function<float(uint32_t, uint32_t)>& distance_fn,
     uint32_t n,
-    const HomologyConfig& config) {
+    const HomologyConfig& config,
+    core::OpMeter* meter = nullptr) {
     Filtration filt;
     if (config.max_edges == 0) {
         filt.error = "max_edges is zero";
@@ -205,6 +207,10 @@ struct Filtration {
     std::priority_queue<FiltEdge> retained;
     for (uint32_t i = 0; i < n; ++i) {
         for (uint32_t j = i + 1; j < n; ++j) {
+            if (meter && meter->tick()) {
+                filt.stopped = true;
+                return filt;
+            }
             float d = distance_fn(i, j);
             if (std::isnan(d) || d < 0.0f) {
                 filt.error = "invalid distance between " + std::to_string(i) +
@@ -359,7 +365,9 @@ static std::vector<PersistenceInterval> compute_dim1(
     const std::vector<FiltEdge>& edges,
     uint32_t n,
     float max_threshold,
-    uint32_t max_triangles) {
+    uint32_t max_triangles,
+    core::OpMeter& meter,
+    bool& stopped) {
 
     std::vector<PersistenceInterval> intervals;
 
@@ -390,6 +398,10 @@ static std::vector<PersistenceInterval> compute_dim1(
         for (uint32_t a = 0; a < n; ++a) {
             const auto& fa = fwd[a];
             for (std::size_t bi = 0; bi < fa.size(); ++bi) {
+                if (meter.tick()) {
+                    stopped = true;
+                    return {};
+                }
                 const uint32_t b = fa[bi];
                 const auto& fb = fwd[b];
                 auto x = fa.begin() + static_cast<std::ptrdiff_t>(bi) + 1;
@@ -488,6 +500,10 @@ static std::vector<PersistenceInterval> compute_dim1(
         uint32_t simplex_idx = n + num_edges + ti;
         auto& t = triangles[ti];
 
+        if (meter.tick()) {
+            stopped = true;
+            return {};
+        }
         // Boundary of triangle (a,b,c) = edge_ab ⊕ edge_ac ⊕ edge_bc
         Z2Column boundary;
         boundary.insert(n + t.edge_01);  // edge (a,b)
@@ -578,6 +594,7 @@ const char* homology_status_name(HomologyStatus s) noexcept {
     case HomologyStatus::Truncated:    return "truncated";
     case HomologyStatus::H1Refused:    return "h1_refused";
     case HomologyStatus::InvalidInput: return "invalid_input";
+    case HomologyStatus::Stopped:      return "stopped";
     }
     return "unknown";
 }
@@ -600,8 +617,17 @@ PersistenceReport compute_persistence_report(
         return rep;
     }
 
-    // Step 1: the edge filtration, cut at a whole grade.
-    Filtration filt = build_edge_filtration(distance_fn, n, config);
+    // Step 1: the edge filtration, cut at a whole grade. A stop here
+    // publishes nothing (ARC-03).
+    core::OpMeter meter(config.control);
+    Filtration filt = build_edge_filtration(distance_fn, n, config, &meter);
+    if (filt.stopped) {
+        rep.status = HomologyStatus::Stopped;
+        rep.stop_reason = meter.reason();
+        rep.detail = std::string{"stopped ("} + core::stop_reason_name(meter.reason()) +
+                     ") while building the filtration; nothing published";
+        return rep;
+    }
     if (!filt.error.empty()) {
         rep.status = HomologyStatus::InvalidInput;
         rep.detail = filt.error;
@@ -624,8 +650,13 @@ PersistenceReport compute_persistence_report(
     auto dim0 = compute_dim0(edges, n, threshold);
 
     // Step 3: dimension 1, only when EVERY triangle fits (count first).
+    // A stop from here on keeps H0 (exact over the completed filtration)
+    // and drops H1, like a refusal.
     std::vector<PersistenceInterval> dim1;
-    if (config.max_dimension >= 1 && n >= 3) {
+    bool h1_stopped = false;
+    if (config.max_dimension >= 1 && n >= 3 && meter.check_now()) {
+        h1_stopped = true;
+    } else if (config.max_dimension >= 1 && n >= 3) {
         const uint64_t cap = config.max_triangles;
         const float r = threshold > 0.0f ? threshold : kInfiniteBar;
         // Preflight a zero limit: no enumeration at all (count saturates
@@ -653,9 +684,18 @@ PersistenceReport compute_persistence_report(
                          " or a smaller sample. H0 is exact." +
                          (filt.truncated ? " " + rep.detail : std::string{});
         } else {
-            dim1 = compute_dim1(edges, n, threshold, config.max_triangles);
-            rep.triangles = rep.triangles_counted;
+            dim1 = compute_dim1(edges, n, threshold, config.max_triangles, meter,
+                                h1_stopped);
+            if (!h1_stopped) rep.triangles = rep.triangles_counted;
         }
+    }
+    if (h1_stopped) {
+        dim1.clear();
+        rep.status = HomologyStatus::Stopped;
+        rep.stop_reason = meter.reason();
+        rep.detail = std::string{"stopped ("} + core::stop_reason_name(meter.reason()) +
+                     ") during H1; H0 is exact through radius " +
+                     std::to_string(threshold) + ", H1 was not published";
     }
 
     // Combine; a total order keeps equal-birth bars deterministic.
@@ -722,7 +762,9 @@ std::vector<float> compute_dim0_merge_heights(
 
     // Same filtration as compute_persistence (bounded heap, whole-grade
     // cut, threshold). Invalid distances leave every height infinite.
-    const Filtration filt = build_edge_filtration(distance_fn, n, config);
+    core::OpMeter meter(config.control);
+    const Filtration filt = build_edge_filtration(distance_fn, n, config, &meter);
+    if (filt.stopped) return {};
     if (!filt.error.empty()) return heights;
 
     // Replay the merges in filtration order, attributing each merge height

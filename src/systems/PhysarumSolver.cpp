@@ -36,6 +36,7 @@ const char* path_status_name(PathStatus s) noexcept {
     case PathStatus::NumericalFailure:  return "numerical_failure";
     case PathStatus::InvalidInput:      return "invalid_input";
     case PathStatus::RouteDisconnected: return "route_disconnected";
+    case PathStatus::Stopped:           return "stopped";
     }
     return "unknown";
 }
@@ -406,8 +407,19 @@ PhysarumResult PhysarumSolver::solve_impl(const core::Graph& graph,
         return true;
     };
 
+    // ARC-03: checked after each linear solve; a stop publishes nothing.
+    core::OpMeter meter(cfg.control);
+    auto stopped = [&]() {
+        r.stop_reason = meter.reason();
+        return fail(PathStatus::Stopped,
+                    std::string{"stopped ("} + core::stop_reason_name(meter.reason()) +
+                        ") after " + std::to_string(r.iterations_done) +
+                        " updates; no route or field published");
+    };
+
     uint32_t stable = 0;
     for (uint32_t it = 0; it < cfg.iterations; ++it) {
+        if (meter.check_now()) return stopped();
         if (!solve_field()) return fail(PathStatus::NumericalFailure, r.detail);
         double change = 0.0, dmax = 0.0;
         for (std::size_t e = 0; e < m; ++e) {

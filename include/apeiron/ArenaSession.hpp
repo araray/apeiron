@@ -102,6 +102,10 @@ public:
         /// (query.graph_rerank_weight; 0 disables NEAREST rerank).
         float graph_rerank_weight = core::kDefaultGraphRerankWeight;
 
+        /// ExecutorContext::deadline_ms (query.deadline_ms): per-statement
+        /// deadline for PREDICT, PATHFIND, HOMOLOGY and COMMUNITY; 0 = none.
+        uint64_t deadline_ms = 0;
+
         /// Base Physarum config for PATHFIND (physarum.* config keys).
         systems::PhysarumConfig physarum;
 

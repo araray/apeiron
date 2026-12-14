@@ -295,12 +295,17 @@ LouvainResult louvain(const core::Graph& graph, const LouvainConfig& cfg) {
     std::iota(comm.begin(), comm.end(), 0u);
     Splitmix64 rng(cfg.seed);
     uint32_t levels = 0;
+    core::OpMeter meter(cfg.control);
 
     for (;;) {
         // Phase 1: local moving on the current level.
         Sigmas s = compute_sigmas(cur, comm);
         double q = modularity(cur, s);
         for (uint32_t pass = 0; pass < cfg.max_iterations; ++pass) {
+            if (meter.check_now()) {
+                res.stop_reason = meter.reason();
+                return res;  // singleton labels: not a result (see header)
+            }
             const uint32_t moves = local_pass(cur, comm, s, rng);
             if (moves == 0) break;
             const double q2 = modularity(cur, s);

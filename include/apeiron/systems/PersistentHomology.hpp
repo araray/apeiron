@@ -24,6 +24,7 @@
 
 #pragma once
 
+#include "apeiron/core/OpControl.hpp"
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -101,6 +102,12 @@ struct HomologyConfig {
     float    max_threshold = -1.0f;   ///< Max filtration value (-1 = auto from data)
     uint32_t max_edges     = 500000;  ///< Safety limit on edges to process
     uint32_t max_triangles = 200000;  ///< Safety limit on triangles to enumerate
+
+    /// Stop token and deadline (spec ARC-03), checked every 4,096 pairs,
+    /// triangles or column steps. Stopped while building the filtration:
+    /// nothing is published. Stopped later: H0 (already exact) is kept and
+    /// H1 is dropped, with status Stopped.
+    core::OpControl control{};
 };
 
 // ---- Grade-complete reporting (spec v1.1 TDA-01, T01, wave 18) ---------------
@@ -127,6 +134,7 @@ enum class HomologyStatus : uint8_t {
     Truncated,    ///< Exact through completed_radius (edge cap), then stopped
     H1Refused,    ///< H0 exact; H1 refused, its triangles exceed the cap
     InvalidInput, ///< A NaN or negative distance, or a zero cap
+    Stopped,      ///< Cancelled or past its deadline (stop_reason); see config
 };
 
 [[nodiscard]] const char* homology_status_name(HomologyStatus s) noexcept;
@@ -142,6 +150,7 @@ struct PersistenceReport {
     uint64_t triangles = 0;           ///< Triangles reduced (0 when refused)
     uint64_t triangles_counted = 0;   ///< Saturated count (cap + 1 when over)
     float    suggested_radius = 0.0f; ///< H1Refused: largest radius that fits
+    core::StopReason stop_reason = core::StopReason::None;  ///< Status Stopped only
 };
 
 /// Compute persistence with the grade-complete contract above. Infinite
@@ -208,7 +217,8 @@ struct PersistenceReport {
 /// @param n            Number of points.
 /// @param config       Computation parameters (filtration building matches
 ///                     compute_persistence exactly).
-/// @returns            Merge height per point (size n).
+/// @returns            Merge height per point (size n); EMPTY when
+///                     config.control stopped the build (nothing to save).
 [[nodiscard]] std::vector<float> compute_dim0_merge_heights(
     const std::function<float(uint32_t, uint32_t)>& distance_fn,
     uint32_t n,

@@ -32,6 +32,7 @@ constexpr uint32_t kParallelPredictMinNodes = 128;
 struct Projection {
     std::vector<uint32_t> offsets;  ///< n + 1 entries
     std::vector<uint32_t> adj;
+    bool stopped = false;           ///< The control stopped the build
 
     [[nodiscard]] uint32_t degree(uint32_t z) const noexcept {
         return offsets[z + 1] - offsets[z];
@@ -46,10 +47,11 @@ struct Projection {
 
 /// Collapse every node's adjacency (both stored orientations count: an
 /// edge u→v makes u and v neighbors) into sorted distinct neighbor sets.
-Projection build_projection(const core::Graph& graph) {
+Projection build_projection(const core::Graph& graph, core::OpMeter* meter = nullptr) {
     const uint32_t n = graph.num_nodes();
     std::vector<std::vector<uint32_t>> sets(n);
     for (uint32_t u = 0; u < n; ++u) {
+        if (meter && meter->tick()) return Projection{.stopped = true};
         for (const auto& e : graph.neighbors(u)) {
             const uint32_t v = e.target;
             if (v == u || v >= n) continue;  // self-loop / corrupt
@@ -60,6 +62,7 @@ Projection build_projection(const core::Graph& graph) {
     Projection proj;
     proj.offsets.assign(static_cast<std::size_t>(n) + 1, 0);
     for (uint32_t u = 0; u < n; ++u) {
+        if (meter && meter->tick()) return Projection{.stopped = true};
         auto& s = sets[u];
         std::sort(s.begin(), s.end());
         s.erase(std::unique(s.begin(), s.end()), s.end());
@@ -114,6 +117,7 @@ struct NodeScan {
     uint32_t candidates = 0;            ///< Candidate pairs (i, j>i)
     uint32_t above = 0;                 ///< Of those, at or above threshold
     std::vector<ProposedLink> best;     ///< Its own top-k (heap order)
+    bool stopped = false;               ///< The control stopped it mid-scan
 };
 
 /// Per-worker scratch.
@@ -142,7 +146,7 @@ struct Scratch {
 /// Scan source i: candidates are j > i joined to i by a 2-path and not
 /// adjacent to i, visited in ascending j.
 NodeScan scan_source(const Projection& proj, uint32_t i, float threshold,
-                     std::size_t k, Scratch& sc) {
+                     std::size_t k, Scratch& sc, core::OpMeter& meter) {
     NodeScan rec;
     const uint32_t n = static_cast<uint32_t>(proj.offsets.size() - 1);
     const uint32_t adjacent = sc.next_pair(n);
@@ -161,6 +165,10 @@ NodeScan scan_source(const Projection& proj, uint32_t i, float threshold,
     rec.candidates = static_cast<uint32_t>(sc.candidates.size());
     auto degree = [&proj](uint32_t z) { return proj.degree(z); };
     for (const uint32_t j : sc.candidates) {
+        if (meter.tick()) {  // ARC-03: at most every 4,096 candidate visits
+            rec.stopped = true;
+            return rec;
+        }
         const float s = legacy_cn_score(proj.begin(i), proj.end(i), proj.begin(j),
                                         proj.end(j), degree, sc.cn);
         if (s >= threshold) {
@@ -212,7 +220,22 @@ CannistraciHebbResult CannistraciHebbSystem::predict(const core::Graph& graph) c
     // Zero means zero: no proposals wanted, nothing scanned.
     if (config_.max_proposals == 0 || n == 0) return result;
 
-    const Projection proj = build_projection(graph);
+    // ARC-03: the projection is the scan's big allocation; check while
+    // building it, not only once scanning starts.
+    core::OpMeter build_meter(config_.control);
+    if (build_meter.check_now()) {
+        result.status = PredictStatus::Stopped;
+        result.stop_reason = build_meter.reason();
+        result.next_source = 0;
+        return result;
+    }
+    const Projection proj = build_projection(graph, &build_meter);
+    if (proj.stopped) {
+        result.status = PredictStatus::Stopped;
+        result.stop_reason = build_meter.reason();
+        result.next_source = 0;
+        return result;
+    }
     for (uint32_t z = 0; z < n; ++z) {
         const uint64_t d = proj.degree(z);
         result.wedge_estimate += d * (d - (d > 0 ? 1 : 0)) / 2;
@@ -224,6 +247,8 @@ CannistraciHebbResult CannistraciHebbSystem::predict(const core::Graph& graph) c
     std::vector<std::vector<NodeScan>> blocks(num_blocks);
     std::atomic<uint32_t> next_block{0};
     std::atomic<uint64_t> done_work{0};
+    std::atomic<bool> halted{false};
+    std::atomic<uint8_t> halt_reason{0};
 
     // Blocks are claimed in ascending order and every claimed block is
     // finished. A worker stops claiming once the finished work exceeds
@@ -233,7 +258,15 @@ CannistraciHebbResult CannistraciHebbSystem::predict(const core::Graph& graph) c
     // count.
     auto worker = [&]() {
         Scratch sc;
+        core::OpMeter meter(config_.control);
         while (true) {
+            if (halted.load(std::memory_order_relaxed) || meter.check_now()) {
+                if (meter.reason() != core::StopReason::None) {
+                    halt_reason.store(static_cast<uint8_t>(meter.reason()));
+                    halted.store(true, std::memory_order_relaxed);
+                }
+                break;
+            }
             if (max_work != kUnlimitedWork &&
                 done_work.load(std::memory_order_acquire) > max_work) {
                 break;
@@ -246,7 +279,12 @@ CannistraciHebbResult CannistraciHebbSystem::predict(const core::Graph& graph) c
             records.reserve(end - begin);
             uint64_t work = 0;
             for (uint32_t i = begin; i < end; ++i) {
-                records.push_back(scan_source(proj, i, config_.threshold, k, sc));
+                records.push_back(scan_source(proj, i, config_.threshold, k, sc, meter));
+                if (records.back().stopped) {
+                    halt_reason.store(static_cast<uint8_t>(meter.reason()));
+                    halted.store(true, std::memory_order_relaxed);
+                    break;
+                }
                 work += records.back().candidates;
             }
             done_work.fetch_add(work, std::memory_order_acq_rel);
@@ -261,6 +299,15 @@ CannistraciHebbResult CannistraciHebbSystem::predict(const core::Graph& graph) c
         for (uint32_t t = 1; t < threads; ++t) pool.emplace_back(worker);
         worker();  // the calling thread is worker 0
         for (auto& t : pool) t.join();
+    }
+
+    // A stop publishes nothing: no proposals, status Stopped (ARC-03).
+    if (halted.load()) {
+        result.status = PredictStatus::Stopped;
+        result.stop_reason = static_cast<core::StopReason>(halt_reason.load());
+        result.next_source = 0;
+        result.candidates_evaluated = done_work.load();
+        return result;
     }
 
     // Merge in source order on the calling thread.

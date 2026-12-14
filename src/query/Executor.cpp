@@ -1125,6 +1125,7 @@ QueryResult Executor::execute(const Statement& stmt) {
                                       ")",
                            .data = {}};
     }
+    op_ = core::OpControl::with_deadline_ms(ctx_.deadline_ms, ctx_.stop);
     return std::visit([this](auto& s) -> QueryResult {
         using T = std::decay_t<decltype(s)>;
         if constexpr (std::is_same_v<T, SelectStmt>)   return exec_select(s);
@@ -1309,6 +1310,7 @@ QueryResult Executor::exec_predict(const PredictStmt& stmt) {
     // predict_and_insert inserts only a COMPLETE top-k: a partial scan
     // makes no global claim, so its proposals are reported, never applied
     // (spec LNK-02). max=0 scans nothing and inserts nothing.
+    cfg.control = op_;
     systems::CannistraciHebbSystem ch(cfg);
     auto result = ch.predict_and_insert(*ctx_.graph, ctx_.event_log);
     PredictionResult pr;
@@ -1325,6 +1327,11 @@ QueryResult Executor::exec_predict(const PredictStmt& stmt) {
     std::ostringstream msg;
     msg << "Link prediction (" << pr.algorithm << ", threshold=" << cfg.threshold
         << ") [" << pr.status << "]";
+    if (result.status == systems::PredictStatus::Stopped) {
+        msg << ": stopped (" << core::stop_reason_name(result.stop_reason) << ") after "
+            << result.candidates_evaluated << " candidates; nothing proposed or inserted";
+        return QueryResult{.success = false, .message = msg.str(), .data = std::move(pr)};
+    }
     if (cfg.max_proposals == 0) {
         msg << ": max=0, nothing scanned, no links inserted";
     } else if (result.status == systems::PredictStatus::Partial) {
@@ -1356,6 +1363,7 @@ QueryResult Executor::exec_pathfind(const PathfindStmt& stmt) {
     cfg.iterations = static_cast<uint32_t>(
         get_arg(stmt.params, "iterations", static_cast<int64_t>(cfg.iterations)));
     cfg.eta = get_arg(stmt.params, "eta", cfg.eta);
+    cfg.control = op_;
     systems::PhysarumSolver solver(cfg);
     // The solver reads the graph and never writes it: PATHFIND changes no
     // conductivity and no edge type (spec Part 11 acceptance).
@@ -1627,6 +1635,7 @@ QueryResult Executor::exec_homology(const HomologyStmt& stmt) {
     systems::HomologyConfig cfg;
     cfg.max_dimension = max_dim;
     cfg.max_threshold = threshold;
+    cfg.control = op_;
 
     systems::PersistenceReport report;
     std::vector<float> merge_heights;
@@ -1664,7 +1673,8 @@ QueryResult Executor::exec_homology(const HomologyStmt& stmt) {
         };
         report = systems::compute_persistence_report(dist_fn, sample, cfg);
         if (ctx_.arena && ctx_.node_entity &&
-            report.status != systems::HomologyStatus::InvalidInput) {
+            report.status != systems::HomologyStatus::InvalidInput &&
+            report.status != systems::HomologyStatus::Stopped) {
             merge_heights = systems::compute_dim0_merge_heights(dist_fn, sample, cfg);
         }
     } else {
@@ -1682,7 +1692,8 @@ QueryResult Executor::exec_homology(const HomologyStmt& stmt) {
         };
         report = systems::compute_persistence_report(dist_fn, sample, cfg);
         if (ctx_.arena && ctx_.node_entity &&
-            report.status != systems::HomologyStatus::InvalidInput) {
+            report.status != systems::HomologyStatus::InvalidInput &&
+            report.status != systems::HomologyStatus::Stopped) {
             merge_heights = systems::compute_dim0_merge_heights(dist_fn, sample, cfg);
         }
     }
@@ -1691,7 +1702,10 @@ QueryResult Executor::exec_homology(const HomologyStmt& stmt) {
         return QueryResult{.success = false,
                            .message = "HOMOLOGY: " + report.detail, .data = {}};
     }
-    if (!merge_heights.empty() && ctx_.arena && ctx_.node_entity) {
+    // A stop publishes no labels: merge heights are saved only from a run
+    // that finished (an interrupted height pass returns nothing).
+    if (!merge_heights.empty() && ctx_.arena && ctx_.node_entity &&
+        report.status != systems::HomologyStatus::Stopped) {
         systems::persist_persistence(*ctx_.arena, merge_heights, ctx_.node_entity);
     }
     const auto& intervals = report.intervals;
@@ -1724,8 +1738,9 @@ QueryResult Executor::exec_homology(const HomologyStmt& stmt) {
                                              " of " + std::to_string(n) + ")") +
                           ", " + input_space;
     if (!report.detail.empty()) message += ": " + report.detail;
-    return QueryResult{.success = true, .message = std::move(message),
-                       .data = std::move(hr)};
+    // A stopped run fails the statement; its data still shows the exact H0.
+    return QueryResult{.success = report.status != systems::HomologyStatus::Stopped,
+                       .message = std::move(message), .data = std::move(hr)};
 }
 
 QueryResult Executor::exec_consistency(const ConsistencyStmt& stmt) {
@@ -1905,8 +1920,16 @@ QueryResult Executor::exec_community(const CommunityStmt& stmt) {
     }
     cfg.max_iterations = static_cast<uint32_t>(std::min<int64_t>(iterations, UINT32_MAX));
     cfg.seed = static_cast<uint64_t>(seed);
+    cfg.control = op_;
 
     auto result = systems::louvain(g, cfg);
+    if (result.stop_reason != core::StopReason::None) {
+        return QueryResult{.success = false,
+                           .message = std::string{"Louvain: stopped ("} +
+                                      core::stop_reason_name(result.stop_reason) +
+                                      "); labels unchanged",
+                           .data = {}};
+    }
 
     // Refresh the in-memory labels so SELECT/WHERE see the new partition.
     if (ctx_.communities) {
