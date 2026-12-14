@@ -8,9 +8,12 @@
 //
 // Every mutating op follows the same shape:
 //   1. guard: writable session, live entity/ies
-//   2. mutate the heap graph (link/unlink/delete) or the component
-//      columns (tag/note/edit-meta)
-//   3. flush, persist_edges(), flush again (persist failure fails the op)
+//   2. declare the change: a relation delta applied to the committed set
+//      AND the working graph (link/unlink/delete), or a component-column
+//      write (tag/note/edit-meta)
+//   3. publish exactly that: relation ops flush, persist the COMMITTED
+//      set, flush again (persist failure fails the op); field ops only
+//      flush. The working graph is never serialized here (spec T13).
 //   4. append one provenance line beside the arena
 //
 // ============================================================================
@@ -160,14 +163,24 @@ resolve_node(ArenaSession& session, EntityId id) {
     return pair->a;
 }
 
-/// Flush, persist the session graph into the edge store, flush again, and wrap
-/// `message` as the op result. Persist failure fails the op (the first
-/// flush has already put the op's own writes durably on disk).
-CurationResult finish(ArenaSession& session, std::string message) {
+/// Relation ops: flush, publish the session's COMMITTED relation set into
+/// the edge store, flush again, and wrap `message` as the op result.
+/// Persist failure fails the op (the first flush has already put the op's
+/// own writes durably on disk). Session-only working-graph changes
+/// (predictions, flow state) are not part of the committed set, so they
+/// cannot ride along (spec v1.1 PRD-04 / T13).
+CurationResult finish_relations(ArenaSession& session, std::string message) {
     session.arena().flush();
-    if (!session.persist_edges()) {
+    if (!session.persist_committed()) {
         return std::unexpected("edge persistence failed (store left as-is)");
     }
+    session.arena().flush();
+    return message;
+}
+
+/// Field ops (tags, notes, metadata): flush the op's own column and blob
+/// writes. The edge store is not touched at all.
+CurationResult finish_fields(ArenaSession& session, std::string message) {
     session.arena().flush();
     return message;
 }
@@ -299,16 +312,21 @@ CurationResult link(ArenaSession& session, EntityId a, EntityId b,
     // A same-target half-edge carrying a DIFFERENT type (e.g. the HNSW
     // k-NN edge) is replaced in place by the graph's update-in-place
     // rule — the manual link overrides a derived edge of the same pair.
-    auto& g = session.graph();
     const float length = 1.0f / (1.0f + weight);
-    const bool inserted =
-        g.add_edge(nodes->a, nodes->b, weight, length, core::EdgeType::Manual);
+    bool inserted = false;
+    session.apply_relation_delta([&](core::Graph& g, bool is_committed) {
+        const bool changed = g.add_edge(nodes->a, nodes->b, weight, length,
+                                        core::EdgeType::Manual);
+        if (is_committed || session.committed_graph() == nullptr) {
+            inserted = changed;
+        }
+    });
 
     std::string msg =
         "linked " + std::to_string(a) + " <-> " + std::to_string(b) +
         " (Manual, weight " + json_number(weight) + ")" +
         (inserted ? "" : " — link already present, nothing changed");
-    auto done = finish(session, std::move(msg));
+    auto done = finish_relations(session, std::move(msg));
     if (!done) {
         return done;
     }
@@ -337,17 +355,21 @@ CurationResult link_typed(ArenaSession& session, EntityId a, EntityId b,
     }
 
     const std::string tname = util::edge_type_name(type);
-    auto& g = session.graph();
     const float length = 1.0f / (1.0f + weight);
-    const bool inserted = g.add_edge(
-        nodes->a, nodes->b, weight, length,
-        static_cast<core::EdgeType>(type));
+    bool inserted = false;
+    session.apply_relation_delta([&](core::Graph& g, bool is_committed) {
+        const bool changed = g.add_edge(nodes->a, nodes->b, weight, length,
+                                        static_cast<core::EdgeType>(type));
+        if (is_committed || session.committed_graph() == nullptr) {
+            inserted = changed;
+        }
+    });
 
     std::string msg =
         "linked " + std::to_string(a) + " <-> " + std::to_string(b) +
         " (" + tname + ", weight " + json_number(weight) + ")" +
         (inserted ? "" : " — link already present, nothing changed");
-    auto done = finish(session, std::move(msg));
+    auto done = finish_relations(session, std::move(msg));
     if (!done) {
         return done;
     }
@@ -366,16 +388,23 @@ CurationResult unlink(ArenaSession& session, EntityId a, EntityId b) {
 
     // Sever EVERY half-edge between the two nodes, all types, both
     // directions (a pair can hold several typed half-edges per direction).
-    auto& g = session.graph();
+    // The reported count is the committed pass's: it describes what the
+    // published store loses, not session-only working edges.
     uint32_t severed = 0;
-    while (g.remove_directed_edge(nodes->a, nodes->b)) {
-        ++severed;
-    }
-    if (nodes->a != nodes->b) {
-        while (g.remove_directed_edge(nodes->b, nodes->a)) {
-            ++severed;
+    session.apply_relation_delta([&](core::Graph& g, bool is_committed) {
+        uint32_t n = 0;
+        while (g.remove_directed_edge(nodes->a, nodes->b)) {
+            ++n;
         }
-    }
+        if (nodes->a != nodes->b) {
+            while (g.remove_directed_edge(nodes->b, nodes->a)) {
+                ++n;
+            }
+        }
+        if (is_committed || session.committed_graph() == nullptr) {
+            severed = n;
+        }
+    });
 
     std::string msg =
         severed > 0
@@ -383,7 +412,7 @@ CurationResult unlink(ArenaSession& session, EntityId a, EntityId b) {
                   " (" + std::to_string(severed) + " half-edges severed)"
             : "no edge between " + std::to_string(a) + " and " +
                   std::to_string(b) + " — nothing changed";
-    auto done = finish(session, std::move(msg));
+    auto done = finish_relations(session, std::move(msg));
     if (!done) {
         return done;
     }
@@ -412,29 +441,36 @@ CurationResult delete_entity(ArenaSession& session, EntityId id) {
 
     // 1. Count, then sever, every half-edge that touches the node
     //    (self-loops are visited once by for_each_edge).
-    auto& g = session.graph();
+    //    Applied to the committed set and the working graph alike; the
+    //    reported count is the committed pass's.
     uint32_t severed = 0;
-    g.for_each_edge([&](uint32_t src, const core::HalfEdge& e) {
-        const bool self_loop = (src == *node && e.target == *node);
-        if (self_loop || src == *node || e.target == *node) {
-            ++severed;
+    session.apply_relation_delta([&](core::Graph& g, bool is_committed) {
+        uint32_t n = 0;
+        g.for_each_edge([&](uint32_t src, const core::HalfEdge& e) {
+            const bool self_loop = (src == *node && e.target == *node);
+            if (self_loop || src == *node || e.target == *node) {
+                ++n;
+            }
+        });
+        while (g.remove_directed_edge(*node, *node)) {
         }
-    });
-    while (g.remove_directed_edge(*node, *node)) {
-    }
-    for (;;) {
-        const auto nbrs = g.neighbors(*node);
-        if (nbrs.empty()) {
-            break;
-        }
-        const uint32_t t = nbrs.front().target;
-        while (g.remove_directed_edge(*node, t)) {
-        }
-        if (t != *node) {
-            while (g.remove_directed_edge(t, *node)) {
+        for (;;) {
+            const auto nbrs = g.neighbors(*node);
+            if (nbrs.empty()) {
+                break;
+            }
+            const uint32_t t = nbrs.front().target;
+            while (g.remove_directed_edge(*node, t)) {
+            }
+            if (t != *node) {
+                while (g.remove_directed_edge(t, *node)) {
+                }
             }
         }
-    }
+        if (is_committed || session.committed_graph() == nullptr) {
+            severed = n;
+        }
+    });
 
     // 2. Clear the curation component references so a recycled id
     //    inherits nothing (EntityManager::destroy leaves component
@@ -473,12 +509,12 @@ CurationResult delete_entity(ArenaSession& session, EntityId id) {
                                std::to_string(id));
     }
 
-    // 5. Store rewrite (the fresh graph is already in the new indexing)
+    // 5. Publish the committed set (already in the new indexing)
     //    + flush, then the provenance line.
     std::string msg = "deleted entity " + std::to_string(id) + " (" +
                        std::to_string(severed) +
                        " half-edges severed, store rewritten)";
-    auto done = finish(session, std::move(msg));
+    auto done = finish_relations(session, std::move(msg));
     if (!done) {
         return done;
     }
@@ -502,7 +538,7 @@ CurationResult set_tags(ArenaSession& session, EntityId id,
     if (!stored) {
         return std::unexpected(stored.error());
     }
-    auto done = finish(session,
+    auto done = finish_fields(session,
                       "set " + std::to_string(tags.size()) + " tag(s) on entity " +
                           std::to_string(id));
     if (!done) {
@@ -540,7 +576,7 @@ CurationResult add_note(ArenaSession& session, EntityId id,
         return std::unexpected(stored.error());
     }
     auto done =
-        finish(session, "noted entity " + std::to_string(id) + " (" +
+        finish_fields(session, "noted entity " + std::to_string(id) + " (" +
                             std::to_string(notes.size()) + " note(s) logged)");
     if (!done) {
         return done;
@@ -594,7 +630,7 @@ CurationResult edit_meta(ArenaSession& session, EntityId id,
     ref->length = static_cast<uint32_t>(blob.size());
     ref->_pad = 0;
 
-    auto done = finish(session,
+    auto done = finish_fields(session,
                       "metadata set on entity " + std::to_string(id) +
                           " (" + std::to_string(blob.size()) + " bytes)");
     if (!done) {

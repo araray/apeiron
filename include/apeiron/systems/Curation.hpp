@@ -12,22 +12,30 @@
 //   add_note        append a note to an entity's log   (AnnotationRef column)
 //   edit_meta       replace an entity's metadata JSON (MetadataRef column)
 //
-// Store-consistency design (unlink/delete): REWRITE-IN-PLACE, not tombstones.
-// The persisted edge store is a bounded scratch region whose canonical
-// contents are always "the current heap graph"; EdgeStore::save_graph
-// already rewrites the whole region on every save. Each curation op
-// mutates the heap graph (or the entity set) and then rewrites the store
-// through ArenaSession::persist_edges(), so store == graph exactly at
-// every flush and reopen-after-curation round-trips byte-exactly. Removals
-// leave no tombstones to decode; the human-readable record of what was
-// removed is the provenance log beside the arena (below), not the store.
+// Declared-effect design (spec v1.1 PRD-04 / EVO-03, wave 15): an op
+// commits ONLY what it names. The persisted edge store holds the session's
+// COMMITTED relation set (ArenaSession::committed_graph()), never the
+// working graph that PREDICT, PATHFIND and the automata mutate.
+//   tag / note / edit-meta  write their column + blob, flush; the edge
+//                           store is not touched.
+//   link / unlink / delete  apply their relation delta to the committed set
+//                           and the working graph alike
+//                           (ArenaSession::apply_relation_delta), then
+//                           publish the committed set
+//                           (ArenaSession::persist_committed).
+// So a prediction can never reach disk as a side effect of an unrelated
+// write; only an explicit ArenaSession::persist_edges() publishes the
+// working graph. The store is still rewritten in place (EdgeStore::
+// save_graph rewrites the whole region): removals leave no tombstones; the
+// human-readable record of what was removed is the provenance log beside
+// the arena (below), not the store.
 //
 // Node-index shift on delete: edge records carry graph-node ids — positions
 // in the ascending live-entity list — so destroying an entity shifts
 // every higher node id down by one. ArenaSession::forget_entity()
-// re-expresses the session graph, the entity index and the text-entry
-// map in the new indexing BEFORE the store rewrite, so the persisted
-// records stay aligned with the entities they were created for.
+// re-expresses the working graph, the committed set, the entity index and
+// the text-entry map in the new indexing BEFORE the store rewrite, so the
+// persisted records stay aligned with the entities they were created for.
 //
 // Provenance log: every successful mutating op appends ONE hand-rolled
 // JSON line to `<arena-path>.log` (created on first use):

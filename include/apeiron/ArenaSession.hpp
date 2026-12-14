@@ -204,18 +204,55 @@ public:
     /// Accessor for reading text by node ID.
     [[nodiscard]] std::string get_text(uint32_t node_id) const;
 
-    /// Persist the session's current graph edges into the arena's edge
-    /// store (EdgeStore::save_graph). Intended for writable sessions that
-    /// mutate the graph after open (e.g., automata-inserted links):
-    /// read-only sessions keep their arenas untouched and report failure.
-    /// Writable legacy arenas are migrated (store carved) by open()
-    /// itself, so this call always faces an existing store.
+    // -----------------------------------------------------------------------
+    // Committed relations vs the working graph (spec v1.1 EVO-03, PRD-04)
+    //
+    // A writable session holds TWO adjacency images:
+    //   committed  — exactly what the arena's edge store holds (as loaded
+    //                or reconstructed at open), plus every relation change
+    //                a durable operation has declared since.
+    //   graph()    — the working analysis copy every executor, automaton
+    //                and solver reads and mutates: PREDICT insertions,
+    //                PATHFIND conductivity, automata links live here only.
+    // Durable operations never serialize the working graph implicitly:
+    // a note, tag or metadata edit writes only its field; link / unlink /
+    // delete apply their declared delta to BOTH images and publish the
+    // committed one. Predictions therefore cannot reach disk as a side
+    // effect of an unrelated write (the 22 -> 50 edge leak of spec Part 02
+    // Experiment D). Read-only sessions never publish, so they keep no
+    // committed copy (committed_graph() is nullptr there).
+    // -----------------------------------------------------------------------
+
+    /// The committed relation set, or nullptr on a read-only session.
+    [[nodiscard]] const core::Graph* committed_graph() const noexcept {
+        return committed_.get();
+    }
+
+    /// Apply one declared relation change to the committed set (when the
+    /// session has one) and then to the working graph, without publishing.
+    /// `delta` runs once per image; `is_committed` tells it which (callers
+    /// report counts from the committed pass). Node ids are the session's
+    /// current indexing, which both images share.
+    void apply_relation_delta(
+        const std::function<void(core::Graph& g, bool is_committed)>& delta);
+
+    /// Publish the committed relation set into the arena's edge store
+    /// (EdgeStore::save_graph). The working graph is not consulted.
+    /// @returns false on a read-only session or when the save fails.
+    bool persist_committed();
+
+    /// EXPLICIT publication of the whole working graph: saves graph() into
+    /// the edge store and makes it the new committed set. This is the one
+    /// way session-local changes (predictions, flow state) become durable,
+    /// and it only happens when a caller asks for it by name (the pipeline
+    /// `edges` step, Python `Session.persist_edges()`).
     /// @returns true when the edges were persisted.
     bool persist_edges();
 
     /// Remove a DESTROYED entity from the session's live bookkeeping and
-    /// re-express the graph, node index, community labels and text-entry
-    /// map in the resulting node indexing (curation deletes, T2-11).
+    /// re-express the working graph, the committed set, node index,
+    /// community labels and text-entry map in the resulting node indexing
+    /// (curation deletes, T2-11). Nothing is published here.
     ///
     /// Every node id above the entity's old position shifts down by one:
     /// the surviving half-edges are snapshotted as entity pairs and
@@ -239,8 +276,11 @@ public:
     /// session: ingest `path` through the real ingestion pipeline into this
     /// open arena and re-index the whole session around the added
     /// entities — vectors repacked into one canonical block, texts and the
-    /// offset table merged, graph rebuilt (surviving edges + kNN edges for
-    /// the new entities), edge store rewritten, provenance line appended.
+    /// offset table merged, graph rebuilt (surviving COMMITTED edges + kNN
+    /// edges for the new entities), edge store rewritten, provenance line
+    /// appended. Working-graph-only changes (PREDICT insertions, PATHFIND
+    /// conductivity) are discarded: the working graph restarts from the
+    /// new committed state rather than publishing them.
     ///
     /// `label` only names the load in the summary and provenance line.
     /// `mapping_path` selects an `aprn analyze`-shaped TOML mapping.
@@ -379,6 +419,10 @@ private:
     std::size_t            vec_bytes_  = 0;
     uint32_t               node_count_ = 0;
     uint64_t               vector_base_offset_ = 0;
+
+    // Committed relation set (see "Committed relations vs the working
+    // graph" above); null on read-only sessions.
+    std::unique_ptr<core::Graph>            committed_;
 
     // Heap-indirected like graph_ so the executor context's raw
     // event_log pointer survives open()'s return-by-value move.

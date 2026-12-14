@@ -222,6 +222,15 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
             }
         }
     }
+    // Committed relation set (spec v1.1 EVO-03): a writable session
+    // starts from exactly the adjacency it just loaded or reconstructed,
+    // and from here on only declared relation changes reach it. The
+    // working graph above is free to diverge (PREDICT, PATHFIND, automata).
+    if (!session.arena_->read_only()) {
+        session.committed_ =
+            std::make_unique<core::Graph>(*session.graph_);
+    }
+
     session.communities_ = std::make_unique<std::vector<uint32_t>>(n, 0u);
 
     // Seed community labels from the persisted TopologyComponent column
@@ -515,7 +524,32 @@ bool ArenaSession::persist_edges() {
                   << "\n";
         return false;
     }
+    // Explicit publication: the working graph IS the committed set now.
+    if (committed_) {
+        *committed_ = *graph_;
+    }
     return true;
+}
+
+bool ArenaSession::persist_committed() {
+    if (!arena_ || !committed_) return false;
+    auto saved = core::EdgeStore::save_graph(*arena_, *committed_);
+    if (!saved.ok) {
+        std::cerr << "Warning: edge persistence failed: " << saved.error
+                  << "\n";
+        return false;
+    }
+    return true;
+}
+
+void ArenaSession::apply_relation_delta(
+    const std::function<void(core::Graph& g, bool is_committed)>& delta) {
+    if (committed_) {
+        delta(*committed_, true);
+    }
+    if (graph_) {
+        delta(*graph_, false);
+    }
 }
 
 bool ArenaSession::forget_entity(EntityId eid) {
@@ -539,14 +573,24 @@ bool ArenaSession::forget_entity(EntityId eid) {
         core::EdgeType type;
         float    conductivity;
     };
-    std::vector<PairEdge> keep;
-    graph_->for_each_edge([&](uint32_t src, const core::HalfEdge& e) {
-        const EntityId s = live[src];
-        const EntityId d = live[e.target];
-        if (s == eid || d == eid) return;
-        keep.push_back(
-            PairEdge{s, d, e.weight, e.length, e.type, e.conductivity});
-    });
+    // Both adjacency images (working graph, committed set) share the
+    // node indexing, so both are snapshotted before the shift.
+    auto snapshot = [&](const core::Graph& g) {
+        std::vector<PairEdge> keep;
+        g.for_each_edge([&](uint32_t src, const core::HalfEdge& e) {
+            const EntityId s = live[src];
+            const EntityId d = live[e.target];
+            if (s == eid || d == eid) return;
+            keep.push_back(
+                PairEdge{s, d, e.weight, e.length, e.type, e.conductivity});
+        });
+        return keep;
+    };
+    const std::vector<PairEdge> keep = snapshot(*graph_);
+    std::vector<PairEdge> keep_committed;
+    if (committed_) {
+        keep_committed = snapshot(*committed_);
+    }
 
     // 2. Shift the live list and rebuild the id → node map.
     live.erase(live.begin() + static_cast<std::ptrdiff_t>(old_node));
@@ -559,16 +603,22 @@ bool ArenaSession::forget_entity(EntityId eid) {
     // 3. Re-express the graph in the new indexing (the Graph object itself
     //    is never replaced, so executor-context pointers stay valid).
     const uint32_t n = static_cast<uint32_t>(live.size());
-    graph_->clear();
-    graph_->ensure_nodes(n);
-    for (uint32_t i = 0; i < n; ++i) {
-        graph_->set_entity_map(i, live[i]);
-    }
-    for (const auto& pe : keep) {
-        graph_->add_directed_edge(
-            entity_index_->to_node.at(pe.src),
-            entity_index_->to_node.at(pe.dst),
-            pe.weight, pe.length, pe.type, pe.conductivity);
+    auto reexpress = [&](core::Graph& g, const std::vector<PairEdge>& edges) {
+        g.clear();
+        g.ensure_nodes(n);
+        for (uint32_t i = 0; i < n; ++i) {
+            g.set_entity_map(i, live[i]);
+        }
+        for (const auto& pe : edges) {
+            g.add_directed_edge(
+                entity_index_->to_node.at(pe.src),
+                entity_index_->to_node.at(pe.dst),
+                pe.weight, pe.length, pe.type, pe.conductivity);
+        }
+    };
+    reexpress(*graph_, keep);
+    if (committed_) {
+        reexpress(*committed_, keep_committed);
     }
 
     // 4. Community labels: drop the dead slot (shrink only, no realloc).
@@ -716,7 +766,12 @@ ArenaSession::IngestSnapshot ArenaSession::take_ingest_snapshot()
         snap.labels.push_back(
             i < communities_->size() ? (*communities_)[i] : 0u);
     }
-    graph_->for_each_edge(
+    // The adopt publishes what it rebuilds, so it starts from the
+    // COMMITTED relations: working-graph-only changes (predictions, flow
+    // state) must not ride a LOAD / INSERT onto disk (spec T13). A
+    // read-only session cannot adopt; the working graph is its fallback.
+    const core::Graph& source = committed_ ? *committed_ : *graph_;
+    source.for_each_edge(
         [&snap, &live](uint32_t src, const core::HalfEdge& e) {
             snap.edges.push_back(IngestSnapshot::PairEdge{
                 live[src], live[e.target],
@@ -1126,9 +1181,13 @@ ArenaSession::adopt_ingest(systems::IngestPipeline& pipeline,
     ix->text_base = text_start;
     text_offsets_->swap(merged);
 
-    // 4. Entity index + graph rebuild: surviving edges keep their
-    //    entities; kNN edges are added for the NEW entities only
-    //    (accepted limitation: older nodes gain no new edges).
+    // 4. Entity index + graph rebuild: surviving COMMITTED edges keep
+    //    their entities; kNN edges are added for the NEW entities only
+    //    (accepted limitation: older nodes gain no new edges). The
+    //    working graph's session-only changes are dropped here: their
+    //    parent changed, so the analysis copy restarts from the new
+    //    committed state (spec EVO-03 "invalidate when its parent
+    //    changes").
     const uint32_t n = static_cast<uint32_t>(ix->live.size());
     ix->to_node.clear();
     ix->to_node.reserve(static_cast<std::size_t>(n) * 2);
@@ -1162,6 +1221,10 @@ ArenaSession::adopt_ingest(systems::IngestPipeline& pipeline,
         }
     }
 
+    if (committed_) {
+        *committed_ = *graph_;
+    }
+
     // 5. Communities follow entities (old labels kept, new entities → 0).
     communities_->assign(n, 0u);
     for (uint32_t i = 0; i < n; ++i) {
@@ -1189,10 +1252,10 @@ ArenaSession::adopt_ingest(systems::IngestPipeline& pipeline,
     }
     node_count_ = n;
 
-    // 7. Persist the rebuilt graph, flush, append the provenance line
-    //    (best-effort: a warning, never a failure — curation rule).
+    // 7. Publish the rebuilt committed set, flush, append the provenance
+    //    line (best-effort: a warning, never a failure — curation rule).
     arena.flush();
-    if (!persist_edges()) {
+    if (!persist_committed()) {
         return std::unexpected(
             std::string{"edge persistence failed (store left as-is)"});
     }
