@@ -325,6 +325,7 @@ add_library(apeiron_core_obj OBJECT
     src/core/SimdVec.cpp
     src/core/HNSWIndex.cpp
     src/core/SearchHarness.cpp
+    src/core/GraphQuality.cpp
     src/core/Graph.cpp
     src/core/Digest.cpp
     src/ConfigKeys.cpp
@@ -622,6 +623,7 @@ if(BUILD_TESTING)
         tests/test_bench_harness.cpp
         # T2-01: persisted graph-edge store (append/migrate/load/ceiling)
         tests/test_edge_store.cpp
+        tests/test_graph_quality.cpp
         tests/test_relations.cpp
         # Tier-3: GraphSnapshot interchange (viz spec §2.2)
         tests/test_graph_snapshot.cpp

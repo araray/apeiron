@@ -11,6 +11,7 @@
 #include "apeiron/BuildInfo.hpp"
 #include "apeiron/ConfigKeys.hpp"
 #include "apeiron/util/Json.hpp"
+#include "apeiron/core/GraphQuality.hpp"
 #include "apeiron/core/SearchHarness.hpp"
 #include "apeiron/systems/Lineage.hpp"
 #include "apeiron/Apeiron.hpp"
@@ -115,6 +116,8 @@ void print_usage() {
       << "  aprn recall <path> [-k N] [--ef A,B]  Index recall vs exact search\n"
       << "  aprn graph info|build <path>          Inspect or commit the stored graph\n"
       << "  aprn doctor [path] [--json]           Build, host, configuration and arena report\n"
+      << "  aprn graph-quality <path> [-k N] [--samples N] [--seed S] [--json]\n"
+      << "                                         Graph structure and sampled row quality\n"
       << "                                        [--json] [--check-source]\n"
       << "  aprn resize <path> <size-mib>          Grow/shrink an arena "
          "(blob heap only)\n"
@@ -763,6 +766,82 @@ int cmd_recall(int argc, char *argv[]) {
               << p.p95_latency_us << " us";
   }
   std::cout << "\n";
+  return 0;
+}
+
+/// `aprn graph-quality ARENA [-k N] [--samples N] [--seed S] [--json]`
+/// (spec v1.1 "Graph quality is an output", GRA-03): structure of the
+/// arena's graph and the recall and Jaccard of sampled rows per stratum
+/// against exact in-corpus neighbors.
+int cmd_graph_quality(int argc, char *argv[]) {
+  std::string arena_path;
+  std::size_t k = 10, samples = 50;
+  uint64_t seed = 1;
+  bool json_out = false;
+  try {
+    for (int i = 2; i < argc; ++i) {
+      const std::string arg = argv[i];
+      if ((arg == "-k" || arg == "--k") && i + 1 < argc) {
+        k = std::stoul(argv[++i]);
+      } else if (arg == "--samples" && i + 1 < argc) {
+        samples = std::stoul(argv[++i]);
+      } else if (arg == "--seed" && i + 1 < argc) {
+        seed = std::stoull(argv[++i]);
+      } else if (arg == "--json") {
+        json_out = true;
+      } else if (arg == "--config") {
+        ++i;
+      } else if (arena_path.empty()) {
+        arena_path = arg;
+      } else {
+        throw std::invalid_argument(arg);
+      }
+    }
+  } catch (const std::exception &e) {
+    std::cerr << "Error: bad argument (" << e.what() << ")\n";
+    return 1;
+  }
+  if (arena_path.empty() || k == 0) {
+    std::cerr << "Usage: aprn graph-quality ARENA [-k N] [--samples N] [--seed S] [--json]\n";
+    return 1;
+  }
+  apeiron::ArenaSession::Options opts;
+  opts.read_only = true;
+  auto session = apeiron::ArenaSession::open(arena_path, opts);
+  if (!session) {
+    std::cerr << "Error: cannot open " << arena_path << "\n";
+    return 1;
+  }
+  const auto r = apeiron::core::graph_quality(session->graph(), session->hnsw(), k, samples, seed);
+  if (json_out) {
+    std::cout << apeiron::core::graph_quality_json(r) << "\n";
+    return 0;
+  }
+  std::cout << "Graph: " << r.nodes << " nodes, " << r.logical_edges << " logical edges ("
+            << r.arcs << " arcs, " << r.suppressed << " suppressed relations)\n"
+            << "  density " << (r.density ? std::to_string(*r.density) : "null (" + r.density_note + ")")
+            << "; " << r.components << " components, largest " << r.largest_component
+            << "; isolates " << r.isolate_fraction * 100.0 << "%\n";
+  std::printf("  degree min %.0f  p50 %.0f  p90 %.0f  p99 %.0f  max %.0f; top 1%% of nodes hold %.1f%% of arcs\n",
+              r.degree.min, r.degree.p50, r.degree.p90, r.degree.p99, r.degree.max,
+              r.top_percent_arc_share * 100.0);
+  if (r.length) {
+    std::printf("  edge length min %.4f  p50 %.4f  p90 %.4f  max %.4f\n", r.length->min,
+                r.length->p50, r.length->p90, r.length->max);
+  }
+  std::cout << "Row quality: geometric rows against exact k=" << r.k << " (metric " << r.metric
+            << ", up to " << r.per_stratum << " rows per stratum, seed " << r.seed << ")\n"
+            << "  stratum          rows/population  recall  min_recall  jaccard  worst\n";
+  for (const auto &s : r.strata) {
+    if (s.rows == 0) {
+      std::printf("  %-15s  %15s  %s\n", s.name.c_str(), "-", s.unavailable.c_str());
+    } else {
+      const std::string count = std::to_string(s.rows) + "/" + std::to_string(s.population);
+      std::printf("  %-15s  %15s  %6.4f  %10.4f  %7.4f  node %u\n", s.name.c_str(),
+                  count.c_str(), s.mean_recall, s.min_recall, s.mean_jaccard, s.worst_node);
+    }
+  }
+  std::cout << "  family resampling: " << r.family_resampling << "\n";
   return 0;
 }
 
@@ -4445,6 +4524,9 @@ int main(int argc, char *argv[]) {  if (argc < 2) {
   }
   if (cmd == "recall") {
     return cmd_recall(argc, argv);
+  }
+  if (cmd == "graph-quality") {
+    return cmd_graph_quality(argc, argv);
   }
   if (cmd == "graph") {
     return cmd_graph(argc, argv, global_config_path);
