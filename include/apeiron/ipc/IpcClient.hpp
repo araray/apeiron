@@ -261,6 +261,20 @@ public:
     /// The live view's sequencing state and UX-03 origin label.
     [[nodiscard]] const LiveSequencer& sequencer() const noexcept { return sequencer_; }
 
+    /// Default most frames a paused view buffers before it resyncs.
+    static constexpr std::size_t kPauseBudgetFrames = 10000;
+
+    /// Pin the view (UX-03 "Paused for inspection"): later snapshots,
+    /// deltas, event batches and layout updates are buffered unapplied;
+    /// command results still arrive. Over `budget` frames the buffer is
+    /// dropped and the view resyncs. False unless the view is live.
+    [[nodiscard]] bool pause(std::size_t budget = kPauseBudgetFrames);
+
+    /// Unpin and catch up: the buffer is replayed in arrival order
+    /// through the same checks as live traffic.
+    [[nodiscard]] bool resume(core::GraphSnapshot& snap, core::EventLog& replay,
+                              CommandResultSink result_sink);
+
 private:
     std::string path_;
     /// Platform transport (the make_client_connection() factory's pick —
@@ -277,6 +291,8 @@ private:
     LiveSequencer sequencer_;
     /// Sequence of the replay log's first event (0 = unknown).
     uint64_t timeline_base_ = 0;
+    /// Frames held while the view is pinned, in arrival order.
+    std::vector<IncomingFrame> paused_;
     /// §6.4 step 4 auto-reconnect: enabled by default for the
     /// path-constructed client; see set_auto_reconnect().
     bool auto_reconnect_ = true;

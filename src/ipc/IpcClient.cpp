@@ -170,6 +170,7 @@ void IpcClient::disconnect()
 {
     connection_.reset();
     buffered_.clear();
+    paused_.clear();  // a pinned view's buffer is not carried across links
     sequencer_.disconnected();
 }
 
@@ -232,7 +233,18 @@ void IpcClient::poll(uint32_t budget_ms, core::GraphSnapshot& snap,
             return;
         }
 
-        dispatch_frame(frame, snap, replay, result_sink, sequencer_, timeline_base_);
+        if (sequencer_.pinned() && frame.type != MessageType::CommandResult &&
+            frame.type != MessageType::Heartbeat) {
+            // Paused: hold the frame unapplied. Over budget the buffer is
+            // dropped and the sequencer resyncs (asked for just below).
+            if (sequencer_.note_buffered()) {
+                paused_.push_back(std::move(frame));
+            } else {
+                paused_.clear();
+            }
+        } else {
+            dispatch_frame(frame, snap, replay, result_sink, sequencer_, timeline_base_);
+        }
         // A hole, a conflicting repeat or a new stream: ask for a frame
         // once, and apply nothing incremental until it arrives.
         if (sequencer_.take_resync_request()) (void)send_heartbeat();
@@ -240,6 +252,26 @@ void IpcClient::poll(uint32_t budget_ms, core::GraphSnapshot& snap,
             return;  // budget spent: the rest drains next render frame
         }
     }
+}
+
+bool IpcClient::pause(std::size_t budget)
+{
+    if (!is_connected()) return false;
+    paused_.clear();
+    return sequencer_.pause(budget);
+}
+
+bool IpcClient::resume(core::GraphSnapshot& snap, core::EventLog& replay,
+                       CommandResultSink result_sink)
+{
+    if (!sequencer_.resume()) return false;
+    std::vector<IncomingFrame> held;
+    held.swap(paused_);
+    for (const auto& frame : held) {
+        dispatch_frame(frame, snap, replay, result_sink, sequencer_, timeline_base_);
+    }
+    if (sequencer_.take_resync_request()) (void)send_heartbeat();
+    return true;
 }
 
 bool IpcClient::send_command(uint32_t id, const std::string& cql)

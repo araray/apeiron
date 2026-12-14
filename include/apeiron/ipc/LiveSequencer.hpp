@@ -32,6 +32,13 @@
 // that stream changes nothing. After a restart, sequence 1 belongs to a
 // new stream.
 //
+// Pausing (UX-03 "Paused for inspection", the Pinned state of UX-04): a
+// caught-up view can be pinned. The client then buffers incoming frames
+// unapplied, up to a budget, and the label reads "Pinned at #N · M later
+// changes". Resuming replays the buffer through the same checks as live
+// traffic (a contiguous catch-up; a hole still resyncs). A buffer over
+// budget is dropped and the view resyncs from a fresh frame.
+//
 // The labels are the UX-03 table: the origin of the view stays visible,
 // and a partial history never reads as the beginning of the timeline.
 // ============================================================================
@@ -54,6 +61,7 @@ enum class LiveState : uint8_t {
     Legacy,   ///< Live from an engine without stream ids or sequences
     Resync,   ///< Stopped at a hole or an engine change; waiting for a frame
     Stale,    ///< Disconnected; showing the last live frame
+    Pinned,   ///< Paused for inspection; later frames buffered unapplied
 };
 
 [[nodiscard]] inline const char* live_state_name(LiveState s) noexcept
@@ -65,6 +73,7 @@ enum class LiveState : uint8_t {
     case LiveState::Legacy:  return "legacy";
     case LiveState::Resync:  return "resync";
     case LiveState::Stale:   return "stale";
+    case LiveState::Pinned:  return "pinned";
     }
     return "unknown";
 }
@@ -166,14 +175,58 @@ public:
     /// A repeat whose content differs from what was applied.
     [[nodiscard]] SeqVerdict conflict() { return enter_resync(ResyncCause::Conflict); }
 
-    /// The link dropped: keep the last frame, read-only.
+    /// The link dropped: keep the last frame, read-only. A pinned view
+    /// loses its buffer (the client drops it).
     void disconnected()
     {
         if (state_ == LiveState::Live || state_ == LiveState::Legacy ||
-            state_ == LiveState::Resync) {
+            state_ == LiveState::Resync || state_ == LiveState::Pinned) {
             state_ = LiveState::Stale;
+            pending_ = 0;
         }
     }
+
+    /// Pin a caught-up live view. `budget` is the most frames the client
+    /// may buffer. False (and nothing changes) unless Live or Legacy.
+    [[nodiscard]] bool pause(std::size_t budget)
+    {
+        if (state_ != LiveState::Live && state_ != LiveState::Legacy) return false;
+        unpinned_ = state_;
+        state_ = LiveState::Pinned;
+        pinned_at_ = applied_;
+        pending_ = 0;
+        budget_ = budget;
+        return true;
+    }
+
+    /// One frame buffered while pinned. False when it would exceed the
+    /// budget: the view then resyncs (the client drops its buffer and
+    /// asks for a fresh frame).
+    [[nodiscard]] bool note_buffered()
+    {
+        if (state_ != LiveState::Pinned) return false;
+        if (pending_ >= budget_) {
+            dropped_ = pending_ + 1;
+            pending_ = 0;
+            (void)enter_resync(ResyncCause::Buffer);
+            return false;
+        }
+        ++pending_;
+        return true;
+    }
+
+    /// Unpin: back to the state the view was pinned from. The client
+    /// then replays its buffer through delta()/batch()/install().
+    [[nodiscard]] bool resume()
+    {
+        if (state_ != LiveState::Pinned) return false;
+        state_ = unpinned_;
+        pending_ = 0;
+        return true;
+    }
+
+    [[nodiscard]] bool pinned() const noexcept { return state_ == LiveState::Pinned; }
+    [[nodiscard]] std::size_t pending_changes() const noexcept { return pending_; }
 
     /// The client asks for a frame once per resync; true when it should.
     [[nodiscard]] bool take_resync_request()
@@ -216,11 +269,18 @@ public:
                 return "Resynchronizing · a repeated event differs; edits disabled";
             case ResyncCause::Stream:
                 return "Resynchronizing · engine identity changed; edits disabled";
+            case ResyncCause::Buffer:
+                return "Resynchronizing · the pause buffer filled (" +
+                       std::to_string(dropped_) + " changes); edits disabled";
             }
             return "Resynchronizing";
         case LiveState::Stale:
             return "Last live frame (through #" + std::to_string(applied_) +
                    ") · reconnecting; read-only";
+        case LiveState::Pinned:
+            return "Pinned at #" + std::to_string(pinned_at_) + " · " +
+                   std::to_string(pending_) + " later change" +
+                   (pending_ == 1 ? "" : "s") + " buffered; resume to catch up";
         }
         return {};
     }
@@ -255,7 +315,7 @@ public:
     }
 
 private:
-    enum class ResyncCause : uint8_t { Gap, Conflict, Stream };
+    enum class ResyncCause : uint8_t { Gap, Conflict, Stream, Buffer };
 
     SeqVerdict enter_resync(ResyncCause cause)
     {
@@ -314,6 +374,11 @@ private:
     uint64_t history_first_ = 0;
     bool history_truncated_ = false;
     std::string captured_at_ = "an unknown time";
+    LiveState unpinned_ = LiveState::Live;
+    uint64_t pinned_at_ = 0;
+    std::size_t pending_ = 0;
+    std::size_t budget_ = 0;
+    std::size_t dropped_ = 0;
 };
 
 } // namespace apeiron::ipc

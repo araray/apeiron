@@ -1203,6 +1203,15 @@ bool frame(AppState& app, apeiron::viz::VizEngine& engine,
     if (!io.WantCaptureKeyboard && ImGui::IsKeyPressed(ImGuiKey_L, false)) {
         relayout(app);
     }
+    // UX-03 "Paused for inspection": P pins a live view (later changes
+    // are buffered unapplied) and, pressed again, catches up.
+    if (!io.WantCaptureKeyboard && ImGui::IsKeyPressed(ImGuiKey_P, false) && app.ipc) {
+        if (app.ipc->sequencer().pinned()) {
+            (void)app.ipc->resume(app.snap, app.replay, {});
+        } else if (!app.ipc->pause()) {
+            app.command_bar.output_lines.push_back("pause: only a live, caught-up view can be pinned");
+        }
+    }
     if (!io.WantCaptureKeyboard && ImGui::IsKeyPressed(ImGuiKey_F, false)) {
         std::vector<uint32_t> ids;
         ids.reserve(app.snap.nodes.size());
@@ -1301,7 +1310,9 @@ bool frame(AppState& app, apeiron::viz::VizEngine& engine,
             // is queued or resubmitted later.
             apeiron::query::QueryResult held;
             held.success = false;
-            held.message = "view is resynchronizing; command not sent";
+            held.message = app.ipc->sequencer().pinned()
+                                ? "view is pinned; press P to catch up, then send"
+                                : "view is resynchronizing; command not sent";
             apeiron::viz::append_result_lines(app.command_bar, held);
             return;
         }
