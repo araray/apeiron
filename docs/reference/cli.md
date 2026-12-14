@@ -411,7 +411,7 @@ Semantics worth knowing:
 ## aprn-viz
 
 ```text
-aprn-viz [SNAPSHOT] [--config FILE] [--width N --height N] [--connect PATH] [--check] [--help]
+aprn-viz [SNAPSHOT] [--config FILE] [--width N --height N] [--connect PATH] [--reduce-motion] [--high-contrast] [--check] [--help]
 ```
 
 The graphical graph viewer — a companion binary beside `aprn` in `build/bin`, not an `aprn` subcommand. It opens an SDL3 + Dear ImGui window over a graph snapshot: nodes colored by community, edge types styled, drag to pan, wheel to zoom, click to select. The layer is gated behind `APEIRON_BUILD_VIZ=ON` at configure time; see [build flags](../guides/build.md#configure-the-build) for the rest of the build configuration.
@@ -488,7 +488,7 @@ The fit shortcuts:
 | `F` | Fit the whole graph in the window again — the start-up fit, on demand |
 | `L` | Re-run the layout with the current lens settings (the Re-layout button on a key) |
 | Double-click a node | Frame that node plus everything within two hops of it |
-| `T` | Cycle the theme, dark → light → solarized; the choice is remembered |
+| `T` | Cycle the theme, dark → light → solarized → high-contrast; the choice is remembered |
 
 `F` and double-click share the subset-fit math: double-click collects the two-hop neighborhood and frames exactly those nodes, centered and padded, leaving unrelated regions off screen.
 
@@ -501,11 +501,12 @@ The viewer reads the `[viz]` section of the file given with `--config`, else `./
 | `backend` | `"imgui_sdl3"` | Reserved: parsed but unused; SDL3 + Dear ImGui is the only backend |
 | `window_width`, `window_height` | `1280`, `800` | Initial window size in pixels; the user can resize; `--width`/`--height` win |
 | `target_fps` | `0` | Frame-rate target; `0` follows vsync |
-| `theme` | `"dark"` | `"dark"`, `"light"` or `"solarized"` |
+| `theme` | `"dark"` | `"dark"`, `"light"`, `"solarized"` or `"high-contrast"` (black canvas, white text, fully saturated and mutually distinct edge and status colors); `--high-contrast` selects it for one run, over the remembered theme |
 | `msaa_samples` | `0` | Anti-aliasing samples; `0` off, `2`/`4`/`8` MSAA |
 | `default_layout` | `"fruchterman_reingold"` | Layout algorithm: `"fruchterman_reingold"` (exact, O(N²)) or `"barnes_hut"` (quadtree approximation) |
 | `layout_theta` | `0.0` | Barnes-Hut accuracy/speed trade-off; with `barnes_hut`, `0.0` means the built-in 0.8 |
 | `layout_steps_per_frame` | `1` | Layout iterations per frame while the layout settles |
+| `reduce_motion` | `false` | No-motion mode: the layout settles before it is shown, without a frame budget, so nodes do not drift on screen, and camera moves jump instead of easing. `--reduce-motion` turns it on for one run. A large graph then takes longer to appear |
 | `zoom_threshold_overview` | `0.1` | Zoom below which the canvas drops to the overview dot plot |
 | `zoom_threshold_labels` | `2.0` | Zoom above which node labels appear |
 | `zoom_threshold_detail` | `10.0` | Zoom above which full detail renders — snippets, edge annotations |
