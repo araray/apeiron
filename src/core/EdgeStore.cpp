@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <unordered_map>
 #include <vector>
 
 namespace apeiron::core {
@@ -86,9 +87,13 @@ EdgeStore::Verification EdgeStore::verify(uint32_t num_nodes) const {
         } else if (!std::isfinite(r.weight) || !std::isfinite(r.length) ||
                    !std::isfinite(r.conductivity)) {
             why = "non-finite weight, length or conductivity";
-        } else if (static_cast<uint8_t>(r.type) >
+        } else if (static_cast<uint8_t>(record_type(r)) >
                    static_cast<uint8_t>(EdgeType::Manual)) {
             why = "unknown edge type";
+        } else if (r._pad[0] != 0 || r._pad[1] != 0 || r._pad[2] != 0) {
+            why = "nonzero reserved bytes";
+        } else if (record_symmetric(r) && r.src >= r.dst) {
+            why = "symmetric record without src < dst";
         }
         if (why != nullptr) {
             if (v.ok) {
@@ -195,11 +200,18 @@ EdgeStore::LoadResult EdgeStore::load_into(Graph& graph) const {
             ++out.skipped; // Node ids shifted since the save — skip, never throw
             continue;
         }
-        // Records are directed half-edges (a one-sided link stays one-sided
-        // after the round-trip); add_directed_edge carries the duplicate
-        // guard, so mirrored records collapse instead of duplicating.
-        if (graph.add_directed_edge(rec.src, rec.dst, rec.weight,
-                                   rec.length, rec.type, rec.conductivity)) {
+        // A directed record is one half-edge (a one-sided link stays
+        // one-sided after the round-trip); a symmetric record is both.
+        // add_directed_edge carries the duplicate guard, so mirrored
+        // records collapse instead of duplicating.
+        const EdgeType type = record_type(rec);
+        bool added = graph.add_directed_edge(rec.src, rec.dst, rec.weight,
+                                             rec.length, type, rec.conductivity);
+        if (record_symmetric(rec)) {
+            added = graph.add_directed_edge(rec.dst, rec.src, rec.weight, rec.length,
+                                            type, rec.conductivity) || added;
+        }
+        if (added) {
             ++out.applied;
         } else {
             ++out.duplicates; // Exact (src,dst,type) already in the graph
@@ -251,6 +263,42 @@ EdgeStore::SaveResult EdgeStore::save_graph(HyperArena& arena,
     };
     recs.erase(std::unique(recs.begin(), recs.end(), same_triple), recs.end());
     res.duplicates = raw - static_cast<uint64_t>(recs.size());
+    res.arcs = static_cast<uint64_t>(recs.size());
+
+    // 1b. One logical record per symmetric relation (GRA-01): the arc
+    //     (u, v) with u < v absorbs its reverse when type, weight, length
+    //     and conductivity agree bit for bit. The order of what remains
+    //     is unchanged.
+    {
+        const auto key = [](uint32_t a, uint32_t b, EdgeType t) {
+            return (static_cast<uint64_t>(a) << 32 | b) * 8u + static_cast<uint8_t>(t);
+        };
+        std::unordered_map<uint64_t, std::size_t> at;
+        at.reserve(recs.size());
+        for (std::size_t i = 0; i < recs.size(); ++i) {
+            at.emplace(key(recs[i].src, recs[i].dst, recs[i].type), i);
+        }
+        std::vector<bool> absorbed(recs.size(), false);
+        for (std::size_t i = 0; i < recs.size(); ++i) {
+            Record& r = recs[i];
+            if (absorbed[i] || r.src >= r.dst) continue;
+            const auto it = at.find(key(r.dst, r.src, r.type));
+            if (it == at.end()) continue;
+            const Record& back = recs[it->second];
+            if (std::memcmp(&back.weight, &r.weight, sizeof(float)) != 0 ||
+                std::memcmp(&back.length, &r.length, sizeof(float)) != 0 ||
+                std::memcmp(&back.conductivity, &r.conductivity, sizeof(float)) != 0) {
+                continue;
+            }
+            absorbed[it->second] = true;
+            r.type = static_cast<EdgeType>(static_cast<uint8_t>(r.type) | kSymmetricBit);
+        }
+        std::size_t out = 0;
+        for (std::size_t i = 0; i < recs.size(); ++i) {
+            if (!absorbed[i]) recs[out++] = recs[i];
+        }
+        recs.resize(out);
+    }
 
     // 2. Legacy migration: an absent store is carved now. carve() may refuse
     //    (no room below the HNSW data) — the arena then stays legacy.

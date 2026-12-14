@@ -22,11 +22,19 @@
 //   edge_store_offset    file-absolute start of the store (0 = absent)
 //   edge_store_capacity  reserved bytes (>= 1 MiB, 25% of graph_size)
 //   edge_store_used      bytes consumed (== edge_count * 24)
-//   edge_count           number of persisted records
+//   edge_count           number of persisted records (logical relations)
 //   edge_record_size     24 while a store exists (0 when absent)
 //
 // Records carry raw (src, dst) graph-node ids — there is no per-node index
-// on disk; the in-memory Graph IS the index. HNSW growth is capped below
+// on disk; the in-memory Graph IS the index.
+//
+// One record per logical relation (spec v1.1 GRA-01: "store a single
+// logical symmetric relation and two traversal arcs"): when both arcs of a
+// pair carry the same type, weight, length and conductivity, one record
+// with src < dst and bit 7 of its type byte set (kSymmetricBit) stands for
+// both, and loading restores the two arcs. Any other relation is a
+// directed record. Builds before this encoding validate the type byte and
+// report such a store invalid instead of reading half the arcs. HNSW growth is capped below
 // edge_store_offset (see HNSWIndex::graph_region_ceiling()).
 //
 // Thread safety: NOT thread-safe. External synchronization required, like
@@ -72,6 +80,20 @@ public:
     /// Bytes per record (mirrors superblock.edge_record_size).
     static constexpr std::size_t kRecordSize = sizeof(Record);
 
+    /// Bit of Record::type marking a symmetric record (GRA-01).
+    static constexpr uint8_t kSymmetricBit = 0x80;
+
+    /// The relation type of a record, without the symmetric bit.
+    [[nodiscard]] static EdgeType record_type(const Record& r) noexcept {
+        return static_cast<EdgeType>(static_cast<uint8_t>(r.type) &
+                                     static_cast<uint8_t>(~kSymmetricBit));
+    }
+
+    /// True when the record stands for both arcs of its pair.
+    [[nodiscard]] static bool record_symmetric(const Record& r) noexcept {
+        return (static_cast<uint8_t>(r.type) & kSymmetricBit) != 0;
+    }
+
     /// Minimum reservation carved for the store (the floor of the formula).
     static constexpr std::size_t kMinCapacityBytes = 1024 * 1024;
 
@@ -84,7 +106,8 @@ public:
     /// Outcome of EdgeStore::save_graph().
     struct SaveResult {
         bool        ok = false;        ///< All edges persisted (or none needed)
-        uint64_t    stored = 0;       ///< Records written (deduplicated)
+        uint64_t    stored = 0;       ///< Records written (deduplicated; one per symmetric pair)
+        uint64_t    arcs = 0;         ///< Traversal arcs the records stand for
         uint64_t    duplicates = 0;    ///< Same-(src,dst,type) half-edges dropped
         std::string error;             ///< Human-readable failure reason
     };
@@ -164,6 +187,8 @@ public:
     /// is carved first (carve() may refuse — reported via SaveResult).
     ///
     /// Dedup: the edge list is deduplicated by exact (src, dst, type).
+    /// A pair whose two arcs agree in type, weight, length and
+    /// conductivity is written as one symmetric record.
     /// Overflow: when the deduplicated edges do not fit the reservation,
     /// NOTHING is written and the previous store stays fully intact.
     /// Write ordering: record bytes first, superblock counters last, so an
@@ -192,15 +217,17 @@ public:
     /// True when one more append would not fit.
     [[nodiscard]] bool full() const noexcept;
 
-    /// Apply every persisted record into `graph` one half-edge at a time
-    /// (records ARE directed half-edges, so one-sided links stay one-sided;
-    /// exact (src,dst,type) duplicates collapse via the Graph guard).
+    /// Apply every persisted record into `graph`: a directed record adds
+    /// its half-edge (one-sided links stay one-sided), a symmetric record
+    /// adds both; exact (src,dst,type) duplicates collapse via the Graph
+    /// guard. `applied` counts records that added at least one arc.
     /// Records whose node ids are out of range for `graph` are skipped
     /// and counted.
     [[nodiscard]] LoadResult load_into(Graph& graph) const;
 
     /// Check every record against a graph of `num_nodes` nodes: endpoints
-    /// in range, finite weight / length / conductivity, a known EdgeType.
+    /// in range, finite weight / length / conductivity, a known EdgeType,
+    /// zero reserved bytes, and a symmetric record with src < dst.
     /// load_into() stays tolerant (it skips bad records); a session must
     /// call this first and withhold the view when it fails.
     [[nodiscard]] Verification verify(uint32_t num_nodes) const;

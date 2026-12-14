@@ -2218,8 +2218,9 @@ int cmd_ingest(int argc, char *argv[]) {
           std::cerr << "Warning: graph edges not persisted: " << saved.error
                     << "\n";
         } else {
-          std::cout << "  Edges persisted: " << saved.stored << " records ("
-                    << saved.duplicates << " duplicates skipped)\n";
+          std::cout << "  Edges persisted: " << saved.stored << " records for "
+                    << saved.arcs << " arcs (" << saved.duplicates
+                    << " duplicates skipped)\n";
         }
       }
 
@@ -2596,8 +2597,9 @@ void pipeline_step_ingest(const confy::Value &t,
         std::cerr << "Warning: graph edges not persisted: " << saved.error
                   << "\n";
       } else {
-        std::cout << "  Edges persisted: " << saved.stored << " records ("
-                  << saved.duplicates << " duplicates skipped)\n";
+        std::cout << "  Edges persisted: " << saved.stored << " records for "
+                  << saved.arcs << " arcs (" << saved.duplicates
+                  << " duplicates skipped)\n";
       }
     }
 

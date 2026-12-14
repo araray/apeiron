@@ -272,8 +272,8 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
                 // legacy migration as a write effect").
                 session.arena_->flush();
                 std::cerr << "Note: legacy arena migrated: " << saved.stored
-                          << " derived k-NN edge records committed to a new "
-                             "edge store\n";
+                          << " derived k-NN edge records (" << saved.arcs
+                          << " arcs) committed to a new edge store\n";
                 session.graph_source_detail_ += "; committed by migration";
             }
         }
