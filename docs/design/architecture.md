@@ -72,7 +72,7 @@ The executor copies the context. It retains the latest Mapper result inside that
 | Mapper memberships | Executor | Recompute. Only one cluster ID per entity can be saved. |
 | Dimension-zero merge heights | Optional topology column | Available to component readers |
 | Session graph | Edge store in the file; edits in memory | Loaded from the edge store. `graph_k` matters only for the HNSW rebuild of an arena without one |
-| Predicted links and path conductivities | Session graph in memory | Not reloaded by themselves; see [curation](../guides/operations.md#curation-and-the-provenance-log) for what writable operations save |
+| Predicted links and path conductivities | Session working graph | Lost. Curation and DML save only the committed relations; an explicit C++ `persist_edges()` saves the whole working graph ([curation](../guides/operations.md#curation-and-the-provenance-log)) |
 | Force positions and sheaf highlighting | UI | Recomputed at launch |
 
 **One writer.** The arena provides no general transaction or reader/writer coordination. Synchronize externally. Keep mappings alive while any attached index, borrowed span or callback may access them. Session resources held through owning pointers keep their addresses stable when the session moves. Destroy executors and stop workers before releasing their backing resources.
