@@ -514,3 +514,35 @@ TEST_F(PersistenceIsolationTest, DeleteKeepsRelationsUnderAManualLink) {
     });
     EXPECT_EQ(reopened_edges(), expected);
 }
+
+// ---- aprn recall --target --write stores an operating point (RET-02) -------
+
+TEST_F(PersistenceIsolationTest, RecallWriteStoresTheChosenSearchWidth) {
+    if (aprn_binary().empty()) {
+        GTEST_SKIP() << "build/bin/aprn not found next to the test binary";
+    }
+    const std::string arena = "\"" + arena_file_.string() + "\"";
+    uint16_t before = 0;
+    {
+        auto ro = open_read_only();
+        ASSERT_TRUE(ro.has_value());
+        before = ro->hnsw().ef_search();
+    }
+    ASSERT_NE(before, 777u);
+    // A report without --write changes nothing.
+    auto [rc0, out0] = run_cli("recall " + arena + " --ef 777 --target 0.5 --samples 0");
+    ASSERT_EQ(rc0, 0) << out0;
+    EXPECT_NE(out0.find("Operating point: ef 777"), std::string::npos) << out0;
+    EXPECT_EQ(open_read_only()->hnsw().ef_search(), before);
+
+    auto [rc, out] = run_cli("recall " + arena + " --ef 777 --target 0.5 --samples 0 --write --json");
+    ASSERT_EQ(rc, 0) << out;
+    EXPECT_NE(out.find("\"recommended_ef\":777"), std::string::npos) << out;
+    EXPECT_NE(out.find("\"written\":true"), std::string::npos) << out;
+    EXPECT_EQ(open_read_only()->hnsw().ef_search(), 777u);
+    EXPECT_EQ(reopened_edges(), original_);  // nothing else changed
+
+    // --write without --target is a usage error.
+    auto [rc2, out2] = run_cli("recall " + arena + " --write");
+    EXPECT_EQ(rc2, 1) << out2;
+}

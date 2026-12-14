@@ -257,3 +257,45 @@ TEST_F(SearchHarnessTest, RecallCurveExcludesSelfAndWitnessesRealMisses)
     EXPECT_DOUBLE_EQ(full.curve[0].recall, 1.0);
     EXPECT_NE(recall_report_json(report).find("\"witness\""), std::string::npos);
 }
+
+// ---- Operating point (spec RET-02, Part 20; review 7fea3c6 recall sweep) ----
+
+TEST_F(SearchHarnessTest, OperatingPointIsTheSmallestWidthReachingTheTarget)
+{
+    std::mt19937_64 rng(43);
+    std::vector<std::vector<float>> vs;
+    for (int i = 0; i < 600; ++i) vs.push_back(random_vec(rng));
+    auto idx = build(vs, simd::Metric::L2, 16);
+
+    // Widths out of order: the choice is by width, not by list position.
+    const auto report = recall_curve(*idx, 10, {1000, 1, 4}, 120, 9);
+    ASSERT_EQ(report.curve.size(), 3u);
+    for (const auto& p : report.curve) {
+        EXPECT_LE(p.p50_latency_us, p.p95_latency_us);
+        EXPECT_LE(p.p95_latency_us, p.p99_latency_us);
+        EXPECT_LE(p.below_090, report.queries);
+        if (p.min_recall >= 0.90) EXPECT_EQ(p.below_090, 0u);
+        if (p.min_recall < 0.90) EXPECT_GT(p.below_090, 0u);  // some query fell below
+    }
+
+    const auto op = choose_operating_point(report, 1.0);
+    ASSERT_TRUE(op.found);  // the full beam is exact
+    EXPECT_DOUBLE_EQ(op.recall, 1.0);
+    for (const auto& p : report.curve) {
+        if (p.ef < op.ef) EXPECT_LT(p.recall, 1.0) << "a smaller width already qualified";
+    }
+
+    const auto low = report.curve[1];  // ef 1
+    const auto easy = choose_operating_point(report, low.recall);
+    ASSERT_TRUE(easy.found);
+    EXPECT_EQ(easy.ef, 1u);
+
+    // No measured width reaches the target: not found, best reported.
+    const auto narrow = recall_curve(*idx, 10, {1}, 120, 9);
+    if (narrow.curve[0].recall < 1.0) {
+        const auto none = choose_operating_point(narrow, 1.0);
+        EXPECT_FALSE(none.found);
+        EXPECT_DOUBLE_EQ(none.best_recall, narrow.curve[0].recall);
+    }
+    EXPECT_NE(recall_report_json(report).find("\"p99_latency_us\""), std::string::npos);
+}
