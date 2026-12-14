@@ -11,7 +11,7 @@ Use CQL to inspect nodes and links, find passages and run graph algorithms. Each
 ./build/bin/aprn cql 'NEAREST 0 k=3'
 ```
 
-These use a demo graph. To work with your own index, use `aprn cql -f FILE 'STATEMENT'` or `aprn tui -f FILE`. For `SEARCH`, include the encoder command used at ingestion. See the [complete exercise](../USAGE.md).
+These use a demo graph. To work with your own index, use `aprn cql -f FILE 'STATEMENT'` or `aprn tui -f FILE`. For `SEARCH`, include the encoder command used at ingestion (and `--emodel` if the ingest declared one). When the arena's ledger names another encoder, `SEARCH` fails with status `unavailable` and a message starting `encoder_unavailable` rather than ranking with incomparable vectors; `NEAREST <id>` uses stored vectors and needs no encoder. See the [complete exercise](../USAGE.md).
 
 **One statement per submission.** Reuse the dashboard or a single C++ executor for related queries. Separate CLI invocations and separate C ABI calls each construct a fresh executor. An unknown option or trailing text can be ignored. Do not concatenate statements.
 

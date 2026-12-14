@@ -30,7 +30,7 @@ Look for `persisted to TopologyComponent` on the first run. The second reads the
 
 ## Sessions and query results
 
-[ArenaSession::open](../../include/apeiron/ArenaSession.hpp) returns an optional and reports common load failures to stderr. It expects an existing, populated index. Its default `Options::read_only` is **false**. Pass true explicitly for inspection. A writable open can register the topology column.
+[ArenaSession::open](../../include/apeiron/ArenaSession.hpp) returns an optional and reports common load failures to stderr; the overload `open(path, options, why)` also returns the cause in `why`, so a caller that named a file can refuse with it. It expects an existing, populated index. Text search (`SEARCH`) is refused with `encoder_unavailable` when the session's encoder (`embed_cmd`, the stub, or an `embed_fn` with a declared `embed_model`) does not match the profile the arena's ledger recorded; an `embed_fn` without a declared model is used as given. Its default `Options::read_only` is **false**. Pass true explicitly for inspection. A writable open can register the topology column.
 
 | Member | Contract |
 | --- | --- |

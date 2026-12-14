@@ -543,14 +543,14 @@ The viewer reads the `[viz]` section of the file given with `--config`, else `./
 ./build/bin/aprn-viz notes.aprn-snap --check
 ```
 
-## Exit status and demo fallback
+## Exit status and the demo graph
 
 The normal success status is 0. Missing arguments, many I/O failures and failed CQL results return 1. Some options are silently ignored. Check the printed provider, dimensions and counts.
 
 | Input | `cql` | `tui` | `render` | `shell` |
 | --- | --- | --- | --- | --- |
 | No arena argument | Demo | Demo | Demo | Demo |
-| Explicit path missing | Error | Demo | Error | Error |
-| Existing file but session creation returns empty | Can use demo | Can use demo | Warning and demo | Can use demo |
+| Explicit path missing | Error | Error | Error | Error |
+| Existing file that cannot be opened as a session (no entities, empty index, unreadable) | Error | Error | Error | Error |
 
-The demo graph has 30 nodes and no vector provider. For scripted use, run `info` first, confirm a populated index, capture stderr and compare `STATS` with the expected count. A successful exit alone cannot distinguish demo output. The option parsers live in [main.cpp](../../src/main.cpp).
+A named arena never resolves to other data (spec UX-01). When it cannot be opened, the command exits 1 with the cause: `cql --json` prints a failed result with status `unavailable` and error stage `open`, and the other commands print it on stderr. The demo graph (30 nodes, no vector provider) is used only when no arena is named. `cql` then notes it on stderr and appends `[demo graph: no arena named with -f]` to the result message. The option parsers live in [main.cpp](../../src/main.cpp).
