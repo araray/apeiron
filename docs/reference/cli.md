@@ -232,7 +232,7 @@ printf 'STATS\nCOMMUNITY seed=7\nSELECT * FROM nodes WHERE community = 0\n:quit\
   ./build/bin/aprn shell -f notes.aprn --config docs/examples/fieldnotes.toml
 ```
 
-The prompt is `aprn> `. Exit with `quit`, `exit`, `:q`, `:quit`, `:exit` or the end of input; the exit status is 0 either way. Blank lines do nothing. Lines starting with `:` are shell escapes:
+The prompt is `aprn> `. Exit with `quit`, `exit`, `:q`, `:quit`, `:exit` or the end of input; the exit status is 0 either way. Ctrl-C while a statement runs asks it to stop. `PREDICT`, `PATHFIND`, `HOMOLOGY`, `COMMUNITY`, `MAPPER` and `CONSISTENCY` check for the request, fail with status `canceled`, and publish nothing they did not finish; the shell then stays open. A second Ctrl-C during the same statement ends the process. At the prompt Ctrl-C ends the process as usual. Blank lines do nothing. Lines starting with `:` are shell escapes:
 
 | Escape | Effect |
 | --- | --- |
