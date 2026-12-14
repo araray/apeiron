@@ -289,7 +289,9 @@ TEST_F(CQLExecutorTest, MapperBasic) {
 
 TEST_F(CQLExecutorTest, MapperThenSelectClusters) {
     Executor exec(ctx);
-    auto m1 = exec.run("MAPPER intervals=5 overlap=0.3");
+    // min_pts=2: under the default 3 every cell of this ring is noise, and
+    // noise forms no Reeb node (STR-02); the pairs 3-4 and 8-9 cluster.
+    auto m1 = exec.run("MAPPER intervals=5 overlap=0.3 min_pts=2");
     ASSERT_TRUE(m1.success);
     auto* m1rows = std::get_if<std::vector<ClusterRow>>(&m1.data);
     ASSERT_NE(m1rows, nullptr);

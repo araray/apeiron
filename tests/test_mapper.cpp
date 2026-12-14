@@ -420,3 +420,45 @@ TEST(MapperComputeTest, HighResolutionProducesMoreReebNodes) {
     // Higher resolution should generally produce more or equal Reeb nodes
     EXPECT_GE(result_hi.nodes.size(), result_lo.nodes.size());
 }
+
+// ---------------------------------------------------------------------------
+// Noise is not a group (spec STR-02; review 7fea3c6 finding 11)
+// ---------------------------------------------------------------------------
+
+TEST(MapperNoise, PureNoiseMakesNoReebNode) {
+    Graph g(4);  // four isolated nodes
+    MapperConfig cfg;
+    cfg.num_intervals = 1;
+    cfg.overlap = 0.0f;
+    cfg.dbscan = {.epsilon = 0.0f, .min_points = 2};
+    const auto lens = [](uint32_t) { return 1.0f; };
+    const auto r = Mapper(cfg).compute(g, lens);
+    EXPECT_TRUE(r.nodes.empty());
+    EXPECT_EQ(r.reeb_graph.num_edges(), 0u);
+    EXPECT_EQ(r.noise_points, (std::vector<uint32_t>{0, 1, 2, 3}));
+    EXPECT_EQ(r.unassigned, (std::vector<uint32_t>{0, 1, 2, 3}));
+
+    // The legacy fallback remains available, explicitly.
+    cfg.group_noise = true;
+    const auto legacy = Mapper(cfg).compute(g, lens);
+    ASSERT_EQ(legacy.nodes.size(), 1u);
+    EXPECT_EQ(legacy.nodes[0].members.size(), 4u);
+    EXPECT_TRUE(legacy.unassigned.empty());
+}
+
+TEST(MapperNoise, MixedCellKeepsTheClusterAndReportsTheNoise) {
+    Graph g(5);
+    g.add_edge(0, 1, 1.0f);
+    g.add_edge(1, 2, 1.0f);  // {0,1,2} connected; 3 and 4 isolated
+    MapperConfig cfg;
+    cfg.num_intervals = 1;
+    cfg.overlap = 0.0f;
+    cfg.dbscan = {.epsilon = 0.0f, .min_points = 2};
+    const auto r = Mapper(cfg).compute(g, [](uint32_t) { return 1.0f; });
+    ASSERT_EQ(r.nodes.size(), 1u);
+    std::vector<uint32_t> members = r.nodes[0].members;
+    std::sort(members.begin(), members.end());
+    EXPECT_EQ(members, (std::vector<uint32_t>{0, 1, 2}));
+    EXPECT_EQ(r.noise_points, (std::vector<uint32_t>{3, 4}));
+    EXPECT_EQ(r.unassigned, (std::vector<uint32_t>{3, 4}));
+}

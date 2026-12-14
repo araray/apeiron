@@ -391,6 +391,31 @@ TEST(QueryLimits, ConfiguredConditionDepth)
 }
 
 // ---------------------------------------------------------------------------
+// PATHFIND failures keep a typed diagnostic (review 7fea3c6 finding 10)
+// ---------------------------------------------------------------------------
+
+TEST(PathfindStatus, IterationCapIsLimitWithDiagnosticAndNoRoute)
+{
+    auto g = ring(6);  // two equal routes from 0 to 3
+    auto exec = make(&g);
+    const auto r = exec.run("PATHFIND 0 TO 3 iterations=1");
+    ASSERT_FALSE(r.success) << r.message;
+    EXPECT_EQ(r.status, Status::Limit);
+    ASSERT_TRUE(r.error.has_value());
+    EXPECT_NE(r.error->hint.find("iterations="), std::string::npos);
+    const auto* p = std::get_if<PathResult>(&r.data);
+    ASSERT_NE(p, nullptr) << "the typed diagnostic was dropped";
+    EXPECT_EQ(p->status, "not_converged");
+    EXPECT_EQ(p->iterations, 1u);
+    EXPECT_TRUE(p->path.empty());  // never an unverified route
+    EXPECT_EQ(p->hops, 0u);
+    // Enough updates: found, status ok.
+    const auto ok = exec.run("PATHFIND 0 TO 3 iterations=2000");
+    EXPECT_TRUE(ok.success) << ok.message;
+    EXPECT_EQ(ok.status, Status::Ok);
+}
+
+// ---------------------------------------------------------------------------
 // The typed C call's argument contract (spec v1.1 API-02)
 // ---------------------------------------------------------------------------
 
