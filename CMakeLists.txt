@@ -602,6 +602,7 @@ if(BUILD_TESTING)
         tests/test_sheaf_triangle.cpp
         tests/test_doctor.cpp
         tests/test_live_views.cpp
+        tests/test_hnsw_selection.cpp
         # 9b: MapperPanel §4.5 model helpers (header-inline)
         tests/test_mapper_panel.cpp
         tests/test_ingest.cpp
