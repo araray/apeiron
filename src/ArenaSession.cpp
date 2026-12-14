@@ -10,6 +10,7 @@
 
 #include "apeiron/ArenaSession.hpp"
 #include "apeiron/core/EdgeStore.hpp"
+#include "apeiron/core/WriterLock.hpp"
 #include "apeiron/systems/Curation.hpp"
 #include "apeiron/systems/Lineage.hpp"
 #include "apeiron/systems/PluginManager.hpp"
@@ -54,6 +55,18 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
     ArenaSession session;
     session.opts_ = options;
     session.arena_path_ = path;
+
+    // One writer per arena (review 7fea3c6 finding 03): a second writable
+    // session would save over this one's acknowledged changes.
+    if (!options.read_only) {
+        auto lock = core::WriterLock::acquire(path);
+        if (!lock) {
+            why = lock.error();
+            std::cerr << "Error: " << why << "\n";
+            return std::nullopt;
+        }
+        session.writer_lock_ = std::make_unique<core::WriterLock>(std::move(*lock));
+    }
     session.event_log_ = std::make_unique<core::EventLog>();
 
     try {

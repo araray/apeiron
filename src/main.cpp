@@ -17,6 +17,7 @@
 #include "apeiron/core/SearchHarness.hpp"
 #include "apeiron/systems/Lineage.hpp"
 #include "apeiron/core/Digest.hpp"
+#include "apeiron/core/WriterLock.hpp"
 #include "apeiron/Apeiron.hpp"
 // T2-06: schema discovery for `aprn analyze`
 #include "apeiron/systems/SchemaDiscoverer.hpp"
@@ -1770,8 +1771,10 @@ public:
   }
 
   ~StagedArena() {
-    if (staged_.empty() || published_) return;
+    if (staged_.empty()) return;
     std::error_code ec;
+    std::filesystem::remove(apeiron::core::WriterLock::lock_path(staged_), ec);
+    if (published_) return;
     std::filesystem::remove(staged_, ec);
     for (const char *suffix : kCompanions) std::filesystem::remove(staged_ + suffix, ec);
   }
@@ -2304,6 +2307,17 @@ int cmd_ingest(int argc, char *argv[]) {
     // stop anywhere: the copy is discarded.
     icfg.stop_in_index_build = true;
     const std::string target_path = output_path;
+    // One writer per arena: the original stays locked from staging through
+    // the rename, so no session saves over it in between.
+    std::optional<apeiron::core::WriterLock> target_lock;
+    if (arena_exists) {
+      auto lock = apeiron::core::WriterLock::acquire(target_path);
+      if (!lock) {
+        std::cerr << "Error: " << lock.error() << "\n";
+        return 1;
+      }
+      target_lock.emplace(std::move(*lock));
+    }
     StagedArena staged;
     if (arena_exists) {
       std::string err;

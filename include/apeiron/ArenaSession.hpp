@@ -27,6 +27,7 @@
 #include "apeiron/core/HNSWIndex.hpp"
 #include "apeiron/core/HyperArena.hpp"
 #include "apeiron/core/Types.hpp"
+#include "apeiron/core/WriterLock.hpp"
 #include "apeiron/PinnedView.hpp"
 #include "apeiron/query/Executor.hpp"
 #include "apeiron/systems/Ingest.hpp"
@@ -516,6 +517,10 @@ private:
     // session by value (a move must not invalidate those pointers).
     // Shared so a PinnedView keeps the mapping its vector and text reads
     // use alive after the session closes (ARC-01).
+    /// Held by a writable session for its lifetime (one writer per arena,
+    /// see WriterLock.hpp). Declared before arena_ so it is released after
+    /// the mapping and everything that writes through it.
+    std::unique_ptr<core::WriterLock> writer_lock_;
     std::shared_ptr<core::HyperArena> arena_;
     std::unique_ptr<core::HNSWIndex>  hnsw_;
     std::unique_ptr<systems::EmbeddingProvider> embedder_;
