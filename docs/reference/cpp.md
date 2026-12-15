@@ -236,6 +236,28 @@ auto d = sys::review(session, id, t);             // std::expected<Decision, std
 
 `propose` scores the committed evidence (`evidence_only` is forced) and records the set once (`rep->existed` on a repeat). `review` checks the state machine, the expected revision, the operation id, the reason and, for an acceptance, the roots. `reconcile(session, apply)` lists acceptances that lost their roots and suspends them when `apply` is set. `accepted_overlay(session, 64)` and `select_overlay(baseline, candidates, 64)` apply the EVO-02 budget (`overlay_budget`, `overlay_node_cap`). `load_proposals` reads the companion into a `ProposalStore`, whose `effective_state(p, now)` accounts for expiry.
 
+### Branches and experiments
+
+[systems/Branches.hpp](../../include/apeiron/systems/Branches.hpp) runs what-if experiments over a session's committed evidence without writing the arena (spec Part 14). An `Experiment` pins the baseline and starts with the read-only branch `base`:
+
+```cpp
+namespace sys = apeiron::systems;
+sys::Experiment x(session);
+x.fork("rain", "base");
+x.use("rain");
+auto set = sys::propose(session, opt);                 // a complete proposal set
+auto applied = x.apply(*set->set, sys::ApplyOptions{}); // max=1 under the EVO-02 budget
+auto masked = x.exclude(sys::ExcludeKind::Family, "fam:01d234dce952494f", {});
+sys::CompareOptions c;
+c.paths = c.coverage = true;
+c.reference = std::pair{0ull, 7ull};
+auto diff = x.compare("base", "rain", c);              // relations, routes, source coverage
+x.undo();
+x.save("rain", "rain.experiment.json");                // never overwrites
+```
+
+Every call returns `std::expected<…, BranchError>`, where `code` is one of `immutable_baseline`, `stale_parent`, `parent_mismatch`, `incomplete_set`, `invalid_target`, `limit`, `nothing_to_undo`, `op_conflict` and the others listed in the header. `apply` and `exclude` report every examined candidate as accepted or skipped with a reason, and the masked rows, relations and hidden overlay links with their missing roots. A no-op records nothing. `view(name)` gives the replayed graph and `view(name, true)` the branch's pinned baseline. `sync()` re-pins after the committed evidence changes: older branches stay readable, and writing to them is a `stale_parent` conflict. Pass `op_id` in the options to make retries safe.
+
 See the [algorithm guide](../design/algorithms.md) for score interpretation and the [test sources](../../tests/) for smaller API examples.
 
 ## Monoid primitives
