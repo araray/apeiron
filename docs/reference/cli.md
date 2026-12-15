@@ -119,7 +119,7 @@ Two further sections summarize the persisted layout. `Component registry` lists 
 aprn cite PATH ENTITY... [--json] [--check-source]
 ```
 
-Resolve each entity's citation from the [lineage companion](../guides/ingestion.md#trace-passages-to-their-sources): source label and format, stream digest and length, byte range, chunk index and passage key. The status is `verified` (the arena text matches the recorded digest), `stale` (it does not) or `unknown` (no lineage). `--check-source` re-reads plain-text sources and adds `matches`, `changed` or `missing`. `--json` prints one object per entity. Exit status: 0 when every citation is verified, 2 when any is not, 1 on errors.
+Resolve each entity's citation from the [lineage companion](../guides/ingestion.md#trace-passages-to-their-sources): source label and format, stream digest and length, byte range, chunk index and passage key. The status is `verified` (the arena text matches the recorded digest), `stale` (it does not) or `unknown` (no lineage). `--check-source` re-reads plain-text sources and adds `matches`, `changed` or `missing`. A Markdown, HTML or PDF source is re-extracted with the reader the ingest used, so a markup-only edit that extracts to the same text still `matches`. A PDF stays `unchecked` where `pdftotext` is unavailable, and so do per-row streams of CSV, JSONL and JSON. `--json` prints one object per entity. Exit status: 0 when every citation is verified, 2 when any is not, 1 on errors.
 
 ## index and query
 
