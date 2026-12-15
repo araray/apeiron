@@ -182,3 +182,32 @@ def test_predict_reports_exact_topk_and_refuses_unknown_options():
     bad = ex.run("PREDICT thresh=0.2")
     assert not bad.success
     assert "unknown PREDICT argument" in bad.message
+
+
+def test_link_model_family_witnesses_and_explanation():
+    """Spec v1.1 Part 09 worked control: 0-1-2-3 with a leaf on 1."""
+    graph = ap.Graph()
+    graph.ensure_nodes(5)
+    for a, b in [(0, 1), (1, 2), (2, 3), (1, 4)]:
+        graph.add_edge(a, b, 1.0, 1.0)
+    ex = ap.Executor(graph)
+
+    r = ex.run("PREDICT method=ch3_l3_v1 apply=false")
+    assert r.success, r.message
+    row = r.rows if isinstance(r.rows, dict) else r.rows[0]
+    assert row["algorithm"] == "ch3_l3_v1" and row["universe"] == "global"
+    top = row["proposals"][0]
+    assert (top["source"], top["target"]) == (0, 3)
+    assert abs(top["score"] - 2 ** -0.5) < 1e-12
+    assert top["paths"] == 1 and top["internal"] == 2
+    assert top["witnesses"] == [[0, 1, 2, 3]]
+    assert graph.num_edges == 8  # apply=false changed nothing
+
+    e = ex.run('EXPLAIN LINK 0 3 method=ch3_l3_v1 exclude_nodes="4"')
+    assert e.success, e.message
+    x = e.rows if isinstance(e.rows, dict) else e.rows[0]
+    assert x["score"] == 1.0 and abs(x["baseline_score"] - 2 ** -0.5) < 1e-12
+    assert x["paths"] == [[0, 1, 2, 3]]
+    one = [i for i in x["internal"] if i["node"] == 1][0]
+    assert one["d_external"] == 0 and one["external"] == []
+    assert x["excluded_nodes"] == [4]

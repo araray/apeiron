@@ -591,19 +591,23 @@ TEST(FormatJson, NoPathRowCarriesTheStatus) {
 
 TEST(FormatJson, PredictionResultRow) {
     query::PredictionResult p;
-    p.proposals = {{.source = 2, .target = 5, .score = 0.75f}};
+    p.proposals = {{.source = 2, .target = 5, .score = 0.75f, .paths = 2, .internal = 2,
+                    .witnesses = {{2, 3, 5}}}};
     p.candidates_evaluated = 42;
     p.links_inserted = 1;
     p.candidates_above_threshold = 3;
     p.next_source = 9;
+    p.wedge_estimate = 11;
     query::QueryResult r{.success = true, .message = "predicted",
                          .data = std::move(p)};
     EXPECT_EQ(r.format_json(),
               "{\"success\":true,"
               "\"columns\":[\"proposals\",\"candidates_evaluated\","
               "\"links_inserted\",\"algorithm\",\"status\","
-              "\"candidates_above_threshold\",\"next_source\"],"
-              "\"rows\":[[[[2,5,0.75]],42,1,\"legacy_cn_v1\",\"complete\",3,9]],"
+              "\"candidates_above_threshold\",\"next_source\",\"universe\","
+              "\"wedge_estimate\",\"l3_estimate\",\"incomplete_pairs\"],"
+              "\"rows\":[[[[2,5,0.75,2,2,[[2,3,5]]]],42,1,\"legacy_cn_v1\",\"complete\",3,9,"
+              "\"global\",11,0,0]],"
               "\"message\":\"predicted\",\"status\":\"ok\"}");
 }
 
