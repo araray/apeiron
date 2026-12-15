@@ -12,6 +12,7 @@ Use `./build/bin/aprn` from the project root or put `build/bin` on `PATH`. Run `
 | `info PATH` | Read | Header, capacities and persisted index statistics |
 | `cite PATH ENTITY...` | Read | Source stream, byte range and passage key per entity |
 | `resize PATH SIZE_MIB` | Write | Grown, or safely refused, blob heap in place |
+| `compact SRC DST` | Writes DST only | A new dense arena and an old-to-new map; SRC unchanged |
 | `query PATH MATRIX` | Read | IDs and distances per query row; `--json` for NDJSON |
 | `recall PATH` | Read | Index recall@k against exact search, per beam |
 | `graph info PATH` / `graph build PATH` | Read / Write | The stored graph's source and counts; a derived k-NN graph committed on request |
@@ -308,6 +309,18 @@ aprn resize PATH SIZE_MIB
 ```
 
 Grows or shrinks an existing arena to a whole number of MiB. Only the blob heap and the backup superblock page move; entity capacity, the bitmask, registry, dense columns and the graph region keep their offsets, so every persisted pointer stays valid. Shrinking is refused when it would clip used blob data, the backup page or any fixed region. Because fixed regions scale with the entity capacity fixed at creation, a dense arena cannot shrink as far as a sparse one. The backup page relocates to the new file tail through the copy-on-write protocol, so a crash mid-resize still leaves a consistent, openable arena. See [storage](../design/storage.md#superblock) for that protocol. Objects holding raw pointers into the arena must be re-created after a resize; the CLI opens a fresh session per command and is unaffected.
+
+## compact
+
+```text
+aprn compact SOURCE DESTINATION [--json] [--config FILE]
+```
+
+Deleting an entity below the highest live id leaves a gap, and an arena with gaps refuses `LOAD` and re-ingest. `compact` repairs that by copying (spec ING-04, "repair gaps"). `SOURCE` is opened read-only and never changes. `DESTINATION` must not exist. Each live row is copied in ascending id order, so new id *i* is the *i*-th live row. A row keeps its text, its stored vector (never re-embedded), metadata, tags and notes. The index and k-NN graph are rebuilt from that row order with the configured HNSW recipe (`M`, `ef_construction`, `max_layers`, `seed`, `selection`) and `ingest.graph_k`. The dimension, metric and `ef_search` stay the source's.
+
+Relations are split by origin. Curated relations are restored by identity through the map: `Manual` links, and `Original` input relations, which nothing could re-derive. Derived relations (`HNSW`, `Physarum`, `Hallucinated`) are not copied: the rebuild recomputes the neighborhood, and solver or prediction output can be run again. The destination records the source's last representation profile (producer, declared model, normalization), so it accepts appends under the same encoder.
+
+Beside the destination, `DESTINATION.map.jsonl` holds one line per row: `{"old":E,"new":N,"passage":KEY,"source":LABEL}`. The passage key and source label come from the source's lineage companion; both are empty when it had none. The destination's own lineage records the compaction as one run. A failure removes everything it wrote. `--json` prints the counts: `rows`, `gaps`, `relations_restored`, `relations_rederived`, `tags_restored`, `notes_restored`, `producer`, `model` and `map`.
 
 ## analyze
 

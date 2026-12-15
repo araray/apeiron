@@ -50,7 +50,7 @@ A writable mapping can change the arena before a command finishes. `flush` reque
 - Keep one writer. Writable sessions and `aprn ingest` enforce this through `<arena>.lock`; a second writer is refused (open it read-only, or close the first). Leave the `.lock` file in place: it is empty and reused. Stop writers and close active mappings before copying a dataset. Preserve the original until a replacement passes the checks above.
 - For a different model, dimension, corpus or chunking strategy, build a separate file. Reusing a path is not a clean rebuild: `ingest` merges the new rows into what is already there, and `index` publishes a new canonical vector base.
 - After an interrupted build, retain the input and logs. Use `info` for diagnosis, then restore a known-good copy or repeat the build at a fresh path. Avoid `init` as a repair operation.
-- A larger mapping does not redistribute an existing header's region budgets. `aprn resize PATH SIZE_MIB` grows the **blob heap** in place and safely refuses a shrink that would clip anything. To grow a full dense or HNSW region, rebuild with a larger configured size.
+- A larger mapping does not redistribute an existing header's region budgets. `aprn resize PATH SIZE_MIB` grows the **blob heap** in place and safely refuses a shrink that would clip anything. To grow a full dense or HNSW region, rebuild with a larger configured size. `aprn compact SRC DST` copies the live rows of an arena with deleted-id gaps into a new dense arena and writes an old-to-new id map ([compact](../reference/cli.md#compact)).
 
 For a private snapshot of the finished [tutorial arena](../../USAGE.md), after exiting the dashboard, use a fresh destination.
 
