@@ -1257,6 +1257,15 @@ NB_MODULE(_native, m) {
                             pd["source"] = p.source;
                             pd["target"] = p.target;
                             pd["score"] = p.score;
+                            pd["paths"] = p.paths;
+                            pd["internal"] = p.internal;
+                            nb::list ws;
+                            for (const auto& path : p.witnesses) {
+                                nb::list one;
+                                for (const auto x : path) one.append(x);
+                                ws.append(one);
+                            }
+                            pd["witnesses"] = ws;
                             proposals.append(pd);
                         }
                         d["proposals"] = proposals;
@@ -1268,6 +1277,54 @@ NB_MODULE(_native, m) {
                             payload.candidates_above_threshold;
                         d["next_source"] = payload.next_source;
                         d["wedge_estimate"] = payload.wedge_estimate;
+                        d["universe"] = payload.universe;
+                        d["l3_estimate"] = payload.l3_estimate;
+                        d["incomplete_pairs"] = payload.incomplete_pairs;
+                        return d;
+                    } else if constexpr (std::is_same_v<T,
+                                                    aq::LinkExplanationResult>) {
+                        nb::dict d;
+                        d["method"] = payload.method;
+                        d["source"] = payload.source;
+                        d["target"] = payload.target;
+                        d["adjacent"] = payload.adjacent;
+                        d["score"] = payload.score;
+                        nb::list paths;
+                        for (const auto& path : payload.paths) {
+                            nb::list one;
+                            for (const auto x : path) one.append(x);
+                            paths.append(one);
+                        }
+                        d["paths"] = paths;
+                        nb::list contributions;
+                        for (const auto c : payload.contributions) contributions.append(c);
+                        d["contributions"] = contributions;
+                        nb::list internal;
+                        for (const auto& i : payload.internal) {
+                            nb::dict id;
+                            id["node"] = i.node;
+                            id["degree"] = i.degree;
+                            id["d_internal"] = i.d_internal;
+                            id["d_external"] = i.d_external;
+                            nb::list ext;
+                            for (const auto x : i.external) ext.append(x);
+                            id["external"] = ext;
+                            internal.append(id);
+                        }
+                        d["internal"] = internal;
+                        nb::list xn;
+                        for (const auto x : payload.excluded_nodes) xn.append(x);
+                        d["excluded_nodes"] = xn;
+                        nb::list xe;
+                        for (const auto& [a, b] : payload.excluded_edges) {
+                            nb::list e;
+                            e.append(a);
+                            e.append(b);
+                            xe.append(e);
+                        }
+                        d["excluded_edges"] = xe;
+                        if (payload.baseline_score) d["baseline_score"] = *payload.baseline_score;
+                        else d["baseline_score"] = nb::none();
                         return d;
                     } else if constexpr (std::is_same_v<T,
                                                          aq::HomologyResult>) {

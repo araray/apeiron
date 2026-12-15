@@ -199,8 +199,19 @@ struct SelectStmt {
     }
 };
 
-/// PREDICT [threshold=X] [max=N]
+/// PREDICT [method=ID] [threshold=X] [max=N] [max_work=N] [universe=U]
+///         [seed_node=N | seeds="a,b"] [pairs="a-b,c-d"] [witnesses=N]
+///         [max_paths=N] [support=evidence|all] [apply=true|false]
 struct PredictStmt {
+    std::vector<NamedArg> params;
+};
+
+/// EXPLAIN LINK u v [method=ID] [exclude_nodes="a,b"] [exclude_edges="a-b"]
+///              [support=evidence|all]
+/// The complete provenance record of one pair's link score (spec LNK-03).
+struct ExplainLinkStmt {
+    uint32_t source = 0;
+    uint32_t target = 0;
     std::vector<NamedArg> params;
 };
 
@@ -401,7 +412,8 @@ using Statement = std::variant<
     InsertStmt,
     UpdateStmt,
     SubgraphStmt,
-    LayoutStmt
+    LayoutStmt,
+    ExplainLinkStmt
 >;
 
 /// Human-readable dump of an AST statement (for debugging/testing).

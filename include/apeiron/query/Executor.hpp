@@ -118,7 +118,11 @@ struct PredictionResult {
     struct Link {
         uint32_t source;
         uint32_t target;
-        float    score;
+        double   score;          ///< legacy_cn_v1: float precision, as that engine
+        uint64_t paths = 0;      ///< |P_h(u,v)|: support count
+        uint32_t internal = 0;   ///< |C_h|
+        /// Strongest witness paths ([u,z,v] or [u,a,b,v]).
+        std::vector<std::vector<uint32_t>> witnesses{};
     };
     std::vector<Link> proposals;
     std::size_t candidates_evaluated = 0;
@@ -128,7 +132,34 @@ struct PredictionResult {
     std::string status = "complete";         ///< complete | partial
     std::size_t candidates_above_threshold = 0;
     uint32_t    next_source = 0;             ///< partial: first unexamined source
-    uint64_t    wedge_estimate = 0;          ///< Σ C(d,2): enumeration bound
+    uint64_t    wedge_estimate = 0;          ///< Σ C(d,2): L2 enumeration bound
+    // Wave 73 (LNK-01..03): the universe and the L3 bound.
+    std::string universe = "global";         ///< global | local | rerank
+    uint64_t    l3_estimate = 0;             ///< Σ_(a,b) (d_a−1)(d_b−1)
+    uint64_t    incomplete_pairs = 0;        ///< Families above max_paths: never proposed
+};
+
+/// EXPLAIN LINK: the complete provenance record of one pair (LNK-03).
+struct LinkExplanationResult {
+    struct Internal {
+        uint32_t node = 0;
+        uint32_t degree = 0;
+        uint32_t d_internal = 0;
+        uint32_t d_external = 0;
+        std::vector<uint32_t> external{};   ///< Neighbors counted as external
+    };
+    std::string method = "ch3_l2_v1";
+    uint32_t source = 0;
+    uint32_t target = 0;
+    bool     adjacent = false;               ///< Already linked: not a candidate
+    double   score = 0.0;
+    std::vector<std::vector<uint32_t>> paths{};  ///< Every path, canonical order
+    std::vector<double> contributions{};         ///< Per path (L3) or internal vertex (L2)
+    std::vector<Internal> internal{};
+    std::vector<uint32_t> excluded_nodes{};
+    std::vector<std::pair<uint32_t, uint32_t>> excluded_edges{};
+    /// With exclusions: the score on the full projection, for comparison.
+    std::optional<double> baseline_score{};
 };
 
 /// Persistent homology result.
@@ -214,7 +245,8 @@ struct QueryResult {
         HomologyResult,            ///< Persistent homology barcodes
         ConsistencyQueryResult,    ///< Sheaf consistency analysis
         SubgraphResult,            ///< SUBGRAPH k-hop neighborhood
-        LayoutResult                ///< LAYOUT coordinates
+        LayoutResult,               ///< LAYOUT coordinates
+        LinkExplanationResult       ///< EXPLAIN LINK provenance
     > data;
 
     /// Generation of the state the statement was admitted against (spec
@@ -647,6 +679,7 @@ private:
     [[nodiscard]] QueryResult exec_snapshot_export(const SnapshotExportStmt& stmt);
     [[nodiscard]] QueryResult exec_subgraph(const SubgraphStmt& stmt);
     [[nodiscard]] QueryResult exec_layout(const LayoutStmt& stmt);
+    [[nodiscard]] QueryResult exec_explain_link(const ExplainLinkStmt& stmt);
     /// The refusal for a plan estimate over limits.max_plan_work, if any.
     [[nodiscard]] std::optional<QueryResult> plan_over(uint64_t work, const char* what) const;
     [[nodiscard]] QueryResult exec_load(const LoadStmt& stmt);

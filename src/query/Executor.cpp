@@ -8,6 +8,7 @@
 #include "apeiron/query/Parser.hpp"
 #include "apeiron/core/SimdVec.hpp"
 #include "apeiron/systems/CannistraciHebb.hpp"
+#include "apeiron/systems/LinkScores.hpp"
 #include "apeiron/systems/Mapper.hpp"
 #include "apeiron/systems/PersistentHomology.hpp"
 #include "apeiron/systems/PhysarumSolver.hpp"
@@ -846,13 +847,45 @@ std::string QueryResult::format() const {
             if (!d.proposals.empty()) {
                 oss << "  Top proposals:\n";
                 auto shown = std::min(d.proposals.size(), std::size_t{20});
-                for (std::size_t i = 0; i < shown; ++i)
-                    oss << "    " << d.proposals[i].source << " -- "
-                        << d.proposals[i].target << "  score="
-                        << std::fixed << std::setprecision(4)
-                        << d.proposals[i].score << "\n";
+                for (std::size_t i = 0; i < shown; ++i) {
+                    const auto& p = d.proposals[i];
+                    oss << "    " << p.source << " -- " << p.target << "  score="
+                        << std::fixed << std::setprecision(4) << p.score
+                        << std::defaultfloat << "  paths=" << p.paths;
+                    if (!p.witnesses.empty()) {
+                        oss << "  via ";
+                        const auto& w = p.witnesses.front();
+                        for (std::size_t k = 1; k + 1 < w.size(); ++k)
+                            oss << (k > 1 ? "-" : "") << w[k];
+                    }
+                    oss << "\n";
+                }
                 if (d.proposals.size() > shown)
                     oss << "    ... and " << (d.proposals.size() - shown) << " more\n";
+            }
+        } else if constexpr (std::is_same_v<T, LinkExplanationResult>) {
+            oss << message << "\n";
+            if (!d.adjacent && !d.internal.empty()) {
+                oss << "  Internal nodes (degree, d_i, d_e; external neighbors):\n";
+                for (const auto& i : d.internal) {
+                    oss << "    " << i.node << "  d=" << i.degree << "  d_i=" << i.d_internal
+                        << "  d_e=" << i.d_external;
+                    if (!i.external.empty()) {
+                        oss << "  external ";
+                        for (std::size_t k = 0; k < i.external.size(); ++k)
+                            oss << (k ? "," : "") << i.external[k];
+                    }
+                    oss << "\n";
+                }
+                oss << "  Paths (contribution):\n";
+                const bool per_path = d.contributions.size() == d.paths.size();
+                for (std::size_t k = 0; k < d.paths.size(); ++k) {
+                    oss << "    ";
+                    for (std::size_t j = 0; j < d.paths[k].size(); ++j)
+                        oss << (j ? " - " : "") << d.paths[k][j];
+                    if (per_path) oss << "  " << std::setprecision(6) << d.contributions[k];
+                    oss << "\n";
+                }
             }
         } else if constexpr (std::is_same_v<T, HomologyResult>) {
             oss << message << "\n"
@@ -985,11 +1018,24 @@ std::string prediction_row_json(const PredictionResult& r) {
     util::JsonWriter w;
     w.begin_array();
     w.begin_array();
+    // legacy_cn_v1 is a float score (as its engine always was): written at
+    // float precision, so 1/3 reads 0.33333334, not 0.3333333432674408.
+    const bool single = r.algorithm == "legacy_cn_v1";
     for (const auto& p : r.proposals) {
         w.begin_array();
         w.value(p.source);
         w.value(p.target);
-        w.value(p.score);
+        if (single) w.value(static_cast<float>(p.score));
+        else w.value(p.score);
+        w.value(p.paths);
+        w.value(p.internal);
+        w.begin_array();
+        for (const auto& path : p.witnesses) {
+            w.begin_array();
+            for (const auto x : path) w.value(x);
+            w.end_array();
+        }
+        w.end_array();
         w.end_array();
     }
     w.end_array();
@@ -999,6 +1045,63 @@ std::string prediction_row_json(const PredictionResult& r) {
     w.value(r.status);
     w.value(r.candidates_above_threshold);
     w.value(r.next_source);
+    w.value(r.universe);
+    w.value(r.wedge_estimate);
+    w.value(r.l3_estimate);
+    w.value(r.incomplete_pairs);
+    w.end_array();
+    return w.take();
+}
+
+std::string explanation_row_json(const LinkExplanationResult& r) {
+    util::JsonWriter w;
+    w.begin_array();
+    w.value(r.method);
+    w.value(r.source);
+    w.value(r.target);
+    w.value(r.adjacent);
+    w.value(r.score);
+    w.begin_array();
+    for (const auto& path : r.paths) {
+        w.begin_array();
+        for (const auto x : path) w.value(x);
+        w.end_array();
+    }
+    w.end_array();
+    w.begin_array();
+    for (const auto c : r.contributions) w.value(c);
+    w.end_array();
+    w.begin_array();
+    for (const auto& i : r.internal) {
+        w.begin_object();
+        w.key("node");
+        w.value(i.node);
+        w.key("degree");
+        w.value(i.degree);
+        w.key("d_internal");
+        w.value(i.d_internal);
+        w.key("d_external");
+        w.value(i.d_external);
+        w.key("external");
+        w.begin_array();
+        for (const auto x : i.external) w.value(x);
+        w.end_array();
+        w.end_object();
+    }
+    w.end_array();
+    w.begin_array();
+    for (const auto x : r.excluded_nodes) w.value(x);
+    w.end_array();
+    w.begin_array();
+    for (const auto& [a, b] : r.excluded_edges) {
+        w.begin_array();
+        w.value(a);
+        w.value(b);
+        w.end_array();
+    }
+    w.end_array();
+    if (r.baseline_score) w.value(*r.baseline_score);
+    else w.null_value();
     w.end_array();
     return w.take();
 }
@@ -1119,8 +1222,15 @@ std::string QueryResult::format_json() const {
         } else if constexpr (std::is_same_v<T, PredictionResult>) {
             columns = {"proposals", "candidates_evaluated",
                        "links_inserted", "algorithm", "status",
-                       "candidates_above_threshold", "next_source"};
+                       "candidates_above_threshold", "next_source",
+                       "universe", "wedge_estimate", "l3_estimate",
+                       "incomplete_pairs"};
             rows.push_back(prediction_row_json(d));
+        } else if constexpr (std::is_same_v<T, LinkExplanationResult>) {
+            columns = {"method", "source", "target", "adjacent", "score", "paths",
+                       "contributions", "internal", "excluded_nodes", "excluded_edges",
+                       "baseline_score"};
+            rows.push_back(explanation_row_json(d));
         } else if constexpr (std::is_same_v<T, HomologyResult>) {
             columns = {"betti_0", "betti_1", "total_intervals",
                        "max_persistence_0", "max_persistence_1",
@@ -1557,6 +1667,7 @@ QueryResult Executor::execute_admitted(const Statement& stmt) {
         if constexpr (std::is_same_v<T, SnapshotExportStmt>) return exec_snapshot_export(s);
         if constexpr (std::is_same_v<T, SubgraphStmt>)  return exec_subgraph(s);
         if constexpr (std::is_same_v<T, LayoutStmt>)    return exec_layout(s);
+        if constexpr (std::is_same_v<T, ExplainLinkStmt>) return exec_explain_link(s);
         if constexpr (std::is_same_v<T, LoadStmt>)    return exec_load(s);
         if constexpr (std::is_same_v<T, LinkStmt>)    return exec_link(s);
         if constexpr (std::is_same_v<T, UnlinkStmt>)  return exec_unlink(s);
@@ -1734,22 +1845,85 @@ QueryResult Executor::exec_predict(const PredictStmt& stmt) {
     auto refuse = [](std::string msg) {
         return QueryResult{.success = false, .message = "PREDICT: " + std::move(msg), .data = {}};
     };
-    systems::CannistraciHebbConfig cfg;
-    const double threshold =
-        get_arg(stmt.params, "threshold", static_cast<double>(cfg.threshold));
+    const auto has = [&](std::string_view name) {
+        return std::any_of(stmt.params.begin(), stmt.params.end(),
+                           [&](const NamedArg& a) { return a.name == name; });
+    };
+    // Dialect 1 keeps legacy_cn_v1 as its default score; method= selects
+    // any model of spec Part 09 (dialect 2 defaults to ch3_l2_v1).
+    systems::LinkScoreConfig cfg;
+    cfg.method = systems::LinkMethod::LegacyCn;
+    if (has("method")) {
+        const auto m = systems::parse_link_method(get_arg(stmt.params, "method", std::string{}));
+        if (!m) return refuse("unknown method");
+        cfg.method = *m;
+    }
+    // Default threshold: legacy_cn_v1 keeps its dialect-1 default (0.1);
+    // the Part 09 models default to 0 (every positive score is eligible).
+    const double threshold = get_arg(
+        stmt.params, "threshold",
+        cfg.method == systems::LinkMethod::LegacyCn
+            ? static_cast<double>(systems::CannistraciHebbConfig{}.threshold)
+            : 0.0);
     if (!std::isfinite(threshold) || threshold < 0.0) {
         return refuse("threshold must be a finite number >= 0");
     }
-    cfg.threshold = static_cast<float>(threshold);
-    const int64_t max = get_arg(stmt.params, "max", static_cast<int64_t>(cfg.max_proposals));
+    cfg.threshold = threshold;
+    // Dialect 1 keeps the legacy default of 1000 proposals for every method.
+    const int64_t max = get_arg(
+        stmt.params, "max", static_cast<int64_t>(systems::CannistraciHebbConfig{}.max_proposals));
     if (max < 0) return refuse("max must be >= 0");
-    cfg.max_proposals = static_cast<uint32_t>(std::min<int64_t>(max, UINT32_MAX));
-    const bool has_work = std::any_of(stmt.params.begin(), stmt.params.end(),
-                                      [](const NamedArg& a) { return a.name == "max_work"; });
-    if (has_work) {
+    cfg.max = static_cast<uint32_t>(std::min<int64_t>(max, UINT32_MAX));
+    if (has("max_work")) {
         const int64_t work = get_arg(stmt.params, "max_work", int64_t{0});
         if (work < 0) return refuse("max_work must be >= 0");
         cfg.max_work = static_cast<uint64_t>(work);
+    }
+    const int64_t witnesses = get_arg(stmt.params, "witnesses", int64_t{3});
+    if (witnesses < 0) return refuse("witnesses must be >= 0");
+    cfg.witnesses = static_cast<uint32_t>(std::min<int64_t>(witnesses, 1000));
+    const int64_t max_paths = get_arg(stmt.params, "max_paths", int64_t{0});
+    if (max_paths < 0) return refuse("max_paths must be >= 0");
+    cfg.max_paths_per_pair = static_cast<uint64_t>(max_paths);
+
+    const std::string universe = get_arg(stmt.params, "universe", std::string{"global"});
+    const uint32_t n = ctx_.graph->num_nodes();
+    if (universe == "local") {
+        cfg.universe = systems::LinkUniverse::Local;
+        if (has("seed_node")) {
+            const int64_t seed = get_arg(stmt.params, "seed_node", int64_t{-1});
+            if (seed < 0) return refuse("seed_node must be >= 0");
+            cfg.seeds.push_back(static_cast<uint32_t>(std::min<int64_t>(seed, UINT32_MAX)));
+        }
+        if (has("seeds")) {
+            const auto list = systems::parse_link_nodes(get_arg(stmt.params, "seeds", std::string{}));
+            if (!list) return refuse("seeds must list node ids");
+            cfg.seeds.insert(cfg.seeds.end(), list->begin(), list->end());
+        }
+        if (cfg.seeds.empty()) return refuse("universe=local needs seed_node= or seeds=");
+        for (const auto s : cfg.seeds)
+            if (s >= n) {
+                return QueryResult{.success = false,
+                                   .message = "PREDICT: seed " + std::to_string(s) +
+                                              " is out of range (graph has " +
+                                              std::to_string(n) + " nodes)",
+                                   .data = {}, .status = Status::InvalidInput};
+            }
+    } else if (universe == "rerank") {
+        cfg.universe = systems::LinkUniverse::Rerank;
+        const auto list = systems::parse_link_pairs(get_arg(stmt.params, "pairs", std::string{}));
+        if (!list) return refuse("universe=rerank needs pairs=");
+        for (const auto& [a, b] : *list)
+            if (a >= n || b >= n) {
+                return QueryResult{.success = false,
+                                   .message = "PREDICT: pair " + std::to_string(a) + "-" +
+                                              std::to_string(b) + " is out of range (graph has " +
+                                              std::to_string(n) + " nodes)",
+                                   .data = {}, .status = Status::InvalidInput};
+            }
+        cfg.pairs = *list;
+    } else if (universe != "global") {
+        return refuse("universe must be global, local or rerank");
     }
 
     // support=evidence (default) scores only evidence; support=all is the
@@ -1776,26 +1950,57 @@ QueryResult Executor::exec_predict(const PredictStmt& stmt) {
         }
     }
 
-    // predict_and_insert inserts only a COMPLETE top-k: a partial scan
-    // makes no global claim, so its proposals are reported, never applied
-    // (spec LNK-02). max=0 scans nothing and inserts nothing.
     cfg.control = op_;
-    systems::CannistraciHebbSystem ch(cfg);
-    auto result = apply ? ch.predict_and_insert(*ctx_.graph, ctx_.event_log)
-                        : ch.predict(*ctx_.graph);
+    auto result = systems::score_links(*ctx_.graph, cfg);
+
+    // Only a COMPLETE top-k is applied: a partial scan makes no global
+    // claim, so its proposals are reported, never inserted (spec LNK-02).
+    // max=0 scans nothing and inserts nothing. The inserted arc keeps the
+    // traversal weight; the score travels on the event (Part 09).
+    std::size_t inserted = 0;
+    if (apply && result.status == systems::PredictStatus::Complete) {
+        const systems::CannistraciHebbConfig legacy;
+        for (const auto& p : result.proposals) {
+            const float length = 1.0f / (1.0f + static_cast<float>(p.score));
+            const bool added =
+                legacy.symmetric
+                    ? ctx_.graph->add_edge(p.source, p.target, legacy.initial_weight, length,
+                                           core::EdgeType::Hallucinated,
+                                           legacy.initial_conductivity)
+                    : ctx_.graph->add_directed_edge(p.source, p.target, legacy.initial_weight,
+                                                    length, core::EdgeType::Hallucinated,
+                                                    legacy.initial_conductivity);
+            if (!added) continue;
+            ++inserted;
+            if (ctx_.event_log) {
+                ctx_.event_log->record(core::EventType::EdgeAdded, p.source, p.target,
+                                       static_cast<float>(p.score),
+                                       static_cast<uint8_t>(core::EdgeType::Hallucinated));
+            }
+        }
+    }
+
     PredictionResult pr;
     pr.candidates_evaluated = result.candidates_evaluated;
-    pr.links_inserted = result.links_inserted;
-    pr.algorithm = result.algorithm;
+    pr.links_inserted = inserted;
+    pr.algorithm = systems::link_method_id(result.method);
     pr.status = systems::predict_status_name(result.status);
-    pr.candidates_above_threshold = result.candidates_above_threshold;
+    pr.candidates_above_threshold = result.candidates_eligible;
     pr.next_source = result.next_source;
     pr.wedge_estimate = result.wedge_estimate;
-    for (auto& p : result.proposals)
-        pr.proposals.push_back({p.source, p.target, p.ch_score});
+    pr.l3_estimate = result.l3_estimate;
+    pr.incomplete_pairs = result.incomplete_pairs;
+    pr.universe = systems::link_universe_name(result.universe);
+    for (auto& p : result.proposals) {
+        pr.proposals.push_back({.source = p.source, .target = p.target, .score = p.score,
+                                .paths = p.paths, .internal = p.internal,
+                                .witnesses = std::move(p.witnesses)});
+    }
 
     std::ostringstream msg;
-    msg << "Link prediction (" << pr.algorithm << ", threshold=" << cfg.threshold
+    msg << "Link prediction (" << pr.algorithm;
+    if (cfg.universe != systems::LinkUniverse::Global) msg << ", universe=" << pr.universe;
+    msg << ", threshold=" << cfg.threshold
         << ", support=" << (cfg.evidence_only ? "evidence" : "all")
         << (apply ? "" : ", apply=false")
         << ") [" << pr.status << "]";
@@ -1804,14 +2009,92 @@ QueryResult Executor::exec_predict(const PredictStmt& stmt) {
             << result.candidates_evaluated << " candidates; nothing proposed or inserted";
         return QueryResult{.success = false, .message = msg.str(), .data = std::move(pr)};
     }
-    if (cfg.max_proposals == 0) {
+    if (cfg.max == 0) {
         msg << ": max=0, nothing scanned, no links inserted";
     } else if (result.status == systems::PredictStatus::Partial) {
         msg << ": max_work=" << cfg.max_work << " reached; sources from "
             << result.next_source << " were not examined, so these are not the "
-            << "global top " << cfg.max_proposals << " and nothing was inserted";
+            << "global top " << cfg.max << " and nothing was inserted";
+    }
+    if (result.incomplete_pairs > 0) {
+        msg << "; " << result.incomplete_pairs << " pair(s) had more than " << cfg.max_paths_per_pair
+            << " paths and were not scored (max_paths)";
     }
     return QueryResult{.success = true, .message = msg.str(), .data = std::move(pr)};
+}
+
+QueryResult Executor::exec_explain_link(const ExplainLinkStmt& stmt) {
+    if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded", .data = {}, .status = Status::Unavailable};
+    const uint32_t n = ctx_.graph->num_nodes();
+    if (stmt.source >= n || stmt.target >= n || stmt.source == stmt.target) {
+        return QueryResult{.success = false,
+                           .message = "EXPLAIN LINK: node out of range (graph has " +
+                                      std::to_string(n) + " nodes)",
+                           .data = {}, .status = Status::InvalidInput};
+    }
+    systems::LinkMethod method = systems::LinkMethod::Ch3L2;
+    systems::LinkExclusions ex;
+    bool evidence_only = true;
+    for (const auto& a : stmt.params) {
+        const auto* text = std::get_if<std::string>(&a.value);
+        if (!text) continue;
+        if (a.name == "method") {
+            const auto m = systems::parse_link_method(*text);
+            if (!m) return QueryResult{.success = false, .message = "EXPLAIN LINK: unknown method", .data = {}};
+            method = *m;
+        } else if (a.name == "exclude_nodes") {
+            const auto list = systems::parse_link_nodes(*text);
+            if (!list) return QueryResult{.success = false, .message = "EXPLAIN LINK: bad exclude_nodes", .data = {}};
+            ex.nodes = *list;
+        } else if (a.name == "exclude_edges") {
+            const auto list = systems::parse_link_pairs(*text);
+            if (!list) return QueryResult{.success = false, .message = "EXPLAIN LINK: bad exclude_edges", .data = {}};
+            ex.edges = *list;
+        } else if (a.name == "support") {
+            evidence_only = *text != "all";
+        }
+    }
+    for (const auto x : ex.nodes) {
+        if (x == stmt.source || x == stmt.target) {
+            return QueryResult{.success = false,
+                               .message = "EXPLAIN LINK: cannot exclude an endpoint (" +
+                                          std::to_string(x) + ")",
+                               .data = {}, .status = Status::InvalidInput};
+        }
+    }
+    const bool excluding = !ex.nodes.empty() || !ex.edges.empty();
+    auto e = systems::explain_link(*ctx_.graph, stmt.source, stmt.target, method, ex, evidence_only);
+    LinkExplanationResult r;
+    r.method = systems::link_method_id(method);
+    r.source = e.source;
+    r.target = e.target;
+    r.adjacent = e.adjacent;
+    r.score = e.score;
+    r.paths = std::move(e.paths);
+    r.contributions = std::move(e.contributions);
+    for (auto& i : e.internal) {
+        r.internal.push_back({.node = i.node, .degree = i.degree, .d_internal = i.d_internal,
+                              .d_external = i.d_external, .external = std::move(i.external)});
+    }
+    r.excluded_nodes = ex.nodes;
+    r.excluded_edges = ex.edges;
+    if (excluding) {
+        r.baseline_score =
+            systems::explain_link(*ctx_.graph, stmt.source, stmt.target, method, {}, evidence_only)
+                .score;
+    }
+    std::ostringstream msg;
+    msg << "Link " << r.source << " -- " << r.target << " (" << r.method << ")";
+    if (r.adjacent) {
+        msg << ": already linked in the projection, so not a candidate";
+    } else {
+        msg << ": score " << std::setprecision(6) << r.score << " from " << r.paths.size()
+            << " path(s) through " << r.internal.size() << " internal node(s)";
+        if (r.baseline_score) {
+            msg << "; " << *r.baseline_score << " without the exclusions";
+        }
+    }
+    return QueryResult{.success = true, .message = msg.str(), .data = std::move(r)};
 }
 
 QueryResult Executor::exec_pathfind(const PathfindStmt& stmt) {

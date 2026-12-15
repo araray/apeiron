@@ -200,6 +200,7 @@ private:
     [[nodiscard]] ParseResult parse_homology();
     [[nodiscard]] ParseResult parse_consistency();
     [[nodiscard]] ParseResult parse_community();
+    [[nodiscard]] ParseResult parse_explain();
     [[nodiscard]] ParseResult parse_match();
     [[nodiscard]] ParseResult parse_export();
     [[nodiscard]] ParseResult parse_snapshot_export();

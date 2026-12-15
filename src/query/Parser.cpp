@@ -4,6 +4,7 @@
 // ============================================================================
 
 #include "apeiron/query/Parser.hpp"
+#include "apeiron/systems/LinkScores.hpp"
 #include "apeiron/query/Lexer.hpp"
 
 #include <algorithm>
@@ -253,6 +254,11 @@ std::string dump_ast(const Statement& stmt) {
         } else if constexpr (std::is_same_v<T, SubgraphStmt>) {
             return "SUBGRAPH " + std::to_string(s.node_id) +
                    " depth=" + std::to_string(s.depth);
+        } else if constexpr (std::is_same_v<T, ExplainLinkStmt>) {
+            std::string r = "EXPLAIN LINK " + std::to_string(s.source) + " " +
+                            std::to_string(s.target);
+            for (auto& a : s.params) r += " " + a.name + "=" + dump_value(a.value);
+            return r;
         } else if constexpr (std::is_same_v<T, LayoutStmt>) {
             std::string r = "LAYOUT algorithm=";
             r += s.barnes_hut ? "bh" : "fr";
@@ -411,12 +417,16 @@ ParseResult Parser::parse_statement() {
                 ascii_iequals(current().lexeme, "community")) {
                 return parse_community();
             }
+            if (current().type == TokenType::Identifier &&
+                ascii_iequals(current().lexeme, "explain")) {
+                return parse_explain();
+            }
             return std::unexpected(error(
                 "unexpected token '" + current().lexeme +
                 "'; expected SELECT, PREDICT, PATHFIND, NEAREST, MAPPER, "
                 "SEARCH, HOMOLOGY, CONSISTENCY, COMMUNITY, STATS, DESCRIBE, "
                 "MATCH, EXPORT, SUBGRAPH, LAYOUT, LOAD, LINK, UNLINK, DELETE, "
-                "INSERT, UPDATE, or HELP"));
+                "INSERT, UPDATE, EXPLAIN LINK, or HELP"));
     }
 }
 
@@ -594,8 +604,68 @@ ParseResult Parser::parse_predict() {
                              {"max", ArgKind::Integer},
                              {"max_work", ArgKind::Integer},
                              {"support", ArgKind::Text},
-                             {"apply", ArgKind::Text}})) {
+                             {"apply", ArgKind::Text},
+                             {"method", ArgKind::Text},
+                             {"universe", ArgKind::Text},
+                             {"seed_node", ArgKind::Integer},
+                             {"seeds", ArgKind::Text},
+                             {"pairs", ArgKind::Text},
+                             {"witnesses", ArgKind::Integer},
+                             {"max_paths", ArgKind::Integer}})) {
         return std::unexpected(*e);
+    }
+    // Spec LNK-01 and CQL-03: the method, the universe and its inputs are
+    // checked before anything runs, and options that the universe would
+    // ignore are refused rather than dropped.
+    std::string universe = "global";
+    bool has_seeds = false, has_pairs = false;
+    for (const auto& a : *args) {
+        const auto* text = std::get_if<std::string>(&a.value);
+        const auto* num = std::get_if<int64_t>(&a.value);
+        if (a.name == "method" && text && !systems::parse_link_method(*text)) {
+            return std::unexpected(error(
+                "PREDICT: unknown method '" + *text +
+                "' (common_neighbors, resource_allocation, legacy_cn_v1, ch2_l2_v1, "
+                "ch3_l2_v1, ch3_l3_v1)"));
+        }
+        if (a.name == "universe" && text) {
+            if (*text != "global" && *text != "local" && *text != "rerank") {
+                return std::unexpected(
+                    error("PREDICT: universe must be global, local or rerank"));
+            }
+            universe = *text;
+        }
+        if (a.name == "seeds" && text) {
+            if (!systems::parse_link_nodes(*text)) {
+                return std::unexpected(
+                    error("PREDICT: seeds must list node ids, as in seeds=\"3,9\""));
+            }
+            has_seeds = true;
+        }
+        if (a.name == "seed_node") has_seeds = true;
+        if (a.name == "pairs" && text) {
+            if (!systems::parse_link_pairs(*text)) {
+                return std::unexpected(error(
+                    "PREDICT: pairs must list distinct node pairs, as in pairs=\"0-3,2-7\""));
+            }
+            has_pairs = true;
+        }
+        if ((a.name == "seed_node" || a.name == "witnesses" || a.name == "max_paths") && num &&
+            *num < 0) {
+            return std::unexpected(error("PREDICT: " + a.name + " must be >= 0"));
+        }
+    }
+    if (universe == "local" && !has_seeds) {
+        return std::unexpected(error("PREDICT: universe=local needs seed_node= or seeds="));
+    }
+    if (universe == "rerank" && !has_pairs) {
+        return std::unexpected(error("PREDICT: universe=rerank needs pairs="));
+    }
+    if (universe != "local" && has_seeds) {
+        return std::unexpected(error("PREDICT: seeds apply only to universe=local"));
+    }
+    if (universe != "rerank" && has_pairs) {
+        return std::unexpected(error("PREDICT: pairs apply only to universe=rerank"));
     }
     stmt.params = std::move(*args);
 
@@ -639,6 +709,58 @@ ParseResult Parser::parse_pathfind() {
     }
     stmt.params = std::move(*args);
 
+    return Statement{std::move(stmt)};
+}
+
+ParseResult Parser::parse_explain() {
+    advance();  // Consume EXPLAIN (an identifier, not a reserved word)
+    if (at_end() || current().type != TokenType::Link) {
+        return std::unexpected(error(
+            "EXPLAIN: expected LINK (EXPLAIN LINK u v); other statements cannot be "
+            "explained in dialect 1"));
+    }
+    advance();  // Consume LINK
+    ExplainLinkStmt stmt;
+    auto u = expect(TokenType::Integer);
+    if (!u) return std::unexpected(u.error());
+    auto v = expect(TokenType::Integer);
+    if (!v) return std::unexpected(v.error());
+    const auto uu = systems::parse_link_nodes(u->lexeme);
+    const auto vv = systems::parse_link_nodes(v->lexeme);
+    if (!uu || !vv) return std::unexpected(error("EXPLAIN LINK: node ids must fit 32 bits"));
+    stmt.source = (*uu)[0];
+    stmt.target = (*vv)[0];
+    if (stmt.source == stmt.target) {
+        return std::unexpected(error("EXPLAIN LINK: the two nodes must differ"));
+    }
+    auto args = parse_named_args();
+    if (!args) return std::unexpected(args.error());
+    if (auto e = check_args("EXPLAIN LINK", *args,
+                            {{"method", ArgKind::Text},
+                             {"exclude_nodes", ArgKind::Text},
+                             {"exclude_edges", ArgKind::Text},
+                             {"support", ArgKind::Text}})) {
+        return std::unexpected(*e);
+    }
+    for (const auto& a : *args) {
+        const auto* text = std::get_if<std::string>(&a.value);
+        if (!text) continue;
+        if (a.name == "method" && !systems::parse_link_method(*text)) {
+            return std::unexpected(error("EXPLAIN LINK: unknown method '" + *text + "'"));
+        }
+        if (a.name == "exclude_nodes" && !systems::parse_link_nodes(*text)) {
+            return std::unexpected(
+                error("EXPLAIN LINK: exclude_nodes must list node ids, as in \"3,9\""));
+        }
+        if (a.name == "exclude_edges" && !systems::parse_link_pairs(*text)) {
+            return std::unexpected(
+                error("EXPLAIN LINK: exclude_edges must list pairs, as in \"1-2,4-5\""));
+        }
+        if (a.name == "support" && *text != "evidence" && *text != "all") {
+            return std::unexpected(error("EXPLAIN LINK: support must be evidence or all"));
+        }
+    }
+    stmt.params = std::move(*args);
     return Statement{std::move(stmt)};
 }
 
@@ -1764,6 +1886,11 @@ EffectMask statement_effects(const Statement& stmt) noexcept {
     return std::visit([](const auto& s) -> EffectMask {
         using T = std::decay_t<decltype(s)>;
         if constexpr (std::is_same_v<T, PredictStmt>) {
+            // apply=false proposes only and changes nothing.
+            for (const auto& a : s.params) {
+                const auto* v = std::get_if<std::string>(&a.value);
+                if (a.name == "apply" && v && *v == "false") return kNoEffects;
+            }
             return effect_bit(Effect::SessionGraph);
         } else if constexpr (std::is_same_v<T, CommunityStmt> ||
                              std::is_same_v<T, MapperStmt> ||
