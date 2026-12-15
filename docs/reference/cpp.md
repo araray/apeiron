@@ -216,6 +216,26 @@ else
 
 `link` adds a persisted `EdgeType::Manual` pair and overrides a derived edge of the same nodes in place; `unlink` severs every edge between two entities; `delete_entity` removes an entity, severs its half-edges, clears its tags, notes and metadata, then calls `forget_entity` to re-index the session. `set_tags` replaces the whole tag list, `add_note` appends, `edit_meta` takes a JSON object and stores it compact; `get_tags`, `get_notes` and `read_meta` read them back. Every successful mutation re-persists the edge store and appends one JSON line to the arena's provenance log, `PATH.log`. See the [operations guide](../guides/operations.md#curation-and-the-provenance-log).
 
+### Proposals and review
+
+[systems/Proposals.hpp](../../include/apeiron/systems/Proposals.hpp) records scored proposals and decisions beside the arena (spec Part 10). It works on any session, read-only included, and writes only `PATH.proposals.jsonl`:
+
+```cpp
+namespace sys = apeiron::systems;
+sys::ProposeOptions opt;
+opt.score.method = sys::LinkMethod::Ch3L2;
+opt.score.max = 5;
+auto rep = sys::propose(session, opt);            // std::expected<ProposeReport, std::string>
+const std::string id = rep->set->proposals[0].id; // "pset:<16 hex>/1"
+
+sys::ProposalStore::Transition t;
+t.to = sys::ProposalState::InReview;
+t.expected_revision = 0;
+auto d = sys::review(session, id, t);             // std::expected<Decision, std::string>
+```
+
+`propose` scores the committed evidence (`evidence_only` is forced) and records the set once (`rep->existed` on a repeat). `review` checks the state machine, the expected revision, the operation id, the reason and, for an acceptance, the roots. `reconcile(session, apply)` lists acceptances that lost their roots and suspends them when `apply` is set. `accepted_overlay(session, 64)` and `select_overlay(baseline, candidates, 64)` apply the EVO-02 budget (`overlay_budget`, `overlay_node_cap`). `load_proposals` reads the companion into a `ProposalStore`, whose `effective_state(p, now)` accounts for expiry.
+
 See the [algorithm guide](../design/algorithms.md) for score interpretation and the [test sources](../../tests/) for smaller API examples.
 
 ## Monoid primitives

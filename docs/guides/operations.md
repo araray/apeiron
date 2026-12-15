@@ -75,7 +75,9 @@ Each mutation commits only what it names. Notes, tags and metadata edits write t
 
 A link also records an assertion in `PATH.assertions.jsonl`: who linked the pair, why and when, with the entity incarnations it was about. Several assertions can support one relation; withdrawing one (`aprn unlink --assertion N`) leaves the relation while another supports it. `aprn relations PATH A B` shows them, and `aprn doctor PATH` reports whether the ledger agrees with the graph ([storage](../design/storage.md#assertions-behind-a-relation)).
 
-Keep the `.log` and `.assertions.jsonl` files with the arena when copying or backing up a curated dataset; the arena itself does not record provenance. Keep `PATH.lineage.jsonl` as well: it holds each passage's source and byte range ([lineage](ingestion.md#trace-passages-to-their-sources)), and citations become `unknown` without it.
+Proposals and review decisions live in `PATH.proposals.jsonl` ([storage](../design/storage.md#proposals-and-review-decisions)). An acceptance there writes no relation. `aprn doctor PATH` counts the accepted proposals and those that lost their roots, and `aprn proposals PATH --check --apply` suspends the latter.
+
+Keep the `.log`, `.assertions.jsonl` and `.proposals.jsonl` files with the arena when copying or backing up a curated dataset; the arena itself does not record provenance. Keep `PATH.lineage.jsonl` as well: it holds each passage's source and byte range ([lineage](ingestion.md#trace-passages-to-their-sources)), and citations become `unknown` without it.
 
 ## Tune retrieval
 

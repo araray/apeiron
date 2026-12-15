@@ -49,6 +49,8 @@ For positive weight `w` the executor requests `max(k, ef_search)` candidates in 
 
 This applies to `NEAREST`. Text `SEARCH` and binary `query` use the index directly. A graph bonus cannot retrieve an item outside the candidate set.
 
+**Proposals and the overlay budget.** A [proposal set](../../src/systems/Proposals.cpp) keeps one scan's output for review, and accepted proposals are a separate inferred overlay, never evidence. The overlay is bounded by the EVO-02 budget. Over a baseline with n nodes and m undirected evidence edges, at most B = min(B_abs, ⌊0.05 m⌋, C(n, 2) − m) links are shown (B_abs is 64 by default). A node of degree d takes at most min(4, ⌈0.1 d⌉). Candidates go greedily by score, then by relation key. Each refused one gets its reason: already in the baseline, already admitted, budget reached, or which node is at its cap. A baseline of 22 edges permits one link and a chain of 11 edges none. A leaf (degree 1) takes one, and a node needs degree above 30 to take four. The budget keeps a reviewed overlay from turning the graph into its own shortcut network, the saturation the legacy recursive mode reaches on a 12-node path.
+
 ## Pathfinding
 
 A path answers a stated question ([Routes](../../src/systems/Routes.cpp), spec Part 11). `hops`, `shortest`, `widest` and `alternatives` are label-setting searches over the arcs as stored. The queue is ordered by (label, node id). A node's predecessor is the smallest-id one among the equally good ones that reach it before it settles, so a route does not depend on the order the edges were added. Excluded relation types fall through to the highest-precedence allowed relation on the same arc. Every eligible arc's length (or utility, or capacity) is validated before the search, and none is replaced.

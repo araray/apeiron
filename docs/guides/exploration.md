@@ -58,6 +58,24 @@ EXPLAIN LINK 2 10 method=ch3_l2_v1
 
 `ch3_l2_v1` puts 2–5, 2–10 and 5–8 level at 1.5. `ch3_l3_v1` reads paths of length three and ranks 2–3 first (4.71 over five paths), then 2–10 (4.0). `EXPLAIN LINK` shows why 2–10 has 1.5 under CH3-L2: each of its three common neighbors 0, 1 and 9 has one external neighbor (3, 3 and 8), so each contributes 1/2. Add `exclude_nodes="9"` to see the score without that witness. The score reflects graph structure, not meaning: read both passages before keeping the link. An inserted edge does not change `NEAREST` ranks by default: predicted links earn no rerank bonus. To study the earlier feedback loop, set `query.graph_rerank_predicted_bonus = 1.0`. A candidate then has to be close enough to benefit. Compare with a fresh session using `query.graph_rerank_weight = 0.0`. Hold the corpus, graph width and prediction sequence fixed.
 
+### Keep a reviewed proposal
+
+`PREDICT` changes the session graph, and the change is gone when the session closes. To keep a reviewed result without turning it into a relation of the corpus, record the scan as a proposal set and decide on its members one by one:
+
+```bash
+aprn propose notes.aprn --max 5
+aprn review notes.aprn pset:…/2 --to in_review
+aprn review notes.aprn pset:…/2 --to accepted --expect-rev 1 \
+    --reason "both describe water droplets in air"
+aprn review notes.aprn pset:…/4 --to in_review
+aprn review notes.aprn pset:…/4 --to rejected --reason "shared vocabulary, different processes"
+aprn propose notes.aprn --max 5
+```
+
+The first set scores the committed field notes with `ch3_l2_v1`. It holds 2–5, 2–10 and 5–8 at 1.5, then 2–3 and 4–6 at 1.0, and every proposal lists its witness paths (2–10 has three: via 0, 1 and 9). Running `propose` again over the same notes prints `already recorded` and writes nothing. After the two decisions, the same request makes a new set: 2–5, 5–8 and 4–6, and two pairs held back, 2–10 as already accepted and 2–3 as already rejected on the same evidence. A held-back pair returns only with new evidence (a different set of witnesses), naming the earlier decision as `prior`.
+
+Acceptance writes no relation, so `NEAREST`, `PATHFIND` and later predictions read the same graph as before. `aprn proposals notes.aprn --overlay` shows that the overlay budget of the 22-edge notes is ⌊0.05 × 22⌋ = 1 and admits 2–10. The decision depends on its witnesses. Delete passage 9 and 2–10 keeps its roots through 0 and 1. Delete 0 and 1 too, and `aprn delete` suspends the acceptance, recorded as actor `system` with the reason. `aprn proposals notes.aprn --show pset:…/2` prints the whole history.
+
 ## 3. Compare two definitions of a group
 
 Reopen the original arena for a clean comparison. Run these lines in the same command pane.

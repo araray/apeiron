@@ -103,6 +103,20 @@ The store holds one record per relation (pair, type, direction). The reasons beh
 
 A relation is present while one of its assertions is active, at the maximum active weight. Endpoints are `entity@incarnation`, so an assertion about a deleted row (retired on delete) or an earlier holder of a recycled id never supports the current row. A placeholder with `"origin":"unrecorded"` marks a relation that existed before its first recorded assertion; no origin is invented for it. The store says whether a relation is present, the ledger says why: a link appends its assertion before the store is published, an unlink publishes before it appends the end, and an assertion left active without its relation (a stop between the two) is reported as unmaterialized and does not count. A companion bound to another arena or with a line that does not parse makes relation edits fail with nothing changed. Without the file the arena reads as before and every relation's origin is unrecorded. Viewer snapshots, which keep one edge per relation, carry `"assertions":{"active":N,"collapsed":M}` to report how many assertions the export folded away.
 
+### Proposals and review decisions
+
+Scored proposals and the decisions about them live in a second companion, `ARENA.proposals.jsonl` (spec Part 10: store P for proposals, A for decisions). The store and the assertion ledger never read it. Like the ledger, it is append-only and bound to the `arena_id` by its first line:
+
+```json
+{"kind":"header","format":"aprn/proposals/1","arena":"<32 hex>"}
+{"kind":"set","id":"pset:<16 hex>","digest":"<64 hex>","method":"ch3_l2_v1","universe":"global","threshold":0,"max":5,"status":"complete","projection":"<64 hex>","generation":12,"candidates":22,"expires":"","actor":"cli","op_id":"","at":"...","proposals":[{"rank":1,"a":[2,0],"b":[5,0],"score":1.5,"paths":2,"internal":2,"witnesses":[[[2,0],[11,0],[5,0]]],"lineage":"<64 hex>","prior":""}],"held_back":[]}
+{"kind":"decision","proposal":"pset:<16 hex>/1","to":"in_review","revision":1,"actor":"cli","op_id":"","rationale":"","evidence":[],"valid_until":"","at":"..."}
+```
+
+A set is written once and never changed. `digest` is a framed SHA-256 over the method, universe, threshold, max, status, the evidence digest (`projection`) and every proposal's endpoints, score, counts and witnesses. Actor, time and the superblock `generation` are left out, so the same request over the same evidence is the same set. `projection` digests the committed evidence relations as `(entity@incarnation, entity@incarnation, type)`, `Hallucinated` excluded. A hypothesis is never evidence, and tags, notes and session predictions leave it unchanged. Endpoints and witnesses are `[entity, incarnation]`. `lineage` digests the endpoints and the internal witness entities.
+
+A proposal's state is the `to` of its last decision. Decisions carry consecutive revisions. On load, a set that does not match its digest, a rank or revision out of order, a decision for an unknown proposal or a header for another arena makes the companion unusable, and every proposal command then fails without writing. Writers take an exclusive `flock` on the file around read, check and append, so two reviewers holding the same revision cannot both append. Expiry is evaluated at read time against `valid_until` or the set's `expires`, then recorded by an explicit `expired` decision. Compaction does not copy the companion (the new arena has new entity ids and new evidence).
+
 ## Vector and text addresses
 
 A normal fresh ingestion appends three contiguous blocks. Let `B = blob_heap_offset`, `D = embedding_dim` and `V = vector_base_offset`.

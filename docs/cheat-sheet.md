@@ -34,6 +34,8 @@ embed="python3 docs/examples/terms.py"
 | Score with a CH model, change nothing | `PREDICT method=ch3_l3_v1 max=10 apply=false` |
 | Show why a pair scored | `EXPLAIN LINK 0 3 method=ch3_l3_v1` |
 | Review them | `SELECT * FROM edges WHERE type = "Hallucinated"` |
+| Record proposals for review (shell) | `aprn propose notes.aprn --max 5` |
+| Decide on one (shell) | `aprn review notes.aprn pset:…/2 --to in_review`, then `--to accepted --reason TEXT --expect-rev 1` |
 | Compute a partition | `COMMUNITY seed=7` |
 | Inspect a group | `SELECT * FROM nodes WHERE community = 0` |
 | Build overlapping groups | `MAPPER intervals=3 overlap=0.4 eps=0.45 min_pts=2` |

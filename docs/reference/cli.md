@@ -27,6 +27,9 @@ Use `./build/bin/aprn` from the project root or put `build/bin` on `PATH`. Run `
 | `link PATH A B` | Write | A persisted manual edge between two entities, recorded as an assertion |
 | `unlink PATH A B` | Write | One relation (or all, or one assertion) between two entities removed |
 | `relations PATH A B` | Read | The relations on a pair and the assertions behind each |
+| `propose PATH` | Proposals companion only | An immutable proposal set scored from the committed evidence; no relation changes |
+| `proposals PATH` | Read; `--check --apply` suspends | Proposal sets and their states; one proposal's history; roots check; the inferred overlay |
+| `review PATH ID --to STATE` | Proposals companion only | One review decision appended, with revision, reason and evidence |
 | `delete PATH ID` | Write | An entity removed and the store rewritten |
 | `tag PATH ID [TAG...]` | Write (set) / Read (list) | The entity's whole tag list replaced, or listed |
 | `note PATH ID [TEXT...]` | Write (append) / Read (list) | A note appended, or all notes listed |
@@ -188,7 +191,7 @@ aprn doctor [PATH] [--json] [--config FILE]
 - **Build:** version, Git revision at configure time (`+dirty` marks uncommitted changes), build type, compiler, architecture, the SIMD backends compiled in and the one selected on this CPU, the optional parts (TUI, `aprn-viz`, example plugins), the arena format and the CQL dialect.
 - **Live IPC:** three separate statements. The transport is compiled in. `ipc.enabled` is configured or not. The host permits a local socket or denies one: doctor binds a throwaway socket in the temporary directory and reports the error. A denied socket only affects the live view; file analysis works the same.
 - **Configuration:** the file in use and, for every registered key, its value and source: `file`, `env APRN_…`, `default` or `unset`. Text output lists the environment overrides and the unset keys and counts the rest. `--json` lists every key.
-- **Arena (with PATH):** format version, superblock epoch, dimension, identity (`arena_id`; empty for a legacy file that no writable open has assigned one), live entities and capacity, index nodes and retired nodes, graph source (as in [`graph info`](#graph), `none` for an arena without indexed entities) and whether it is built, the lineage companion, the assertion companion (active and total assertions, and how many disagree with the graph; `--json` fields `assertions`, `assertions_active`, `assertions_total`, `assertion_issues`) and the provenance log line count.
+- **Arena (with PATH):** format version, superblock epoch, dimension, identity (`arena_id`; empty for a legacy file that no writable open has assigned one), live entities and capacity, index nodes and retired nodes, graph source (as in [`graph info`](#graph), `none` for an arena without indexed entities) and whether it is built, the lineage companion, the assertion companion (active and total assertions, and how many disagree with the graph; `--json` fields `assertions`, `assertions_active`, `assertions_total`, `assertion_issues`), the proposal companion (sets, proposals, how many are in review and accepted now, and how many acceptances lost their roots; `--json` fields `proposals`, `proposal_sets`, `proposals_total`, `proposals_in_review`, `proposals_accepted`, `proposal_root_issues`, plus `proposals_error` when the companion is unusable) and the provenance log line count.
 
 The exit status is 1 for a missing or unreadable arena or an unknown option, else 0.
 
@@ -319,9 +322,9 @@ aprn compact SOURCE DESTINATION [--json] [--config FILE]
 
 Deleting an entity below the highest live id leaves a gap, and an arena with gaps refuses `LOAD` and re-ingest. `compact` repairs that by copying (spec ING-04, "repair gaps"). `SOURCE` is opened read-only and never changes. `DESTINATION` must not exist. Each live row is copied in ascending id order, so new id *i* is the *i*-th live row. A row keeps its text, its stored vector (never re-embedded), metadata, tags and notes. The index and k-NN graph are rebuilt from that row order with the configured HNSW recipe (`M`, `ef_construction`, `max_layers`, `seed`, `selection`) and `ingest.graph_k`. The dimension, metric and `ef_search` stay the source's.
 
-Relations are split by origin. Curated relations are restored by identity through the map: `Manual` links, and `Original` input relations, which nothing could re-derive. The assertion ledger is copied with them: each assertion keeps its id, actor, rationale and history, its endpoints remapped to the new rows, plus a `compacted-from:` evidence key naming the source assertion. Assertions about rows that did not survive are dropped. Derived relations (`HNSW`, `Physarum`, `Hallucinated`) are not copied: the rebuild recomputes the neighborhood, and solver or prediction output can be run again. The destination records the source's last representation profile (producer, declared model, normalization), so it accepts appends under the same encoder.
+Relations are split by origin. Curated relations are restored by identity through the map: `Manual` links, and `Original` input relations, which nothing could re-derive. The assertion ledger is copied with them: each assertion keeps its id, actor, rationale and history, its endpoints remapped to the new rows, plus a `compacted-from:` evidence key naming the source assertion. Assertions about rows that did not survive are dropped. Proposal sets and review decisions stay with the source: they score the source's evidence and name its entity ids, so the destination starts without any. Run `aprn propose` over it again. The report counts what was left behind, and a proposals companion already present at the destination is refused rather than adopted. Derived relations (`HNSW`, `Physarum`, `Hallucinated`) are not copied: the rebuild recomputes the neighborhood, and solver or prediction output can be run again. The destination records the source's last representation profile (producer, declared model, normalization), so it accepts appends under the same encoder.
 
-Beside the destination, `DESTINATION.map.jsonl` holds one line per row: `{"old":E,"new":N,"passage":KEY,"source":LABEL}`. The passage key and source label come from the source's lineage companion; both are empty when it had none. The destination's own lineage records the compaction as one run. A failure removes everything it wrote. `--json` prints the counts: `rows`, `gaps`, `relations_restored`, `assertions_copied`, `relations_rederived`, `tags_restored`, `notes_restored`, `producer`, `model` and `map`.
+Beside the destination, `DESTINATION.map.jsonl` holds one line per row: `{"old":E,"new":N,"passage":KEY,"source":LABEL}`. The passage key and source label come from the source's lineage companion; both are empty when it had none. The destination's own lineage records the compaction as one run. A failure removes everything it wrote. `--json` prints the counts: `rows`, `gaps`, `relations_restored`, `assertions_copied`, `proposal_sets_left`, `decisions_left`, `relations_rederived`, `tags_restored`, `notes_restored`, `producer`, `model` and `map`.
 
 ## analyze
 
@@ -360,13 +363,48 @@ aprn relations PATH A B [--json]
 
 Read-only. Lists each relation type present between A and B: direction, weight, whether it is the visible one, and the ids of the active assertions that support it. A relation with none says `origin not recorded`: it was derived (k-NN, ingest) or predates the ledger. Then the full history of assertions on the pair, any state, with actor, time, rationale and end reason; then any disagreement between the ledger and the store. An active assertion whose relation is absent (the process stopped between recording it and publishing the store) is `unmaterialized`, and one naming an earlier row with the same id is `stale-endpoint`; neither counts as support. `--json` prints `relations`, `assertions` (with each one's stable `assertion:` key) and `issues`.
 
+## propose
+
+```text
+aprn propose PATH [--method M] [--max N] [--threshold X] [--seeds E,E | --pairs E-E,...]
+             [--witnesses N] [--max-work N] [--max-paths N] [--expires TIME] [--op-id ID] [--json]
+```
+
+Scores missing links over the **committed evidence** and records the result as an immutable **proposal set** in `PATH.proposals.jsonl` (spec Part 10, store P). Nothing in the graph changes, and the arena opens read-only. A proposal is a candidate for review, not a relation. `--method` is any [PREDICT method](../CQL_USAGE.md#predict) (default `ch3_l2_v1`); `--max` (default 100) and `--threshold` (default 0) bound the output; `--seeds` scores pairs within two or three hops of those entities, `--pairs` rescores exactly the listed pairs; `--max-work` and `--max-paths` bound the scan as in `PREDICT`. A scan stopped by a limit records nothing. Each proposal records its endpoints and up to 32 witness paths as `entity@incarnation` (more with `--witnesses`). Those are the roots a later decision rests on. Hypotheses already in the graph (`Hallucinated` relations, even committed ones) are never read as evidence.
+
+The set id is `pset:` and 16 hex digits of a digest over the method, universe, limits, status, the evidence digest and every proposal. Actor, time and generation are left out. The same request over the same evidence therefore names the same set. It is recorded once, and repeats print `already recorded`. A pair that already has a standing decision (in review, accepted, rejected or suspended) on the same evidence is **held back** and listed with that proposal and its state, so a reviewer never sees it twice. Held-back pairs count against `--max`. New evidence for the pair (different witnesses), a revocation or an expiry lets it through again, naming the earlier proposal as `prior`. `--expires` (ISO-8601, UTC) makes undecided proposals expire at that time.
+
+## proposals
+
+```text
+aprn proposals PATH [--set ID] [--state STATE] [--json]
+aprn proposals PATH --show PROPOSAL [--json]
+aprn proposals PATH --check [--apply] [--json]
+aprn proposals PATH --overlay [--budget N] [--json]
+```
+
+Lists the proposal sets, each proposal with its state now, and marks a set whose evidence has changed since it was scored. `--state` filters (`proposed`, `in_review`, `accepted`, `rejected`, `suspended`, `revoked`, `expired`). `--show` prints one proposal: witnesses, `prior`, and every decision with revision, actor, time, reason and `valid_until`.
+
+`--check` lists accepted proposals whose **roots** are missing: an endpoint deleted or recycled, the pair now related by evidence, or no recorded witness path left whole (a witness row gone, or a step no longer an evidence relation). When the scan counted more paths than it recorded, the pair is rescored under the set's method first, and a positive score means unrecorded paths still stand. `--apply` suspends them, recorded as actor `system` with the reason. `aprn delete` does this by itself.
+
+`--overlay` shows which accepted proposals the inferred overlay admits under the EVO-02 budget: at most min(`--budget` (default 64), ⌊0.05 m⌋, free pairs) links over a baseline of m evidence edges, and at most min(4, ⌈0.1 d⌉) at a node of degree d. Candidates are taken by score, ties by relation key, and each gets a reason when refused. On the 22-edge field notes the budget is 1. On an 11-edge chain it is 0.
+
+## review
+
+```text
+aprn review PATH PROPOSAL --to STATE [--reason TEXT] [--evidence TEXT]... [--expect-rev N]
+            [--op-id ID] [--valid-until TIME] [--actor NAME] [--json]
+```
+
+Appends one decision to the proposal's history (spec EVO-01). The allowed moves are proposed → in_review or expired; in_review → accepted or rejected; accepted → suspended, revoked or expired; suspended → in_review or revoked. Rejected, revoked and expired are final. Accepting, rejecting and revoking need `--reason`; `--evidence` may repeat. `--expect-rev` refuses the decision when another one was recorded since the reviewer read the proposal (`stale revision`), so two reviewers cannot both win. `--op-id` makes a retry safe: the same id and target print the recorded decision, and the same id for anything else is refused. Accepting, and reopening a suspended proposal, check its roots at write time. `--valid-until` bounds an acceptance, after which it reads as expired. An undecided proposal past its set's `--expires` must be recorded as expired before anything else. An acceptance is a reviewed navigation association, not a relation of the corpus. It writes no relation, supports no later prediction, and is shown only through the overlay budget.
+
 ## delete
 
 ```text
 aprn delete PATH ID
 ```
 
-Deletes an entity: severs every half-edge touching it, clears its tags, notes and metadata references, removes it from the session index, marks its HNSW node retired (no later search returns it, even if the id is reused) and rewrites the store in place. Surviving entities keep their entity IDs; node IDs shift down by one. The same session accepts further operations afterwards. Deleting the last entity of an arena is refused. Logged with the severed count in the [provenance log](../guides/operations.md#curation-and-the-provenance-log).
+Deletes an entity: severs every half-edge touching it, clears its tags, notes and metadata references, removes it from the session index, marks its HNSW node retired (no later search returns it, even if the id is reused) and rewrites the store in place. Surviving entities keep their entity IDs; node IDs shift down by one. The same session accepts further operations afterwards. Deleting the last entity of an arena is refused. An accepted [proposal](#propose) that loses its roots with this row is suspended at once, and the message names it. Logged with the severed count in the [provenance log](../guides/operations.md#curation-and-the-provenance-log).
 
 ## tag
 
