@@ -90,6 +90,7 @@ enum class PathStatus : uint8_t {
     InvalidInput,      ///< Endpoint out of range, bad length, bad config
     RouteDisconnected, ///< Converged field yields no forward route
     Stopped,           ///< Cancelled or past its deadline (stop_reason)
+    Limit,             ///< Work budget reached with reachability undecided (Routes)
 };
 
 /// Stable lowercase name ("found", "no_path", ...).

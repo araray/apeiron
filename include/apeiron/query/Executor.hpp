@@ -103,6 +103,28 @@ struct ClusterRow {
 
 /// Pathfinding result.
 struct PathResult {
+    /// One traversed relation (spec PTH-01).
+    struct Step {
+        uint32_t source = 0;
+        uint32_t target = 0;
+        uint8_t  type = 0;           ///< core::EdgeType
+        bool     symmetric = true;
+        uint64_t key = 0;            ///< Stable relation key (as edge rows)
+        float    length = 0.0f;
+        float    weight = 0.0f;
+        double   cost = 0.0;         ///< What the objective charged
+    };
+    /// One of several routes (mode=alternatives).
+    struct Route {
+        std::vector<uint32_t> path;
+        std::vector<Step> steps;
+        double   cost = 0.0;
+        double   length = 0.0;
+        uint32_t hops = 0;
+        std::optional<double> bottleneck{};
+        uint32_t inferred = 0;       ///< Predicted steps
+        double   overlap = 0.0;      ///< Edge Jaccard with the first route
+    };
     std::vector<uint32_t> path;
     float total_conductivity = 0.0f;  ///< Bottleneck field conductivity (0 = none)
     uint32_t alive_edges     = 0;
@@ -111,6 +133,16 @@ struct PathResult {
     uint32_t hops            = 0;     ///< max(0, |path| − 1)
     double   length          = 0.0;   ///< Sum of the route's edge lengths
     double   conservation_error = 0.0;
+    // Wave 74 (Part 11): the objective and what it charged.
+    std::string mode = "flow";        ///< hops | shortest | widest | alternatives | flow
+    std::string cost_model = "flow";  ///< length | neglog | hops | capacity | flow
+    double   cost = 0.0;              ///< Objective value (widest: the bottleneck)
+    std::optional<double> bottleneck{};  ///< Minimum step weight; none for one node
+    std::vector<Step> steps{};
+    std::vector<Route> routes{};      ///< alternatives: every route, best first
+    uint64_t settled = 0;             ///< Nodes settled (search modes)
+    bool     exact = true;            ///< alternatives: the true top-k
+    std::vector<std::string> excluded_types{};
 };
 
 /// Link prediction result.
@@ -680,6 +712,7 @@ private:
     [[nodiscard]] QueryResult exec_subgraph(const SubgraphStmt& stmt);
     [[nodiscard]] QueryResult exec_layout(const LayoutStmt& stmt);
     [[nodiscard]] QueryResult exec_explain_link(const ExplainLinkStmt& stmt);
+    [[nodiscard]] QueryResult exec_route(const PathfindStmt& stmt);
     /// The refusal for a plan estimate over limits.max_plan_work, if any.
     [[nodiscard]] std::optional<QueryResult> plan_over(uint64_t work, const char* what) const;
     [[nodiscard]] QueryResult exec_load(const LoadStmt& stmt);

@@ -359,6 +359,7 @@ add_library(apeiron_core_obj OBJECT
     src/systems/Grapheme.cpp
     src/systems/Assertions.cpp
     src/systems/LinkScores.cpp
+    src/systems/Routes.cpp
     src/systems/Compact.cpp
     # T2-06: schema discovery
     src/systems/SchemaDiscoverer.cpp
@@ -658,6 +659,7 @@ if(BUILD_TESTING)
         tests/test_curation.cpp
         tests/test_assertions.cpp
         tests/test_link_scores.cpp
+        tests/test_routes.cpp
         # T2-09: shell REPL (escape routing, history, NL hook, completion)
         tests/test_shell.cpp
         # T2-12: JSON output / export / info introspection tests

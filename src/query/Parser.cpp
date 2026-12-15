@@ -5,9 +5,11 @@
 
 #include "apeiron/query/Parser.hpp"
 #include "apeiron/systems/LinkScores.hpp"
+#include "apeiron/systems/Routes.hpp"
 #include "apeiron/query/Lexer.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <charconv>
 #include <optional>
 #include <sstream>
@@ -704,8 +706,69 @@ ParseResult Parser::parse_pathfind() {
     }
     if (auto e = check_args("PATHFIND", *args,
                             {{"iterations", ArgKind::Integer},
-                             {"eta", ArgKind::Number}})) {
+                             {"eta", ArgKind::Number},
+                             {"mode", ArgKind::Text},
+                             {"cost", ArgKind::Text},
+                             {"hop_penalty", ArgKind::Number},
+                             {"inferred_penalty", ArgKind::Number},
+                             {"exclude_types", ArgKind::Text},
+                             {"k", ArgKind::Integer},
+                             {"max_work", ArgKind::Integer}})) {
         return std::unexpected(*e);
+    }
+    // Spec PTH-01 and CQL-03: the mode decides which options mean
+    // anything, and an option the mode would ignore is refused.
+    std::string mode = "flow";
+    for (const auto& a : *args) {
+        if (a.name != "mode") continue;
+        const auto* v = std::get_if<std::string>(&a.value);
+        if (!v || (*v != "flow" && *v != "shortest" && *v != "hops" && *v != "widest" &&
+                   *v != "alternatives")) {
+            return std::unexpected(
+                error("PATHFIND: mode must be flow, shortest, hops, widest or alternatives"));
+        }
+        mode = *v;
+    }
+    const bool flow = mode == "flow";
+    const bool costed = mode == "shortest" || mode == "alternatives";
+    for (const auto& a : *args) {
+        const auto* text = std::get_if<std::string>(&a.value);
+        const auto* num = std::get_if<double>(&a.value);
+        const auto* integer = std::get_if<int64_t>(&a.value);
+        const double number = num ? *num : integer ? static_cast<double>(*integer) : 0.0;
+        if ((a.name == "iterations" || a.name == "eta") && !flow) {
+            return std::unexpected(error("PATHFIND: " + a.name + " applies only to mode=flow"));
+        }
+        if ((a.name == "exclude_types" || a.name == "max_work") && flow) {
+            return std::unexpected(
+                error("PATHFIND: " + a.name + " applies to the search modes, not mode=flow"));
+        }
+        if ((a.name == "cost" || a.name == "hop_penalty" || a.name == "inferred_penalty") &&
+            !costed) {
+            return std::unexpected(error("PATHFIND: " + a.name +
+                                         " applies only to mode=shortest or mode=alternatives"));
+        }
+        if (a.name == "k" && mode != "alternatives") {
+            return std::unexpected(error("PATHFIND: k applies only to mode=alternatives"));
+        }
+        if (a.name == "cost" && (!text || (*text != "length" && *text != "neglog"))) {
+            return std::unexpected(error("PATHFIND: cost must be length or neglog"));
+        }
+        if ((a.name == "hop_penalty" || a.name == "inferred_penalty") &&
+            (!std::isfinite(number) || number < 0.0)) {
+            return std::unexpected(error("PATHFIND: " + a.name + " must be finite and >= 0"));
+        }
+        if (a.name == "k" && integer && (*integer < 1 || *integer > 100)) {
+            return std::unexpected(error("PATHFIND: k must be between 1 and 100"));
+        }
+        if (a.name == "max_work" && integer && *integer < 0) {
+            return std::unexpected(error("PATHFIND: max_work must be >= 0"));
+        }
+        if (a.name == "exclude_types" && (!text || !systems::parse_edge_types(*text))) {
+            return std::unexpected(error(
+                "PATHFIND: exclude_types lists relation types, as in "
+                "exclude_types=\"Hallucinated,Physarum\""));
+        }
     }
     stmt.params = std::move(*args);
 

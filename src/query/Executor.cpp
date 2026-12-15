@@ -9,6 +9,7 @@
 #include "apeiron/core/SimdVec.hpp"
 #include "apeiron/systems/CannistraciHebb.hpp"
 #include "apeiron/systems/LinkScores.hpp"
+#include "apeiron/systems/Routes.hpp"
 #include "apeiron/systems/Mapper.hpp"
 #include "apeiron/systems/PersistentHomology.hpp"
 #include "apeiron/systems/PhysarumSolver.hpp"
@@ -833,12 +834,36 @@ std::string QueryResult::format() const {
                 if (i > 0) oss << " -> ";
                 oss << d.path[i];
             }
-            oss << "\n  Length: " << std::fixed << std::setprecision(4) << d.length
-                << "  |  Bottleneck conductivity: " << d.total_conductivity
-                << "  |  Alive edges: " << d.alive_edges
-                << "  |  Updates: " << d.iterations
-                << "  |  Conservation error: " << std::scientific
-                << std::setprecision(2) << d.conservation_error << std::defaultfloat;
+            if (d.mode == "flow") {
+                oss << "\n  Length: " << std::fixed << std::setprecision(4) << d.length
+                    << "  |  Bottleneck conductivity: " << d.total_conductivity
+                    << "  |  Alive edges: " << d.alive_edges
+                    << "  |  Updates: " << d.iterations
+                    << "  |  Conservation error: " << std::scientific
+                    << std::setprecision(2) << d.conservation_error << std::defaultfloat;
+            } else {
+                oss << "\n  Cost: " << std::setprecision(6) << d.cost << " (" << d.cost_model
+                    << ")  |  Length: " << d.length << "  |  Bottleneck weight: ";
+                if (d.bottleneck) oss << *d.bottleneck;
+                else oss << "none";
+                oss << "  |  Settled: " << d.settled;
+            }
+            for (const auto& st : d.steps) {
+                oss << "\n    " << st.source << (st.symmetric ? " -- " : " -> ") << st.target
+                    << "  " << util::edge_type_name(st.type) << "  length=" << std::setprecision(6)
+                    << st.length << "  weight=" << st.weight << "  cost=" << st.cost;
+            }
+            if (d.routes.size() > 1) {
+                oss << "\n  Routes" << (d.exact ? "" : " (not the exact top-k)") << ":";
+                for (std::size_t i = 0; i < d.routes.size(); ++i) {
+                    const auto& rt = d.routes[i];
+                    oss << "\n    " << (i + 1) << ". ";
+                    for (std::size_t j = 0; j < rt.path.size(); ++j) oss << (j ? " -> " : "") << rt.path[j];
+                    oss << "  cost=" << std::setprecision(6) << rt.cost << "  hops=" << rt.hops
+                        << "  overlap=" << std::setprecision(3) << rt.overlap;
+                    if (rt.inferred) oss << "  predicted steps=" << rt.inferred;
+                }
+            }
         } else if constexpr (std::is_same_v<T, PredictionResult>) {
             oss << message << "\n  Candidates evaluated: " << d.candidates_evaluated
                 << "  |  At or above threshold: " << d.candidates_above_threshold
@@ -998,6 +1023,38 @@ std::string cluster_row_json(const ClusterRow& r) {
     return w.take();
 }
 
+void write_steps(util::JsonWriter& w, const std::vector<PathResult::Step>& steps);
+
+void write_optional(util::JsonWriter& w, const std::optional<double>& v) {
+    if (v) w.value(*v);
+    else w.null_value();
+}
+
+void write_steps(util::JsonWriter& w, const std::vector<PathResult::Step>& steps) {
+    w.begin_array();
+    for (const auto& st : steps) {
+        w.begin_object();
+        w.key("source");
+        w.value(st.source);
+        w.key("target");
+        w.value(st.target);
+        w.key("type");
+        w.value(util::edge_type_name(st.type));
+        w.key("symmetric");
+        w.value(st.symmetric);
+        w.key("key");
+        w.value(relation_key_hex(st.key));
+        w.key("length");
+        w.value(st.length);
+        w.key("weight");
+        w.value(st.weight);
+        w.key("cost");
+        w.value(st.cost);
+        w.end_object();
+    }
+    w.end_array();
+}
+
 std::string path_row_json(const PathResult& r) {
     util::JsonWriter w;
     w.begin_array();
@@ -1010,6 +1067,40 @@ std::string path_row_json(const PathResult& r) {
     w.value(r.status);
     w.value(r.hops);
     w.value(r.length);
+    w.value(r.mode);
+    w.value(r.cost_model);
+    w.value(r.cost);
+    write_optional(w, r.bottleneck);
+    write_steps(w, r.steps);
+    w.begin_array();
+    for (const auto& rt : r.routes) {
+        w.begin_object();
+        w.key("path");
+        w.begin_array();
+        for (const auto n : rt.path) w.value(n);
+        w.end_array();
+        w.key("cost");
+        w.value(rt.cost);
+        w.key("length");
+        w.value(rt.length);
+        w.key("hops");
+        w.value(rt.hops);
+        w.key("bottleneck");
+        write_optional(w, rt.bottleneck);
+        w.key("inferred");
+        w.value(rt.inferred);
+        w.key("overlap");
+        w.value(rt.overlap);
+        w.key("steps");
+        write_steps(w, rt.steps);
+        w.end_object();
+    }
+    w.end_array();
+    w.value(r.settled);
+    w.value(r.exact);
+    w.begin_array();
+    for (const auto& t : r.excluded_types) w.value(t);
+    w.end_array();
     w.end_array();
     return w.take();
 }
@@ -1217,7 +1308,9 @@ std::string QueryResult::format_json() const {
             for (const auto& r : d) rows.push_back(cluster_row_json(r));
         } else if constexpr (std::is_same_v<T, PathResult>) {
             columns = {"path", "total_conductivity", "alive_edges",
-                       "iterations", "status", "hops", "length"};
+                       "iterations", "status", "hops", "length", "mode", "cost_model",
+                       "cost", "bottleneck", "steps", "routes", "settled", "exact",
+                       "excluded_types"};
             rows.push_back(path_row_json(d));
         } else if constexpr (std::is_same_v<T, PredictionResult>) {
             columns = {"proposals", "candidates_evaluated",
@@ -2097,6 +2190,128 @@ QueryResult Executor::exec_explain_link(const ExplainLinkStmt& stmt) {
     return QueryResult{.success = true, .message = msg.str(), .data = std::move(r)};
 }
 
+namespace {
+
+std::vector<PathResult::Step> path_steps(const core::Graph& g,
+                                         const std::vector<systems::RouteStep>& steps) {
+    std::vector<PathResult::Step> out;
+    out.reserve(steps.size());
+    for (const auto& st : steps) {
+        const EntityId a = g.node_entity(st.source);
+        const EntityId b = g.node_entity(st.target);
+        const bool entity_scope = a != kInvalidEntity && b != kInvalidEntity;
+        out.push_back(PathResult::Step{
+            .source = st.source, .target = st.target, .type = static_cast<uint8_t>(st.type),
+            .symmetric = st.symmetric,
+            .key = core::relation_key(entity_scope ? a : st.source, entity_scope ? b : st.target,
+                                      st.type, st.symmetric, entity_scope),
+            .length = st.length, .weight = st.weight, .cost = st.cost});
+    }
+    return out;
+}
+
+}  // namespace
+
+QueryResult Executor::exec_route(const PathfindStmt& stmt) {
+    auto& g = *ctx_.graph;
+    const std::string mode_name = get_arg(stmt.params, "mode", std::string{"flow"});
+    systems::RouteConfig cfg;
+    cfg.mode = mode_name == "hops"           ? systems::RouteMode::Hops
+               : mode_name == "widest"       ? systems::RouteMode::Widest
+               : mode_name == "alternatives" ? systems::RouteMode::Alternatives
+                                             : systems::RouteMode::Shortest;
+    cfg.cost = get_arg(stmt.params, "cost", std::string{"length"}) == "neglog"
+                   ? systems::RouteCost::NegLog
+                   : systems::RouteCost::Length;
+    cfg.hop_penalty = get_arg(stmt.params, "hop_penalty", 0.0);
+    cfg.inferred_penalty = get_arg(stmt.params, "inferred_penalty", 0.0);
+    cfg.k = static_cast<uint32_t>(std::clamp<int64_t>(get_arg(stmt.params, "k", int64_t{3}), 1, 100));
+    std::vector<std::string> excluded;
+    for (const auto& a : stmt.params) {
+        if (a.name == "max_work") {
+            const int64_t w = std::get<int64_t>(a.value);
+            if (w < 0) return QueryResult{.success = false, .message = "PATHFIND: max_work must be >= 0", .data = {}};
+            cfg.max_work = static_cast<uint64_t>(w);
+        } else if (a.name == "exclude_types") {
+            const auto types = systems::parse_edge_types(std::get<std::string>(a.value));
+            if (!types) return QueryResult{.success = false, .message = "PATHFIND: bad exclude_types", .data = {}};
+            cfg.exclude_types = *types;
+            for (const auto t : *types) excluded.push_back(util::edge_type_name(static_cast<uint8_t>(t)));
+        }
+    }
+    cfg.control = op_;
+    const auto r = systems::find_routes(g, stmt.source, stmt.target, cfg);
+
+    PathResult pr;
+    pr.mode = systems::route_mode_name(cfg.mode);
+    pr.cost_model = cfg.mode == systems::RouteMode::Hops     ? "hops"
+                    : cfg.mode == systems::RouteMode::Widest ? "capacity"
+                                                             : systems::route_cost_name(cfg.cost);
+    pr.status = systems::path_status_name(r.status);
+    pr.settled = r.settled;
+    pr.exact = r.exact;
+    pr.excluded_types = excluded;
+    if (!r.routes.empty()) {
+        const auto& best = r.routes.front();
+        pr.path = best.nodes;
+        pr.hops = best.hops;
+        pr.length = best.length;
+        pr.cost = best.cost;
+        pr.bottleneck = best.bottleneck;
+        pr.steps = path_steps(g, best.steps);
+        if (cfg.mode == systems::RouteMode::Alternatives) {
+            for (const auto& route : r.routes) {
+                pr.routes.push_back(PathResult::Route{
+                    .path = route.nodes, .steps = path_steps(g, route.steps), .cost = route.cost,
+                    .length = route.length, .hops = route.hops, .bottleneck = route.bottleneck,
+                    .inferred = route.inferred, .overlap = route.overlap});
+            }
+        }
+    }
+
+    std::ostringstream head;
+    head << "Path (" << pr.mode;
+    if (cfg.mode == systems::RouteMode::Shortest || cfg.mode == systems::RouteMode::Alternatives)
+        head << ", cost=" << pr.cost_model;
+    if (cfg.mode == systems::RouteMode::Alternatives) head << ", k=" << cfg.k;
+    if (!excluded.empty()) {
+        head << ", excluding ";
+        for (std::size_t i = 0; i < excluded.size(); ++i) head << (i ? "+" : "") << excluded[i];
+    }
+    head << "): " << stmt.source << " -> " << stmt.target << " [" << pr.status << "]";
+    switch (r.status) {
+        case systems::PathStatus::Found:
+        case systems::PathStatus::Identical:
+            if (cfg.mode == systems::RouteMode::Alternatives) {
+                head << " " << r.routes.size() << " route(s)"
+                     << (r.routes.size() < cfg.k ? ", every loopless route there is" : "");
+            }
+            return QueryResult{.success = true, .message = head.str(), .data = std::move(pr)};
+        case systems::PathStatus::NoPath:
+            head << ": " << r.detail;
+            return QueryResult{.success = true, .message = head.str(), .data = std::move(pr)};
+        case systems::PathStatus::Limit:
+            head << ": " << r.detail;
+            if (!pr.routes.empty()) {  // alternatives found before the limit
+                return QueryResult{.success = true, .message = head.str(), .data = std::move(pr),
+                                   .status = Status::Partial};
+            }
+            return QueryResult{.success = false, .message = head.str(), .data = std::move(pr),
+                               .status = Status::Limit,
+                               .error = QueryError{.stage = "execute",
+                                                   .expected = "a decided route",
+                                                   .hint = "raise max_work= (now " +
+                                                           std::to_string(cfg.max_work) + ")"}};
+        case systems::PathStatus::InvalidInput:
+            head << ": " << r.detail;
+            return QueryResult{.success = false, .message = head.str(), .data = std::move(pr),
+                               .status = Status::InvalidInput};
+        default:  // Stopped: classify() reads the stop reason
+            return QueryResult{.success = false, .message = head.str() + ": stopped",
+                               .data = std::move(pr)};
+    }
+}
+
 QueryResult Executor::exec_pathfind(const PathfindStmt& stmt) {
     if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded", .data = {}, .status = Status::Unavailable};
     auto& g = *ctx_.graph;
@@ -2104,6 +2319,10 @@ QueryResult Executor::exec_pathfind(const PathfindStmt& stmt) {
         return QueryResult{.success = false,
                            .message = "Node out of range (graph has " +
                                       std::to_string(g.num_nodes()) + " nodes)", .data = {}};
+    // Spec PTH-01: the mode names the objective. Dialect 1 keeps the
+    // adaptive flow field (Physarum) as its default; every other mode is a
+    // search with a stated guarantee.
+    if (get_arg(stmt.params, "mode", std::string{"flow"}) != "flow") return exec_route(stmt);
     // Context config is the base; CQL named args override when provided.
     // `decay` belonged to the retired fixed-pressure model (spec PTH-02,
     // wave 18): refuse it rather than silently reinterpret it.
@@ -2167,14 +2386,27 @@ QueryResult Executor::exec_pathfind(const PathfindStmt& stmt) {
     return QueryResult{.success = true,
                        .message = result.detail.empty() ? head
                                                         : head + " " + result.detail,
-                       .data = PathResult{.path = std::move(result.primary_path),
-                                          .total_conductivity = result.path_conductivity,
-                                          .alive_edges = static_cast<uint32_t>(result.alive_edges),
-                                          .iterations = result.iterations_done,
-                                          .status = systems::path_status_name(result.status),
-                                          .hops = result.hops,
-                                          .length = result.path_length,
-                                          .conservation_error = result.conservation_error}};
+                       .data = [&] {
+                           PathResult pr{.path = std::move(result.primary_path),
+                                         .total_conductivity = result.path_conductivity,
+                                         .alive_edges = static_cast<uint32_t>(result.alive_edges),
+                                         .iterations = result.iterations_done,
+                                         .status = systems::path_status_name(result.status),
+                                         .hops = result.hops,
+                                         .length = result.path_length,
+                                         .conservation_error = result.conservation_error};
+                           // The route the field selected, step by step, with
+                           // the stored lengths it covers (cost = length).
+                           pr.steps = path_steps(g, systems::route_steps(g, pr.path));
+                           pr.cost = pr.length;
+                           if (!pr.steps.empty()) {
+                               double width = std::numeric_limits<double>::infinity();
+                               for (const auto& st : pr.steps)
+                                   width = std::min(width, static_cast<double>(st.weight));
+                               pr.bottleneck = width;
+                           }
+                           return pr;
+                       }()};
 }
 
 QueryResult Executor::exec_nearest(const NearestStmt& stmt) {

@@ -1247,6 +1247,50 @@ NB_MODULE(_native, m) {
                         d["status"] = payload.status;
                         d["hops"] = payload.hops;
                         d["length"] = payload.length;
+                        d["mode"] = payload.mode;
+                        d["cost_model"] = payload.cost_model;
+                        d["cost"] = payload.cost;
+                        if (payload.bottleneck) d["bottleneck"] = *payload.bottleneck;
+                        else d["bottleneck"] = nb::none();
+                        auto steps_of = [](const std::vector<aq::PathResult::Step>& steps) {
+                            nb::list out;
+                            for (const auto& st : steps) {
+                                nb::dict sd;
+                                sd["source"] = st.source;
+                                sd["target"] = st.target;
+                                sd["type"] = apeiron::util::edge_type_name(st.type);
+                                sd["symmetric"] = st.symmetric;
+                                sd["key"] = aq::relation_key_hex(st.key);
+                                sd["length"] = st.length;
+                                sd["weight"] = st.weight;
+                                sd["cost"] = st.cost;
+                                out.append(sd);
+                            }
+                            return out;
+                        };
+                        d["steps"] = steps_of(payload.steps);
+                        nb::list routes;
+                        for (const auto& rt : payload.routes) {
+                            nb::dict rd;
+                            nb::list rp;
+                            for (const auto n : rt.path) rp.append(n);
+                            rd["path"] = rp;
+                            rd["cost"] = rt.cost;
+                            rd["length"] = rt.length;
+                            rd["hops"] = rt.hops;
+                            if (rt.bottleneck) rd["bottleneck"] = *rt.bottleneck;
+                            else rd["bottleneck"] = nb::none();
+                            rd["inferred"] = rt.inferred;
+                            rd["overlap"] = rt.overlap;
+                            rd["steps"] = steps_of(rt.steps);
+                            routes.append(rd);
+                        }
+                        d["routes"] = routes;
+                        d["settled"] = payload.settled;
+                        d["exact"] = payload.exact;
+                        nb::list ex;
+                        for (const auto& t : payload.excluded_types) ex.append(t);
+                        d["excluded_types"] = ex;
                         return d;
                     } else if constexpr (std::is_same_v<T,
                                                     aq::PredictionResult>) {

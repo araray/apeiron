@@ -37,6 +37,7 @@ const char* path_status_name(PathStatus s) noexcept {
     case PathStatus::InvalidInput:      return "invalid_input";
     case PathStatus::RouteDisconnected: return "route_disconnected";
     case PathStatus::Stopped:           return "stopped";
+    case PathStatus::Limit:             return "limit";
     }
     return "unknown";
 }
