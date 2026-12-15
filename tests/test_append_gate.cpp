@@ -23,8 +23,10 @@
 #include "apeiron/ArenaSession.hpp"
 #include "apeiron/core/EdgeStore.hpp"
 #include "apeiron/core/HyperArena.hpp"
+#include "apeiron/systems/Compact.hpp"
 #include "apeiron/systems/Curation.hpp"
 #include "apeiron/systems/Ingest.hpp"
+#include "apeiron/systems/Lineage.hpp"
 
 #include "test_helpers.hpp"
 
@@ -33,6 +35,7 @@
 #include <sys/wait.h>
 
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <iterator>
 
@@ -388,4 +391,101 @@ TEST(AppendGate, CliFailedAppendLeavesTheOriginalByteForByte)
     }
     EXPECT_GT(slurp(arena + ".lineage.jsonl").size(), ledger.size());
     std::filesystem::remove_all(dir);
+}
+
+// ---- Repair gaps: compaction into a new arena (ING-04, T16) -----------------
+
+TEST(AppendGate, CompactionClosesGapsAndKeepsRowsFieldsAndCuratedRelations)
+{
+    TempFile src(".aprn");
+    TempFile dst_slot(".aprn");
+    const std::filesystem::path dst = dst_slot.path();
+    std::filesystem::remove(dst);  // the destination must not exist
+    create_arena(src, docs(0, 12));
+    {
+        auto s = open(src, false);
+        ASSERT_TRUE(s.has_value());
+        ASSERT_TRUE(systems::edit_meta(*s, 2, "{\"year\":2019}").has_value());
+        ASSERT_TRUE(systems::link(*s, 2, 9, 0.75f).has_value());
+        ASSERT_TRUE(systems::link_typed(*s, 5, 10, 0.5f,
+                                        static_cast<uint8_t>(core::EdgeType::Original)).has_value());
+        const std::vector<std::string> tags{"kept"};
+        ASSERT_TRUE(systems::set_tags(*s, 9, tags).has_value());
+        ASSERT_TRUE(systems::add_note(*s, 10, "checked").has_value());
+        ASSERT_TRUE(systems::delete_entity(*s, 3).has_value());
+        ASSERT_TRUE(systems::delete_entity(*s, 7).has_value());
+        // The gap refuses an append.
+        ASSERT_FALSE(append(*s, docs(12, 1)).has_value());
+    }
+    const std::string src_bytes = [&] {
+        std::ifstream in(src.path(), std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(in)), {});
+    }();
+
+    auto report = systems::compact_arena(src.path(), dst, config());
+    ASSERT_TRUE(report.has_value()) << report.error();
+    EXPECT_EQ(report->rows.size(), 10u);
+    EXPECT_EQ(report->gaps, 2u);
+    EXPECT_EQ(report->relations_restored, 2u);
+    EXPECT_EQ(report->tags_restored, 1u);
+    EXPECT_EQ(report->notes_restored, 1u);
+    {
+        std::ifstream in(src.path(), std::ios::binary);
+        EXPECT_EQ(std::string((std::istreambuf_iterator<char>(in)), {}), src_bytes)
+            << "the source must not change";
+    }
+
+    // The map: ascending old ids, dense new ids, old 3 and 7 gone.
+    const std::vector<EntityId> old_ids{0, 1, 2, 4, 5, 6, 8, 9, 10, 11};
+    std::ifstream map(systems::compact_map_path(dst));
+    std::string line;
+    std::size_t lines = 0;
+    while (std::getline(map, line)) ++lines;
+    EXPECT_EQ(lines, 10u);
+    auto ro_src = open(src, true);
+    ArenaSession::Options o;
+    auto out = ArenaSession::open(dst.string(), o);
+    ASSERT_TRUE(ro_src.has_value() && out.has_value());
+    for (uint32_t i = 0; i < old_ids.size(); ++i) {
+        SCOPED_TRACE("new " + std::to_string(i));
+        EXPECT_EQ(report->rows[i].old_id, old_ids[i]);
+        EXPECT_EQ(report->rows[i].new_id, i);
+        EXPECT_EQ(out->get_text(i), ro_src->get_text(*ro_src->node_of(old_ids[i])));
+        const float* a = out->get_vector(i);
+        const float* b = ro_src->get_vector(old_ids[i]);
+        ASSERT_TRUE(a && b);
+        EXPECT_EQ(std::memcmp(a, b, kDim * sizeof(float)), 0);  // never re-embedded
+        // Exact self-match through the rebuilt index.
+        const auto hits = out->hnsw().search(a, 1);
+        ASSERT_FALSE(hits.empty());
+        EXPECT_EQ(hits[0].entity_id, i);
+    }
+    EXPECT_EQ(systems::read_meta(*out, 2).value_or(""), "{\"year\":2019}");
+    EXPECT_EQ(systems::get_tags(*out, 7), std::vector<std::string>{"kept"});    // old 9
+    EXPECT_EQ(systems::get_notes(*out, 8), std::vector<std::string>{"checked"}); // old 10
+    // Curated relations, by identity: Manual 2-9 is new 2-7; Original 5-10 is new 4-8.
+    bool manual = false, original = false;
+    const auto look = [&](uint32_t u, const core::HalfEdge& e) {
+        if (u == 2 && e.target == 7 && e.type == core::EdgeType::Manual) manual = true;
+        if (u == 4 && e.target == 8 && e.type == core::EdgeType::Original) original = true;
+    };
+    out->graph().for_each_edge(look);
+    out->graph().for_each_suppressed(look);
+    EXPECT_TRUE(manual);
+    EXPECT_TRUE(original);
+
+    // The compacted arena has no gap, keeps the source's profile, and appends.
+    auto grown = append(*out, docs(12, 2));
+    ASSERT_TRUE(grown.has_value()) << grown.error();
+    EXPECT_EQ(out->arena().entities().count(), 12u);
+
+    // A second compaction onto an existing destination is refused.
+    auto again = systems::compact_arena(src.path(), dst, config());
+    ASSERT_FALSE(again.has_value());
+    EXPECT_NE(again.error().find("exists"), std::string::npos) << again.error();
+    out.reset();
+    for (const auto& f : {dst, systems::lineage_path(dst), systems::provenance_log_path(dst),
+                          systems::compact_map_path(dst)}) {
+        std::filesystem::remove(f);
+    }
 }
