@@ -3,6 +3,7 @@
 // ============================================================================
 
 #include "apeiron/systems/Compact.hpp"
+#include "apeiron/systems/Proposals.hpp"
 
 #include "apeiron/ArenaSession.hpp"
 #include "apeiron/core/EdgeStore.hpp"
@@ -53,6 +54,7 @@ void remove_outputs(const std::filesystem::path& dst)
     std::filesystem::remove(provenance_log_path(dst), ec);
     std::filesystem::remove(compact_map_path(dst), ec);
     std::filesystem::remove(AssertionLedger::path_for(dst), ec);
+    std::filesystem::remove(ProposalStore::path_for(dst), ec);
 }
 
 struct Row {
@@ -228,6 +230,15 @@ compact_into(const std::filesystem::path& src, const std::filesystem::path& dst,
         }
     }
 
+    // Proposals stay with the source (they read its projection).
+    {
+        auto proposals = load_proposals(*source);
+        if (!proposals) return std::unexpected("source proposal store: " + proposals.error());
+        report.proposal_sets_left = proposals->sets().size();
+        for (const auto& set : proposals->sets())
+            for (const auto& p : set.proposals) report.decisions_left += p.history.size();
+    }
+
     // The map, with the provenance the source held for each row.
     const auto index = LineageIndex::load(src);
     std::ofstream map(compact_map_path(dst), std::ios::binary | std::ios::trunc);
@@ -267,6 +278,10 @@ compact_arena(const std::filesystem::path& source, const std::filesystem::path& 
     if (std::filesystem::exists(destination, ec)) {
         return std::unexpected(destination.string() +
                                " exists; compaction writes a new arena and never overwrites");
+    }
+    if (std::filesystem::exists(ProposalStore::path_for(destination), ec)) {
+        return std::unexpected(ProposalStore::path_for(destination).string() +
+                               " exists; it belongs to another arena, move it away first");
     }
     if (std::filesystem::equivalent(source, destination, ec)) {
         return std::unexpected("source and destination are the same file");

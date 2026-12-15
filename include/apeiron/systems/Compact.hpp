@@ -45,6 +45,11 @@ struct CompactReport {
     uint64_t gaps = 0;                      ///< Dead ids below the source's highest live id
     uint64_t relations_restored = 0;        ///< Curated pairs restored (Manual, Original)
     uint64_t assertions_copied = 0;         ///< Ledger assertions carried over (GRA-04)
+    /// Proposal sets left with the source (Part 10): they score the parent's
+    /// evidence and name its entity ids, so the new arena starts without
+    /// any; propose again over it.
+    uint64_t proposal_sets_left = 0;
+    uint64_t decisions_left = 0;            ///< Review decisions in those sets
     uint64_t relations_rederived = 0;       ///< Derived pairs left to the rebuild (HNSW, Physarum, Hallucinated)
     uint64_t tags_restored = 0;             ///< Rows whose tags were copied
     uint64_t notes_restored = 0;            ///< Notes copied, over all rows

@@ -360,6 +360,7 @@ add_library(apeiron_core_obj OBJECT
     src/systems/Assertions.cpp
     src/systems/LinkScores.cpp
     src/systems/Routes.cpp
+    src/systems/Proposals.cpp
     src/systems/Compact.cpp
     # T2-06: schema discovery
     src/systems/SchemaDiscoverer.cpp

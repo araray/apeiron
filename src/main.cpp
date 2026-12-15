@@ -17,6 +17,8 @@
 #include "apeiron/core/Interrupt.hpp"
 #include "apeiron/core/SearchHarness.hpp"
 #include "apeiron/systems/Lineage.hpp"
+#include "apeiron/systems/LinkScores.hpp"
+#include "apeiron/systems/Proposals.hpp"
 #include "apeiron/core/Digest.hpp"
 #include "apeiron/core/WriterLock.hpp"
 #include "apeiron/Apeiron.hpp"
@@ -173,6 +175,12 @@ void print_usage() {
       << "  aprn unlink <path> --assertion N      Withdraw one assertion\n"
       << "  aprn relations <path> <a> <b> [--json]  Relations on a pair and "
          "their assertions\n"
+      << "  aprn propose <path> [--method M] ...  Score the committed evidence "
+         "and record a proposal set\n"
+      << "  aprn proposals <path> [--show ID|--check|--overlay]  List, inspect "
+         "or check proposals\n"
+      << "  aprn review <path> <proposal> --to S  Move a proposal through "
+         "review (--reason, --expect-rev)\n"
       << "  aprn delete <path> <id>                Delete an entity (severs "
          "its edges)\n"
       << "  aprn tag <path> <id> [tag...]           Set tags (no tags: list "
@@ -1162,6 +1170,8 @@ int cmd_compact(int argc, char *argv[], const std::string &config_path) {
     w.key("gaps"); w.value(report->gaps);
     w.key("relations_restored"); w.value(report->relations_restored);
     w.key("assertions_copied"); w.value(report->assertions_copied);
+    w.key("proposal_sets_left"); w.value(report->proposal_sets_left);
+    w.key("decisions_left"); w.value(report->decisions_left);
     w.key("relations_rederived"); w.value(report->relations_rederived);
     w.key("tags_restored"); w.value(report->tags_restored);
     w.key("notes_restored"); w.value(report->notes_restored);
@@ -1175,6 +1185,12 @@ int cmd_compact(int argc, char *argv[], const std::string &config_path) {
               << " gap(s) closed) into " << positional[1] << "\n"
               << "  Curated relations restored: " << report->relations_restored << "\n"
               << "  Assertions copied:          " << report->assertions_copied << "\n"
+              << (report->proposal_sets_left == 0
+                      ? std::string()
+                      : "  Proposal sets left behind:  " +
+                            std::to_string(report->proposal_sets_left) + " (" +
+                            std::to_string(report->decisions_left) +
+                            " decisions; they read the source's evidence, propose again)\n")
               << "  Derived relations rebuilt:  " << report->relations_rederived
               << " in the source (recomputed from the rows, not copied)\n"
               << "  Tags restored:  " << report->tags_restored << " rows\n"
@@ -1284,6 +1300,11 @@ int cmd_doctor(int argc, char *argv[], const std::string &config_path) {
     std::string assertions = "absent";
     std::string assertions_error;
     uint64_t assertions_total = 0, assertions_active = 0, assertion_issues = 0;
+    // Part 10 proposal store: absent | ok | unusable (+ why), counts
+    std::string proposals = "absent";
+    std::string proposals_error;
+    uint64_t proposal_sets = 0, proposals_total = 0, proposals_accepted = 0,
+             proposals_in_review = 0, proposal_root_issues = 0;
   } arena;
   if (!arena_path.empty()) {
     arena.present = true;
@@ -1347,6 +1368,27 @@ int cmd_doctor(int argc, char *argv[], const std::string &config_path) {
                 led->check(g, apeiron::systems::session_incarnations(*session),
                            [&](apeiron::EntityId e) { return session->node_of(e); })
                     .size();
+          }
+        }
+        if (std::filesystem::exists(apeiron::systems::ProposalStore::path_for(arena_path))) {
+          auto store = apeiron::systems::load_proposals(*session);
+          if (!store) {
+            arena.proposals = "unusable";
+            arena.proposals_error = store.error();
+          } else {
+            arena.proposals = "ok";
+            const std::string now = apeiron::systems::utc_now();
+            arena.proposal_sets = store->sets().size();
+            for (const auto &set : store->sets()) {
+              for (const auto &p : set.proposals) {
+                ++arena.proposals_total;
+                const auto st = store->effective_state(p, now);
+                if (st == apeiron::systems::ProposalState::Accepted) ++arena.proposals_accepted;
+                if (st == apeiron::systems::ProposalState::InReview) ++arena.proposals_in_review;
+              }
+            }
+            if (auto issues = apeiron::systems::reconcile(*session, false, now))
+              arena.proposal_root_issues = issues->size();
           }
         }
       }
@@ -1445,6 +1487,15 @@ int cmd_doctor(int argc, char *argv[], const std::string &config_path) {
         w.key("assertions_total");  w.value(arena.assertions_total);
         w.key("assertions_active"); w.value(arena.assertions_active);
         w.key("assertion_issues");  w.value(arena.assertion_issues);
+        w.key("proposals");        w.value(arena.proposals);
+        if (!arena.proposals_error.empty()) {
+          w.key("proposals_error"); w.value(arena.proposals_error);
+        }
+        w.key("proposal_sets");     w.value(arena.proposal_sets);
+        w.key("proposals_total");   w.value(arena.proposals_total);
+        w.key("proposals_accepted"); w.value(arena.proposals_accepted);
+        w.key("proposals_in_review"); w.value(arena.proposals_in_review);
+        w.key("proposal_root_issues"); w.value(arena.proposal_root_issues);
         w.key("provenance_log");   w.value(arena.provenance);
         w.key("provenance_lines"); w.value(arena.provenance_lines);
       }
@@ -1533,6 +1584,20 @@ int cmd_doctor(int argc, char *argv[], const std::string &config_path) {
                                        : ", " + std::to_string(arena.assertion_issues) +
                                              " disagree with the graph (aprn relations "
                                              "shows them)"))
+              << "\n  Proposals: "
+              << (arena.proposals == "absent"
+                      ? std::string("none recorded")
+                      : arena.proposals == "unusable"
+                            ? "UNUSABLE: " + arena.proposals_error
+                            : std::to_string(arena.proposals_total) + " in " +
+                                  std::to_string(arena.proposal_sets) + " set(s), " +
+                                  std::to_string(arena.proposals_in_review) + " in review, " +
+                                  std::to_string(arena.proposals_accepted) + " accepted" +
+                                  (arena.proposal_root_issues == 0
+                                       ? std::string()
+                                       : ", " + std::to_string(arena.proposal_root_issues) +
+                                             " accepted without their roots (aprn proposals "
+                                             "--check)"))
               << "\n  Provenance log: "
               << (arena.provenance
                       ? std::to_string(arena.provenance_lines) + " lines"
@@ -5213,6 +5278,488 @@ int cmd_edit_meta(int argc, char *argv[]) {
 
 } // namespace curation
 
+// ---- Proposals and review (spec Part 10, EVO-01/02) -------------------------
+
+namespace evolution {
+
+namespace sys = apeiron::systems;
+using curation::with_session;
+
+/// "3@0" for an entity reference.
+std::string ref_text(const sys::EntityRef &r) {
+  return std::to_string(r.entity) + "@" + std::to_string(r.inc);
+}
+
+std::string witness_text(const std::vector<sys::EntityRef> &path) {
+  std::string out;
+  for (std::size_t i = 1; i + 1 < path.size(); ++i)
+    out += (i > 1 ? "-" : "") + std::to_string(path[i].entity);
+  return out;
+}
+
+std::optional<uint64_t> parse_u64(const std::string &s) {
+  if (s.empty() || s.size() > 19) return std::nullopt;
+  uint64_t v = 0;
+  for (const char c : s) {
+    if (c < '0' || c > '9') return std::nullopt;
+    v = v * 10 + static_cast<uint64_t>(c - '0');
+  }
+  return v;
+}
+
+int cmd_propose(int argc, char *argv[]) {
+  std::vector<std::string> positional;
+  sys::ProposeOptions opt;
+  opt.actor = "cli";
+  opt.score.method = sys::LinkMethod::Ch3L2;
+  opt.score.max = 100;
+  bool json = false;
+  std::string seeds, pairs;
+  auto need = [&](int &i, const char *flag) -> std::optional<std::string> {
+    if (i + 1 >= argc) {
+      std::cerr << "Error: " << flag << " needs a value\n";
+      return std::nullopt;
+    }
+    return std::string(argv[++i]);
+  };
+  for (int i = 2; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--config" && i + 1 < argc) {
+      ++i;
+    } else if (arg == "--json") {
+      json = true;
+    } else if (arg == "--method") {
+      auto v = need(i, "--method");
+      if (!v) return 1;
+      const auto m = sys::parse_link_method(*v);
+      if (!m) {
+        std::cerr << "Error: unknown method '" << *v << "'\n";
+        return 1;
+      }
+      opt.score.method = *m;
+    } else if (arg == "--max" || arg == "--witnesses" || arg == "--max-work" ||
+               arg == "--max-paths") {
+      auto v = need(i, arg.c_str());
+      if (!v) return 1;
+      const auto n = parse_u64(*v);
+      if (!n) {
+        std::cerr << "Error: " << arg << " must be a nonnegative integer\n";
+        return 1;
+      }
+      if (arg == "--max") opt.score.max = static_cast<uint32_t>(std::min<uint64_t>(*n, UINT32_MAX));
+      else if (arg == "--witnesses") opt.score.witnesses = static_cast<uint32_t>(std::min<uint64_t>(*n, 1000));
+      else if (arg == "--max-work") opt.score.max_work = *n;
+      else opt.score.max_paths_per_pair = *n;
+    } else if (arg == "--threshold") {
+      auto v = need(i, "--threshold");
+      if (!v) return 1;
+      char *end = nullptr;
+      const double t = std::strtod(v->c_str(), &end);
+      if (end == v->c_str() || *end != '\0' || !std::isfinite(t) || t < 0) {
+        std::cerr << "Error: --threshold must be a finite number >= 0\n";
+        return 1;
+      }
+      opt.score.threshold = t;
+    } else if (arg == "--seeds") {
+      auto v = need(i, "--seeds");
+      if (!v) return 1;
+      seeds = *v;
+    } else if (arg == "--pairs") {
+      auto v = need(i, "--pairs");
+      if (!v) return 1;
+      pairs = *v;
+    } else if (arg == "--expires") {
+      auto v = need(i, "--expires");
+      if (!v) return 1;
+      opt.expires = *v;
+    } else if (arg == "--op-id") {
+      auto v = need(i, "--op-id");
+      if (!v) return 1;
+      opt.op_id = *v;
+    } else if (!arg.empty() && arg[0] == '-') {
+      std::cerr << "Error: unknown option " << arg << "\n";
+      return 1;
+    } else {
+      positional.push_back(arg);
+    }
+  }
+  if (positional.size() != 1 || (!seeds.empty() && !pairs.empty())) {
+    std::cerr << "Error: usage: aprn propose <path> [--method M] [--max N] [--threshold X]\n"
+                 "       [--seeds E,E | --pairs E-E,...] [--witnesses N] [--max-work N]\n"
+                 "       [--max-paths N] [--expires ISO-8601] [--op-id ID] [--json]\n";
+    return 1;
+  }
+  return with_session(positional[0], true, [&](apeiron::ArenaSession &s) {
+    // Seeds and pairs name entities; the scorer works on graph nodes.
+    auto node = [&](uint64_t e) -> std::optional<uint32_t> {
+      return s.node_of(static_cast<apeiron::EntityId>(e));
+    };
+    if (!seeds.empty()) {
+      const auto list = sys::parse_link_nodes(seeds);
+      if (!list) {
+        std::cerr << "Error: --seeds lists entity ids, as in 3,9\n";
+        return 1;
+      }
+      opt.score.universe = sys::LinkUniverse::Local;
+      for (const auto e : *list) {
+        const auto n = node(e);
+        if (!n) {
+          std::cerr << "Error: entity " << e << " is not in the graph\n";
+          return 1;
+        }
+        opt.score.seeds.push_back(*n);
+      }
+    }
+    if (!pairs.empty()) {
+      const auto list = sys::parse_link_pairs(pairs);
+      if (!list) {
+        std::cerr << "Error: --pairs lists distinct entity pairs, as in 0-3,2-7\n";
+        return 1;
+      }
+      opt.score.universe = sys::LinkUniverse::Rerank;
+      for (const auto &[a, b] : *list) {
+        const auto na = node(a), nb = node(b);
+        if (!na || !nb) {
+          std::cerr << "Error: pair " << a << "-" << b << " names an entity not in the graph\n";
+          return 1;
+        }
+        opt.score.pairs.emplace_back(*na, *nb);
+      }
+    }
+    auto rep = sys::propose(s, opt);
+    if (!rep) {
+      std::cerr << "Error: " << rep.error() << "\n";
+      return 1;
+    }
+    const auto &set = *rep->set;
+    const std::string now = sys::utc_now();
+    if (json) {
+      apeiron::util::JsonWriter w;
+      w.begin_object();
+      w.key("set"); w.value(set.id);
+      w.key("digest"); w.value(set.digest);
+      w.key("existed"); w.value(rep->existed);
+      w.key("method"); w.value(set.method);
+      w.key("universe"); w.value(set.universe);
+      w.key("status"); w.value(set.status);
+      w.key("projection"); w.value(set.projection);
+      w.key("generation"); w.value(set.generation);
+      w.key("candidates"); w.value(set.candidates);
+      w.key("proposals");
+      w.begin_array();
+      for (const auto &p : set.proposals) w.raw(sys::proposal_json(rep->store, p, now));
+      w.end_array();
+      w.key("held_back");
+      w.begin_array();
+      for (const auto &h : set.held_back) {
+        w.begin_object();
+        w.key("a"); w.value(ref_text(h.a));
+        w.key("b"); w.value(ref_text(h.b));
+        w.key("score"); w.value(h.score);
+        w.key("because"); w.value(h.because);
+        w.key("state"); w.value(h.state);
+        w.end_object();
+      }
+      w.end_array();
+      w.end_object();
+      std::cout << w.str() << "\n";
+      return 0;
+    }
+    std::cout << "Proposal set " << set.id << (rep->existed ? " (already recorded: same evidence, same request)" : "")
+              << "\n  " << set.method << ", universe " << set.universe << ", " << set.status
+              << ", " << set.candidates << " candidates, " << set.proposals.size()
+              << " proposal(s)";
+    if (!set.held_back.empty()) std::cout << ", " << set.held_back.size() << " held back";
+    std::cout << "\n  Reads the committed evidence " << set.projection.substr(0, 16)
+              << "; changes no relation.\n";
+    for (const auto &p : set.proposals) {
+      std::cout << "  " << p.id << "  " << ref_text(p.a) << " -- " << ref_text(p.b)
+                << "  score=" << p.score << "  paths=" << p.paths;
+      if (!p.witnesses.empty()) std::cout << "  via " << witness_text(p.witnesses.front());
+      std::cout << "  [" << sys::proposal_state_name(rep->store.effective_state(p, now)) << "]";
+      if (!p.prior.empty()) std::cout << "  reopens " << p.prior;
+      std::cout << "\n";
+    }
+    for (const auto &h : set.held_back)
+      std::cout << "  held back " << ref_text(h.a) << " -- " << ref_text(h.b)
+                << ": already " << h.state << " as " << h.because
+                << " on the same evidence\n";
+    return 0;
+  });
+}
+
+int cmd_proposals(int argc, char *argv[]) {
+  std::vector<std::string> positional;
+  bool json = false, check = false, apply = false, overlay = false;
+  std::string show, set_filter, state_filter;
+  uint64_t budget = 64;
+  for (int i = 2; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--config" && i + 1 < argc) {
+      ++i;
+    } else if (arg == "--json") {
+      json = true;
+    } else if (arg == "--check") {
+      check = true;
+    } else if (arg == "--apply") {
+      apply = true;
+    } else if (arg == "--overlay") {
+      overlay = true;
+    } else if ((arg == "--show" || arg == "--set" || arg == "--state" || arg == "--budget") &&
+               i + 1 < argc) {
+      const std::string v = argv[++i];
+      if (arg == "--show") show = v;
+      else if (arg == "--set") set_filter = v;
+      else if (arg == "--state") state_filter = v;
+      else {
+        const auto n = parse_u64(v);
+        if (!n) {
+          std::cerr << "Error: --budget must be a nonnegative integer\n";
+          return 1;
+        }
+        budget = *n;
+      }
+    } else if (!arg.empty() && arg[0] == '-') {
+      std::cerr << "Error: unknown option " << arg << "\n";
+      return 1;
+    } else {
+      positional.push_back(arg);
+    }
+  }
+  const int modes = (check ? 1 : 0) + (overlay ? 1 : 0) + (show.empty() ? 0 : 1);
+  if (positional.size() != 1 || modes > 1 || (apply && !check) ||
+      (!state_filter.empty() && !sys::parse_proposal_state(state_filter))) {
+    std::cerr << "Error: usage: aprn proposals <path> [--set ID] [--state S] [--json]\n"
+                 "       aprn proposals <path> --show PROPOSAL [--json]\n"
+                 "       aprn proposals <path> --check [--apply] [--json]\n"
+                 "       aprn proposals <path> --overlay [--budget N] [--json]\n";
+    return 1;
+  }
+  return with_session(positional[0], true, [&](apeiron::ArenaSession &s) {
+    const std::string now = sys::utc_now();
+    if (check) {
+      auto issues = sys::reconcile(s, apply, now);
+      if (!issues) {
+        std::cerr << "Error: " << issues.error() << "\n";
+        return 1;
+      }
+      if (json) {
+        apeiron::util::JsonWriter w;
+        w.begin_object();
+        w.key("applied"); w.value(apply);
+        w.key("issues");
+        w.begin_array();
+        for (const auto &x : *issues) {
+          w.begin_object();
+          w.key("proposal"); w.value(x.proposal);
+          w.key("reason"); w.value(x.reason);
+          w.end_object();
+        }
+        w.end_array();
+        w.end_object();
+        std::cout << w.str() << "\n";
+        return 0;
+      }
+      if (issues->empty()) std::cout << "Every accepted proposal still has its roots.\n";
+      for (const auto &x : *issues)
+        std::cout << x.proposal << ": " << x.reason << (apply ? " — suspended" : "") << "\n";
+      if (!issues->empty() && !apply) std::cout << "Run with --apply to suspend them.\n";
+      return 0;
+    }
+    if (overlay) {
+      auto disp = sys::accepted_overlay(s, budget, now);
+      if (!disp) {
+        std::cerr << "Error: " << disp.error() << "\n";
+        return 1;
+      }
+      const auto &g = s.committed_graph() ? *s.committed_graph() : s.graph();
+      const auto b = sys::overlay_budget(g, budget);
+      if (json) {
+        apeiron::util::JsonWriter w;
+        w.begin_object();
+        w.key("budget"); w.value(b.global);
+        w.key("baseline_edges"); w.value(b.edges);
+        w.key("absolute"); w.value(budget);
+        w.key("candidates");
+        w.begin_array();
+        for (const auto &d : *disp) {
+          w.begin_object();
+          w.key("proposal"); w.value(d.candidate.id);
+          w.key("admitted"); w.value(d.admitted);
+          w.key("reason"); w.value(d.reason);
+          w.end_object();
+        }
+        w.end_array();
+        w.end_object();
+        std::cout << w.str() << "\n";
+        return 0;
+      }
+      std::cout << "Inferred overlay budget " << b.global << " = min(" << budget << ", floor(0.05 x "
+                << b.edges << "), free pairs)\n";
+      if (disp->empty()) std::cout << "No accepted proposal is active.\n";
+      for (const auto &d : *disp)
+        std::cout << "  " << d.candidate.id << "  "
+                  << (d.admitted ? std::string("admitted") : "not admitted: " + d.reason) << "\n";
+      return 0;
+    }
+    auto store = sys::load_proposals(s);
+    if (!store) {
+      std::cerr << "Error: proposal store unusable: " << store.error() << "\n";
+      return 1;
+    }
+    if (!show.empty()) {
+      const auto *p = store->find(show);
+      if (!p) {
+        std::cerr << "Error: no proposal " << show << "\n";
+        return 1;
+      }
+      if (json) {
+        std::cout << sys::proposal_json(*store, *p, now) << "\n";
+        return 0;
+      }
+      std::cout << p->id << "  " << ref_text(p->a) << " -- " << ref_text(p->b) << "  score="
+                << p->score << "\n  state " << sys::proposal_state_name(store->effective_state(*p, now))
+                << ", revision " << p->revision << "\n";
+      for (const auto &w : p->witnesses) {
+        std::cout << "  witness ";
+        for (std::size_t i = 0; i < w.size(); ++i) std::cout << (i ? " - " : "") << ref_text(w[i]);
+        std::cout << "\n";
+      }
+      if (!p->prior.empty()) std::cout << "  reopens " << p->prior << "\n";
+      for (const auto &d : p->history) {
+        std::cout << "  r" << d.revision << " " << sys::proposal_state_name(d.to) << " by "
+                  << d.actor << " at " << d.at;
+        if (!d.rationale.empty()) std::cout << ": " << d.rationale;
+        if (!d.valid_until.empty()) std::cout << " (valid until " << d.valid_until << ")";
+        std::cout << "\n";
+      }
+      return 0;
+    }
+    const auto wanted = sys::parse_proposal_state(state_filter);
+    if (json) {
+      apeiron::util::JsonWriter w;
+      w.begin_object();
+      w.key("sets");
+      w.begin_array();
+      for (const auto &set : store->sets()) {
+        if (!set_filter.empty() && set.id != set_filter) continue;
+        w.begin_object();
+        w.key("id"); w.value(set.id);
+        w.key("method"); w.value(set.method);
+        w.key("status"); w.value(set.status);
+        w.key("projection"); w.value(set.projection);
+        w.key("generation"); w.value(set.generation);
+        w.key("at"); w.value(set.at);
+        w.key("proposals");
+        w.begin_array();
+        for (const auto &p : set.proposals) {
+          if (wanted && store->effective_state(p, now) != *wanted) continue;
+          w.raw(sys::proposal_json(*store, p, now));
+        }
+        w.end_array();
+        w.end_object();
+      }
+      w.end_array();
+      w.end_object();
+      std::cout << w.str() << "\n";
+      return 0;
+    }
+    if (store->sets().empty()) std::cout << "No proposal sets.\n";
+    const std::string current = sys::projection_digest(s);
+    for (const auto &set : store->sets()) {
+      if (!set_filter.empty() && set.id != set_filter) continue;
+      if (wanted && std::none_of(set.proposals.begin(), set.proposals.end(), [&](const auto &p) {
+            return store->effective_state(p, now) == *wanted;
+          }))
+        continue;
+      std::cout << set.id << "  " << set.method << "  " << set.status << "  " << set.at
+                << (set.projection == current ? "" : "  (the evidence has changed since)") << "\n";
+      for (const auto &p : set.proposals) {
+        const auto st = store->effective_state(p, now);
+        if (wanted && st != *wanted) continue;
+        std::cout << "  " << p.id << "  " << ref_text(p.a) << " -- " << ref_text(p.b)
+                  << "  score=" << p.score << "  [" << sys::proposal_state_name(st) << "]\n";
+      }
+    }
+    return 0;
+  });
+}
+
+int cmd_review(int argc, char *argv[]) {
+  std::vector<std::string> positional;
+  sys::ProposalStore::Transition t;
+  t.actor = "cli";
+  std::string to;
+  bool json = false;
+  for (int i = 2; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--config" && i + 1 < argc) {
+      ++i;
+    } else if (arg == "--json") {
+      json = true;
+    } else if ((arg == "--to" || arg == "--reason" || arg == "--evidence" ||
+                arg == "--expect-rev" || arg == "--op-id" || arg == "--valid-until" ||
+                arg == "--actor") &&
+               i + 1 < argc) {
+      const std::string v = argv[++i];
+      if (arg == "--to") to = v;
+      else if (arg == "--reason") t.rationale = v;
+      else if (arg == "--evidence") t.evidence.push_back(v);
+      else if (arg == "--op-id") t.op_id = v;
+      else if (arg == "--valid-until") t.valid_until = v;
+      else if (arg == "--actor") t.actor = v;
+      else {
+        const auto n = parse_u64(v);
+        if (!n || *n > UINT32_MAX) {
+          std::cerr << "Error: --expect-rev must be a revision number\n";
+          return 1;
+        }
+        t.expected_revision = static_cast<uint32_t>(*n);
+      }
+    } else if (!arg.empty() && arg[0] == '-') {
+      std::cerr << "Error: unknown option " << arg << "\n";
+      return 1;
+    } else {
+      positional.push_back(arg);
+    }
+  }
+  const auto state = sys::parse_proposal_state(to);
+  if (positional.size() != 2 || !state || *state == sys::ProposalState::Proposed) {
+    std::cerr << "Error: usage: aprn review <path> <proposal> --to "
+                 "in_review|accepted|rejected|suspended|revoked|expired\n"
+                 "       [--reason TEXT] [--evidence TEXT]... [--expect-rev N] [--op-id ID]\n"
+                 "       [--valid-until ISO-8601] [--json]\n";
+    return 1;
+  }
+  t.to = *state;
+  return with_session(positional[0], true, [&](apeiron::ArenaSession &s) {
+    auto d = sys::review(s, positional[1], t);
+    if (!d) {
+      std::cerr << "Error: " << d.error() << "\n";
+      return 1;
+    }
+    if (json) {
+      apeiron::util::JsonWriter w;
+      w.begin_object();
+      w.key("proposal"); w.value(positional[1]);
+      w.key("state"); w.value(sys::proposal_state_name(d->to));
+      w.key("revision"); w.value(d->revision);
+      w.key("at"); w.value(d->at);
+      w.end_object();
+      std::cout << w.str() << "\n";
+      return 0;
+    }
+    std::cout << positional[1] << " is " << sys::proposal_state_name(d->to) << " (revision "
+              << d->revision << ")";
+    if (d->to == sys::ProposalState::Accepted)
+      std::cout << ": a reviewed navigation association, not a relation of the corpus";
+    std::cout << "\n";
+    return 0;
+  });
+}
+
+} // namespace evolution
+
 } // anonymous namespace
 
 int main(int argc, char *argv[]) {  if (argc < 2) {
@@ -5376,6 +5923,15 @@ int main(int argc, char *argv[]) {  if (argc < 2) {
   }
   if (cmd == "relations") {
     return curation::cmd_relations(argc, argv);
+  }
+  if (cmd == "propose") {
+    return evolution::cmd_propose(argc, argv);
+  }
+  if (cmd == "proposals") {
+    return evolution::cmd_proposals(argc, argv);
+  }
+  if (cmd == "review") {
+    return evolution::cmd_review(argc, argv);
   }
   if (cmd == "delete") {
     return curation::cmd_delete(argc, argv);

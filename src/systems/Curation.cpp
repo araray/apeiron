@@ -19,6 +19,7 @@
 // ============================================================================
 
 #include "apeiron/systems/Curation.hpp"
+#include "apeiron/systems/Proposals.hpp"
 #include "apeiron/core/EdgeStore.hpp"
 #include "apeiron/systems/Ingest.hpp"
 #include "apeiron/util/Json.hpp"
@@ -932,6 +933,17 @@ CurationResult delete_entity(ArenaSession& session, EntityId id) {
     }
     if (auto e = end_all(*ledger, retiring, AssertionState::Retired, "entity deleted", "api"); !e) {
         return std::unexpected(e.error());
+    }
+    // EVO-01: acceptances that depended on this row lose a root and are
+    // suspended until reviewed again.
+    if (std::filesystem::exists(ProposalStore::path_for(session.arena().path()))) {
+        auto rec = reconcile(session, true);
+        if (!rec) {
+            *done += "; proposals not checked: " + rec.error();
+        } else if (!rec->empty()) {
+            *done += "; suspended accepted proposal(s)";
+            for (const auto& x : *rec) *done += " " + x.proposal;
+        }
     }
     log_op(session, "delete", id,
           "{\"id\":" + std::to_string(id) +

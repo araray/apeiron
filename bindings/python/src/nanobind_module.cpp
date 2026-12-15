@@ -87,6 +87,8 @@
 #include "apeiron/core/HyperArena.hpp"
 #include "apeiron/core/Types.hpp"
 #include "apeiron/query/Executor.hpp"
+#include "apeiron/systems/LinkScores.hpp"
+#include "apeiron/systems/Proposals.hpp"
 #include "apeiron/systems/SchemaDiscoverer.hpp"
 #include "apeiron/util/Json.hpp"
 
@@ -1644,6 +1646,128 @@ NB_MODULE(_native, m) {
            "dialect, read_only, graph_source and detail, generation, "
            "nodes, edges, edge_types, embedder and capabilities - the "
            "same object `aprn cql -f ARENA --introspect` prints")
+        .def("propose", [](PySession& s, std::string method, uint32_t max,
+                           double threshold, std::optional<std::vector<EntityId>> seeds,
+                           std::optional<std::vector<std::pair<EntityId, EntityId>>> pairs,
+                           std::string expires, std::string actor, std::string op_id) {
+            namespace sy = apeiron::systems;
+            auto& ses = s.get();
+            sy::ProposeOptions o;
+            const auto m = sy::parse_link_method(method);
+            if (!m) throw std::invalid_argument("unknown method '" + method + "'");
+            if (!(threshold >= 0.0)) throw std::invalid_argument("threshold must be >= 0");
+            if (seeds && pairs) throw std::invalid_argument("give seeds or pairs, not both");
+            o.score.method = *m;
+            o.score.max = max;
+            o.score.threshold = threshold;
+            const auto node = [&](EntityId e) {
+                const auto n = ses.node_of(e);
+                if (!n) throw std::invalid_argument("entity " + std::to_string(e) + " is not in the graph");
+                return *n;
+            };
+            if (seeds) {
+                o.score.universe = sy::LinkUniverse::Local;
+                for (const auto e : *seeds) o.score.seeds.push_back(node(e));
+            }
+            if (pairs) {
+                o.score.universe = sy::LinkUniverse::Rerank;
+                for (const auto& [a, b] : *pairs) o.score.pairs.emplace_back(node(a), node(b));
+            }
+            o.expires = std::move(expires);
+            o.actor = std::move(actor);
+            o.op_id = std::move(op_id);
+            auto rep = sy::propose(ses, o);
+            if (!rep) throw std::runtime_error(rep.error());
+            const std::string now = sy::utc_now();
+            apeiron::util::JsonWriter w;
+            w.begin_object();
+            w.key("set"); w.value(rep->set_id);
+            w.key("digest"); w.value(rep->set->digest);
+            w.key("existed"); w.value(rep->existed);
+            w.key("status"); w.value(rep->set->status);
+            w.key("projection"); w.value(rep->set->projection);
+            w.key("generation"); w.value(rep->set->generation);
+            w.key("candidates"); w.value(rep->set->candidates);
+            w.key("held_back"); w.value(static_cast<uint64_t>(rep->set->held_back.size()));
+            w.key("proposals");
+            w.begin_array();
+            for (const auto& p : rep->set->proposals) w.raw(sy::proposal_json(rep->store, p, now));
+            w.end_array();
+            w.end_object();
+            return nb::module_::import_("json").attr("loads")(w.take());
+        }, "method"_a = "ch3_l2_v1", "max"_a = 100u, "threshold"_a = 0.0,
+           "seeds"_a = nb::none(), "pairs"_a = nb::none(), "expires"_a = "",
+           "actor"_a = "python", "op_id"_a = "",
+           "Score the committed evidence and record an immutable proposal set "
+           "(spec Part 10). Changes no relation. The same request over the "
+           "same evidence returns the same set with existed=True. Seeds and "
+           "pairs are entity ids")
+        .def("proposals", [](PySession& s, std::optional<std::string> state) {
+            namespace sy = apeiron::systems;
+            auto store = sy::load_proposals(s.get());
+            if (!store) throw std::runtime_error("proposal store unusable: " + store.error());
+            std::optional<sy::ProposalState> want;
+            if (state) {
+                want = sy::parse_proposal_state(*state);
+                if (!want) throw std::invalid_argument("unknown state '" + *state + "'");
+            }
+            const std::string now = sy::utc_now();
+            apeiron::util::JsonWriter w;
+            w.begin_array();
+            for (const auto& set : store->sets())
+                for (const auto& p : set.proposals)
+                    if (!want || store->effective_state(p, now) == *want)
+                        w.raw(sy::proposal_json(*store, p, now));
+            w.end_array();
+            return nb::module_::import_("json").attr("loads")(w.take());
+        }, "state"_a = nb::none(),
+           "Every recorded proposal with its state at this moment, revision "
+           "and decision history; state= filters")
+        .def("review", [](PySession& s, std::string proposal, std::string to,
+                          std::string reason, std::vector<std::string> evidence,
+                          std::optional<uint32_t> expect_rev, std::string op_id,
+                          std::string valid_until, std::string actor) {
+            namespace sy = apeiron::systems;
+            const auto st = sy::parse_proposal_state(to);
+            if (!st || *st == sy::ProposalState::Proposed)
+                throw std::invalid_argument("to must be in_review, accepted, rejected, "
+                                            "suspended, revoked or expired");
+            sy::ProposalStore::Transition t;
+            t.to = *st;
+            t.actor = std::move(actor);
+            t.op_id = std::move(op_id);
+            t.expected_revision = expect_rev;
+            t.rationale = std::move(reason);
+            t.evidence = std::move(evidence);
+            t.valid_until = std::move(valid_until);
+            auto d = sy::review(s.get(), proposal, t);
+            if (!d) throw std::runtime_error(d.error());
+            nb::dict out;
+            out["proposal"] = proposal;
+            out["state"] = sy::proposal_state_name(d->to);
+            out["revision"] = d->revision;
+            out["at"] = d->at;
+            return out;
+        }, "proposal"_a, "to"_a, "reason"_a = "", "evidence"_a = std::vector<std::string>{},
+           "expect_rev"_a = nb::none(), "op_id"_a = "", "valid_until"_a = "",
+           "actor"_a = "python",
+           "Record one review decision (spec EVO-01). A stale expect_rev, a "
+           "transition outside the state machine or an acceptance without "
+           "its roots raises and records nothing")
+        .def("check_proposals", [](PySession& s, bool apply) {
+            namespace sy = apeiron::systems;
+            auto issues = sy::reconcile(s.get(), apply);
+            if (!issues) throw std::runtime_error(issues.error());
+            nb::list out;
+            for (const auto& x : *issues) {
+                nb::dict d;
+                d["proposal"] = x.proposal;
+                d["reason"] = x.reason;
+                out.append(d);
+            }
+            return out;
+        }, "apply"_a = false,
+           "Accepted proposals whose roots are missing; apply=True suspends them")
         .def("close", [](PySession& s) {
             s.exec.reset();
             s.session.reset();
