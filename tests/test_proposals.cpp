@@ -8,6 +8,8 @@
 #include "apeiron/query/Executor.hpp"
 #include "apeiron/systems/Assertions.hpp"
 #include "apeiron/systems/Compact.hpp"
+#include "apeiron/systems/Families.hpp"
+#include "apeiron/systems/Lineage.hpp"
 #include "apeiron/systems/Curation.hpp"
 #include "apeiron/systems/Proposals.hpp"
 
@@ -15,6 +17,7 @@
 
 #include <gtest/gtest.h>
 
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <optional>
@@ -42,10 +45,14 @@ protected:
         opts.size_mb = 8;
         opts.entity_capacity = 1024;
         core::HyperArena arena(opts);
-        TempFile doc(".txt");
-        {
-            std::ofstream out(doc.path());
-            for (int i = 0; i < 20; ++i) out << "This is sentence number " << i << " in our test document. ";
+        // One file per row, so each row is its own evidence family; row 8
+        // is a copy of row 2 and row 9 an independent source.
+        std::deque<TempFile> docs;
+        for (int i = 0; i < 10; ++i) {
+            docs.emplace_back(".txt");
+            const int t = i == 8 ? 2 : i;
+            std::ofstream(docs.back().path()) << "Field note " << t << " records observation "
+                                              << t * 7 + 3 << " about the shore.";
         }
         IngestConfig cfg;
         cfg.chunk.chunk_size = 128;
@@ -55,10 +62,12 @@ protected:
         cfg.graph_k = 3;
         cfg.hnsw.dim = kDim;
         IngestPipeline pipeline(arena, std::make_unique<StubEmbeddingProvider>(kDim, 42), cfg);
-        auto result = pipeline.ingest_file(doc.path());
-        ASSERT_TRUE(result.has_value()) << result.error();
-        n_ = result->entities_stored;
-        ASSERT_GE(n_, 8u);
+        for (const auto& d : docs) {
+            auto result = pipeline.ingest_file(d.path());
+            ASSERT_TRUE(result.has_value()) << result.error();
+            n_ += result->entities_stored;
+        }
+        ASSERT_EQ(n_, 10u);
         core::Graph g = pipeline.graph();
         g.clear_edges();
         for (auto [a, b] : {std::pair{0u, 2u}, {0u, 3u}, {1u, 2u}, {1u, 3u}, {4u, 5u}, {5u, 6u}})
@@ -74,6 +83,7 @@ protected:
         std::filesystem::remove(ProposalStore::path_for(arena_file_.path()), ec);
         std::filesystem::remove(AssertionLedger::path_for(arena_file_.path()), ec);
         std::filesystem::remove(provenance_log_path(arena_file_.path()), ec);
+        std::filesystem::remove(lineage_path(arena_file_.path()), ec);
     }
 
     std::optional<ArenaSession> open(bool read_only = true) {
@@ -659,4 +669,226 @@ TEST_F(ProposalTest, AStandingDecisionHoldsThePairBackAndARevocationReleasesIt) 
     ASSERT_NE(p, nullptr);
     EXPECT_EQ(p->prior, id);
     EXPECT_TRUE(after->set->held_back.empty());
+}
+
+// ---- Evidence families (deliverable 16, T03) -----------------------------------------
+
+TEST(EvidenceFamilies, SourcesAndCopiesFormFamiliesNamedByTheirEarliestRow) {
+    std::vector<FamilyInput> rows = {
+        {.entity = 0, .source = "docA", .text = "t0"},
+        {.entity = 1, .source = "docA", .text = "t1"},  // another chunk of A
+        {.entity = 2, .source = "docB", .text = "t2"},
+        {.entity = 3, .source = "docC", .text = "t3"},
+        {.entity = 4, .source = "", .text = "t4"},      // no lineage
+    };
+    auto f = assign_families(rows);
+    EXPECT_EQ(f.known, 4u);
+    EXPECT_EQ(f.unknown, 1u);
+    EXPECT_EQ(f.families, 3u);
+    EXPECT_EQ(f.copies, 0u);
+    EXPECT_EQ(f.of(0), f.of(1));
+    EXPECT_NE(f.of(0), f.of(2));
+    EXPECT_FALSE(f.of(4).has_value());
+    ASSERT_TRUE(f.of(2).has_value());
+    EXPECT_EQ(f.of(2)->rfind("fam:", 0), 0u);
+    EXPECT_EQ(f.of(2)->size(), 20u);
+    const std::string b = *f.of(2), c = *f.of(3);
+
+    // A later source carrying B's passage and C's: one family, still
+    // named after the earliest row (2), and two copies counted.
+    rows.push_back({.entity = 9, .source = "docD", .text = "t2"});
+    rows.push_back({.entity = 10, .source = "docD", .text = "t3"});
+    auto g = assign_families(rows);
+    EXPECT_EQ(g.families, 2u);
+    EXPECT_EQ(g.copies, 2u);
+    EXPECT_EQ(g.of(2), b);
+    EXPECT_EQ(g.of(3), b);  // C joined through D: transitive
+    EXPECT_EQ(g.of(9), b);
+    EXPECT_NE(c, b);
+    EXPECT_EQ(g.of(0), f.of(0));  // A untouched
+    // The same file ingested twice is one source revision: no copy.
+    rows.push_back({.entity = 11, .source = "docA", .text = "t0"});
+    EXPECT_EQ(assign_families(rows).copies, 2u);
+    EXPECT_EQ(assign_families(rows).of(11), f.of(0));
+}
+
+TEST_F(ProposalTest, EachSourceIsAFamilyAndACopyJoinsItsOriginal) {
+    auto s = open();
+    const auto f = evidence_families(*s);
+    EXPECT_EQ(f.known, 10u);
+    EXPECT_EQ(f.unknown, 0u);
+    EXPECT_EQ(f.families, 9u);
+    EXPECT_EQ(f.of(ent_[8]), f.of(ent_[2]));
+    EXPECT_NE(f.of(ent_[9]), f.of(ent_[2]));
+    // Without the lineage companion nothing is vouched for.
+    std::filesystem::remove(lineage_path(arena_file_.path()));
+    const auto none = evidence_families(*s);
+    EXPECT_EQ(none.known, 0u);
+    EXPECT_EQ(none.unknown, 10u);
+}
+
+TEST_F(ProposalTest, ACopiedSourceRaisesTheScoreButAddsNoRoot) {
+    auto s = open(false);
+    const auto fam = evidence_families(*s);
+    auto rep = propose(*s, ch3());
+    ASSERT_TRUE(rep.has_value()) << rep.error();
+    const Proposal* p = about(*rep->set, ent_[0], ent_[1]);
+    ASSERT_NE(p, nullptr);
+    EXPECT_EQ(p->roots, (std::vector<std::string>{std::min(*fam.of(ent_[2]), *fam.of(ent_[3])),
+                                                  std::max(*fam.of(ent_[2]), *fam.of(ent_[3]))}));
+    EXPECT_TRUE(p->eligible());
+    const std::string id = p->id;
+    ASSERT_TRUE(review(*s, id, to(ProposalState::InReview)).has_value());
+    ASSERT_TRUE(review(*s, id, to(ProposalState::Rejected, "coincidence")).has_value());
+
+    // The copy of passage 2 arrives with the same neighbors: a third path.
+    ASSERT_TRUE(link(*s, ent_[8], ent_[0], 1.0f).has_value());
+    ASSERT_TRUE(link(*s, ent_[8], ent_[1], 1.0f).has_value());
+    auto copied = propose(*s, ch3());
+    ASSERT_TRUE(copied.has_value());
+    EXPECT_NE(copied->set_id, rep->set_id);  // the evidence changed
+    EXPECT_EQ(about(*copied->set, ent_[0], ent_[1]), nullptr);
+    ASSERT_EQ(copied->set->held_back.size(), 1u);
+    EXPECT_EQ(copied->set->held_back[0].because, id);
+    EXPECT_GT(copied->set->held_back[0].score, p->score);  // more paths, same roots
+
+    // An independent source: a new root, so the pair is proposed again.
+    ASSERT_TRUE(link(*s, ent_[9], ent_[0], 1.0f).has_value());
+    ASSERT_TRUE(link(*s, ent_[9], ent_[1], 1.0f).has_value());
+    auto fresh = propose(*s, ch3());
+    ASSERT_TRUE(fresh.has_value());
+    const Proposal* q = about(*fresh->set, ent_[0], ent_[1]);
+    ASSERT_NE(q, nullptr);
+    EXPECT_EQ(q->roots.size(), 3u);
+    EXPECT_EQ(q->prior, id);
+}
+
+TEST_F(ProposalTest, WitnessesOfUnknownProvenanceEarnNoRoot) {
+    std::filesystem::remove(lineage_path(arena_file_.path()));
+    auto s = open();
+    auto rep = propose(*s, ch3());
+    ASSERT_TRUE(rep.has_value());
+    const Proposal* p = about(*rep->set, ent_[0], ent_[1]);
+    ASSERT_NE(p, nullptr);
+    EXPECT_TRUE(p->roots.empty());
+    EXPECT_EQ(p->unknown_witnesses, 2u);
+    EXPECT_FALSE(p->eligible());
+    const std::string json = proposal_json(*load_proposals(*s), *p, "");
+    EXPECT_NE(json.find("\"eligible\":false"), std::string::npos);
+    EXPECT_NE(json.find("no independent root"), std::string::npos);
+}
+
+TEST_F(ProposalTest, AWitnessFromAnEndpointsOwnFamilyIsNoRoot) {
+    auto s = open(false);
+    // 8 copies 2. The pair (2, 9) through 8 (2's family) gets no root;
+    // through 3 it would.
+    ASSERT_TRUE(link(*s, ent_[8], ent_[9], 1.0f).has_value());
+    ASSERT_TRUE(link(*s, ent_[8], ent_[2], 1.0f).has_value());
+    auto rep = propose(*s, ch3());
+    ASSERT_TRUE(rep.has_value());
+    const Proposal* p = about(*rep->set, ent_[2], ent_[9]);
+    ASSERT_NE(p, nullptr);
+    EXPECT_TRUE(p->roots.empty());
+    EXPECT_EQ(p->unknown_witnesses, 0u);
+    EXPECT_FALSE(p->eligible());
+}
+
+TEST_F(ProposalTest, AFormatOneStoreIsRefusedWithItsReason) {
+    std::ofstream(ProposalStore::path_for(arena_file_.path()))
+        << "{\"kind\":\"header\",\"format\":\"aprn/proposals/1\",\"arena\":\"\"}\n";
+    auto s = open();
+    auto st = load_proposals(*s);
+    ASSERT_FALSE(st.has_value());
+    EXPECT_NE(st.error().find("before evidence families"), std::string::npos);
+}
+
+TEST_F(ProposalTest, ARowWhoseTextNoLongerMatchesItsLineageIsUnknown) {
+    // Rewrite one passage's recorded text digest: that row is no longer
+    // vouched for.
+    const auto path = lineage_path(arena_file_.path());
+    std::stringstream text;
+    text << std::ifstream(path).rdbuf();
+    std::string body = text.str();
+    const auto at = body.find("\"text_sha256\":\"");
+    ASSERT_NE(at, std::string::npos);
+    body.replace(at + 15, 64, std::string(64, '0'));
+    std::ofstream(path, std::ios::trunc) << body;
+    auto s = open();
+    const auto f = evidence_families(*s);
+    EXPECT_EQ(f.known, 9u);
+    EXPECT_EQ(f.unknown, 1u);
+}
+
+TEST_F(ProposalTest, ADifferentRootOfTheSameCountIsNewEvidence) {
+    auto s = open(false);
+    auto rep = propose(*s, ch3());
+    const Proposal* p = about(*rep->set, ent_[0], ent_[1]);
+    ASSERT_NE(p, nullptr);
+    const std::string id = p->id;
+    ASSERT_TRUE(review(*s, id, to(ProposalState::InReview)).has_value());
+    ASSERT_TRUE(review(*s, id, to(ProposalState::Rejected, "coincidence")).has_value());
+    // Witness 3 goes, independent 9 comes: still two roots, not the same.
+    ASSERT_TRUE(delete_entity(*s, ent_[3]).has_value());
+    ASSERT_TRUE(link(*s, ent_[9], ent_[0], 1.0f).has_value());
+    ASSERT_TRUE(link(*s, ent_[9], ent_[1], 1.0f).has_value());
+    auto again = propose(*s, ch3());
+    ASSERT_TRUE(again.has_value());
+    const Proposal* q = about(*again->set, ent_[0], ent_[1]);
+    ASSERT_NE(q, nullptr);
+    EXPECT_EQ(q->roots.size(), 2u);
+    EXPECT_NE(q->roots, p->roots);
+    EXPECT_EQ(q->prior, id);
+}
+
+TEST_F(ProposalTest, ChangedProvenanceOverTheSameGraphIsANewSet) {
+    auto s = open();
+    auto with = propose(*s, ch3());
+    ASSERT_TRUE(with.has_value());
+    std::filesystem::remove(lineage_path(arena_file_.path()));
+    auto without = propose(*s, ch3());
+    ASSERT_TRUE(without.has_value());
+    EXPECT_FALSE(without->existed);
+    EXPECT_NE(without->set_id, with->set_id);
+    EXPECT_EQ(without->set->projection, with->set->projection);
+    EXPECT_TRUE(about(*without->set, ent_[0], ent_[1])->roots.empty());
+}
+
+TEST_F(ProposalTest, ReattributedProvenanceOverTheSameGraphIsANewSet) {
+    auto s = open();
+    auto before = propose(*s, ch3());
+    ASSERT_TRUE(before.has_value());
+    ASSERT_EQ(about(*before->set, ent_[0], ent_[1])->roots.size(), 2u);
+    // The lineage now says row 3 came from row 9's source: the same number
+    // of roots, nothing unknown, one root renamed.
+    const auto path = lineage_path(arena_file_.path());
+    std::vector<std::string> lines;
+    {
+        std::ifstream in(path);
+        for (std::string l; std::getline(in, l);) lines.push_back(l);
+    }
+    const auto run_of = [&](EntityId e) -> std::string {
+        const std::string tag = "\"entity\":" + std::to_string(e) + ",";
+        for (const auto& l : lines)
+            if (l.find("\"kind\":\"passage\"") != std::string::npos && l.find(tag) != std::string::npos)
+                return l.substr(l.find("\"run\":\"") + 7, 64);
+        return {};
+    };
+    const std::string run9 = run_of(ent_[9]), run3 = run_of(ent_[3]);
+    ASSERT_EQ(run9.size(), 64u);
+    ASSERT_EQ(run3.size(), 64u);
+    const std::string tag3 = "\"entity\":" + std::to_string(ent_[3]) + ",";
+    std::ofstream out(path, std::ios::trunc);
+    for (auto l : lines) {
+        if (l.find("\"kind\":\"passage\"") != std::string::npos && l.find(tag3) != std::string::npos)
+            l.replace(l.find(run3), 64, run9);
+        out << l << "\n";
+    }
+    out.close();
+    auto after = propose(*s, ch3());
+    ASSERT_TRUE(after.has_value());
+    EXPECT_FALSE(after->existed);
+    const Proposal* p = about(*after->set, ent_[0], ent_[1]);
+    EXPECT_EQ(p->roots.size(), 2u);
+    EXPECT_NE(p->roots, about(*before->set, ent_[0], ent_[1])->roots);
+    EXPECT_EQ(p->unknown_witnesses, 0u);
 }

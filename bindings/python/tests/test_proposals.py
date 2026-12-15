@@ -23,6 +23,10 @@ def test_propose_review_and_check(ingested_path):
     p = first["proposals"][0]
     assert p["state"] == "proposed" and p["revision"] == 0
     assert p["witnesses"] and len(p["witnesses"][0]) >= 3
+    # One stub-ingested document is one evidence family: its chunks are no
+    # independent support for one another.
+    assert p["roots"] == [] and p["independent_roots"] == 0
+    assert p["eligible"] is False and "no independent root" in p["ineligible_reason"]
 
     with pytest.raises(RuntimeError, match="cannot go from proposed to accepted"):
         session.review(p["id"], "accepted", reason="skip")
