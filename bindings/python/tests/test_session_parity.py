@@ -146,6 +146,7 @@ def test_absent_callbacks_are_visible_before_use():
     r = ex.run("SEARCH 'anything'")
     assert not r.success and "No HNSW index available" in r.message
     assert r.generation == 0              # no session, no generation
+    assert r.arena == ""                  # ... and no arena identity
 
 
 def test_session_capabilities_name_their_callbacks(ingested_path):

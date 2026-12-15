@@ -24,6 +24,7 @@
 #include "apeiron/PinnedView.hpp"
 #include "apeiron/core/EdgeStore.hpp"
 #include "apeiron/core/HyperArena.hpp"
+#include "apeiron/core/Superblock.hpp"
 #include "apeiron/query/Executor.hpp"
 #include "apeiron/systems/Curation.hpp"
 #include "apeiron/systems/Ingest.hpp"
@@ -33,6 +34,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <cstring>
 #include <fstream>
 #include <memory>
 #include <optional>
@@ -280,4 +282,63 @@ TEST(GraphRevision, AssignmentNeverReusesARevision)
 
     const core::Graph copy(committed);  // a copy keeps its source's revision
     EXPECT_EQ(copy.revision(), committed.revision());
+}
+
+TEST_F(PinnedViewTest, ResultsNameTheirArena)
+{
+    // Spec ID-04: a reference held outside the view is (arena identity,
+    // generation, entity, incarnation). Results carry the first two.
+    const std::string id = core::arena_id_hex(session_->arena().superblock());
+    ASSERT_EQ(id.size(), 32u);
+    query::Executor owner(session_->executor_context());
+    const auto live = owner.run("SELECT * FROM nodes LIMIT 1");
+    EXPECT_EQ(live.arena, id);
+    EXPECT_NE(live.format_json().find("\"arena\":\"" + id + "\""), std::string::npos);
+    query::Executor pinned(session_->pin()->read_context());
+    EXPECT_EQ(pinned.run("SELECT * FROM nodes LIMIT 1").arena, id);
+
+    // Another arena has another identity, even with the same rows.
+    TempFile other(".aprn");
+    {
+        core::ArenaOptions opts;
+        opts.path = other.path();
+        opts.size_mb = 8;
+        opts.entity_capacity = 64;
+        core::HyperArena arena(opts);
+        EXPECT_EQ(core::arena_id_hex(arena.superblock()).size(), 32u);
+        EXPECT_NE(core::arena_id_hex(arena.superblock()), id);
+    }
+
+    // A legacy file (no identity) reads as unassigned read-only, and the
+    // first writable open assigns one that then persists.
+    session_.reset();
+    {
+        core::ArenaOptions opts;
+        opts.path = arena_file_.path();
+        opts.size_mb = 8;
+        opts.create_if_missing = false;
+        core::HyperArena raw(opts);
+        std::memset(raw.superblock().arena_id, 0, sizeof(raw.superblock().arena_id));
+        raw.flush();
+    }
+    ArenaSession::Options ro;
+    ro.read_only = true;
+    {
+        auto legacy = ArenaSession::open(arena_file_.string(), ro);
+        ASSERT_TRUE(legacy.has_value());
+        query::Executor ex(legacy->executor_context());
+        const auto r = ex.run("SELECT * FROM nodes LIMIT 1");
+        EXPECT_TRUE(r.arena.empty());
+        EXPECT_EQ(r.format_json().find("\"arena\""), std::string::npos);
+    }
+    session_ = ArenaSession::open(arena_file_.string(), ArenaSession::Options{});
+    ASSERT_TRUE(session_.has_value());
+    const std::string assigned = core::arena_id_hex(session_->arena().superblock());
+    EXPECT_EQ(assigned.size(), 32u);
+    EXPECT_NE(assigned, id);
+    session_.reset();
+    auto again = ArenaSession::open(arena_file_.string(), ro);
+    ASSERT_TRUE(again.has_value());
+    EXPECT_EQ(core::arena_id_hex(again->arena().superblock()), assigned);
+    session_ = std::move(again);
 }

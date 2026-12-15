@@ -165,6 +165,10 @@ def test_pinned_executor_reads_one_generation(ingested_path):
 
     after = pinned.run("SELECT * FROM edges")
     assert after.format() == before and after.generation == g0
+    # Spec ID-04: results name their arena; the pin names the same one.
+    arena = session.run("STATS").arena
+    assert len(arena) == 32 and int(arena, 16) != 0
+    assert after.arena == arena
     refused = pinned.run("COMMUNITY")
     assert not refused.success and "not permitted" in refused.message
     del pinned

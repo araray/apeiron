@@ -194,8 +194,8 @@ CliResult run_cli(const std::string& args) {
     return res;
 }
 
-/// Zero the run-varying superblock bytes — creation_timestamp (offset 8)
-/// and sb_checksum (offset 200) — in the primary page and in the backup
+/// Zero the run-varying superblock bytes — creation_timestamp (offset 8),
+/// sb_checksum (offset 200) and arena_id (offset 232) — in the primary page and in the backup
 /// page, so two separately created arenas of identical content compare
 /// equal (T2-04). The backup page offset is the uint64 little-endian
 /// value at offset 208.
@@ -212,6 +212,8 @@ void normalize_superblock_variability(const std::filesystem::path& p) {
 
     zero_at(8);    // creation_timestamp (wall clock at creation)
     zero_at(200);  // sb_checksum (covers the timestamp)
+    zero_at(232);  // arena_id (random per arena, spec ID-04) ...
+    zero_at(240);  // ... 16 bytes
 
     unsigned char raw[8];
     f.seekg(208);
@@ -224,6 +226,8 @@ void normalize_superblock_variability(const std::filesystem::path& p) {
     ASSERT_GT(backup_off, 0u);
     zero_at(static_cast<std::size_t>(backup_off) + 8);
     zero_at(static_cast<std::size_t>(backup_off) + 200);
+    zero_at(static_cast<std::size_t>(backup_off) + 232);
+    zero_at(static_cast<std::size_t>(backup_off) + 240);
 }
 
 } // namespace
