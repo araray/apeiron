@@ -28,6 +28,8 @@ embed="python3 docs/examples/terms.py"
 | Find hubs | `SELECT * FROM nodes WHERE hub()` |
 | Find strong links | `SELECT * FROM edges WHERE weight >= 0.8` |
 | Trace a route | `PATHFIND 0 TO 7 iterations=400 eta=0.2` |
+| Shortest route, step by step | `PATHFIND 0 TO 7 mode=shortest` |
+| Several routes that differ | `PATHFIND 0 TO 7 mode=alternatives k=3` |
 | Add proposals | `PREDICT threshold=0.2 max=3` |
 | Score with a CH model, change nothing | `PREDICT method=ch3_l3_v1 max=10 apply=false` |
 | Show why a pair scored | `EXPLAIN LINK 0 3 method=ch3_l3_v1` |

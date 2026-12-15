@@ -85,6 +85,16 @@ PATHFIND 0 TO 7 iterations=400
 
 On the sample run, two nodes exceeded the consistency threshold. Inspect their passages and ask whether the vocabulary misses a synonym, merges unrelated senses or captures a genuine shift of topic. Homology describes components and loops across distances. The route describes a walk on the weighted graph. Neither output establishes factual agreement between the documents.
 
+The flow field and the other path questions agree on the field notes: `mode=shortest`, `mode=hops` and `mode=widest` all choose 0 → 2 → 4 → 7, with length 1.367 and bottleneck weight 0.628. The modes still answer different questions, and `mode=alternatives k=3` shows why to ask for more than one route:
+
+```text
+1. 0 -> 2 -> 4 -> 7            cost=1.36701  hops=3  overlap=1
+2. 0 -> 1 -> 2 -> 4 -> 7       cost=1.36701  hops=4  overlap=0.4
+3. 0 -> 1 -> 2 -> 4 -> 5 -> 6 -> 7  cost=1.62543  hops=6  overlap=0.125
+```
+
+The second route costs exactly as much as the first because notes 0 and 1 have identical vectors: their link has length 0. Two passages at zero distance are not necessarily the same document. Check their lineage before treating the step as free.
+
 ## Edit a node in place
 
 Editing writes through to the arena, so start the dashboard with `--write`:

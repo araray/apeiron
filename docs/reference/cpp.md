@@ -56,7 +56,7 @@ Set `graph_k`, `embed_cmd`, `snippet_max_len`, `homology_sample_cap`, `graph_rer
 | `SELECT`, `NEAREST`, `SEARCH` | `std::vector<NodeRow>`, `std::vector<EdgeRow>` or `std::vector<ClusterRow>` according to the source. Indexed search stores raw distance in `NodeRow::ch_score`. An aggregate `SELECT` (`COUNT`, `GROUP BY`, …) returns its table as text in `message` with `std::monostate`. |
 | `MATCH` | `std::vector<EdgeRow>` |
 | `MAPPER` | `std::vector<ClusterRow>` with member IDs |
-| `PATHFIND`, `PREDICT` | `PathResult` or `PredictionResult` (each proposal with its path count and witness paths) |
+| `PATHFIND`, `PREDICT` | `PathResult` (mode, steps with relation keys and costs, alternatives; [`systems::find_routes`](../../include/apeiron/systems/Routes.hpp) for the search modes) or `PredictionResult` (each proposal with its path count and witness paths) |
 | `EXPLAIN LINK` | `LinkExplanationResult`: every path, contribution and internal node, as [`systems::explain_link`](../../include/apeiron/systems/LinkScores.hpp) returns it. `systems::score_links` is the scan itself. |
 | `HOMOLOGY`, `CONSISTENCY` | `HomologyResult` or `ConsistencyQueryResult` |
 | `SUBGRAPH`, `LAYOUT` | `SubgraphResult` or `LayoutResult` |

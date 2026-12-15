@@ -187,9 +187,33 @@ The complete record behind one pair's score (spec LNK-03). Default `method=ch3_l
 
 ```sql
 PATHFIND 0 TO 7 iterations=400 eta=0.2
+PATHFIND 0 TO 7 mode=shortest
+PATHFIND 0 TO 7 mode=shortest cost=neglog inferred_penalty=1 exclude_types="Physarum"
+PATHFIND 0 TO 7 mode=alternatives k=3
+PATHFIND 0 TO 7 mode=widest max_work=10000
 ```
 
-Defaults `iterations=200` (the cap on field updates) and `eta=0.2` (the update step, 0 < eta ≤ 1), from `physarum.iterations` and `physarum.eta`. The retired `decay=` argument is refused with a pointer to `eta=`. The solver pushes one unit of flow from the source to the sink, adapts conductivities until they stop changing, then extracts the route along the flow. The first line carries a status: `found`, `identical` (source equals sink), `no_path` (no route exists; still a successful query), or a failure — `not_converged` (the cap was reached; raise `iterations=` or `eta=`), `numerical_failure`, `invalid_input`, `route_disconnected` or `stopped` (cancelled or past `query.deadline_ms`; no route) — which makes the query fail with that reason. A failed `PATHFIND` still carries its typed result: the solver status, the updates used and the last conservation error, with no route (an unverified route is never shown). Its status is `limit` for `not_converged`, `numerical` for `numerical_failure` and `route_disconnected`, `invalid_input` for `invalid_input`, and `canceled` or `limit` for `stopped`. A found route shows `Path (N hops)` counting traversed edges, its total length, its bottleneck conductivity, the edges still above the conductivity threshold, the updates used and the flow-conservation error. `PATHFIND` reads the graph and never changes it: edge conductivities and tags stay as they were.
+`mode=` states the question (spec Part 11):
+
+| `mode=` | Finds | Guarantee |
+|---|---|---|
+| `flow` (default) | A route in an adaptive conductance field | Diagnostic: residuals and convergence status |
+| `shortest` | The least total cost | Dijkstra with stable ties |
+| `hops` | The fewest relations | Breadth-first over unit costs |
+| `widest` | The greatest minimum weight, then the fewest hops | Max-min search, then fewest hops over the arcs that reach that width |
+| `alternatives` | The `k` cheapest loopless routes (default 3, at most 100) | Yen's algorithm; exact when it completes |
+
+`flow` stays the default in dialect 1, so existing scripts keep their meaning. The spec makes `shortest` the default of dialect 2.
+
+The search modes follow arcs as they are stored: a symmetric relation both ways, a directed one only forward. `exclude_types="Hallucinated,Physarum"` leaves relation types out. Where an excluded relation sits over another on the same arc, such as a `Manual` link over a k-NN edge, the one underneath is used. For `shortest` and `alternatives`, `cost=length` (default) charges each step its stored length. `cost=neglog` treats the weight as a utility p in (0, 1] and charges −log p, leaving out arcs with zero utility; this is a cost, not a path probability. Both add `hop_penalty=` per step and `inferred_penalty=` per predicted step, and both penalties must be ≥ 0. Every eligible arc is checked first: a negative or non-finite length, or a weight outside (0, 1] under `neglog`, fails with `invalid_input` and names the arc. No substitute value is used. `widest` reads the weight as capacity.
+
+Ties are stable. Among equally good ways to reach a node, the route keeps the predecessor with the smaller id, whatever order the edges were added in. Alternatives come in nondecreasing cost, and their costs are the exact k smallest. When fewer loopless routes exist, all of them are returned and the message says so. Each route reports its edge overlap with the first route (Jaccard over relations) and its number of predicted steps.
+
+`max_work=N` bounds the nodes settled across the whole request. Reaching it before the sink is decided fails with status `limit`, because reachability is unknown. `alternatives` that hit the bound keep the routes found so far and succeed with status `partial`, without claiming a top-k. Identical endpoints give a one-node route with cost 0 and no bottleneck. A complete search that never reaches the sink is `no_path`, which is still a successful query. Options a mode would ignore are refused: `iterations` and `eta` belong to `flow`, `k` to `alternatives`, `cost` and the penalties to `shortest` and `alternatives`, and `exclude_types` and `max_work` to the search modes.
+
+Every mode lists its steps: the relation type, whether it is symmetric, its stable key (as in edge rows), length, weight and the cost charged. The result also carries `mode`, `cost_model`, `cost` (for `widest`, the bottleneck), `bottleneck` (the smallest step weight), `routes`, `settled`, `exact` and `excluded_types`.
+
+For `flow`: defaults `iterations=200` (the cap on field updates) and `eta=0.2` (the update step, 0 < eta ≤ 1), from `physarum.iterations` and `physarum.eta`. The retired `decay=` argument is refused with a pointer to `eta=`. The solver pushes one unit of flow from the source to the sink, adapts conductivities until they stop changing, then extracts the route along the flow. The first line carries a status: `found`, `identical` (source equals sink), `no_path` (no route exists; still a successful query), or a failure — `not_converged` (the cap was reached; raise `iterations=` or `eta=`), `numerical_failure`, `invalid_input`, `route_disconnected` or `stopped` (cancelled or past `query.deadline_ms`; no route) — which makes the query fail with that reason. A failed `PATHFIND` still carries its typed result: the solver status, the updates used and the last conservation error, with no route (an unverified route is never shown). Its status is `limit` for `not_converged`, `numerical` for `numerical_failure` and `route_disconnected`, `invalid_input` for `invalid_input`, and `canceled` or `limit` for `stopped`. A found route shows `Path (N hops)` counting traversed edges, its total length, its bottleneck conductivity, the edges still above the conductivity threshold, the updates used and the flow-conservation error. `PATHFIND` reads the graph and never changes it: edge conductivities and tags stay as they were.
 
 ### COMMUNITY
 

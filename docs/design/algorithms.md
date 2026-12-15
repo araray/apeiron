@@ -51,6 +51,14 @@ This applies to `NEAREST`. Text `SEARCH` and binary `query` use the index direct
 
 ## Pathfinding
 
+A path answers a stated question ([Routes](../../src/systems/Routes.cpp), spec Part 11). `hops`, `shortest`, `widest` and `alternatives` are label-setting searches over the arcs as stored. The queue is ordered by (label, node id). A node's predecessor is the smallest-id one among the equally good ones that reach it before it settles, so a route does not depend on the order the edges were added. Excluded relation types fall through to the highest-precedence allowed relation on the same arc. Every eligible arc's length (or utility, or capacity) is validated before the search, and none is replaced.
+
+`widest` runs in two phases. A max-min search finds the best bottleneck W, then a fewest-hops search runs over the arcs whose capacity is at least W. One pass that breaks width ties by hops is wrong: a node reached through a wider, longer prefix can hide a shorter route whose width drops to the same W later. Every path of width W uses only arcs of capacity ≥ W, so the second phase is exact.
+
+`alternatives` is Yen's algorithm. Each new route deviates from the previous one at a spur node. The spur search bans the root's nodes and the next arcs of every known route sharing that root, then the pool's cheapest candidate is accepted. Costs come out as the exact k smallest over loopless routes, and equal-cost routes are chosen deterministically. A work bound over the whole request (settled nodes) distinguishes `no_path`, where the search finished, from `limit`, where the sink is undecided. Tests compare every mode with an oracle that enumerates all simple paths.
+
+The default `flow` mode is the conductance field below.
+
 [PhysarumSolver](../../src/systems/PhysarumSolver.cpp) solves a fixed-throughput flow problem on a private copy of the edge data; the graph itself is never modified. Parallel links collapse to the shortest one, links of length zero merge their endpoints, and lengths are scaled by their median. The source injects one unit of flow, the sink removes it, and each iteration solves the grounded Laplacian for pressures in double precision (Jacobi-preconditioned conjugate gradient), checks flow conservation, then updates every conductivity:
 
 ```text
