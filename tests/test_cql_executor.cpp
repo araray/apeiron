@@ -1239,7 +1239,7 @@ TEST_F(CQLExecutorTest, ExportEdgesCsvRoundTrip) {
     ASSERT_TRUE(in.good());
     std::string header;
     ASSERT_TRUE(std::getline(in, header));
-    EXPECT_EQ(header, "source,target,weight,conductivity,type,key,suppressed");
+    EXPECT_EQ(header, "source,target,weight,conductivity,type,key,suppressed,assertions");
 
     std::size_t rows = 0;
     std::string line;
@@ -1259,7 +1259,7 @@ TEST_F(CQLExecutorTest, ExportEdgesCsvRoundTrip) {
             cells.push_back(line.substr(pos, comma - pos));
             pos = comma + 1;
         }
-        ASSERT_EQ(cells.size(), 7u);
+        ASSERT_EQ(cells.size(), 8u);
         EXPECT_EQ(cells[5].size(), 16u);  // the relation key in hex
         const auto s = static_cast<uint32_t>(std::stoul(cells[0]));
         const auto t = static_cast<uint32_t>(std::stoul(cells[1]));

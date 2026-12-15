@@ -206,6 +206,7 @@ protected:
         // removes its own path.
         std::filesystem::remove(systems::provenance_log_path(
             arena_file_.path()));
+        std::filesystem::remove(systems::AssertionLedger::path_for(arena_file_.path()));
     }
 
     /// Writable open (mutations allowed).
@@ -286,7 +287,9 @@ TEST_F(CurationTest, LinkCreatesPersistedManualPair) {
     EXPECT_TRUE(manual_found);
 }
 
-TEST_F(CurationTest, DuplicateLinkReportsNothingChanged) {
+TEST_F(CurationTest, DuplicateLinkAddsAnAssertionNotAnArc) {
+    // GRA-04: a repeated link is a second reason for the same relation. It
+    // adds an assertion; the graph keeps one relation at the same weight.
     auto session = open_writable();
     ASSERT_TRUE(session.has_value());
     ASSERT_TRUE(systems::link(*session, 0, 1, 0.75f).has_value());
@@ -294,10 +297,30 @@ TEST_F(CurationTest, DuplicateLinkReportsNothingChanged) {
 
     auto again = systems::link(*session, 0, 1, 0.75f);
     ASSERT_TRUE(again.has_value()) << again.error();
-    EXPECT_NE(again->find("nothing changed"), std::string::npos) << *again;
+    EXPECT_NE(again->find("already present"), std::string::npos) << *again;
+    EXPECT_NE(again->find("as assertion 2"), std::string::npos) << *again;
 
-    // The store was rewritten unchanged.
     EXPECT_TRUE(snapshots_equal(before, snapshot_edges(session->graph())));
+    auto led = systems::load_assertions(*session);
+    ASSERT_TRUE(led.has_value()) << led.error();
+    EXPECT_EQ(led->active_count(), 2u);
+}
+
+TEST_F(CurationTest, RetryWithTheSameOperationIdChangesNothing) {
+    auto session = open_writable();
+    ASSERT_TRUE(session.has_value());
+    systems::AssertOptions opts;
+    opts.op_id = "op-1";
+    ASSERT_TRUE(systems::link(*session, 0, 1, 0.75f, opts).has_value());
+    auto again = systems::link(*session, 0, 1, 0.75f, opts);
+    ASSERT_TRUE(again.has_value()) << again.error();
+    EXPECT_NE(again->find("nothing changed"), std::string::npos) << *again;
+    // The same ID for another link is refused.
+    auto other = systems::link(*session, 0, 2, 0.75f, opts);
+    ASSERT_FALSE(other.has_value());
+    auto led = systems::load_assertions(*session);
+    ASSERT_TRUE(led.has_value());
+    EXPECT_EQ(led->all().size(), 1u);
 }
 
 TEST_F(CurationTest, LinkRejectsDeadEntityAndBadWeight) {
@@ -679,7 +702,7 @@ TEST_F(CurationTest, ProvenanceLogRecordsEveryOp) {
     EXPECT_TRUE(provenance_line_head_is(
         lines[0],
         "{\"op\":\"link\",\"entity\":0,"
-        "\"args\":{\"a\":0,\"b\":1,\"weight\":0.75},\"timestamp\":\""));
+        "\"args\":{\"a\":0,\"b\":1,\"weight\":0.75,\"assertion\":1},\"timestamp\":\""));
     EXPECT_TRUE(provenance_line_head_is(
         lines[1],
         "{\"op\":\"unlink\",\"entity\":0,"
