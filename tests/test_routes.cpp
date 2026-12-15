@@ -1,0 +1,516 @@
+// tests/test_routes.cpp
+// ============================================================================
+// Apeiron — Paths by objective (spec v1.1 Part 11, PTH-01)
+// ============================================================================
+//
+// Every mode is checked against an oracle that enumerates all simple paths
+// of a small graph and scores them directly; it shares no code with
+// Routes.cpp.
+//
+// ============================================================================
+
+#include "apeiron/core/Graph.hpp"
+#include "apeiron/query/Executor.hpp"
+#include "apeiron/query/Parser.hpp"
+#include "apeiron/systems/Routes.hpp"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <random>
+#include <vector>
+
+using namespace apeiron;
+using namespace apeiron::systems;
+using core::EdgeType;
+using core::Graph;
+
+namespace {
+
+struct Arc {
+    uint32_t u, v;
+    float length, weight;
+    EdgeType type;
+};
+
+/// Visible arcs only (these graphs have no suppressed relations).
+std::vector<Arc> arcs_of(const Graph& g) {
+    std::vector<Arc> out;
+    for (uint32_t u = 0; u < g.num_nodes(); ++u)
+        for (const auto& e : g.neighbors(u)) out.push_back({u, e.target, e.length, e.weight, e.type});
+    return out;
+}
+
+struct Oracle {
+    uint32_t n;
+    std::vector<std::vector<Arc>> out;
+    explicit Oracle(const Graph& g) : n(g.num_nodes()), out(n) {
+        for (const auto& a : arcs_of(g)) out[a.u].push_back(a);
+    }
+
+    void dfs(uint32_t at, uint32_t t, std::vector<uint32_t>& path, std::vector<Arc>& used,
+             std::vector<std::vector<Arc>>& all) const {
+        if (at == t) {
+            all.push_back(used);
+            return;
+        }
+        for (const auto& a : out[at]) {
+            if (std::find(path.begin(), path.end(), a.v) != path.end()) continue;
+            path.push_back(a.v);
+            used.push_back(a);
+            dfs(a.v, t, path, used, all);
+            used.pop_back();
+            path.pop_back();
+        }
+    }
+
+    std::vector<std::vector<Arc>> all_paths(uint32_t s, uint32_t t) const {
+        std::vector<std::vector<Arc>> all;
+        std::vector<uint32_t> path{s};
+        std::vector<Arc> used;
+        dfs(s, t, path, used, all);
+        return all;
+    }
+
+    static double length_cost(const std::vector<Arc>& p, double hop = 0, double inferred = 0) {
+        double c = 0;
+        for (const auto& a : p) c += a.length + hop + (a.type == EdgeType::Hallucinated ? inferred : 0);
+        return c;
+    }
+    static double width(const std::vector<Arc>& p) {
+        double w = std::numeric_limits<double>::infinity();
+        for (const auto& a : p) w = std::min(w, static_cast<double>(a.weight));
+        return w;
+    }
+};
+
+Graph random_graph(uint32_t n, uint32_t m, uint32_t seed) {
+    Graph g(n);
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<uint32_t> pick(0, n - 1);
+    std::uniform_int_distribution<int> len(1, 6), wt(1, 4);
+    for (uint32_t k = 0; k < m; ++k) {
+        const uint32_t a = pick(rng), b = pick(rng);
+        if (a == b) continue;
+        const float l = static_cast<float>(len(rng)) * 0.5f;  // exact binary values
+        const float w = static_cast<float>(wt(rng)) * 0.25f;
+        if (k % 4 == 0) g.add_directed_edge(a, b, w, l);
+        else g.add_edge(a, b, w, l);
+    }
+    return g;
+}
+
+RouteConfig mode(RouteMode m) {
+    RouteConfig c;
+    c.mode = m;
+    return c;
+}
+
+/// The route is a real walk over visible arcs and its cost is its steps'.
+void expect_valid(const Graph& g, const Route& r, uint32_t s, uint32_t t) {
+    ASSERT_FALSE(r.nodes.empty());
+    EXPECT_EQ(r.nodes.front(), s);
+    EXPECT_EQ(r.nodes.back(), t);
+    EXPECT_EQ(r.hops, r.nodes.size() - 1);
+    ASSERT_EQ(r.steps.size(), r.hops);
+    std::vector<uint32_t> sorted = r.nodes;
+    std::sort(sorted.begin(), sorted.end());
+    EXPECT_EQ(std::adjacent_find(sorted.begin(), sorted.end()), sorted.end()) << "a loop";
+    for (std::size_t i = 0; i < r.steps.size(); ++i) {
+        EXPECT_EQ(r.steps[i].source, r.nodes[i]);
+        EXPECT_EQ(r.steps[i].target, r.nodes[i + 1]);
+        EXPECT_TRUE(g.has_edge(r.nodes[i], r.nodes[i + 1]));
+    }
+}
+
+}  // namespace
+
+// ---- Each mode against the oracle ---------------------------------------------
+
+TEST(Routes, ShortestHopsAndWidestMatchTheOracleOnEveryPair) {
+    for (uint32_t seed = 1; seed <= 5; ++seed) {
+        const Graph g = random_graph(9, 18, seed);
+        const Oracle o(g);
+        for (uint32_t s = 0; s < 9; ++s) {
+            for (uint32_t t = 0; t < 9; ++t) {
+                if (s == t) continue;
+                const auto all = o.all_paths(s, t);
+                const auto shortest = find_routes(g, s, t, mode(RouteMode::Shortest));
+                const auto hops = find_routes(g, s, t, mode(RouteMode::Hops));
+                const auto widest = find_routes(g, s, t, mode(RouteMode::Widest));
+                if (all.empty()) {
+                    EXPECT_EQ(shortest.status, PathStatus::NoPath);
+                    EXPECT_EQ(hops.status, PathStatus::NoPath);
+                    EXPECT_EQ(widest.status, PathStatus::NoPath);
+                    continue;
+                }
+                double best = 1e300, fewest = 1e300, wide = -1;
+                std::size_t wide_hops = SIZE_MAX;
+                for (const auto& p : all) {
+                    best = std::min(best, Oracle::length_cost(p));
+                    fewest = std::min(fewest, static_cast<double>(p.size()));
+                    const double w = Oracle::width(p);
+                    if (w > wide || (w == wide && p.size() < wide_hops)) {
+                        wide = w;
+                        wide_hops = p.size();
+                    }
+                }
+                ASSERT_EQ(shortest.status, PathStatus::Found);
+                EXPECT_DOUBLE_EQ(shortest.routes[0].cost, best);
+                expect_valid(g, shortest.routes[0], s, t);
+                ASSERT_EQ(hops.status, PathStatus::Found);
+                EXPECT_EQ(hops.routes[0].hops, fewest);
+                expect_valid(g, hops.routes[0], s, t);
+                ASSERT_EQ(widest.status, PathStatus::Found);
+                EXPECT_DOUBLE_EQ(*widest.routes[0].bottleneck, wide);
+                EXPECT_EQ(widest.routes[0].hops, wide_hops);
+                expect_valid(g, widest.routes[0], s, t);
+            }
+        }
+    }
+}
+
+TEST(Routes, AlternativesAreTheExactCheapestLooplessRoutes) {
+    for (uint32_t seed = 11; seed <= 15; ++seed) {
+        const Graph g = random_graph(8, 16, seed);
+        const Oracle o(g);
+        for (const auto& [s, t] : {std::pair{0u, 7u}, std::pair{2u, 5u}, std::pair{6u, 1u}}) {
+            auto all = o.all_paths(s, t);
+            std::vector<double> costs;
+            for (const auto& p : all) costs.push_back(Oracle::length_cost(p));
+            std::sort(costs.begin(), costs.end());
+            RouteConfig c = mode(RouteMode::Alternatives);
+            c.k = 5;
+            const auto r = find_routes(g, s, t, c);
+            if (all.empty()) {
+                EXPECT_EQ(r.status, PathStatus::NoPath);
+                continue;
+            }
+            ASSERT_EQ(r.status, PathStatus::Found);
+            EXPECT_TRUE(r.exact);
+            const std::size_t want = std::min<std::size_t>(5, costs.size());
+            ASSERT_EQ(r.routes.size(), want);
+            for (std::size_t i = 0; i < want; ++i) {
+                EXPECT_DOUBLE_EQ(r.routes[i].cost, costs[i]) << "route " << i;
+                expect_valid(g, r.routes[i], s, t);
+                for (std::size_t j = 0; j < i; ++j) EXPECT_NE(r.routes[i].nodes, r.routes[j].nodes);
+            }
+            EXPECT_DOUBLE_EQ(r.routes[0].overlap, 1.0);
+        }
+    }
+}
+
+// ---- PTH-01 outcomes ---------------------------------------------------------------
+
+TEST(Routes, IdenticalEndpointsGiveASingletonWithNoBottleneck) {
+    const Graph g = random_graph(5, 6, 3);
+    for (const auto m : {RouteMode::Shortest, RouteMode::Hops, RouteMode::Widest, RouteMode::Alternatives}) {
+        const auto r = find_routes(g, 2, 2, mode(m));
+        EXPECT_EQ(r.status, PathStatus::Identical);
+        ASSERT_EQ(r.routes.size(), 1u);
+        EXPECT_EQ(r.routes[0].nodes, (std::vector<uint32_t>{2}));
+        EXPECT_EQ(r.routes[0].hops, 0u);
+        EXPECT_EQ(r.routes[0].cost, 0.0);
+        EXPECT_FALSE(r.routes[0].bottleneck.has_value());
+    }
+}
+
+TEST(Routes, AnUnreachableSinkIsNoPathAndAnUndecidedOneIsLimit) {
+    Graph g(6);
+    g.add_edge(0, 1, 1.0f, 1.0f);
+    g.add_edge(1, 2, 1.0f, 1.0f);
+    g.add_edge(3, 4, 1.0f, 1.0f);
+    const auto none = find_routes(g, 0, 4, mode(RouteMode::Shortest));
+    EXPECT_EQ(none.status, PathStatus::NoPath);
+    EXPECT_TRUE(none.routes.empty());
+    EXPECT_EQ(none.settled, 3u);  // the whole component was searched
+    RouteConfig c = mode(RouteMode::Shortest);
+    c.max_work = 1;
+    const auto limited = find_routes(g, 0, 2, c);
+    EXPECT_EQ(limited.status, PathStatus::Limit);
+    EXPECT_TRUE(limited.routes.empty());
+    EXPECT_TRUE(limited.limited);
+    c.max_work = 3;  // enough to settle 0, 1 and 2
+    EXPECT_EQ(find_routes(g, 0, 2, c).status, PathStatus::Found);
+}
+
+TEST(Routes, LimitedAlternativesKeepWhatTheyFoundButClaimNoTopK) {
+    const Graph g = random_graph(10, 30, 21);
+    RouteConfig c = mode(RouteMode::Alternatives);
+    c.k = 6;
+    const auto full = find_routes(g, 0, 9, c);
+    ASSERT_EQ(full.status, PathStatus::Found);
+    ASSERT_GE(full.routes.size(), 3u);
+    c.max_work = full.settled / 2;
+    const auto part = find_routes(g, 0, 9, c);
+    EXPECT_EQ(part.status, PathStatus::Limit);
+    EXPECT_FALSE(part.exact);
+    ASSERT_FALSE(part.routes.empty());
+    EXPECT_LT(part.routes.size(), full.routes.size());
+    for (std::size_t i = 0; i < part.routes.size(); ++i)
+        EXPECT_EQ(part.routes[i].nodes, full.routes[i].nodes);
+}
+
+TEST(Routes, BadInputsAreRefusedNeverSubstituted) {
+    for (const float bad : {std::nanf(""), -1.0f, std::numeric_limits<float>::infinity()}) {
+        Graph g(3);
+        g.add_edge(0, 1, 1.0f, 1.0f);
+        g.add_edge(1, 2, 1.0f, bad);
+        const auto r = find_routes(g, 0, 2, mode(RouteMode::Shortest));
+        EXPECT_EQ(r.status, PathStatus::InvalidInput);
+        EXPECT_NE(r.detail.find("1->2"), std::string::npos) << r.detail;
+        // Hop counting does not read lengths.
+        EXPECT_EQ(find_routes(g, 0, 2, mode(RouteMode::Hops)).status, PathStatus::Found);
+    }
+    Graph g(3);
+    g.add_edge(0, 1, 2.0f, 1.0f);  // weight 2 is no utility
+    g.add_edge(1, 2, 1.0f, 1.0f);
+    RouteConfig neglog = mode(RouteMode::Shortest);
+    neglog.cost = RouteCost::NegLog;
+    EXPECT_EQ(find_routes(g, 0, 2, neglog).status, PathStatus::InvalidInput);
+    EXPECT_EQ(find_routes(g, 0, 9, mode(RouteMode::Shortest)).status, PathStatus::InvalidInput);
+    RouteConfig neg = mode(RouteMode::Shortest);
+    neg.hop_penalty = -1.0;
+    EXPECT_EQ(find_routes(g, 0, 2, neg).status, PathStatus::InvalidInput);
+}
+
+TEST(Routes, NegLogCostLeavesZeroUtilityOut) {
+    // 0–1–3 with utilities 1 and 0 (left out); 0–2–3 with 0.5 and 0.5.
+    Graph g(4);
+    g.add_edge(0, 1, 1.0f, 1.0f);
+    g.add_edge(1, 3, 0.0f, 1.0f);
+    g.add_edge(0, 2, 0.5f, 1.0f);
+    g.add_edge(2, 3, 0.5f, 1.0f);
+    RouteConfig c = mode(RouteMode::Shortest);
+    c.cost = RouteCost::NegLog;
+    const auto r = find_routes(g, 0, 3, c);
+    ASSERT_EQ(r.status, PathStatus::Found);
+    EXPECT_EQ(r.routes[0].nodes, (std::vector<uint32_t>{0, 2, 3}));
+    EXPECT_NEAR(r.routes[0].cost, 2.0 * std::log(2.0), 1e-12);
+    // Without the other branch, the zero-utility arc is no route at all.
+    Graph only(4);
+    only.add_edge(0, 1, 1.0f, 1.0f);
+    only.add_edge(1, 3, 0.0f, 1.0f);
+    EXPECT_EQ(find_routes(only, 0, 3, c).status, PathStatus::NoPath);
+}
+
+// ---- Determinism, direction, layers, penalties ---------------------------------
+
+TEST(Routes, EqualCostRoutesBreakTiesByTheSmallerPredecessor) {
+    for (const bool reverse : {false, true}) {
+        Graph g(4);
+        std::vector<std::pair<uint32_t, uint32_t>> es = {{0, 2}, {2, 3}, {0, 1}, {1, 3}};
+        if (reverse) std::reverse(es.begin(), es.end());
+        for (auto [a, b] : es) g.add_edge(a, b, 1.0f, 1.0f);
+        for (const auto m : {RouteMode::Shortest, RouteMode::Hops, RouteMode::Widest}) {
+            const auto r = find_routes(g, 0, 3, mode(m));
+            EXPECT_EQ(r.routes[0].nodes, (std::vector<uint32_t>{0, 1, 3})) << route_mode_name(m);
+        }
+    }
+}
+
+TEST(Routes, ALaterEqualPredecessorWithASmallerIdTakesOver) {
+    // 2 settles first (distance 1) and reaches 3 at 3; 1 settles later
+    // (distance 2) and reaches 3 at 3 too: the smaller id wins.
+    Graph g(4);
+    g.add_edge(0, 2, 1.0f, 1.0f);
+    g.add_edge(2, 3, 1.0f, 2.0f);
+    g.add_edge(0, 1, 1.0f, 2.0f);
+    g.add_edge(1, 3, 1.0f, 1.0f);
+    const auto r = find_routes(g, 0, 3, mode(RouteMode::Shortest));
+    EXPECT_EQ(r.routes[0].nodes, (std::vector<uint32_t>{0, 1, 3}));
+}
+
+TEST(Routes, DirectedRelationsAreFollowedOnlyForward) {
+    Graph g(3);
+    g.add_directed_edge(0, 1, 1.0f, 1.0f);
+    g.add_directed_edge(2, 1, 1.0f, 1.0f);
+    EXPECT_EQ(find_routes(g, 0, 1, mode(RouteMode::Shortest)).status, PathStatus::Found);
+    EXPECT_EQ(find_routes(g, 1, 0, mode(RouteMode::Shortest)).status, PathStatus::NoPath);
+    EXPECT_EQ(find_routes(g, 0, 2, mode(RouteMode::Shortest)).status, PathStatus::NoPath);
+    const auto r = find_routes(g, 0, 1, mode(RouteMode::Shortest));
+    EXPECT_FALSE(r.routes[0].steps[0].symmetric);
+}
+
+TEST(Routes, AnExcludedLayerFallsThroughToTheRelationUnderIt) {
+    // Manual 0–1 over HNSW 0–1; a long Original detour 0–2–1.
+    Graph g(3);
+    g.add_edge(0, 1, 0.9f, 3.0f, EdgeType::HNSW);
+    g.add_edge(0, 1, 1.0f, 1.0f, EdgeType::Manual);
+    g.add_edge(0, 2, 1.0f, 2.5f, EdgeType::Original);
+    g.add_edge(2, 1, 1.0f, 2.5f, EdgeType::Original);
+    const auto plain = find_routes(g, 0, 1, mode(RouteMode::Shortest));
+    EXPECT_EQ(plain.routes[0].steps[0].type, EdgeType::Manual);
+    EXPECT_DOUBLE_EQ(plain.routes[0].cost, 1.0);
+    RouteConfig c = mode(RouteMode::Shortest);
+    c.exclude_types = {EdgeType::Manual};
+    const auto under = find_routes(g, 0, 1, c);
+    ASSERT_EQ(under.status, PathStatus::Found);
+    EXPECT_EQ(under.routes[0].steps[0].type, EdgeType::HNSW);
+    EXPECT_DOUBLE_EQ(under.routes[0].cost, 3.0);
+    c.exclude_types = {EdgeType::Manual, EdgeType::HNSW};
+    const auto detour = find_routes(g, 0, 1, c);
+    EXPECT_EQ(detour.routes[0].nodes, (std::vector<uint32_t>{0, 2, 1}));
+    c.exclude_types = {EdgeType::Manual, EdgeType::HNSW, EdgeType::Original};
+    EXPECT_EQ(find_routes(g, 0, 1, c).status, PathStatus::NoPath);
+}
+
+TEST(Routes, PenaltiesChangeTheChoiceAsStated) {
+    // Direct predicted 0–3 (length 2) versus three evidence steps of 1.
+    Graph g(4);
+    g.add_edge(0, 3, 0.5f, 2.0f, EdgeType::Hallucinated);
+    g.add_edge(0, 1, 1.0f, 1.0f);
+    g.add_edge(1, 2, 1.0f, 1.0f);
+    g.add_edge(2, 3, 1.0f, 1.0f);
+    RouteConfig c = mode(RouteMode::Shortest);
+    EXPECT_EQ(find_routes(g, 0, 3, c).routes[0].hops, 1u);
+    c.inferred_penalty = 1.5;  // 3.5 > 3
+    const auto evid = find_routes(g, 0, 3, c);
+    EXPECT_EQ(evid.routes[0].hops, 3u);
+    EXPECT_EQ(evid.routes[0].inferred, 0u);
+    c.hop_penalty = 1.0;  // 3 + 3 = 6 > 2 + 1.5 + 1 = 4.5
+    EXPECT_EQ(find_routes(g, 0, 3, c).routes[0].hops, 1u);
+}
+
+TEST(Routes, SeriesLengthsAddAndTheCheaperParallelBranchWins) {
+    Graph g(4);
+    g.add_edge(0, 1, 1.0f, 0.5f);
+    g.add_edge(1, 3, 1.0f, 0.25f);
+    g.add_edge(0, 2, 1.0f, 0.25f);
+    g.add_edge(2, 3, 1.0f, 1.0f);
+    const auto r = find_routes(g, 0, 3, mode(RouteMode::Shortest));
+    EXPECT_EQ(r.routes[0].nodes, (std::vector<uint32_t>{0, 1, 3}));
+    EXPECT_DOUBLE_EQ(r.routes[0].cost, 0.75);
+    EXPECT_DOUBLE_EQ(r.routes[0].length, 0.75);
+}
+
+TEST(Routes, TheGraphIsNeverChanged) {
+    Graph g = random_graph(12, 40, 31);
+    const auto before = arcs_of(g);
+    for (const auto m : {RouteMode::Shortest, RouteMode::Hops, RouteMode::Widest, RouteMode::Alternatives}) {
+        RouteConfig c = mode(m);
+        c.k = 4;
+        (void)find_routes(g, 0, 11, c);
+    }
+    const auto after = arcs_of(g);
+    ASSERT_EQ(before.size(), after.size());
+    for (std::size_t i = 0; i < before.size(); ++i) {
+        EXPECT_EQ(before[i].u, after[i].u);
+        EXPECT_EQ(before[i].v, after[i].v);
+        EXPECT_EQ(before[i].length, after[i].length);
+        EXPECT_EQ(before[i].weight, after[i].weight);
+    }
+}
+
+TEST(Routes, EdgeTypeListsParse) {
+    EXPECT_EQ(*parse_edge_types("Hallucinated, physarum"),
+              (std::vector<EdgeType>{EdgeType::Hallucinated, EdgeType::Physarum}));
+    EXPECT_FALSE(parse_edge_types("Hallucinated,").has_value());
+    EXPECT_FALSE(parse_edge_types("Nope").has_value());
+}
+
+// ---- CQL --------------------------------------------------------------------------
+
+namespace {
+
+query::QueryResult run(Graph& g, const std::string& q) {
+    query::ExecutorContext ctx;
+    ctx.graph = &g;
+    query::Executor ex(ctx);
+    return ex.run(q);
+}
+
+Graph square() {
+    Graph g(5);
+    g.add_edge(0, 1, 1.0f, 1.0f);
+    g.add_edge(1, 3, 1.0f, 1.0f);
+    g.add_edge(0, 2, 0.5f, 1.5f);
+    g.add_edge(2, 3, 0.5f, 1.5f);
+    g.add_edge(3, 4, 1.0f, 1.0f, EdgeType::Hallucinated);
+    return g;
+}
+
+}  // namespace
+
+TEST(RoutesCql, ShortestReportsEveryStepWithItsRelationKey) {
+    Graph g = square();
+    const auto r = run(g, "PATHFIND 0 TO 4 mode=shortest");
+    ASSERT_TRUE(r.success) << r.message;
+    const auto& p = std::get<query::PathResult>(r.data);
+    EXPECT_EQ(p.mode, "shortest");
+    EXPECT_EQ(p.cost_model, "length");
+    EXPECT_EQ(p.path, (std::vector<uint32_t>{0, 1, 3, 4}));
+    EXPECT_EQ(p.hops, 3u);
+    EXPECT_DOUBLE_EQ(p.cost, 3.0);
+    ASSERT_EQ(p.steps.size(), 3u);
+    EXPECT_EQ(p.steps[2].type, static_cast<uint8_t>(EdgeType::Hallucinated));
+    EXPECT_NE(p.steps[0].key, 0u);
+    const std::string json = r.format_json();
+    EXPECT_NE(json.find("\"steps\""), std::string::npos);
+    EXPECT_NE(json.find("\"type\":\"Hallucinated\""), std::string::npos);
+    EXPECT_NE(r.format().find("Cost: 3"), std::string::npos);
+    const auto avoid = run(g, "PATHFIND 0 TO 4 mode=shortest exclude_types=\"Hallucinated\"");
+    EXPECT_TRUE(avoid.success);
+    EXPECT_EQ(std::get<query::PathResult>(avoid.data).status, "no_path");
+    EXPECT_EQ(std::get<query::PathResult>(avoid.data).excluded_types,
+              (std::vector<std::string>{"Hallucinated"}));
+}
+
+TEST(RoutesCql, AlternativesListRoutesWithOverlap) {
+    Graph g = square();
+    const auto r = run(g, "PATHFIND 0 TO 3 mode=alternatives k=3");
+    ASSERT_TRUE(r.success) << r.message;
+    const auto& p = std::get<query::PathResult>(r.data);
+    ASSERT_EQ(p.routes.size(), 2u);  // every loopless route there is
+    EXPECT_TRUE(p.exact);
+    EXPECT_DOUBLE_EQ(p.routes[0].cost, 2.0);
+    EXPECT_DOUBLE_EQ(p.routes[1].cost, 3.0);
+    EXPECT_DOUBLE_EQ(p.routes[1].overlap, 0.0);
+    EXPECT_NE(r.message.find("every loopless route"), std::string::npos);
+}
+
+TEST(RoutesCql, AnUndecidedSearchIsALimitAndPartialAlternativesArePartial) {
+    Graph g = random_graph(10, 30, 21);
+    const auto lim = run(g, "PATHFIND 0 TO 9 mode=shortest max_work=1");
+    EXPECT_FALSE(lim.success);
+    EXPECT_EQ(lim.status, query::Status::Limit);
+    ASSERT_TRUE(lim.error.has_value());
+    EXPECT_NE(lim.error->hint.find("max_work"), std::string::npos);
+    RouteConfig c = mode(RouteMode::Alternatives);
+    c.k = 6;
+    const auto full = find_routes(g, 0, 9, c);
+    const auto part = run(g, "PATHFIND 0 TO 9 mode=alternatives k=6 max_work=" +
+                                 std::to_string(full.settled / 2));
+    EXPECT_TRUE(part.success) << part.message;
+    EXPECT_EQ(part.status, query::Status::Partial);
+    EXPECT_FALSE(std::get<query::PathResult>(part.data).exact);
+}
+
+TEST(RoutesCql, OptionsAModeWouldIgnoreAreRefused) {
+    for (const char* bad :
+         {"PATHFIND 0 TO 3 mode=shortest iterations=10", "PATHFIND 0 TO 3 mode=hops cost=neglog",
+          "PATHFIND 0 TO 3 mode=shortest k=2", "PATHFIND 0 TO 3 exclude_types=\"HNSW\"",
+          "PATHFIND 0 TO 3 max_work=5", "PATHFIND 0 TO 3 mode=fastest",
+          "PATHFIND 0 TO 3 mode=alternatives k=0", "PATHFIND 0 TO 3 mode=shortest cost=time",
+          "PATHFIND 0 TO 3 mode=shortest hop_penalty=-1",
+          "PATHFIND 0 TO 3 mode=widest exclude_types=\"Edges\"",
+          "PATHFIND 0 TO 3 mode=widest inferred_penalty=1"}) {
+        EXPECT_FALSE(query::parse(bad).has_value()) << bad;
+    }
+    EXPECT_TRUE(query::parse("PATHFIND 0 TO 3 mode=alternatives k=4 cost=neglog hop_penalty=0.5 "
+                             "inferred_penalty=1 exclude_types=\"Physarum\" max_work=100")
+                    .has_value());
+}
+
+TEST(RoutesCql, FlowStaysTheDialectOneDefaultAndNowReportsItsSteps) {
+    Graph g = square();
+    const auto r = run(g, "PATHFIND 0 TO 3");
+    ASSERT_TRUE(r.success) << r.message;
+    const auto& p = std::get<query::PathResult>(r.data);
+    EXPECT_EQ(p.mode, "flow");
+    ASSERT_FALSE(p.path.empty());
+    EXPECT_EQ(p.steps.size(), p.hops);
+    EXPECT_DOUBLE_EQ(p.cost, p.length);
+}

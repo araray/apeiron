@@ -157,6 +157,41 @@ def test_homology_and_pathfind_report_status():
     assert "eta=" in bad.message
 
 
+def test_pathfind_modes_report_steps_costs_and_alternatives():
+    """Spec v1.1 Part 11: the mode names the objective; flow stays the default."""
+    graph = ap.Graph()
+    graph.ensure_nodes(4)
+    for a, b, w, l in [(0, 1, 1.0, 1.0), (1, 3, 1.0, 1.0), (0, 2, 0.5, 1.5), (2, 3, 0.5, 1.5)]:
+        graph.add_edge(a, b, w, l)
+    ex = ap.Executor(graph)
+
+    s = ex.run("PATHFIND 0 TO 3 mode=shortest")
+    assert s.success, s.message
+    row = s.rows if isinstance(s.rows, dict) else s.rows[0]
+    assert row["mode"] == "shortest" and row["cost_model"] == "length"
+    assert row["path"] == [0, 1, 3] and row["cost"] == 2.0 and row["bottleneck"] == 1.0
+    assert [st["target"] for st in row["steps"]] == [1, 3]
+    assert len(row["steps"][0]["key"]) == 16
+
+    w = ex.run("PATHFIND 0 TO 3 mode=widest")
+    wrow = w.rows if isinstance(w.rows, dict) else w.rows[0]
+    assert wrow["path"] == [0, 1, 3] and wrow["cost_model"] == "capacity"
+
+    a = ex.run("PATHFIND 0 TO 3 mode=alternatives k=5")
+    arow = a.rows if isinstance(a.rows, dict) else a.rows[0]
+    assert arow["exact"] is True
+    assert [r["cost"] for r in arow["routes"]] == [2.0, 3.0]
+    assert arow["routes"][1]["overlap"] == 0.0
+
+    same = ex.run("PATHFIND 2 TO 2 mode=shortest")
+    srow = same.rows if isinstance(same.rows, dict) else same.rows[0]
+    assert srow["status"] == "identical" and srow["path"] == [2] and srow["bottleneck"] is None
+
+    assert not ex.run("PATHFIND 0 TO 3 mode=shortest iterations=5").success
+    flow = ex.run("PATHFIND 0 TO 3")
+    frow = flow.rows if isinstance(flow.rows, dict) else flow.rows[0]
+    assert frow["mode"] == "flow" and len(frow["steps"]) == frow["hops"]
+
 def test_predict_reports_exact_topk_and_refuses_unknown_options():
     """Spec v1.1 LNK-02 / T17: legacy_cn_v1, exact top-k, zero means zero."""
     graph = ap.Graph()

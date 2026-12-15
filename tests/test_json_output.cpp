@@ -567,8 +567,10 @@ TEST(FormatJson, PathResultRow) {
     EXPECT_EQ(r.format_json(),
               "{\"success\":true,"
               "\"columns\":[\"path\",\"total_conductivity\","
-              "\"alive_edges\",\"iterations\",\"status\",\"hops\",\"length\"],"
-              "\"rows\":[[[1,2,3],0.5,4,10,\"found\",2,2.5]],"
+              "\"alive_edges\",\"iterations\",\"status\",\"hops\",\"length\",\"mode\","
+              "\"cost_model\",\"cost\",\"bottleneck\",\"steps\",\"routes\",\"settled\","
+              "\"exact\",\"excluded_types\"],"
+              "\"rows\":[[[1,2,3],0.5,4,10,\"found\",2,2.5,\"flow\",\"flow\",0,null,[],[],0,true,[]]],"
               "\"message\":\"Path found\",\"status\":\"ok\"}");
 }
 
@@ -585,8 +587,10 @@ TEST(FormatJson, NoPathRowCarriesTheStatus) {
     EXPECT_EQ(r.format_json(),
               "{\"success\":true,"
               "\"columns\":[\"path\",\"total_conductivity\","
-              "\"alive_edges\",\"iterations\",\"status\",\"hops\",\"length\"],"
-              "\"rows\":[[[],0,0,0,\"no_path\",0,0]],\"message\":\"No path found\",\"status\":\"ok\"}");
+              "\"alive_edges\",\"iterations\",\"status\",\"hops\",\"length\",\"mode\","
+              "\"cost_model\",\"cost\",\"bottleneck\",\"steps\",\"routes\",\"settled\","
+              "\"exact\",\"excluded_types\"],"
+              "\"rows\":[[[],0,0,0,\"no_path\",0,0,\"flow\",\"flow\",0,null,[],[],0,true,[]]],\"message\":\"No path found\",\"status\":\"ok\"}");
 }
 
 TEST(FormatJson, PredictionResultRow) {
