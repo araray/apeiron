@@ -165,10 +165,14 @@ void print_usage() {
          "--describe prints a text equivalent\n"
       << "  aprn analyze <file> [-o mapping.toml]  Infer schema; emit mapping "
          "TOML\n"
-      << "  aprn link <path> <a> <b> [--weight W]  Manually link two "
-         "entities\n"
+      << "  aprn link <path> <a> <b> [--weight W] [--rationale TEXT] [--op-id ID]\n"
+      << "                                        Link two entities (records an "
+         "assertion)\n"
       << "  aprn unlink <path> <a> <b> [--type T|--all]  Remove the manual "
          "link (or one type, or all)\n"
+      << "  aprn unlink <path> --assertion N      Withdraw one assertion\n"
+      << "  aprn relations <path> <a> <b> [--json]  Relations on a pair and "
+         "their assertions\n"
       << "  aprn delete <path> <id>                Delete an entity (severs "
          "its edges)\n"
       << "  aprn tag <path> <id> [tag...]           Set tags (no tags: list "
@@ -1157,6 +1161,7 @@ int cmd_compact(int argc, char *argv[], const std::string &config_path) {
     w.key("rows"); w.value(static_cast<uint64_t>(report->rows.size()));
     w.key("gaps"); w.value(report->gaps);
     w.key("relations_restored"); w.value(report->relations_restored);
+    w.key("assertions_copied"); w.value(report->assertions_copied);
     w.key("relations_rederived"); w.value(report->relations_rederived);
     w.key("tags_restored"); w.value(report->tags_restored);
     w.key("notes_restored"); w.value(report->notes_restored);
@@ -1169,6 +1174,7 @@ int cmd_compact(int argc, char *argv[], const std::string &config_path) {
     std::cout << "Compacted " << report->rows.size() << " live rows (" << report->gaps
               << " gap(s) closed) into " << positional[1] << "\n"
               << "  Curated relations restored: " << report->relations_restored << "\n"
+              << "  Assertions copied:          " << report->assertions_copied << "\n"
               << "  Derived relations rebuilt:  " << report->relations_rederived
               << " in the source (recomputed from the rows, not copied)\n"
               << "  Tags restored:  " << report->tags_restored << " rows\n"
@@ -1274,6 +1280,10 @@ int cmd_doctor(int argc, char *argv[], const std::string &config_path) {
     uint64_t lineage_bound = 0;  // superblock lineage_digest (0 = unbound)
     std::string arena_id;        // superblock arena_id (empty = unassigned, legacy)
     std::string lineage_binding = "unbound";  // bound | mismatch | unbound
+    // GRA-04 assertion companion: absent | ok | unusable (+ why), counts
+    std::string assertions = "absent";
+    std::string assertions_error;
+    uint64_t assertions_total = 0, assertions_active = 0, assertion_issues = 0;
   } arena;
   if (!arena_path.empty()) {
     arena.present = true;
@@ -1322,6 +1332,23 @@ int cmd_doctor(int argc, char *argv[], const std::string &config_path) {
             apeiron::ArenaSession::graph_source_name(session->graph_source());
         arena.graph_detail = session->graph_source_detail();
         arena.graph_built = !session->graph_deferred();
+        if (std::filesystem::exists(apeiron::systems::AssertionLedger::path_for(arena_path))) {
+          auto led = apeiron::systems::load_assertions(*session);
+          if (!led) {
+            arena.assertions = "unusable";
+            arena.assertions_error = led.error();
+          } else {
+            arena.assertions = "ok";
+            arena.assertions_total = led->all().size();
+            arena.assertions_active = led->active_count();
+            const auto &g = session->committed_graph() ? *session->committed_graph()
+                                                       : session->graph();
+            arena.assertion_issues =
+                led->check(g, apeiron::systems::session_incarnations(*session),
+                           [&](apeiron::EntityId e) { return session->node_of(e); })
+                    .size();
+          }
+        }
       }
       if (arena.error.empty()) {
         std::error_code ec;
@@ -1411,6 +1438,13 @@ int cmd_doctor(int argc, char *argv[], const std::string &config_path) {
         w.key("lineage_bytes");    w.value(arena.lineage_bytes);
         w.key("lineage_binding");  w.value(arena.lineage_binding);
         w.key("arena_id");         w.value(arena.arena_id);
+        w.key("assertions");       w.value(arena.assertions);
+        if (!arena.assertions_error.empty()) {
+          w.key("assertions_error"); w.value(arena.assertions_error);
+        }
+        w.key("assertions_total");  w.value(arena.assertions_total);
+        w.key("assertions_active"); w.value(arena.assertions_active);
+        w.key("assertion_issues");  w.value(arena.assertion_issues);
         w.key("provenance_log");   w.value(arena.provenance);
         w.key("provenance_lines"); w.value(arena.provenance_lines);
       }
@@ -1486,6 +1520,19 @@ int cmd_doctor(int argc, char *argv[], const std::string &config_path) {
                             ? ", DOES NOT MATCH the ledger this arena recorded (appends "
                               "are refused as unknown lineage)"
                             : ", not bound (no run recorded by this build)")
+              << "\n  Assertions: "
+              << (arena.assertions == "absent"
+                      ? std::string("no companion (no link recorded)")
+                      : arena.assertions == "unusable"
+                            ? "UNUSABLE: " + arena.assertions_error +
+                                  " (relation edits are refused until it is repaired)"
+                            : std::to_string(arena.assertions_active) + " active of " +
+                                  std::to_string(arena.assertions_total) +
+                                  (arena.assertion_issues == 0
+                                       ? std::string(", consistent with the graph")
+                                       : ", " + std::to_string(arena.assertion_issues) +
+                                             " disagree with the graph (aprn relations "
+                                             "shows them)"))
               << "\n  Provenance log: "
               << (arena.provenance
                       ? std::to_string(arena.provenance_lines) + " lines"
@@ -3391,7 +3438,12 @@ void wire_mutation_hooks(apeiron::query::ExecutorContext &ctx,
   ctx.link = [&session](apeiron::EntityId a, apeiron::EntityId b,
                         float weight,
                         uint8_t type) -> ExecutorContext::MutationResult {
-    return apeiron::systems::link_typed(session, a, b, weight, type);
+    apeiron::systems::AssertOptions opts;
+    opts.actor = "cql";
+    return apeiron::systems::link_typed(session, a, b, weight, type, opts);
+  };
+  ctx.unlink_assertion = [&session](uint64_t id) -> ExecutorContext::MutationResult {
+    return apeiron::systems::unlink_assertion(session, id, "", "cql");
   };
   ctx.unlink = [&session](apeiron::EntityId a, apeiron::EntityId b,
                          int type) -> ExecutorContext::MutationResult {
@@ -4836,18 +4888,29 @@ std::string join_args(const std::vector<std::string> &args,
 }
 
 int cmd_link(int argc, char *argv[]) {
-  auto positional = collect_positional(argc, argv);
+  // Each link records an assertion (spec GRA-04): --rationale says why,
+  // --op-id makes a retry idempotent.
+  std::vector<std::string> positional;
   float weight = 1.0f;
+  apeiron::systems::AssertOptions opts;
+  opts.actor = "cli";
   for (int i = 2; i < argc; ++i) {
-    std::string arg = argv[i];
+    const std::string arg = argv[i];
     if (arg == "--weight" && i + 1 < argc) {
       weight = static_cast<float>(std::atof(argv[++i]));
-    } else if (arg == "--config") {
-      ++i; // Consumed in collect_positional
+    } else if (arg == "--rationale" && i + 1 < argc) {
+      opts.rationale = argv[++i];
+    } else if (arg == "--op-id" && i + 1 < argc) {
+      opts.op_id = argv[++i];
+    } else if (arg == "--config" && i + 1 < argc) {
+      ++i;
+    } else {
+      positional.push_back(arg);
     }
   }
-  if (positional.size() < 3) {
-    std::cerr << "Error: usage: aprn link <path> <a> <b> [--weight W]\n";
+  if (positional.size() != 3) {
+    std::cerr << "Error: usage: aprn link <path> <a> <b> [--weight W] [--rationale TEXT] "
+                 "[--op-id ID]\n";
     return 1;
   }
   const auto a = parse_entity_id(positional[1]);
@@ -4860,16 +4923,19 @@ int cmd_link(int argc, char *argv[]) {
   return with_session(positional[0], false,
                      [&](apeiron::ArenaSession &s) {
                        return report(
-                           apeiron::systems::link(s, *a, *b, weight));
+                           apeiron::systems::link(s, *a, *b, weight, opts));
                      });
 }
 
 int cmd_unlink(int argc, char *argv[]) {
   // Default: the Manual relation (what `aprn link` adds); --type removes
-  // another single relation, --all every relation (spec GRA-04).
+  // another single relation, --all every relation, --assertion one
+  // assertion (spec GRA-04).
   std::vector<std::string> positional;
   bool all = false;
   std::optional<std::string> type_name;
+  std::optional<uint64_t> assertion;
+  std::string reason;
   for (int i = 2; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--config" && i + 1 < argc) {
@@ -4878,12 +4944,33 @@ int cmd_unlink(int argc, char *argv[]) {
       all = true;
     } else if (arg == "--type" && i + 1 < argc) {
       type_name = argv[++i];
+    } else if (arg == "--assertion" && i + 1 < argc) {
+      const auto id = parse_entity_id(argv[++i]);
+      if (!id) {
+        std::cerr << "Error: --assertion takes an assertion id (unsigned integer)\n";
+        return 1;
+      }
+      assertion = *id;
+    } else if (arg == "--reason" && i + 1 < argc) {
+      reason = argv[++i];
     } else {
       positional.push_back(arg);
     }
   }
-  if (positional.size() < 3 || (all && type_name)) {
-    std::cerr << "Error: usage: aprn unlink <path> <a> <b> [--type T | --all]\n";
+  const char *usage =
+      "Error: usage: aprn unlink <path> <a> <b> [--type T | --all]\n"
+      "       aprn unlink <path> --assertion N [--reason TEXT]\n";
+  if (assertion) {
+    if (positional.size() != 1 || all || type_name) {
+      std::cerr << usage;
+      return 1;
+    }
+    return with_session(positional[0], false, [&](apeiron::ArenaSession &s) {
+      return report(apeiron::systems::unlink_assertion(s, *assertion, reason, "cli"));
+    });
+  }
+  if (positional.size() != 3 || (all && type_name) || !reason.empty()) {
+    std::cerr << usage;
     return 1;
   }
   uint8_t type = static_cast<uint8_t>(apeiron::core::EdgeType::Manual);
@@ -4914,6 +5001,113 @@ int cmd_unlink(int argc, char *argv[]) {
                            all ? apeiron::systems::unlink(s, *a, *b)
                                : apeiron::systems::unlink_relation(s, *a, *b, type));
                      });
+}
+
+int cmd_relations(int argc, char *argv[]) {
+  // The relations between two entities and the assertions behind each
+  // (spec GRA-04). Read-only.
+  std::vector<std::string> positional;
+  bool json = false;
+  for (int i = 2; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--config" && i + 1 < argc) {
+      ++i;
+    } else if (arg == "--json") {
+      json = true;
+    } else {
+      positional.push_back(arg);
+    }
+  }
+  if (positional.size() != 3) {
+    std::cerr << "Error: usage: aprn relations <path> <a> <b> [--json]\n";
+    return 1;
+  }
+  const auto a = parse_entity_id(positional[1]);
+  const auto b = parse_entity_id(positional[2]);
+  if (!a || !b) {
+    std::cerr << "Error: <a> and <b> must be entity ids (unsigned integers)\n";
+    return 1;
+  }
+  return with_session(positional[0], true, [&](apeiron::ArenaSession &s) {
+    auto rep = apeiron::systems::relations_between(s, *a, *b);
+    if (!rep) {
+      std::cerr << "Error: " << rep.error() << "\n";
+      return 1;
+    }
+    const std::string arena_id = apeiron::core::arena_id_hex(s.arena().superblock());
+    if (json) {
+      apeiron::util::JsonWriter w;
+      w.begin_object();
+      w.key("a"); w.value(static_cast<uint64_t>(*a));
+      w.key("b"); w.value(static_cast<uint64_t>(*b));
+      w.key("relations");
+      w.begin_array();
+      for (const auto &r : rep->relations) {
+        w.begin_object();
+        w.key("type"); w.value(apeiron::util::edge_type_name(static_cast<uint8_t>(r.type)));
+        w.key("forward"); w.value(r.forward);
+        w.key("backward"); w.value(r.backward);
+        w.key("visible"); w.value(r.visible);
+        w.key("weight"); w.value(static_cast<double>(r.weight));
+        w.key("assertions");
+        w.begin_array();
+        for (const auto id : r.assertions) w.value(id);
+        w.end_array();
+        w.key("origin"); w.value(r.unrecorded ? "unrecorded" : "asserted");
+        w.end_object();
+      }
+      w.end_array();
+      w.key("assertions");
+      w.begin_array();
+      for (const auto &x : rep->history) w.raw(apeiron::systems::assertion_json(x, arena_id));
+      w.end_array();
+      w.key("issues");
+      w.begin_array();
+      for (const auto &i : rep->issues) {
+        w.begin_object();
+        w.key("assertion"); w.value(i.id);
+        w.key("kind"); w.value(i.kind);
+        w.key("detail"); w.value(i.detail);
+        w.end_object();
+      }
+      w.end_array();
+      w.end_object();
+      std::cout << w.str() << "\n";
+      return 0;
+    }
+    if (rep->relations.empty()) {
+      std::cout << "No relation between " << *a << " and " << *b << "\n";
+    }
+    for (const auto &r : rep->relations) {
+      std::cout << apeiron::util::edge_type_name(static_cast<uint8_t>(r.type)) << "  "
+                << (r.forward && r.backward ? "<->" : r.forward ? "-> " : r.backward ? "<- " : " x ")
+                << "  weight " << r.weight << (r.visible ? "  visible" : "  suppressed");
+      if (!r.assertions.empty()) {
+        std::cout << "  assertions";
+        for (const auto id : r.assertions) std::cout << " " << id;
+      } else if (r.unrecorded) {
+        std::cout << "  origin not recorded";
+      } else {
+        std::cout << "  (asserted, not in the graph)";
+      }
+      std::cout << "\n";
+    }
+    for (const auto &x : rep->history) {
+      std::cout << "  #" << x.id << " " << apeiron::util::edge_type_name(static_cast<uint8_t>(x.type))
+                << " " << x.src << "@" << x.src_inc << (x.symmetric ? " <-> " : " -> ") << x.dst
+                << "@" << x.dst_inc << " w=" << x.weight << " "
+                << apeiron::systems::assertion_state_name(x.state)
+                << (x.recorded ? "" : " (origin unrecorded)") << " by " << (x.actor.empty() ? "-" : x.actor)
+                << " at " << x.at;
+      if (!x.rationale.empty()) std::cout << " — " << x.rationale;
+      if (x.state != apeiron::systems::AssertionState::Active) std::cout << " [" << x.end_reason << "]";
+      std::cout << "\n";
+    }
+    for (const auto &i : rep->issues) {
+      std::cout << "  issue: assertion " << i.id << " " << i.kind << ": " << i.detail << "\n";
+    }
+    return 0;
+  });
 }
 
 int cmd_delete(int argc, char *argv[]) {
@@ -5179,6 +5373,9 @@ int main(int argc, char *argv[]) {  if (argc < 2) {
   }
   if (cmd == "unlink") {
     return curation::cmd_unlink(argc, argv);
+  }
+  if (cmd == "relations") {
+    return curation::cmd_relations(argc, argv);
   }
   if (cmd == "delete") {
     return curation::cmd_delete(argc, argv);

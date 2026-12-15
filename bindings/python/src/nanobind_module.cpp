@@ -1213,6 +1213,7 @@ NB_MODULE(_native, m) {
                                 row.type);
                             d["key"] = aq::relation_key_hex(row.key);
                             d["suppressed"] = row.suppressed;
+                            d["assertions"] = row.assertions;
                             out.append(d);
                         }
                         return out;

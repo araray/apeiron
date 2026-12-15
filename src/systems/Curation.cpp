@@ -311,8 +311,64 @@ bool append_provenance_line(const std::filesystem::path& arena_path,
 
 // ---- Edge curation ---------------------------------------------------------
 
-CurationResult link(ArenaSession& session, EntityId a, EntityId b,
-                     float weight) {
+namespace {
+
+/// The graph a relation op reads: the committed set when the session has
+/// one (writable), otherwise the working graph.
+const core::Graph& relation_probe(ArenaSession& session) {
+    return session.committed_graph() ? *session.committed_graph() : session.graph();
+}
+
+/// The (u, v, t) arc, visible or suppressed; nullptr when absent.
+const core::HalfEdge* find_relation(const core::Graph& g, uint32_t u, uint32_t v,
+                                    core::EdgeType t) {
+    if (u >= g.num_nodes() || v >= g.num_nodes()) return nullptr;
+    for (const auto& e : g.neighbors(u))
+        if (e.target == v && e.type == t) return &e;
+    for (const auto& e : g.suppressed(u, v))
+        if (e.type == t) return &e;
+    return nullptr;
+}
+
+/// Replace the symmetric (a, b, t) relation's weight in both directions.
+void reweight_relation(core::Graph& g, uint32_t a, uint32_t b, core::EdgeType t, float w) {
+    g.remove_relation(a, b, t);
+    if (a != b) g.remove_relation(b, a, t);
+    g.add_edge(a, b, w, 1.0f / (1.0f + w), t);
+}
+
+std::string id_list(const std::vector<uint64_t>& ids) {
+    std::string out;
+    for (const auto id : ids) {
+        if (!out.empty()) out += ',';
+        out += std::to_string(id);
+    }
+    return out;
+}
+
+/// End every assertion in `ids` (after the store change was published).
+/// Returns an error naming the ones whose end could not be recorded.
+std::expected<void, std::string> end_all(AssertionLedger& led, const std::vector<uint64_t>& ids,
+                                         AssertionState st, std::string_view reason,
+                                         std::string_view actor) {
+    std::string failed;
+    for (const auto id : ids) {
+        if (auto r = led.end(id, st, reason, actor, ""); !r) {
+            failed += (failed.empty() ? "" : "; ") + r.error();
+        }
+    }
+    if (!failed.empty()) {
+        return std::unexpected("the relation change was published but the assertion ledger "
+                               "could not record it (" + failed +
+                               "); `aprn relations` reports the disagreement");
+    }
+    return {};
+}
+
+/// LINK for any relation type: record an assertion, then make the relation
+/// present at the aggregated (maximum) weight and publish.
+CurationResult assert_link(ArenaSession& session, EntityId a, EntityId b, float weight,
+                           core::EdgeType t, const AssertOptions& opts, bool legacy_log) {
     if (!std::isfinite(weight) || weight <= 0.0f) {
         return std::unexpected("weight must be a positive finite number");
     }
@@ -323,78 +379,265 @@ CurationResult link(ArenaSession& session, EntityId a, EntityId b,
     if (!nodes) {
         return std::unexpected(nodes.error());
     }
+    auto ledger = load_assertions(session);
+    if (!ledger) {
+        return std::unexpected("assertion ledger unusable: " + ledger.error());
+    }
+    const auto inc = session_incarnations(session);
+    const std::string tname = util::edge_type_name(static_cast<uint8_t>(t));
 
-    // A derived relation on the same pair (e.g. the HNSW k-NN edge) is kept
-    // underneath (spec v1.1 GRA-01): the manual link outranks it and is
-    // the visible half-edge, and UNLINK severs both.
-    const float length = 1.0f / (1.0f + weight);
-    bool inserted = false;
-    session.apply_relation_delta([&](core::Graph& g, bool is_committed) {
-        const bool changed = g.add_edge(nodes->a, nodes->b, weight, length,
-                                        core::EdgeType::Manual);
-        if (is_committed || session.committed_graph() == nullptr) {
-            inserted = changed;
+    if (const Assertion* prev = ledger->find_op(opts.op_id)) {
+        if (prev->about(a, b, t) && prev->weight == weight) {
+            return "already recorded as assertion " + std::to_string(prev->id) + " (op_id " +
+                   opts.op_id + "); nothing changed";
         }
-    });
+        return std::unexpected("op_id " + opts.op_id + " already names assertion " +
+                               std::to_string(prev->id) + ", a different link; nothing changed");
+    }
 
-    std::string msg =
-        "linked " + std::to_string(a) + " <-> " + std::to_string(b) +
-        " (Manual, weight " + json_number(weight) + ")" +
-        (inserted ? "" : " — link already present, nothing changed");
+    const core::Graph& probe = relation_probe(session);
+    const core::HalfEdge* fwd = find_relation(probe, nodes->a, nodes->b, t);
+    const core::HalfEdge* bwd = find_relation(probe, nodes->b, nodes->a, t);
+    const bool present = fwd && bwd;
+    const float old_weight = present ? fwd->weight : 0.0f;
+    const auto active = ledger->active(a, b, t, inc);
+
+    Assertion base;
+    base.src = a;
+    base.dst = b;
+    base.src_inc = inc(a).value_or(0);
+    base.dst_inc = inc(b).value_or(0);
+    base.type = t;
+    base.symmetric = true;
+
+    std::vector<uint64_t> recorded;
+    float target = std::max(aggregate_weight(active), weight);
+    if (present && active.empty()) {
+        // The relation predates the ledger: say so instead of inventing an
+        // origin, so withdrawing this link does not remove it.
+        Assertion legacy = base;
+        legacy.weight = old_weight > 0.0f ? old_weight : weight;
+        legacy.recorded = false;
+        legacy.op = "unrecorded";
+        legacy.rationale = "relation present before its first recorded assertion";
+        auto id = ledger->record(legacy);
+        if (!id) return std::unexpected("assertion ledger: " + id.error());
+        recorded.push_back(*id);
+        target = std::max(target, legacy.weight);
+    }
+    Assertion mine = base;
+    mine.weight = weight;
+    mine.actor = opts.actor;
+    mine.op = opts.op;
+    mine.op_id = opts.op_id;
+    mine.rationale = opts.rationale;
+    mine.evidence = opts.evidence;
+    auto my_id = ledger->record(mine);
+    if (!my_id) {
+        // Nothing reached the store; a placeholder above records a fact
+        // that holds either way.
+        return std::unexpected("assertion ledger: " + my_id.error());
+    }
+    recorded.push_back(*my_id);
+
+    const bool changes = !present || target != old_weight;
+    if (changes) {
+        session.apply_relation_delta([&](core::Graph& g, bool) {
+            if (!present) {
+                g.add_edge(nodes->a, nodes->b, weight, 1.0f / (1.0f + weight), t);
+            } else {
+                reweight_relation(g, nodes->a, nodes->b, t, target);
+            }
+        });
+    }
+    std::string msg = "linked " + std::to_string(a) + " <-> " + std::to_string(b) + " (" +
+                      tname + ", weight " + json_number(weight) + ") as assertion " +
+                      std::to_string(*my_id);
+    if (present) {
+        msg += " — the relation was already present; " +
+               std::to_string(active.size() + recorded.size()) + " assertion(s) now support it";
+    }
     auto done = finish_relations(session, std::move(msg));
     if (!done) {
+        // Undo in memory, and end what was recorded: the store kept its
+        // previous contents.
+        if (changes) {
+            session.apply_relation_delta([&](core::Graph& g, bool) {
+                if (!present) {
+                    g.remove_relation(nodes->a, nodes->b, t);
+                    if (nodes->a != nodes->b) g.remove_relation(nodes->b, nodes->a, t);
+                } else {
+                    reweight_relation(g, nodes->a, nodes->b, t, old_weight);
+                }
+            });
+        }
+        (void)end_all(*ledger, recorded, AssertionState::Withdrawn, "publication failed",
+                      opts.actor);
         return done;
     }
-    log_op(session, "link", a,
-          "{\"a\":" + std::to_string(a) + ",\"b\":" + std::to_string(b) +
-              ",\"weight\":" + json_number(weight) + "}");
+    std::string args = "{\"a\":" + std::to_string(a) + ",\"b\":" + std::to_string(b) +
+                       ",\"weight\":" + json_number(weight);
+    if (!legacy_log) args += ",\"type\":\"" + tname + "\"";
+    args += ",\"assertion\":" + std::to_string(*my_id) + "}";
+    log_op(session, "link", a, args);
     return done;
 }
 
+} // namespace
+
+std::expected<AssertionLedger, std::string> load_assertions(const ArenaSession& session) {
+    return AssertionLedger::load(session.arena().path(),
+                                 core::arena_id_hex(session.arena().superblock()));
+}
+
+IncarnationFn session_incarnations(const ArenaSession& session) {
+    return [&session](EntityId e) -> std::optional<uint32_t> {
+        if (!session.arena().entities().is_alive(e)) return std::nullopt;
+        if (auto i = session.incarnation(e)) return i;
+        return 0u;  // alive without an indexed vector: its first row
+    };
+}
+
+std::expected<PairReport, std::string>
+relations_between(const ArenaSession& session, EntityId a, EntityId b) {
+    const auto na = session.node_of(a);
+    const auto nb = session.node_of(b);
+    if (!na) return std::unexpected("entity " + std::to_string(a) + " is not alive");
+    if (!nb) return std::unexpected("entity " + std::to_string(b) + " is not alive");
+    auto ledger = load_assertions(session);
+    if (!ledger) return std::unexpected("assertion ledger unusable: " + ledger.error());
+    const auto inc = session_incarnations(session);
+    const core::Graph& g =
+        session.committed_graph() ? *session.committed_graph() : session.graph();
+    PairReport rep;
+    for (uint8_t tv = 0; tv <= static_cast<uint8_t>(core::EdgeType::Manual); ++tv) {
+        const auto t = static_cast<core::EdgeType>(tv);
+        const core::HalfEdge* f = find_relation(g, *na, *nb, t);
+        const core::HalfEdge* r = find_relation(g, *nb, *na, t);
+        const auto act = ledger->active(a, b, t, inc);
+        if (!f && !r && act.empty()) continue;
+        PairRelation pr;
+        pr.type = t;
+        pr.forward = f != nullptr;
+        pr.backward = r != nullptr;
+        pr.weight = f ? f->weight : (r ? r->weight : 0.0f);
+        for (const auto& e : g.neighbors(*na))
+            if (e.target == *nb && e.type == t) pr.visible = true;
+        for (const auto& e : g.neighbors(*nb))
+            if (e.target == *na && e.type == t) pr.visible = true;
+        for (const auto* x : act) pr.assertions.push_back(x->id);
+        pr.unrecorded = (f || r) && act.empty();
+        rep.relations.push_back(std::move(pr));
+    }
+    std::sort(rep.relations.begin(), rep.relations.end(), [](const auto& x, const auto& y) {
+        return core::relation_precedence(x.type) > core::relation_precedence(y.type);
+    });
+    for (const auto* x : ledger->history(a, b)) rep.history.push_back(*x);
+    const auto node_of = [&session](EntityId e) { return session.node_of(e); };
+    for (auto& issue : ledger->check(g, inc, node_of)) {
+        const Assertion* x = ledger->find(issue.id);
+        if (x && ((x->src == a && x->dst == b) || (x->src == b && x->dst == a)))
+            rep.issues.push_back(std::move(issue));
+    }
+    return rep;
+}
+
+CurationResult link(ArenaSession& session, EntityId a, EntityId b, float weight,
+                    const AssertOptions& opts) {
+    return assert_link(session, a, b, weight, core::EdgeType::Manual, opts, /*legacy_log=*/true);
+}
+
 CurationResult link_typed(ArenaSession& session, EntityId a, EntityId b,
-                          float weight, uint8_t type) {
-    // Manual goes through link() so its provenance line keeps the exact
-    // T2-11 shape (no "type" field).
+                          float weight, uint8_t type, const AssertOptions& opts) {
+    // Manual keeps the exact T2-11 provenance shape (no "type" field).
     if (type == static_cast<uint8_t>(core::EdgeType::Manual)) {
-        return link(session, a, b, weight);
+        return link(session, a, b, weight, opts);
     }
     if (type > static_cast<uint8_t>(core::EdgeType::Manual)) {
         return std::unexpected("unknown edge type");
     }
-    if (!std::isfinite(weight) || weight <= 0.0f) {
-        return std::unexpected("weight must be a positive finite number");
-    }
+    return assert_link(session, a, b, weight, static_cast<core::EdgeType>(type), opts,
+                       /*legacy_log=*/false);
+}
+
+CurationResult unlink_assertion(ArenaSession& session, uint64_t id, std::string_view reason,
+                                std::string_view actor) {
     if (auto ok = require_relations(session); !ok) {
         return std::unexpected(ok.error());
     }
-    auto nodes = resolve_pair(session, a, b);
+    if (session.arena().read_only()) {
+        return std::unexpected("arena is open read-only");
+    }
+    auto ledger = load_assertions(session);
+    if (!ledger) {
+        return std::unexpected("assertion ledger unusable: " + ledger.error());
+    }
+    const Assertion* x = ledger->find(id);
+    if (!x) {
+        return std::unexpected("no assertion " + std::to_string(id));
+    }
+    if (x->state != AssertionState::Active) {
+        return std::unexpected("assertion " + std::to_string(id) + " is already " +
+                               assertion_state_name(x->state) + "; nothing changed");
+    }
+    const Assertion a = *x;
+    const auto inc = session_incarnations(session);
+    const std::string why = reason.empty() ? std::string("withdrawn") : std::string(reason);
+    const auto si = inc(a.src);
+    const auto di = inc(a.dst);
+    if (!si || !di || *si != a.src_inc || *di != a.dst_inc) {
+        // The row it named is gone or was recycled: it supports nothing.
+        if (auto r = ledger->end(id, AssertionState::Retired, "endpoint row is gone", actor, "");
+            !r) {
+            return std::unexpected(r.error());
+        }
+        return "assertion " + std::to_string(id) + " named a row that is gone; retired it, no "
+               "relation changed";
+    }
+    auto nodes = resolve_pair(session, a.src, a.dst);
     if (!nodes) {
         return std::unexpected(nodes.error());
     }
-
-    const std::string tname = util::edge_type_name(type);
-    const float length = 1.0f / (1.0f + weight);
-    bool inserted = false;
-    session.apply_relation_delta([&](core::Graph& g, bool is_committed) {
-        const bool changed = g.add_edge(nodes->a, nodes->b, weight, length,
-                                        static_cast<core::EdgeType>(type));
-        if (is_committed || session.committed_graph() == nullptr) {
-            inserted = changed;
+    std::vector<const Assertion*> others;
+    for (const auto* o : ledger->active(a.src, a.dst, a.type, inc))
+        if (o->id != id) others.push_back(o);
+    const core::Graph& probe = relation_probe(session);
+    const core::HalfEdge* fwd = find_relation(probe, nodes->a, nodes->b, a.type);
+    const float old_weight = fwd ? fwd->weight : 0.0f;
+    const float left = aggregate_weight(others);
+    const std::string tname = util::edge_type_name(static_cast<uint8_t>(a.type));
+    std::string msg;
+    if (others.empty()) {
+        session.apply_relation_delta([&](core::Graph& g, bool) {
+            g.remove_relation(nodes->a, nodes->b, a.type);
+            if (a.symmetric && nodes->a != nodes->b) g.remove_relation(nodes->b, nodes->a, a.type);
+        });
+        msg = "withdrew assertion " + std::to_string(id) + "; it was the last support of the " +
+              tname + " relation " + std::to_string(a.src) + " <-> " + std::to_string(a.dst) +
+              ", which was removed";
+    } else {
+        if (fwd && left != old_weight) {
+            session.apply_relation_delta([&](core::Graph& g, bool) {
+                reweight_relation(g, nodes->a, nodes->b, a.type, left);
+            });
         }
-    });
-
-    std::string msg =
-        "linked " + std::to_string(a) + " <-> " + std::to_string(b) +
-        " (" + tname + ", weight " + json_number(weight) + ")" +
-        (inserted ? "" : " — link already present, nothing changed");
+        std::vector<uint64_t> ids;
+        for (const auto* o : others) ids.push_back(o->id);
+        msg = "withdrew assertion " + std::to_string(id) + "; the " + tname + " relation " +
+              std::to_string(a.src) + " <-> " + std::to_string(a.dst) +
+              " stays, supported by assertion(s) " + id_list(ids) + " (weight " +
+              json_number(left) + ")";
+    }
     auto done = finish_relations(session, std::move(msg));
     if (!done) {
         return done;
     }
-    log_op(session, "link", a,
-          "{\"a\":" + std::to_string(a) + ",\"b\":" + std::to_string(b) +
-              ",\"weight\":" + json_number(weight) +
-              ",\"type\":\"" + tname + "\"}");
+    if (auto e = end_all(*ledger, {id}, AssertionState::Withdrawn, why, actor); !e) {
+        return std::unexpected(e.error());
+    }
+    log_op(session, "unlink", a.src,
+           "{\"a\":" + std::to_string(a.src) + ",\"b\":" + std::to_string(a.dst) +
+               ",\"type\":\"" + tname + "\",\"assertion\":" + std::to_string(id) + "}");
     return done;
 }
 
@@ -406,6 +649,13 @@ CurationResult unlink(ArenaSession& session, EntityId a, EntityId b) {
     if (!nodes) {
         return std::unexpected(nodes.error());
     }
+    auto ledger = load_assertions(session);
+    if (!ledger) {
+        return std::unexpected("assertion ledger unusable: " + ledger.error());
+    }
+    std::vector<uint64_t> ending;
+    for (const auto* x : ledger->active_on_pair(a, b, session_incarnations(session)))
+        ending.push_back(x->id);
 
     // Sever EVERY half-edge between the two nodes, all types, both
     // directions (a pair can hold several typed half-edges per direction).
@@ -433,9 +683,13 @@ CurationResult unlink(ArenaSession& session, EntityId a, EntityId b) {
                   " (" + std::to_string(severed) + " half-edges severed)"
             : "no edge between " + std::to_string(a) + " and " +
                   std::to_string(b) + " — nothing changed";
+    if (!ending.empty()) msg += "; withdrew assertion(s) " + id_list(ending);
     auto done = finish_relations(session, std::move(msg));
     if (!done) {
         return done;
+    }
+    if (auto e = end_all(*ledger, ending, AssertionState::Withdrawn, "unlink all", "api"); !e) {
+        return std::unexpected(e.error());
     }
     log_op(session, "unlink", a,
           "{\"a\":" + std::to_string(a) + ",\"b\":" + std::to_string(b) +
@@ -456,6 +710,13 @@ CurationResult unlink_relation(ArenaSession& session, EntityId a, EntityId b,
         return std::unexpected(nodes.error());
     }
     const auto t = static_cast<core::EdgeType>(type);
+    auto ledger = load_assertions(session);
+    if (!ledger) {
+        return std::unexpected("assertion ledger unusable: " + ledger.error());
+    }
+    std::vector<uint64_t> ending;
+    for (const auto* x : ledger->active(a, b, t, session_incarnations(session)))
+        ending.push_back(x->id);
     uint32_t removed = 0;
     std::size_t left = 0;  // Relations still on the pair (committed pass)
     session.apply_relation_delta([&](core::Graph& g, bool is_committed) {
@@ -477,9 +738,13 @@ CurationResult unlink_relation(ArenaSession& session, EntityId a, EntityId b,
                   std::to_string(left) + " other relation(s) remain)"
             : "no " + tname + " relation between " + std::to_string(a) + " and " +
                   std::to_string(b) + " — nothing changed";
+    if (!ending.empty()) msg += "; withdrew assertion(s) " + id_list(ending);
     auto done = finish_relations(session, std::move(msg));
     if (!done) {
         return done;
+    }
+    if (auto e = end_all(*ledger, ending, AssertionState::Withdrawn, "unlink type", "api"); !e) {
+        return std::unexpected(e.error());
     }
     log_op(session, "unlink", a,
           "{\"a\":" + std::to_string(a) + ",\"b\":" + std::to_string(b) +
@@ -525,11 +790,26 @@ CurationResult set_relation_weight(ArenaSession& session, EntityId a, EntityId b
         g.remove_relation(nodes->b, nodes->a, t);
         g.add_edge(nodes->a, nodes->b, weight, length, t);
     });
+    auto ledger = load_assertions(session);
+    if (!ledger) {
+        return std::unexpected("assertion ledger unusable: " + ledger.error());
+    }
+    std::vector<uint64_t> revising;
+    for (const auto* x : ledger->active(a, b, t, session_incarnations(session)))
+        revising.push_back(x->id);
     auto done = finish_relations(
         session, "weight set: " + std::to_string(a) + " <-> " + std::to_string(b) + " (" +
                      tname + ") = " + json_number(weight));
     if (!done) {
         return done;
+    }
+    // The relation's weight is the maximum of its assertions' weights, so
+    // each supporting assertion gets a new version at the edited weight.
+    for (const auto id : revising) {
+        if (auto r = ledger->revise(id, weight, "api", ""); !r) {
+            return std::unexpected("weight published but the assertion ledger could not record "
+                                   "it: " + r.error());
+        }
     }
     log_op(session, "reweight", a,
           "{\"a\":" + std::to_string(a) + ",\"b\":" + std::to_string(b) +
@@ -557,6 +837,15 @@ CurationResult delete_entity(ArenaSession& session, EntityId id) {
         return std::unexpected("entity " + std::to_string(id) +
                                " has no graph node");
     }
+    // The row's assertions are retired with it (GRA-04): collected while
+    // its incarnation is still known, ended after the store is published.
+    auto ledger = load_assertions(session);
+    if (!ledger) {
+        return std::unexpected("assertion ledger unusable: " + ledger.error());
+    }
+    std::vector<uint64_t> retiring;
+    for (const auto* x : ledger->active_touching(id, session_incarnations(session)))
+        retiring.push_back(x->id);
 
     // 1. Count, then sever, every half-edge that touches the node
     //    (self-loops are visited once by for_each_edge).
@@ -636,9 +925,13 @@ CurationResult delete_entity(ArenaSession& session, EntityId id) {
     std::string msg = "deleted entity " + std::to_string(id) + " (" +
                        std::to_string(severed) +
                        " half-edges severed, store rewritten)";
+    if (!retiring.empty()) msg += "; retired assertion(s) " + id_list(retiring);
     auto done = finish_relations(session, std::move(msg));
     if (!done) {
         return done;
+    }
+    if (auto e = end_all(*ledger, retiring, AssertionState::Retired, "entity deleted", "api"); !e) {
+        return std::unexpected(e.error());
     }
     log_op(session, "delete", id,
           "{\"id\":" + std::to_string(id) +

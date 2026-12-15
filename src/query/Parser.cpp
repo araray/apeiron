@@ -272,6 +272,7 @@ std::string dump_ast(const Statement& stmt) {
             if (s.has_type) r += " TYPE " + s.edge_type;
             return r;
         } else if constexpr (std::is_same_v<T, UnlinkStmt>) {
+            if (s.assertion) return "UNLINK ASSERTION " + std::to_string(*s.assertion);
             std::string r = "UNLINK " + std::to_string(s.a) + (s.inc_a ? "@" + std::to_string(*s.inc_a) : std::string{}) + " " + std::to_string(s.b) + (s.inc_b ? "@" + std::to_string(*s.inc_b) : std::string{});
             if (s.has_type) r += " TYPE " + s.edge_type;
             if (s.all) r += " ALL";
@@ -1206,6 +1207,25 @@ ParseResult Parser::parse_unlink() {
     advance();  // Consume UNLINK
 
     UnlinkStmt stmt;
+
+    // UNLINK ASSERTION n: withdraw one assertion (spec GRA-04).
+    if (check(TokenType::Identifier) && ascii_iequals(current().lexeme, "ASSERTION")) {
+        advance();
+        auto n = expect(TokenType::Integer);
+        if (!n) return std::unexpected(n.error());
+        const auto& lex = n->lexeme;
+        if (lex.empty() || lex[0] == '-' || lex.size() > 19) {
+            return std::unexpected(ParseError{
+                .message = "an assertion id must be a positive integer", .offset = n->offset});
+        }
+        const uint64_t v = std::stoull(lex);
+        if (v == 0) {
+            return std::unexpected(ParseError{
+                .message = "an assertion id must be a positive integer", .offset = n->offset});
+        }
+        stmt.assertion = v;
+        return Statement{std::move(stmt)};
+    }
 
     auto a = parse_dml_ref(stmt.inc_a);
     if (!a) return std::unexpected(a.error());

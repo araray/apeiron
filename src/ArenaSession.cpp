@@ -612,6 +612,55 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
     IdentityState* id_state = session.identity_.get();
     session.exec_ctx_.generation = [id_state] { return id_state->refresh().generation; };
     session.exec_ctx_.arena_id = core::arena_id_hex(session.arena_->superblock());
+    // GRA-04: the edges table names each relation's contributing
+    // assertions. The companion is reloaded only when its size or time
+    // changes; an unusable companion leaves the column empty.
+    {
+        struct LedgerCache {
+            std::filesystem::path arena;
+            std::string arena_id;
+            std::uintmax_t size = static_cast<std::uintmax_t>(-1);
+            std::filesystem::file_time_type mtime{};
+            std::optional<systems::AssertionLedger> ledger;
+        };
+        auto cache = std::make_shared<LedgerCache>();
+        cache->arena = session.arena_->path();
+        cache->arena_id = session.exec_ctx_.arena_id;
+        core::HyperArena* arena_raw = session.arena_.get();
+        const core::HNSWIndex* hnsw_ro = session.hnsw_.get();
+        EntityIndex* ix_ptr = session.entity_index_.get();
+        session.exec_ctx_.relation_assertions = [cache, arena_raw, hnsw_ro, ix_ptr](
+                                                    EntityId a, EntityId b,
+                                                    uint8_t type) -> std::string {
+            const auto path = systems::AssertionLedger::path_for(cache->arena);
+            std::error_code ec;
+            const auto size = std::filesystem::file_size(path, ec);
+            if (ec) return {};
+            const auto mtime = std::filesystem::last_write_time(path, ec);
+            if (ec) return {};
+            if (!cache->ledger || size != cache->size || mtime != cache->mtime) {
+                auto led = systems::AssertionLedger::load(cache->arena, cache->arena_id);
+                cache->size = size;
+                cache->mtime = mtime;
+                if (!led) {
+                    cache->ledger.reset();
+                    return {};
+                }
+                cache->ledger = std::move(*led);
+            }
+            const systems::IncarnationFn inc = [&](EntityId e) -> std::optional<uint32_t> {
+                if (!arena_raw->entities().is_alive(e)) return std::nullopt;
+                if (auto i = incarnation_of(arena_raw, hnsw_ro, ix_ptr, e)) return i;
+                return 0u;
+            };
+            std::string out;
+            for (const auto* x : cache->ledger->active(a, b, static_cast<core::EdgeType>(type), inc)) {
+                if (!out.empty()) out += ',';
+                out += std::to_string(x->id);
+            }
+            return out;
+        };
+    }
     // S1-12: a deferred k-NN graph is derived before the first statement
     // that reads it, ahead of admission so the result's generation names
     // the derived state. HELP reads nothing.

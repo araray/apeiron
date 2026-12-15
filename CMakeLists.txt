@@ -357,6 +357,7 @@ add_library(apeiron_core_obj OBJECT
     src/systems/Ingest.cpp
     src/systems/Lineage.cpp
     src/systems/Grapheme.cpp
+    src/systems/Assertions.cpp
     src/systems/Compact.cpp
     # T2-06: schema discovery
     src/systems/SchemaDiscoverer.cpp
@@ -654,6 +655,7 @@ if(BUILD_TESTING)
         tests/test_structured_ingest.cpp
         # T2-11: curation commands (link/unlink/delete/tag/note/edit-meta)
         tests/test_curation.cpp
+        tests/test_assertions.cpp
         # T2-09: shell REPL (escape routing, history, NL hook, completion)
         tests/test_shell.cpp
         # T2-12: JSON output / export / info introspection tests

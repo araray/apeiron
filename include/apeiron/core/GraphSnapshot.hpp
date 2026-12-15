@@ -131,6 +131,16 @@ struct GraphSnapshot {
     uint64_t history_last_seq = 0;
     bool     history_truncated = false;
 
+    // GRA-04: an edge here is one relation per (pair, type); the assertions
+    // behind it are collapsed. When known, `assertions_active` counts the
+    // active assertions on the exported relations and `assertions_collapsed`
+    // how many the export folded away (active − distinct asserted
+    // relations), so a reader sees the reduction. Serialized as the
+    // optional "assertions" member; absent = unknown (older writer).
+    bool     assertions_known = false;
+    uint64_t assertions_active = 0;
+    uint64_t assertions_collapsed = 0;
+
     // --- Serialization ---
     //
     // Map-based encodings with string keys, one nested map per node/edge/bar

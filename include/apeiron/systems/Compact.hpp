@@ -44,6 +44,7 @@ struct CompactReport {
     std::vector<CompactRow> rows;           ///< Ascending old id
     uint64_t gaps = 0;                      ///< Dead ids below the source's highest live id
     uint64_t relations_restored = 0;        ///< Curated pairs restored (Manual, Original)
+    uint64_t assertions_copied = 0;         ///< Ledger assertions carried over (GRA-04)
     uint64_t relations_rederived = 0;       ///< Derived pairs left to the rebuild (HNSW, Physarum, Hallucinated)
     uint64_t tags_restored = 0;             ///< Rows whose tags were copied
     uint64_t notes_restored = 0;            ///< Notes copied, over all rows

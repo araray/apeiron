@@ -725,7 +725,7 @@ std::vector<std::string> csv_row(const NodeRow& r) {
 std::vector<std::string> csv_row(const EdgeRow& r) {
     return {std::to_string(r.source), std::to_string(r.target),
             util::json_number(r.weight), util::json_number(r.conductivity),
-            util::edge_type_name(r.type), relation_key_hex(r.key), r.suppressed};
+            util::edge_type_name(r.type), relation_key_hex(r.key), r.suppressed, r.assertions};
 }
 
 /// CSV cells of a cluster row (members joined with ';').
@@ -810,6 +810,10 @@ std::string QueryResult::format() const {
                     << std::setw(10) << std::fixed << std::setprecision(3) << d[i].weight
                     << std::setw(12) << edge_type_str(static_cast<core::EdgeType>(d[i].type))
                     << (d[i].suppressed.empty() ? "" : "suppresses " + d[i].suppressed)
+                    << (d[i].assertions.empty()
+                            ? ""
+                            : std::string(d[i].suppressed.empty() ? "" : "  ") + "assertions " +
+                                  d[i].assertions)
                     << "\n";
             if (d.size() > shown)
                 oss << "  ... and " << (d.size() - shown) << " more\n";
@@ -943,6 +947,7 @@ std::string edge_row_json(const EdgeRow& r) {
     w.value(util::edge_type_name(r.type));
     w.value(relation_key_hex(r.key));
     w.value(r.suppressed);
+    w.value(r.assertions);
     w.end_array();
     return w.take();
 }
@@ -1099,7 +1104,7 @@ std::string QueryResult::format_json() const {
             for (const auto& r : d) rows.push_back(node_row_json(r));
         } else if constexpr (std::is_same_v<T, std::vector<EdgeRow>>) {
             columns = {"source", "target", "weight", "conductivity",
-                       "type", "key", "suppressed"};
+                       "type", "key", "suppressed", "assertions"};
             rows.reserve(d.size());
             for (const auto& r : d) rows.push_back(edge_row_json(r));
         } else if constexpr (std::is_same_v<T, std::vector<ClusterRow>>) {
@@ -1629,6 +1634,7 @@ QueryResult Executor::exec_select(const SelectStmt& stmt) {
             if (!lists_arc(g, src, e)) return;
             if (stmt.where && !eval_edge_condition(*stmt.where, src, e)) return;
             rows.push_back(make_edge_row(g, src, e));
+            fill_assertions(rows.back(), g);
         });
         if (stmt.has_aggregates() || !stmt.group_by.empty()) {
             if (auto err = validate_agg_items(
@@ -2662,6 +2668,14 @@ QueryResult Executor::exec_describe([[maybe_unused]] const DescribeStmt& stmt) {
 
 // ---- MATCH / EXPORT / LOAD / DML (T2-15) --------------------------------------
 
+void Executor::fill_assertions(EdgeRow& row, const core::Graph& g) const {
+    if (!ctx_.relation_assertions) return;
+    const EntityId a = g.node_entity(row.source);
+    const EntityId b = g.node_entity(row.target);
+    if (a == kInvalidEntity || b == kInvalidEntity) return;
+    row.assertions = ctx_.relation_assertions(a, b, row.type);
+}
+
 QueryResult Executor::exec_match(const MatchStmt& stmt) {
     if (!ctx_.graph) {
         return QueryResult{.success = false, .message = "No graph loaded", .data = {}, .status = Status::Unavailable};
@@ -2689,6 +2703,7 @@ QueryResult Executor::exec_match(const MatchStmt& stmt) {
             return;
         }
         rows.push_back(make_edge_row(g, src, e, visible));
+        fill_assertions(rows.back(), g);
     };
     g.for_each_edge([&](uint32_t src, const core::HalfEdge& e) { consider(src, e, true); });
     if (stmt.has_type) {
@@ -2742,7 +2757,7 @@ QueryResult Executor::exec_export(const ExportStmt& stmt) {
                 for (const auto& r : d) csv_rows.push_back(csv_row(r));
             } else if constexpr (std::is_same_v<T, std::vector<EdgeRow>>) {
                 header = {"source", "target", "weight", "conductivity",
-                           "type", "key", "suppressed"};
+                           "type", "key", "suppressed", "assertions"};
                 csv_rows.reserve(d.size());
                 for (const auto& r : d) csv_rows.push_back(csv_row(r));
             } else if constexpr (std::is_same_v<T, std::vector<ClusterRow>>) {
@@ -2907,11 +2922,17 @@ QueryResult Executor::exec_layout(const LayoutStmt& stmt) {
     {
         // Each iteration: repulsion over all pairs (exact) or a quadtree
         // walk (Barnes-Hut), plus one pass over the arcs. Saturating.
-        const auto n = static_cast<unsigned __int128>(g.num_nodes());
-        unsigned __int128 per = stmt.barnes_hut ? n * (std::bit_width(g.num_nodes()) + 1) : n * n;
-        per += g.num_edges();
-        const unsigned __int128 total = per * static_cast<unsigned __int128>(stmt.iterations);
-        const uint64_t work = total > UINT64_MAX ? UINT64_MAX : static_cast<uint64_t>(total);
+        // n < 2^32, so n*n and n*(bit_width+1) fit in 64 bits; the sums
+        // and the product with iterations saturate.
+        const uint64_t n = g.num_nodes();
+        const uint64_t per_nodes =
+            stmt.barnes_hut ? n * (static_cast<uint64_t>(std::bit_width(g.num_nodes())) + 1) : n * n;
+        uint64_t per = 0;
+        uint64_t work = UINT64_MAX;
+        if (!__builtin_add_overflow(per_nodes, static_cast<uint64_t>(g.num_edges()), &per)) {
+            if (__builtin_mul_overflow(per, static_cast<uint64_t>(stmt.iterations), &work))
+                work = UINT64_MAX;
+        }
         if (auto over = plan_over(work, "LAYOUT")) return *over;
     }
     ui::ForceLayoutParams params;
@@ -2988,6 +3009,12 @@ QueryResult Executor::exec_link(const LinkStmt& stmt) {
 }
 
 QueryResult Executor::exec_unlink(const UnlinkStmt& stmt) {
+    if (stmt.assertion) {
+        if (!ctx_.unlink_assertion) return read_only_error();
+        auto r = ctx_.unlink_assertion(*stmt.assertion);
+        if (!r) return QueryResult{.success = false, .message = r.error(), .data = {}};
+        return QueryResult{.success = true, .message = *r, .data = {}};
+    }
     if (!ctx_.unlink) return read_only_error();
     auto ea = dml_target(ctx_, stmt.a, stmt.inc_a);
     if (!ea) return QueryResult{.success = false, .message = ea.error().first, .data = {}, .status = ea.error().second};

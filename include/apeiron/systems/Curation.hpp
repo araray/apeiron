@@ -66,6 +66,7 @@
 #include "apeiron/core/Graph.hpp"
 #include "apeiron/core/HyperArena.hpp"
 #include "apeiron/core/Types.hpp"
+#include "apeiron/systems/Assertions.hpp"
 
 #include <cstdint>
 #include <expected>
@@ -105,18 +106,77 @@ static_assert(sizeof(ListRef) == 16, "ListRef must be 16 bytes");
 static_assert(std::is_trivially_copyable_v<ListRef>,
               "ListRef must be trivially copyable (mapped component)");
 
+// ---- Relation assertions (spec v1.1 GRA-04) --------------------------------
+
+/// Who asserts a link and why. Every link records one assertion in
+/// `<arena>.assertions.jsonl` (see Assertions.hpp); a repeat of the same
+/// pair and type adds a second assertion instead of being dropped.
+struct AssertOptions {
+    std::string actor = "api";      ///< "cli", "cql", "tui", "review", ...
+    std::string op = "link";
+    /// Caller's operation ID. A retry with the same ID returns the recorded
+    /// assertion and changes nothing; the same ID for a different link is
+    /// refused.
+    std::string op_id;
+    std::string rationale;
+    std::vector<std::string> evidence;
+};
+
+/// The arena's assertion ledger, bound to its identity. Missing file =
+/// empty ledger; a foreign or malformed companion is an error.
+[[nodiscard]] std::expected<AssertionLedger, std::string>
+load_assertions(const ArenaSession& session);
+
+/// The endpoint check the ledger uses for a session: a live entity's
+/// incarnation (0 when it has no indexed vector), nullopt when dead.
+[[nodiscard]] IncarnationFn session_incarnations(const ArenaSession& session);
+
+/// One relation type on a pair, as the committed graph holds it.
+struct PairRelation {
+    core::EdgeType type = core::EdgeType::Manual;
+    bool  forward = false;          ///< a -> b present
+    bool  backward = false;         ///< b -> a present
+    bool  visible = false;          ///< The visible relation in either direction
+    float weight = 0.0f;            ///< Weight of a present arc (forward first)
+    std::vector<uint64_t> assertions;  ///< Contributing active assertion IDs
+    bool  unrecorded = false;       ///< Present with no active assertion: origin not recorded
+};
+
+/// Everything known about the relations between two entities.
+struct PairReport {
+    std::vector<PairRelation> relations;   ///< Highest precedence first
+    std::vector<Assertion>    history;     ///< Every assertion on the pair, any state
+    std::vector<AssertionIssue> issues;    ///< Ledger/store disagreements on the pair
+};
+
+/// Relations between `a` and `b` with their contributing assertions.
+/// Read-only: works on read-only sessions.
+[[nodiscard]] std::expected<PairReport, std::string>
+relations_between(const ArenaSession& session, EntityId a, EntityId b);
+
+/// Withdraw one assertion. The relation it supported stays while another
+/// active assertion of the same type supports it (its weight becomes the
+/// maximum left); otherwise the relation is removed, and the relation
+/// underneath it, if any, becomes visible. Persisted and logged.
+[[nodiscard]] CurationResult
+unlink_assertion(ArenaSession& session, uint64_t id, std::string_view reason = {},
+                 std::string_view actor = "api");
+
 // ---- Edge curation ---------------------------------------------------------
 
 /// Add an undirected Manual edge between entities `a` and `b` (both
 /// half-edges), persist it, and log the op.
 ///
-/// The stored weight is `weight` (default 1); length follows the graph
-/// convention length = 1/(1+weight); conductivity starts at 1. An exact
-/// (target, Manual) duplicate on both directions is reported as success
-/// with "nothing changed" — the Graph guard rejects it and the store is
-/// rewritten unchanged.
+/// Every call records one assertion (GRA-04, see AssertOptions): a link
+/// on a pair that already holds the Manual relation is a second reason
+/// for it, recorded with its own origin, and the relation's weight
+/// becomes the maximum of its assertions' weights. length = 1/(1+weight);
+/// conductivity starts at 1. A relation present before any assertion was
+/// recorded first gets an "unrecorded" placeholder, so withdrawing the new
+/// assertion leaves it in place.
 [[nodiscard]] CurationResult
-link(ArenaSession& session, EntityId a, EntityId b, float weight = 1.0f);
+link(ArenaSession& session, EntityId a, EntityId b, float weight = 1.0f,
+     const AssertOptions& opts = {});
 
 /// Typed counterpart of link() (CQL `LINK a b TYPE name`, T2-15): stores
 /// the edge with the RAW EdgeType value `type` instead of Manual. Manual
@@ -126,11 +186,11 @@ link(ArenaSession& session, EntityId a, EntityId b, float weight = 1.0f);
 /// persisted, and logged with an extra `"type"` field.
 [[nodiscard]] CurationResult
 link_typed(ArenaSession& session, EntityId a, EntityId b,
-           float weight, uint8_t type);
+           float weight, uint8_t type, const AssertOptions& opts = {});
 
 /// Sever every half-edge between entities `a` and `b` (ALL types, both
-/// directions — the inverse of link), persist, and log the op. A missing
-/// edge is reported as success with "nothing changed".
+/// directions), withdraw every active assertion on the pair, persist, and
+/// log the op. A missing edge is reported as success with "nothing changed".
 [[nodiscard]] CurationResult
 unlink(ArenaSession& session, EntityId a, EntityId b);
 
@@ -138,7 +198,8 @@ unlink(ArenaSession& session, EntityId a, EntityId b);
 /// (spec GRA-04: a curated link and a proximity edge are independently
 /// removable; conformance review 7fea3c6, finding 07). A relation of
 /// another type on the pair stays, and the highest-precedence one left
-/// becomes visible. Persisted and logged with a "type" field; a missing
+/// becomes visible. Every active assertion of that type on the pair is
+/// withdrawn. Persisted and logged with a "type" field; a missing
 /// relation is success with "nothing changed".
 [[nodiscard]] CurationResult
 unlink_relation(ArenaSession& session, EntityId a, EntityId b, uint8_t type);

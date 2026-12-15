@@ -15,6 +15,7 @@
 #include <fstream>
 #include <set>
 #include <tuple>
+#include <unordered_map>
 
 namespace apeiron::systems {
 
@@ -51,6 +52,7 @@ void remove_outputs(const std::filesystem::path& dst)
     std::filesystem::remove(lineage_path(dst), ec);
     std::filesystem::remove(provenance_log_path(dst), ec);
     std::filesystem::remove(compact_map_path(dst), ec);
+    std::filesystem::remove(AssertionLedger::path_for(dst), ec);
 }
 
 struct Row {
@@ -188,12 +190,42 @@ compact_into(const std::filesystem::path& src, const std::filesystem::path& dst,
     const core::Graph& g = source->graph();
     g.for_each_edge(consider);
     g.for_each_suppressed(consider);
-    for (const auto& [a, b, type, weight] : restore) {
-        // Node ids of the source are row positions, which are the new ids.
-        auto r = link_typed(*out, a, b, weight, type);
-        if (!r) return std::unexpected("restoring " + std::to_string(rows[a].old_id) + "-" +
-                                       std::to_string(rows[b].old_id) + ": " + r.error());
-        ++report.relations_restored;
+    // Restored as relations, not as new links: their assertions, with the
+    // origin and history the source recorded, are copied below (GRA-04).
+    // Node ids of the source are row positions, which are the new ids.
+    if (!restore.empty()) {
+        out->apply_relation_delta([&](core::Graph& gr, bool) {
+            for (const auto& [a, b, type, weight] : restore) {
+                gr.add_edge(a, b, weight, 1.0f / (1.0f + weight), static_cast<core::EdgeType>(type));
+            }
+        });
+        out->arena().flush();
+        if (!out->persist_committed()) return std::unexpected("restored relations not persisted");
+        out->arena().flush();
+        report.relations_restored = restore.size();
+    }
+
+    // Assertions: endpoints remapped from (old id, its incarnation) to
+    // (new row, 0); assertions on rows that did not survive are dropped.
+    {
+        auto ledger = load_assertions(*source);
+        if (!ledger) return std::unexpected("source assertion ledger: " + ledger.error());
+        if (!ledger->all().empty()) {
+            const auto src_inc = session_incarnations(*source);
+            std::unordered_map<EntityId, uint32_t> new_of;
+            for (uint32_t i = 0; i < rows.size(); ++i) new_of.emplace(rows[i].old_id, i);
+            const auto remap = [&](EntityId e, uint32_t inc)
+                -> std::optional<std::pair<EntityId, uint32_t>> {
+                const auto it = new_of.find(e);
+                if (it == new_of.end()) return std::nullopt;
+                const auto cur = src_inc(e);
+                if (!cur || *cur != inc) return std::nullopt;  // an earlier row with this id
+                return std::pair<EntityId, uint32_t>{it->second, 0u};
+            };
+            auto kept = ledger->copy_to(dst, core::arena_id_hex(out->arena().superblock()), remap);
+            if (!kept) return std::unexpected("copying assertions: " + kept.error());
+            report.assertions_copied = *kept;
+        }
     }
 
     // The map, with the provenance the source held for each row.

@@ -75,6 +75,7 @@ struct EdgeRow {
     uint8_t  type       = 0;      ///< EdgeType enum value
     uint64_t key        = 0;      ///< Stable relation key (spec v1.1 GRA-01)
     std::string suppressed{};     ///< Other relation types on the arc, '+'-joined
+    std::string assertions{};     ///< Contributing assertion IDs, ','-joined (GRA-04)
 };
 
 /// The row for one relation arc: its stable key (entity ids when both
@@ -476,6 +477,15 @@ struct ExecutorContext {
     static constexpr int kUnlinkAll = -1;
     UnlinkHook unlink = nullptr;
 
+    /// UNLINK ASSERTION n — withdraw one relation assertion (GRA-04).
+    using UnlinkAssertionHook = std::function<MutationResult(uint64_t id)>;
+    UnlinkAssertionHook unlink_assertion = nullptr;
+
+    /// Contributing assertion IDs of the relation (a, b, type), comma-
+    /// joined, for the edges table's `assertions` column; empty when none
+    /// is recorded. Set by an arena session (read-only too).
+    std::function<std::string(EntityId a, EntityId b, uint8_t type)> relation_assertions = nullptr;
+
     /// DELETE id — destroys an entity and its incident edges.
     using DeleteHook = std::function<MutationResult(EntityId id)>;
     DeleteHook delete_entity = nullptr;
@@ -642,6 +652,8 @@ private:
     [[nodiscard]] QueryResult exec_load(const LoadStmt& stmt);
     [[nodiscard]] QueryResult exec_link(const LinkStmt& stmt);
     [[nodiscard]] QueryResult exec_unlink(const UnlinkStmt& stmt);
+    /// Fill an edge row's `assertions` column from ctx_.relation_assertions.
+    void fill_assertions(EdgeRow& row, const core::Graph& g) const;
     [[nodiscard]] QueryResult exec_delete(const DeleteStmt& stmt);
     [[nodiscard]] QueryResult exec_insert(const InsertStmt& stmt);
     [[nodiscard]] QueryResult exec_update(const UpdateStmt& stmt);

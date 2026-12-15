@@ -46,6 +46,7 @@
 #include "apeiron/core/GraphSnapshot.hpp"
 
 #include "apeiron/ArenaSession.hpp"
+#include "apeiron/systems/Curation.hpp"
 #include "apeiron/ui/ForceLayout.hpp"
 #include "apeiron/util/Json.hpp"
 
@@ -66,7 +67,9 @@
 #include <fstream>
 #include <limits>
 #include <optional>
+#include <set>
 #include <sstream>
+#include <tuple>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -986,6 +989,21 @@ template <typename Value>
         snap.history_known = true;
         snap.history_truncated = truncated != 0;
     }
+    if (const Value* asserted = find_member(root, "assertions")) {
+        if (!is_object(*asserted)) {
+            return std::unexpected("snapshot.assertions: expected a map, got " +
+                                   type_name(*asserted));
+        }
+        FieldDecoder<Value> a("snapshot.assertions");
+        if (!a.uint_field(*asserted, "active", snap.assertions_active) ||
+            !a.uint_field(*asserted, "collapsed", snap.assertions_collapsed)) {
+            return std::unexpected(a.error());
+        }
+        if (snap.assertions_collapsed > snap.assertions_active) {
+            return std::unexpected("snapshot.assertions: collapsed exceeds active");
+        }
+        snap.assertions_known = true;
+    }
 
     return snap;
 }
@@ -1068,6 +1086,24 @@ GraphSnapshot GraphSnapshot::from_session(
     snap.history_first_seq = range.first;
     snap.history_last_seq = range.first == 0 ? range.recorded : range.last;
     snap.history_truncated = range.truncated();
+
+    // GRA-04: report how many assertions the per-relation edges collapse.
+    if (auto ledger = systems::load_assertions(session)) {
+        const auto inc = systems::session_incarnations(session);
+        std::set<std::tuple<EntityId, EntityId, uint8_t>> relations;
+        for (const auto& a : ledger->all()) {
+            if (a.state != systems::AssertionState::Active) continue;
+            const auto si = inc(a.src);
+            const auto di = inc(a.dst);
+            if (!si || !di || *si != a.src_inc || *di != a.dst_inc) continue;
+            ++snap.assertions_active;
+            const EntityId lo = a.symmetric ? std::min(a.src, a.dst) : a.src;
+            const EntityId hi = a.symmetric ? std::max(a.src, a.dst) : a.dst;
+            relations.emplace(lo, hi, static_cast<uint8_t>(a.type));
+        }
+        snap.assertions_collapsed = snap.assertions_active - relations.size();
+        snap.assertions_known = true;
+    }
     return snap;
 }
 
@@ -1100,7 +1136,7 @@ void GraphSnapshot::write_msgpack_bytes(std::vector<std::byte>& out) const {
     msgpack::sbuffer buf;
     msgpack::packer<msgpack::sbuffer> pk(buf);
 
-    pk.pack_map(12u + (history_known ? 1u : 0u));
+    pk.pack_map(12u + (history_known ? 1u : 0u) + (assertions_known ? 1u : 0u));
     pk.pack("version");
     pk.pack(version);
     pk.pack("arena_path");
@@ -1234,6 +1270,14 @@ void GraphSnapshot::write_msgpack_bytes(std::vector<std::byte>& out) const {
         pk.pack(history_last_seq);
         pk.pack("truncated");
         pk.pack(static_cast<uint32_t>(history_truncated ? 1 : 0));
+    }
+    if (assertions_known) {
+        pk.pack("assertions");
+        pk.pack_map(2);
+        pk.pack("active");
+        pk.pack(assertions_active);
+        pk.pack("collapsed");
+        pk.pack(assertions_collapsed);
     }
 
     const auto* raw = reinterpret_cast<const std::byte*>(buf.data());
@@ -1496,6 +1540,15 @@ void GraphSnapshot::write_json(const std::filesystem::path& path) const {
         w.value(history_last_seq);
         w.key("truncated");
         w.value(static_cast<uint32_t>(history_truncated ? 1 : 0));
+        w.end_object();
+    }
+    if (assertions_known) {
+        w.key("assertions");
+        w.begin_object();
+        w.key("active");
+        w.value(assertions_active);
+        w.key("collapsed");
+        w.value(assertions_collapsed);
         w.end_object();
     }
 

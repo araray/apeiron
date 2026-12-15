@@ -28,7 +28,7 @@
 //                     [format=msgpack|json] [layout=B] [persistence=B] [mapper=B]
 //   - LoadStmt:      LOAD "path" [AS label] [MAPPING "toml"] [DIM n]
 //   - LinkStmt:      LINK a b [WEIGHT w] [TYPE name]
-//   - UnlinkStmt:    UNLINK a b
+//   - UnlinkStmt:    UNLINK a b [TYPE t | ALL] | UNLINK ASSERTION n
 //   - DeleteStmt:    DELETE id
 //   - InsertStmt:    INSERT NODE "text" [VECTOR [f,...]] [METADATA "json"]
 //   - UpdateStmt:    UPDATE id SET METADATA "json" | TAG "s" | NOTE "s"
@@ -345,6 +345,7 @@ struct UnlinkStmt {
     bool        all = false;       ///< UNLINK a b ALL: every relation
     bool        has_type = false;  ///< UNLINK a b TYPE t: that relation
     std::string edge_type;         ///< Raw name; validated by the executor
+    std::optional<uint64_t> assertion;  ///< UNLINK ASSERTION n (GRA-04): one assertion
 };
 
 /// DELETE id — destroys an entity and its incident edges
