@@ -303,7 +303,15 @@ struct ChunkConfig {
 };
 
 /// Chunking policy version recorded in lineage (bump when boundaries move).
-inline constexpr std::string_view kChunkPolicy = "aprn/chunk/2";
+/// 3: cluster boundaries follow UAX #29 (Hangul, spacing marks, Prepend,
+/// Indic conjuncts, emoji ZWJ sequences, flag pairs).
+inline constexpr std::string_view kChunkPolicy = "aprn/chunk/3";
+
+/// Whether byte `p` of UTF-8 `text` is an extended grapheme cluster
+/// boundary (UAX #29, rules GB1-GB13, plus GB9c of Unicode 15.1); 0 and
+/// text.size() always are. A chunk begins and ends only on one. Malformed
+/// bytes are single clusters; a continuation byte is never a boundary.
+[[nodiscard]] bool grapheme_boundary(std::string_view text, std::size_t p) noexcept;
 
 /// A single chunk of text with source metadata.
 struct TextChunk {

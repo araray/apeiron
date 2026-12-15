@@ -356,6 +356,7 @@ add_library(apeiron_core_obj OBJECT
     # Phase 5: Data Pipeline (Ingestion)
     src/systems/Ingest.cpp
     src/systems/Lineage.cpp
+    src/systems/Grapheme.cpp
     src/systems/Compact.cpp
     # T2-06: schema discovery
     src/systems/SchemaDiscoverer.cpp
@@ -602,6 +603,7 @@ if(BUILD_TESTING)
         tests/test_pinned_view.cpp
         tests/test_session_resolver.cpp
         tests/test_lineage.cpp
+        tests/test_grapheme.cpp
         tests/test_search_harness.cpp
         tests/test_typed_reads.cpp
         tests/test_sheaf_triangle.cpp

@@ -499,58 +499,6 @@ void ExternalEmbeddingProvider::record_server_error(const char* phase) {
 DocumentChunker::DocumentChunker(const ChunkConfig& config)
     : config_(config) {}
 
-namespace {
-
-/// The code point starting at byte p (U+FFFD for a malformed sequence),
-/// and its byte length (1 for malformed bytes, so scanning always moves).
-std::pair<char32_t, std::size_t> decode_at(std::string_view t, std::size_t p) noexcept {
-    const auto b0 = static_cast<unsigned char>(t[p]);
-    if (b0 < 0x80) return {b0, 1};
-    std::size_t len = 0;
-    char32_t cp = 0;
-    if ((b0 & 0xE0) == 0xC0) { len = 2; cp = b0 & 0x1F; }
-    else if ((b0 & 0xF0) == 0xE0) { len = 3; cp = b0 & 0x0F; }
-    else if ((b0 & 0xF8) == 0xF0) { len = 4; cp = b0 & 0x07; }
-    else return {0xFFFD, 1};
-    if (p + len > t.size()) return {0xFFFD, 1};
-    for (std::size_t i = 1; i < len; ++i) {
-        const auto b = static_cast<unsigned char>(t[p + i]);
-        if ((b & 0xC0) != 0x80) return {0xFFFD, 1};
-        cp = (cp << 6) | (b & 0x3F);
-    }
-    return {cp, len};
-}
-
-/// Code points that attach to the previous one: combining marks, variation
-/// selectors, zero-width joiner, emoji modifiers and tag characters.
-bool extends_cluster(char32_t c) noexcept {
-    return (c >= 0x0300 && c <= 0x036F) || (c >= 0x1AB0 && c <= 0x1AFF) ||
-           (c >= 0x1DC0 && c <= 0x1DFF) || (c >= 0x20D0 && c <= 0x20FF) ||
-           (c >= 0xFE20 && c <= 0xFE2F) || (c >= 0xFE00 && c <= 0xFE0F) ||
-           c == 0x200D || (c >= 0x1F3FB && c <= 0x1F3FF) ||
-           (c >= 0xE0020 && c <= 0xE007F) || (c >= 0xE0100 && c <= 0xE01EF);
-}
-
-bool regional_indicator(char32_t c) noexcept { return c >= 0x1F1E6 && c <= 0x1F1FF; }
-
-/// Whether a chunk may begin or end at byte p (0 and size() always may):
-/// not inside a UTF-8 sequence, not before an extending code point, not
-/// after a zero-width joiner and not between two regional indicators. An
-/// approximation of extended grapheme clusters (UAX #29) that never
-/// splits a code point, a base from its combining marks, a joined emoji
-/// sequence or a flag; a run of flags stays together.
-bool cluster_boundary(std::string_view t, std::size_t p) noexcept {
-    if (p == 0 || p >= t.size()) return true;
-    if ((static_cast<unsigned char>(t[p]) & 0xC0) == 0x80) return false;
-    const char32_t here = decode_at(t, p).first;
-    if (extends_cluster(here)) return false;
-    // After a ZWJ (E2 80 8D) the next code point joins the cluster.
-    if (p >= 3 && t.substr(p - 3, 3) == "\xE2\x80\x8D") return false;
-    // A regional indicator is 4 bytes (F0 9F 87 xx).
-    return !(regional_indicator(here) && p >= 4 && regional_indicator(decode_at(t, p - 4).first));
-}
-
-} // namespace
 
 std::vector<TextChunk> DocumentChunker::chunk(
     std::string_view text, uint32_t source_index) const {
@@ -584,11 +532,11 @@ std::vector<TextChunk> DocumentChunker::chunk(
             if (ws > offset + config_.min_chunk_len) {
                 end = ws;
             } else {
-                while (end > offset && !cluster_boundary(text, end)) --end;
+                while (end > offset && !grapheme_boundary(text, end)) --end;
                 if (end == offset) {
                     // One cluster longer than chunk_size: keep it whole.
                     end = std::min(n, offset + config_.chunk_size);
-                    while (end < n && !cluster_boundary(text, end)) ++end;
+                    while (end < n && !grapheme_boundary(text, end)) ++end;
                 }
             }
         }
@@ -603,7 +551,7 @@ std::vector<TextChunk> DocumentChunker::chunk(
         if (end >= n) break;
         const std::size_t len = end - offset;
         std::size_t next = offset + (len > config_.chunk_overlap ? len - config_.chunk_overlap : len);
-        while (next < end && !cluster_boundary(text, next)) ++next;
+        while (next < end && !grapheme_boundary(text, next)) ++next;
         if (next <= offset) next = end;  // strictly advance
         offset = next;
     }
