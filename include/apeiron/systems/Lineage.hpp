@@ -257,15 +257,18 @@ struct Citation {
     std::optional<LineagePassage> passage;
     std::optional<LineageSource> source;
     /// For file sources read back: "matches", "changed", "missing", or
-    /// "unchecked" (not requested, in-memory, or a derived stream).
+    /// "unchecked" (not requested, in-memory, a per-row stream of CSV,
+    /// JSONL or JSON, or a PDF where pdftotext is unavailable). Markdown,
+    /// HTML and PDF streams are re-derived with the ingest's reader.
     std::string source_check = "unchecked";
 };
 
 [[nodiscard]] const char* citation_status_name(Citation::Status s) noexcept;
 
 /// Resolve an entity's citation against its current arena text. With
-/// `check_source`, a plain-text source file is read back and its digest
-/// compared to the recorded stream digest.
+/// `check_source`, a plain-text source file is read back, or a Markdown,
+/// HTML or PDF file re-extracted, and the digest compared to the recorded
+/// stream digest.
 [[nodiscard]] Citation cite(const LineageIndex& index, EntityId entity,
                             std::string_view arena_text, bool check_source = false);
 

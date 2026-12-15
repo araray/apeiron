@@ -476,9 +476,10 @@ Citation cite(const LineageIndex& index, EntityId entity, std::string_view arena
         c.detail = "arena text differs from the recorded passage (entity deleted or reused)";
     }
 
-    // Only a plain-text file is its own stream; other formats are
-    // extracted streams that cannot be re-derived from the path here.
-    if (check_source && c.source && !c.source->label.empty() && c.source->format == "plain") {
+    if (!check_source || !c.source || c.source->label.empty()) return c;
+    const std::string& fmt = c.source->format;
+    if (fmt == "plain") {
+        // A plain-text file is its own stream.
         std::ifstream in(c.source->label, std::ios::binary);
         if (!in) {
             c.source_check = "missing";
@@ -486,6 +487,27 @@ Citation cite(const LineageIndex& index, EntityId entity, std::string_view arena
             const std::string bytes((std::istreambuf_iterator<char>(in)), {});
             c.source_check =
                 core::to_hex(core::Sha256::of(bytes)) == c.source->sha256 ? "matches" : "changed";
+        }
+    } else if (fmt == "markdown" || fmt == "html" || fmt == "pdf") {
+        // One extracted stream per file: re-derive it with the reader the
+        // ingest used and compare digests. An extractor that cannot run
+        // here (no pdftotext) leaves the check "unchecked".
+        std::error_code ec;
+        if (!std::filesystem::exists(c.source->label, ec)) {
+            c.source_check = "missing";
+            return c;
+        }
+        const InputFormat f = fmt == "markdown" ? InputFormat::Markdown
+                            : fmt == "html"     ? InputFormat::HTML
+                                                : InputFormat::PDF;
+        auto streams = read_documents(c.source->label, f);
+        if (!streams) return c;
+        c.source_check = "changed";
+        for (const auto& s : *streams) {
+            if (core::to_hex(core::Sha256::of(s)) == c.source->sha256) {
+                c.source_check = "matches";
+                break;
+            }
         }
     }
     return c;
