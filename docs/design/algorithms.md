@@ -26,14 +26,20 @@ In the [sample](../examples/fieldnotes.jsonl), notes 0 and 1 have equal vectors.
 
 ## Prediction and reranking
 
-[Link prediction](../../src/systems/CannistraciHebb.cpp) scores two-hop candidates on the graph's simple projection: parallel links count once, self-loops are ignored, and each unordered non-adjacent pair is scored once. The score is the spec's `legacy_cn_v1`, which is not a reference CH3-L2 or CH3-L3 score. For a candidate pair `u, v`, let `C` be their common neighbors. Each `x` in `C` contributes
+[Link prediction](../../src/systems/LinkScores.cpp) scores candidate pairs on the graph's simple projection: parallel links count once, self-loops are ignored, predicted (`Hallucinated`) links are left out unless `support=all`, and each unordered non-adjacent pair is scored once. For a pair `u < v`, `P_h` is the set of simple paths from `u` to `v` with exactly `h` edges, and `C_h` is the union of their internal nodes. For an internal node `z`, `d_i(z)` counts its neighbors in `C_h` and `d_e(z)` its neighbors outside `C_h ∪ {u, v}`:
 
 ```text
-external(x) = max(0, degree(x) - count(C))
-score(u,v)  = sum over x in C of 1 / (1 + external(x))
+common_neighbors     |C2|
+resource_allocation  sum over z in C2 of 1 / d(z)
+legacy_cn_v1         sum over z in C2 of 1 / (1 + max(0, d(z) - |C2|))
+ch2_l2_v1            sum over z in C2 of (1 + d_i(z)) / (1 + d_e(z))
+ch3_l2_v1            sum over z in C2 of 1 / (1 + d_e(z))
+ch3_l3_v1            sum over paths (u,a,b,v) of 1 / sqrt((1 + d_e(a)) (1 + d_e(b)))
 ```
 
-Sums run in double precision in ascending `x` order. A shared neighbor with relatively few external links contributes more; on the path 0–1–2–3 the pair (0, 2) scores 0.5. The proposal list is the exact top `max` of the candidates meeting the cutoff, ordered by descending score and then ascending node IDs, and every worker count produces the same list. A work limit (`max_work`) cuts the scan at a whole source node and marks the result partial; a partial list is never inserted. `predict_and_insert` tags new links `Hallucinated`, with default weight 0.1, conductivity 0.5 and length `1 / (1 + score)`. The score is not itself the new edge weight.
+`C_3` collects the internal nodes of every path before any `d_e` is counted, so a node shared by several paths sees them all, and contributes once per path. Each ordered internal pair `(a, b)` counts once with the endpoints fixed. Sums run in double precision in canonical order: ascending `z`, or ascending `(a, b)`. `legacy_cn_v1` is rounded to single precision, as the original engine did. The spec's worked controls hold. On 0–1–2–3, (0, 2) scores 0.5 under legacy, 1 under CH3-L2 and 0 under CH3-L3, and (0, 3) scores 1 under CH3-L3, falling to 1/√2 once a leaf joins node 1. A diamond whose middle nodes are linked scores 2 under both CH3 forms; without that link, L3 drops to 0.
+
+The scan groups candidates by their smaller endpoint. Global candidates come from a walk of the method's length out of each source. Blocks of 64 sources go to workers, each source keeps its own bounded top-k, and the merge runs in source order, so the proposal list (descending score, ascending endpoints) is the same for every worker count. A work limit (`max_work`) cuts the scan at a whole source and marks the result partial; a partial list is never inserted. A pair with more paths than `max_paths` is not scored from a truncated family, which would change `C_h` and every `d_e`; it is counted incomplete instead. Two bounds are reported before scoring: the wedge count Σ C(d, 2) and the L3 estimate Σ over edges (d_a − 1)(d_b − 1). Each proposal keeps its strongest witness paths, and `explain_link` rebuilds the full record — every path, every internal node's counts and external neighbors — optionally with nodes or links excluded. The test suite checks all six methods against a separate brute-force enumerator, and checks `legacy_cn_v1` against the original engine ([CannistraciHebb.cpp](../../src/systems/CannistraciHebb.cpp), which the TUI automata still use). Applying a complete list tags new links `Hallucinated`, with default weight 0.1, conductivity 0.5 and length `1 / (1 + score)`. The score itself is not the new edge weight.
 
 **Why rerank?** Inserting a topical shortcut into the navigation index would change the search paths used for unrelated queries. [GraphReranker](../../include/apeiron/core/GraphReranker.hpp) instead changes the ordering of an already retrieved candidate set.
 

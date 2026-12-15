@@ -46,7 +46,17 @@ NEAREST 0 k=5
 STATS
 ```
 
-On the field notes the top three were 2–10 (score 2.5), 5–7 and 4–6, from 28 candidates. Ocean spray (2) and ice crystals in a cloud (10) are not adjacent but share several neighbors, each with few links outside the pair's neighborhood. The score reflects graph structure, not meaning: read both passages before keeping the link. An inserted edge does not change `NEAREST` ranks by default: predicted links earn no rerank bonus. To study the earlier feedback loop, set `query.graph_rerank_predicted_bonus = 1.0`. A candidate then has to be close enough to benefit. Compare with a fresh session using `query.graph_rerank_weight = 0.0`. Hold the corpus, graph width and prediction sequence fixed.
+On the field notes the top three are 2–10 (score 2.0), 2–5 and 5–8, from 22 candidates; the text table names a witness for each (`via 9`). Ocean spray (2) and ice crystals in a cloud (10) are not adjacent but share three neighbors, each with few links outside the pair's neighborhood.
+
+Other scores ask different questions, and `apply=false` compares them without changing the graph:
+
+```sql
+PREDICT method=ch3_l2_v1 max=3 apply=false
+PREDICT method=ch3_l3_v1 max=3 apply=false
+EXPLAIN LINK 2 10 method=ch3_l2_v1
+```
+
+`ch3_l2_v1` puts 2–5, 2–10 and 5–8 level at 1.5. `ch3_l3_v1` reads paths of length three and ranks 2–3 first (4.71 over five paths), then 2–10 (4.0). `EXPLAIN LINK` shows why 2–10 has 1.5 under CH3-L2: each of its three common neighbors 0, 1 and 9 has one external neighbor (3, 3 and 8), so each contributes 1/2. Add `exclude_nodes="9"` to see the score without that witness. The score reflects graph structure, not meaning: read both passages before keeping the link. An inserted edge does not change `NEAREST` ranks by default: predicted links earn no rerank bonus. To study the earlier feedback loop, set `query.graph_rerank_predicted_bonus = 1.0`. A candidate then has to be close enough to benefit. Compare with a fresh session using `query.graph_rerank_weight = 0.0`. Hold the corpus, graph width and prediction sequence fixed.
 
 ## 3. Compare two definitions of a group
 

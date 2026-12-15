@@ -22,7 +22,8 @@ These use a demo graph. To work with your own index, use `aprn cql -f FILE 'STAT
 | [SELECT](#select) | Graph or latest Mapper result | No change |
 | [SEARCH](#search) | Quoted text, embedder and HNSW | No change |
 | [NEAREST](#nearest) | Node and graph, optionally HNSW | No change |
-| [PREDICT](#predict) | Graph | New predicted edges |
+| [PREDICT](#predict) | Graph | New predicted edges, or proposals only (`apply=false`) |
+| [EXPLAIN LINK](#explain-link) | Graph | One pair's score with every path and external neighbor |
 | [PATHFIND](#pathfind) | Two nodes | Updated conductivities and eligible path tags |
 | [COMMUNITY](#community) | Graph | Community labels when a label vector is attached |
 | [MAPPER](#mapper) | Graph | Latest clusters |
@@ -147,11 +148,41 @@ Default `k=5`. A session uses the selected node's vector, excludes self and retu
 ```sql
 PREDICT threshold=0.2 max=3
 PREDICT threshold=0.2 support=all
-SELECT * FROM edges WHERE type = "Hallucinated"
+PREDICT method=ch3_l2_v1 max=10 apply=false
+PREDICT method=ch3_l3_v1 universe=local seeds="4,17" apply=false
+PREDICT method=ch3_l3_v1 universe=rerank pairs="0-3,2-9" apply=false
 ```
 
-Defaults `threshold=0.1` and `max=1000`; `max_work` is unlimited unless given. The score is `legacy_cn_v1`, a common-neighbor sum with a Cannistraci-Hebb-style external-degree discount, and the message names it; it is not a reference CH3 score, and values above 1 are normal. Every candidate pair is examined, and `max` keeps the exact top `max` at or above the inclusive cutoff, ordered by score, then by the smaller node IDs. `max=0` examines nothing and inserts nothing. `max_work=N` stops before the source whose candidates would take the count past N: the first line then reads `[partial]`, names the first unexamined source, and nothing is inserted, because the list is not a global top `max`. Only evidence is scored: predicted (`Hallucinated`) edges are left out of the graph a scan reads, so one prediction never supports another, and running `PREDICT` again over unchanged evidence proposes the same pairs with the same scores and inserts nothing new (`Links inserted: 0`). `support=all` is the older recursive mode, where earlier predictions count as support; repeated on a path of 12 nodes it reaches the complete graph. The first line names the mode (`support=evidence` or `support=all`). A complete run inserts its new proposals into the session's working graph; `apply=false` is the pure form, which reports the proposals and changes nothing. They are not saved to the arena, even when a later write such as `UPDATE … SET NOTE` or `LINK` runs in the same `--write` session. A predicted link is a suggestion for inspection. A run cancelled or past `query.deadline_ms` reads `[stopped]`, fails, and proposes and inserts nothing.
+Proposes links between non-adjacent nodes from the paths that join them, on the graph's simple projection: parallel links count once, self-loops are ignored, and each unordered pair is scored once. `method=` chooses the score (spec Part 09). Each one is a sum over the internal nodes `z` of the paths of length two (`C₂`, the common neighbors) or, for `ch3_l3_v1`, over the paths `u–a–b–v` of length three. `d(z)` is a node's degree; `d_i(z)` counts its neighbors among the internal nodes and `d_e(z)` its neighbors outside them and outside `u`, `v`.
 
+| `method=` | Score |
+|---|---|
+| `legacy_cn_v1` (default) | Σ 1/(1 + max(0, d(z) − \|C₂\|)) |
+| `common_neighbors` | \|C₂\| |
+| `resource_allocation` | Σ 1/d(z) |
+| `ch2_l2_v1` | Σ (1 + d_i(z))/(1 + d_e(z)) |
+| `ch3_l2_v1` | Σ 1/(1 + d_e(z)) |
+| `ch3_l3_v1` | Σ over paths 1/√((1 + d_e(a))(1 + d_e(b))) |
+
+For L3, `d_e` is taken against the internal nodes of **all** the pair's paths, and a node on several paths counts on each. `legacy_cn_v1` is the older common-neighbor score with an external-degree discount; it is not a reference CH score, and it is computed in single precision as before. Scores above 1 are normal, and thresholds are specific to each method. On the path 0–1–2–3, the pair (0,3) scores 1 under `ch3_l3_v1` and 0 under `ch3_l2_v1`.
+
+Defaults: `threshold=0.1` for `legacy_cn_v1` and 0 for the other methods; `max=1000`; `max_work` unlimited. A pair is eligible when its score is positive and at or above the inclusive threshold. `max` keeps the exact top `max`, ordered by score, then by the smaller node IDs, the same for any number of workers. `max=0` examines nothing and inserts nothing. `max_work=N` stops before the source whose candidates would take the count past N. The first line then reads `[partial]` and names the first unexamined source, and nothing is inserted, because the list is not a global top `max`.
+
+`universe=` chooses the pairs examined. `global` (default) means every non-adjacent pair joined by a path of the method's length. `local` keeps the pairs with an endpoint in `seed_node=N` or `seeds="a,b"`. `rerank` scores only the listed `pairs="a-b,c-d"`, and an adjacent listed pair is not a candidate. Seeds and pairs are refused with another universe. `max_paths=N` marks a pair with more than N paths incomplete. It is reported and never proposed, rather than scored from part of its paths, which would change `d_e`.
+
+Each proposal carries its path count, its internal-node count and its strongest witness paths (`witnesses=N`, default 3): `[u, z, v]` or `[u, a, b, v]`, largest contribution first. The text table shows `paths=` and the top witness as `via 3` or `via 1-2`. The structured result also gives `universe`, `wedge_estimate` (Σ C(d, 2), the bound for paths of length two), `l3_estimate` (Σ over edges (d_a − 1)(d_b − 1)) and `incomplete_pairs`. [`EXPLAIN LINK`](#explain-link) shows how one pair's score was computed.
+
+Only evidence is scored. Predicted (`Hallucinated`) edges are left out of the graph a scan reads, so one prediction never supports another. Running `PREDICT` again over unchanged evidence proposes the same pairs with the same scores and inserts nothing new (`Links inserted: 0`). `support=all` is the older recursive mode, in which earlier predictions count as support; repeated on a path of 12 nodes, it reaches the complete graph. The first line names the method and the mode (`support=evidence` or `support=all`). A complete run inserts its new proposals into the session's working graph. `apply=false` is the pure form: it reports the proposals, changes nothing, and needs no effect permission. Inserted links are not saved to the arena, even when a later write such as `UPDATE … SET NOTE` or `LINK` runs in the same `--write` session. A predicted link is a suggestion for inspection. A run cancelled or past `query.deadline_ms` reads `[stopped]`, fails, and proposes and inserts nothing.
+
+### EXPLAIN LINK
+
+```sql
+EXPLAIN LINK 0 3 method=ch3_l3_v1
+EXPLAIN LINK 0 3 method=ch3_l3_v1 exclude_nodes="4"
+EXPLAIN LINK 0 3 exclude_edges="1-2"
+```
+
+The complete record behind one pair's score (spec LNK-03). Default `method=ch3_l2_v1`. For each internal node it lists the degree, `d_i` and `d_e`, and which neighbors counted as external. It then lists every path in canonical order and its contribution: per path for L3, per internal node for the L2 methods. Together these are enough to recompute the score by hand. `exclude_nodes=` and `exclude_edges=` drop nodes or links from the projection and recompute the whole family, so you can see whether removing a witness changes the decision. The result then also gives `baseline_score`, the score without the exclusions. An endpoint cannot be excluded. A pair that is already linked is reported as not a candidate. `support=all` counts predicted edges, as in `PREDICT`. Read-only. `EXPLAIN` is not reserved; dialect 1 accepts only `EXPLAIN LINK`.
 ### PATHFIND
 
 ```sql
@@ -367,6 +398,7 @@ aggregate     = ("COUNT" | "AVG" | "SUM" | "MIN" | "MAX")
 target_word   = "nodes" | "edges" | "clusters"
 source        = "graph" | "nodes" | "edges" | "clusters"
 predict       = "PREDICT" {named_arg}
+explain_link  = "EXPLAIN" "LINK" integer integer {named_arg}
 pathfind      = "PATHFIND" integer "TO" integer {named_arg}
 nearest       = "NEAREST" integer {named_arg}
 mapper        = "MAPPER" {named_arg}

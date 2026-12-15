@@ -29,6 +29,8 @@ embed="python3 docs/examples/terms.py"
 | Find strong links | `SELECT * FROM edges WHERE weight >= 0.8` |
 | Trace a route | `PATHFIND 0 TO 7 iterations=400 eta=0.2` |
 | Add proposals | `PREDICT threshold=0.2 max=3` |
+| Score with a CH model, change nothing | `PREDICT method=ch3_l3_v1 max=10 apply=false` |
+| Show why a pair scored | `EXPLAIN LINK 0 3 method=ch3_l3_v1` |
 | Review them | `SELECT * FROM edges WHERE type = "Hallucinated"` |
 | Compute a partition | `COMMUNITY seed=7` |
 | Inspect a group | `SELECT * FROM nodes WHERE community = 0` |
