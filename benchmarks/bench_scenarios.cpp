@@ -117,14 +117,29 @@ std::atomic<uint32_t> g_arena_counter{0};
 
 } // namespace
 
+/// The arena and every companion it may acquire. Names repeat when a pid
+/// is reused, so a companion left by an earlier process (a lineage ledger
+/// above all, which refuses an append to an arena it does not describe)
+/// is removed before use as well as after.
+static void remove_arena_files(const std::filesystem::path& path) {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    for (const char* suffix : {".lineage.jsonl", ".lock", ".log", ".assertions.jsonl",
+                               ".proposals.jsonl", ".map.jsonl"}) {
+        std::filesystem::path c = path;
+        c += suffix;
+        std::filesystem::remove(c, ec);
+    }
+}
+
 TempArenaFile::TempArenaFile() {
     auto tmp = std::filesystem::temp_directory_path();
     path_ = tmp / ("aprn_bench_" + std::to_string(::getpid()) + "_" +
                    std::to_string(g_arena_counter.fetch_add(1u)) + ".aprn");
-    std::filesystem::remove(path_);
+    remove_arena_files(path_);
 }
 
-TempArenaFile::~TempArenaFile() { std::filesystem::remove(path_); }
+TempArenaFile::~TempArenaFile() { remove_arena_files(path_); }
 
 // ---- TempSocketPath ----------------------------------------------------------
 
