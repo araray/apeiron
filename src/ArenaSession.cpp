@@ -1384,8 +1384,9 @@ ArenaSession::prepare_append(std::string_view op,
             " deleted row(s) leave a gap), and the rows this adds must keep "
             "the ids a contiguous 0..N-1 range" +
             (rows ? " (it adds " + std::to_string(*rows) + ")" : std::string{}) +
-            ". Nothing was written. To add to this corpus, ingest its sources "
-            "and the new input into a new arena.");
+            ". Nothing was written. To add to this corpus, compact it into a "
+            "new arena first (aprn compact SOURCE DESTINATION), which closes the "
+            "gaps and writes an old-to-new id map.");
     }
     entities.reorder_free_ids_lowest_first();
     return {};

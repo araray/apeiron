@@ -356,6 +356,7 @@ add_library(apeiron_core_obj OBJECT
     # Phase 5: Data Pipeline (Ingestion)
     src/systems/Ingest.cpp
     src/systems/Lineage.cpp
+    src/systems/Compact.cpp
     # T2-06: schema discovery
     src/systems/SchemaDiscoverer.cpp
     # T2-11: curation commands

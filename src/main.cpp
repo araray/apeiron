@@ -12,6 +12,7 @@
 #include "apeiron/ConfigKeys.hpp"
 #include "apeiron/util/Json.hpp"
 #include "apeiron/core/GraphQuality.hpp"
+#include "apeiron/systems/Compact.hpp"
 #include "apeiron/systems/GraphComparison.hpp"
 #include "apeiron/core/Interrupt.hpp"
 #include "apeiron/core/SearchHarness.hpp"
@@ -121,6 +122,7 @@ void print_usage() {
       << "  aprn recall <path> [-k N] [--ef A,B]  Index recall vs exact search\n"
       << "  aprn graph info|build <path>          Inspect or commit the stored graph\n"
       << "  aprn doctor [path] [--json]           Build, host, configuration and arena report\n"
+      << "  aprn compact <src> <dst> [--json]     Copy live rows densely into a new arena (closes gaps)\n"
       << "  aprn graph-quality <path> [-k N] [--samples N] [--seed S] [--json]\n"
       << "                     [--graph-k N] [--top N] [--compare-max N]\n"
       << "                                         Graph structure and sampled row quality\n"
@@ -1107,6 +1109,77 @@ apeiron::ArenaSession::Options session_options_from(
 /// this build is, what the host permits, the effective configuration with
 /// where each value came from, and — given an arena — its format, epoch,
 /// graph source and companions. Read-only; derives nothing.
+/// `aprn compact SRC DST [--json]` (spec ING-04 "Repair gaps", T16):
+/// copy SRC's live rows densely into the new arena DST, rebuild its index
+/// with the configured recipe, restore curated relations and fields, and
+/// write the old-to-new map beside DST. SRC is never written.
+int cmd_compact(int argc, char *argv[], const std::string &config_path) {
+  std::vector<std::string> positional;
+  bool json_out = false;
+  for (int i = 2; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--json") {
+      json_out = true;
+    } else if (arg == "--config" && i + 1 < argc) {
+      ++i;
+    } else if (!arg.empty() && arg[0] != '-') {
+      positional.push_back(arg);
+    } else {
+      positional.clear();
+      break;
+    }
+  }
+  if (positional.size() != 2) {
+    std::cerr << "Usage: aprn compact SOURCE DESTINATION [--json] [--config FILE]\n";
+    return 1;
+  }
+  auto cfg = load_config(config_path);
+  apeiron::systems::IngestConfig icfg;
+  icfg.graph_k = static_cast<uint32_t>(std::max(0, cfg.get<int>("ingest.graph_k", 10)));
+  icfg.threads = static_cast<uint32_t>(std::max(1, cfg.get<int>("ingest.threads", 1)));
+  icfg.hnsw.M = static_cast<uint16_t>(cfg.get<int>("hnsw.M", 16));
+  icfg.hnsw.ef_construction = static_cast<uint16_t>(cfg.get<int>("hnsw.ef_construction", 200));
+  icfg.hnsw.max_layers = static_cast<uint8_t>(cfg.get<int>("hnsw.max_layers", 6));
+  icfg.hnsw.seed = static_cast<uint64_t>(cfg.get<int64_t>("hnsw.seed", 42));
+  if (!hnsw_config_ok(icfg.hnsw, apply_hnsw_selection(cfg, icfg.hnsw))) return 1;
+
+  auto report = apeiron::systems::compact_arena(positional[0], positional[1], icfg);
+  if (!report) {
+    std::cerr << "Error: " << report.error() << "\n";
+    return 1;
+  }
+  const auto map_path = apeiron::systems::compact_map_path(positional[1]).string();
+  if (json_out) {
+    apeiron::util::JsonWriter w;
+    w.begin_object();
+    w.key("source"); w.value(positional[0]);
+    w.key("destination"); w.value(positional[1]);
+    w.key("rows"); w.value(static_cast<uint64_t>(report->rows.size()));
+    w.key("gaps"); w.value(report->gaps);
+    w.key("relations_restored"); w.value(report->relations_restored);
+    w.key("relations_rederived"); w.value(report->relations_rederived);
+    w.key("tags_restored"); w.value(report->tags_restored);
+    w.key("notes_restored"); w.value(report->notes_restored);
+    w.key("producer"); w.value(report->producer);
+    w.key("model"); w.value(report->model);
+    w.key("map"); w.value(map_path);
+    w.end_object();
+    std::cout << w.take() << "\n";
+  } else {
+    std::cout << "Compacted " << report->rows.size() << " live rows (" << report->gaps
+              << " gap(s) closed) into " << positional[1] << "\n"
+              << "  Curated relations restored: " << report->relations_restored << "\n"
+              << "  Derived relations rebuilt:  " << report->relations_rederived
+              << " in the source (recomputed from the rows, not copied)\n"
+              << "  Tags restored:  " << report->tags_restored << " rows\n"
+              << "  Notes restored: " << report->notes_restored << "\n"
+              << "  Profile:        " << report->producer
+              << (report->model.empty() ? "" : " / " + report->model) << "\n"
+              << "  Old-to-new map: " << map_path << "\n";
+  }
+  return 0;
+}
+
 int cmd_doctor(int argc, char *argv[], const std::string &config_path) {
   std::string arena_path;
   bool json_out = false;
@@ -1751,7 +1824,8 @@ std::optional<IngestTarget> inspect_ingest_target(
               "re-ingest into " + arena_path +
               " refused: live entity ids are not a contiguous 0..N-1 "
               "range, so the merge that makes re-ingest safe cannot repack "
-              "the canonical vector block";
+              "the canonical vector block. Compact it first: aprn compact " +
+              arena_path + " DESTINATION";
           break;
         }
       }
@@ -5064,6 +5138,9 @@ int main(int argc, char *argv[]) {  if (argc < 2) {
   }
   if (cmd == "graph") {
     return cmd_graph(argc, argv, global_config_path);
+  }
+  if (cmd == "compact") {
+    return cmd_compact(argc, argv, global_config_path);
   }
   if (cmd == "doctor") {
     return cmd_doctor(argc, argv, global_config_path);
