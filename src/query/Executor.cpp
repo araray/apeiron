@@ -16,6 +16,7 @@
 #include "apeiron/util/Json.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <charconv>
 #include <filesystem>
 #include <fstream>
@@ -1555,10 +1556,33 @@ QueryResult Executor::execute_admitted(const Statement& stmt) {
     }, stmt);
 }
 
+/// Plan-work refusal (spec CQL-02): the estimate is made before the
+/// statement runs; nothing is computed when it is over the limit.
+std::optional<QueryResult> Executor::plan_over(uint64_t work, const char* what) const {
+    const uint64_t cap = ctx_.limits.max_plan_work;
+    if (cap == 0 || work <= cap) return std::nullopt;
+    QueryResult r{.success = false,
+                  .message = std::string(what) + " would do about " + std::to_string(work) +
+                             " units of work; the plan limit is " + std::to_string(cap) +
+                             " (query.max_plan_work); nothing was computed",
+                  .data = {}, .status = Status::Limit};
+    r.error = QueryError{.stage = "plan",
+                         .expected = "at most " + std::to_string(cap) + " units of work",
+                         .hint = "narrow the statement (fewer iterations, algorithm=bh for "
+                                 "LAYOUT) or raise query.max_plan_work"};
+    return r;
+}
+
 QueryResult Executor::exec_select(const SelectStmt& stmt) {
     if (!ctx_.graph) return QueryResult{.success = false, .message = "No graph loaded", .data = {}, .status = Status::Unavailable};
     auto& g = *ctx_.graph;
 
+    if (auto over = plan_over(stmt.source == SelectSource::Edges
+                                  ? g.num_edges() + g.num_suppressed()
+                                  : g.num_nodes(),
+                              "SELECT")) {
+        return *over;
+    }
     if (stmt.source == SelectSource::Nodes || stmt.source == SelectSource::Graph) {
         std::vector<NodeRow> rows;
         for (uint32_t i = 0; i < g.num_nodes(); ++i) {
@@ -2644,6 +2668,10 @@ QueryResult Executor::exec_match(const MatchStmt& stmt) {
     // lower endpoint first (the SELECT FROM edges rule).
     // A typed pattern also reaches relations that a higher-precedence
     // relation on the same arc suppresses (spec v1.1 GRA-01: they coexist).
+    if (auto over = plan_over(g.num_edges() + (stmt.has_type ? g.num_suppressed() : 0),
+                              "MATCH")) {
+        return *over;
+    }
     std::vector<EdgeRow> rows;
     const auto consider = [&](uint32_t src, const core::HalfEdge& e, bool visible) {
         if (!stmt.directed && !lists_arc(g, src, e)) return;
@@ -2871,6 +2899,16 @@ QueryResult Executor::exec_layout(const LayoutStmt& stmt) {
                            .message = "Need at least 1 node for layout", .data = {}};
     }
 
+    {
+        // Each iteration: repulsion over all pairs (exact) or a quadtree
+        // walk (Barnes-Hut), plus one pass over the arcs. Saturating.
+        const auto n = static_cast<unsigned __int128>(g.num_nodes());
+        unsigned __int128 per = stmt.barnes_hut ? n * (std::bit_width(g.num_nodes()) + 1) : n * n;
+        per += g.num_edges();
+        const unsigned __int128 total = per * static_cast<unsigned __int128>(stmt.iterations);
+        const uint64_t work = total > UINT64_MAX ? UINT64_MAX : static_cast<uint64_t>(total);
+        if (auto over = plan_over(work, "LAYOUT")) return *over;
+    }
     ui::ForceLayoutParams params;
     params.iterations = stmt.iterations;
     // algorithm=bh selects Barnes-Hut repulsion (theta= value or the

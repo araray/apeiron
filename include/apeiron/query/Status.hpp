@@ -48,7 +48,7 @@ enum class Status : int8_t {
 
 /// Where a statement was refused.
 struct QueryError {
-    std::string stage{};    ///< "parse", "authorize" or "execute"
+    std::string stage{};    ///< "parse", "authorize", "limits", "plan" or "execute"
     uint32_t begin = 0;     ///< Byte range [begin, end) in the statement (parse stage)
     uint32_t end = 0;
     uint32_t line = 0;      ///< 1-based; 0 when no position applies

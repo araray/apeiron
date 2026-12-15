@@ -276,6 +276,13 @@ struct QueryLimits {
     uint32_t max_tokens = 100'000;            ///< Lexical tokens per statement
     uint32_t max_rows = 1'000'000;            ///< Rows a statement may ask for or return
     uint32_t max_ast_depth = kMaxConditionDepth;  ///< Parenthesized WHERE nesting
+    /// Plan work (spec CQL-02): an estimate made before a statement runs —
+    /// nodes or arcs a SELECT or MATCH scans, iterations x (n^2 exact or
+    /// n log n Barnes-Hut, plus arcs) for LAYOUT. A statement over it is
+    /// refused with status limit. 0 = none. Operators with their own work
+    /// caps (PREDICT max_work, HOMOLOGY budgets, PATHFIND iterations) keep
+    /// those.
+    uint64_t max_plan_work = 4'000'000'000ULL;
 };
 
 struct ExecutorContext {
@@ -620,6 +627,8 @@ private:
     [[nodiscard]] QueryResult exec_snapshot_export(const SnapshotExportStmt& stmt);
     [[nodiscard]] QueryResult exec_subgraph(const SubgraphStmt& stmt);
     [[nodiscard]] QueryResult exec_layout(const LayoutStmt& stmt);
+    /// The refusal for a plan estimate over limits.max_plan_work, if any.
+    [[nodiscard]] std::optional<QueryResult> plan_over(uint64_t work, const char* what) const;
     [[nodiscard]] QueryResult exec_load(const LoadStmt& stmt);
     [[nodiscard]] QueryResult exec_link(const LinkStmt& stmt);
     [[nodiscard]] QueryResult exec_unlink(const UnlinkStmt& stmt);
