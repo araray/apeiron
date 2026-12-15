@@ -82,6 +82,7 @@ An attached HNSW index uses the persisted header. Rebuild into a fresh arena to 
 | `query.max_statement_bytes` | 65536 | Statement text size; a longer statement is refused with status `limit` before parsing. 0 means none |
 | `query.max_tokens` | 100000 | Lexical tokens per statement; refused with status `limit` past it. 0 means none |
 | `query.max_ast_depth` | 64 | Deepest parenthesized `WHERE` nesting; deeper is refused with status `limit`. 0, or anything above 1024, means 1024: the parser recursion stays bounded |
+| `query.max_plan_work` | 4000000000 | Estimated work a `SELECT`, `MATCH` or `LAYOUT` may plan: rows or arcs scanned, or for `LAYOUT` iterations × (n² exact, n log n Barnes-Hut, plus arcs). Over it the statement is refused with status `limit` at stage `plan` before it runs. 0 means none |
 | `tui.command_history_lines` | 4 | Recent history entries, minimum 1. Prompts and responses are separate entries. |
 | `tui.refresh_rate_ms` | 16 | Dashboard redraw interval in milliseconds (`tui` and the shell's `:tui`) |
 

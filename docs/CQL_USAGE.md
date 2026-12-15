@@ -427,6 +427,8 @@ Size limits are checked before a statement is parsed or run, and nothing runs wh
 
 Returned rows are limited too. A row list longer than `query.max_rows`, such as `SELECT * FROM nodes` on a large graph, comes back cut to that many with status `partial` and the total in the message. A `SUBGRAPH` or `LAYOUT` result over it is refused with status `limit` at stage `execute`, since cutting it would leave edges without their nodes. A setting of 0 turns a limit off.
 
+Plan work is limited as well. Before a `SELECT`, `MATCH` or `LAYOUT` runs, its work is estimated from the graph: nodes or arcs scanned, and for `LAYOUT` the iterations times the repulsion pairs (n² exact, about n log n with `algorithm=bh`) plus the arcs. An estimate above `query.max_plan_work` (4,000,000,000 in both cases) is refused with status `limit` at stage `plan`, and nothing is computed. The hint suggests fewer iterations or `algorithm=bh`. Operators with their own work caps keep them: `PREDICT max_work=`, the `HOMOLOGY` budgets and `PATHFIND` iterations.
+
 Embedders change the first three through `ExecutorContext::limits` (0 disables one). The depth bound is fixed: it protects the parser's stack.
 
 `aprn cql --json`, Python's `QueryResult.status` and `.error`, and the C and Rust sessions' JSON all carry these fields. Branch on them; message text may change.
