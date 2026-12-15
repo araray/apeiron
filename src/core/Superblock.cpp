@@ -6,6 +6,7 @@
 #include "apeiron/core/Superblock.hpp"
 
 #include <chrono>
+#include <random>
 #include <cstring>
 
 namespace apeiron::core {
@@ -77,6 +78,7 @@ void init_superblock(Superblock &sb, uint64_t capacity,
 
   sb.magic = kArenaMagic;
   sb.version = kArenaVersion;
+  assign_arena_id(sb);
 
   // Creation timestamp
   auto now = std::chrono::system_clock::now();
@@ -156,6 +158,30 @@ uint64_t superblock_checksum(const Superblock &sb) noexcept {
     hash = (hash ^ bytes[i]) * kFnvPrime;
   }
   return hash;
+}
+
+void assign_arena_id(Superblock &sb) {
+  std::random_device rd;
+  bool zero = true;
+  while (zero) {
+    for (std::size_t i = 0; i < sizeof(sb.arena_id); i += 4) {
+      const uint32_t r = rd();
+      std::memcpy(sb.arena_id + i, &r, 4);
+    }
+    for (uint8_t b : sb.arena_id) zero = zero && b == 0;
+  }
+}
+
+std::string arena_id_hex(const Superblock &sb) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  bool zero = true;
+  for (uint8_t b : sb.arena_id) {
+    zero = zero && b == 0;
+    out += kHex[b >> 4];
+    out += kHex[b & 0xF];
+  }
+  return zero ? std::string{} : out;
 }
 
 } // namespace apeiron::core

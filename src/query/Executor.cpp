@@ -1160,6 +1160,10 @@ std::string QueryResult::format_json() const {
         w.key("generation");
         w.value(generation);
     }
+    if (!arena.empty()) {  // ID-04: the arena the references belong to
+        w.key("arena");
+        w.value(arena);
+    }
     w.key("status");  // S1-13: branch on this, never on message text
     // A failure that never went through Executor::run/execute carries no
     // classification; it is reported as a defect rather than as success.
@@ -1423,6 +1427,7 @@ QueryResult Executor::execute(const Statement& stmt) {
     const uint64_t operation = ++operations_;
     QueryResult result = execute_admitted(stmt);
     result.generation = generation;
+    result.arena = ctx_.arena_id;
     if (result.success) cap_returned_rows(result);
     classify(result, operation);
     return result;

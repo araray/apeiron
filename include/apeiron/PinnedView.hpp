@@ -109,6 +109,7 @@ public:
         /// session had no metadata accessor.
         std::vector<std::string> metadata;
         bool has_metadata = false;
+        std::string arena_id;  ///< The arena's identity (spec ID-04); empty when unassigned
     };
 
     explicit PinnedView(std::shared_ptr<Data> data) : data_(std::move(data)) {}

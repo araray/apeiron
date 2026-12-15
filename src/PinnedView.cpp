@@ -69,6 +69,7 @@ query::ExecutorContext PinnedView::read_context() const
         return it == d->to_node.end() ? core::kInvalidNode : it->second;
     };
     ctx.generation = [d] { return d->identity.generation; };
+    ctx.arena_id = d->arena_id;
     return ctx;
 }
 

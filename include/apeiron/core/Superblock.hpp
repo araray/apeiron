@@ -25,6 +25,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace apeiron::core {
 
@@ -109,9 +110,17 @@ struct alignas(64) Superblock {
     // whole and ignore the field.
     uint64_t lineage_digest;
 
+    // ---- Arena identity (spec ID-04) ----------------------------------------
+    // 128 random bits drawn when the arena is created; a legacy file (all
+    // zero) is assigned one on its first writable session open. A reference
+    // made outside a view is (arena identity, generation, entity,
+    // incarnation): the identity tells two arenas apart even when their
+    // entity ids and incarnations coincide. Copies of the file share it.
+    uint8_t arena_id[16];
+
     // ---- Reserved (padding to fill 4096 bytes) ----------------------------
-    // 16 + 24 + 96 + 16 + 8 + 32 + 24 + 8 + 8 = 232
-    uint8_t reserved[4096 - 232];
+    // 16 + 24 + 96 + 16 + 8 + 32 + 24 + 8 + 8 + 16 = 248
+    uint8_t reserved[4096 - 248];
 };
 
 static_assert(sizeof(Superblock) == 4096,
@@ -132,6 +141,14 @@ static_assert(offsetof(Superblock, sb_flags) == 220,
               "sb_flags must live at byte offset 220");
 static_assert(offsetof(Superblock, lineage_digest) == 224,
               "lineage_digest must live at byte offset 224 (former reserved space)");
+static_assert(offsetof(Superblock, arena_id) == 232,
+              "arena_id must live at byte offset 232 (former reserved space)");
+
+/// Draw a fresh nonzero arena identity into sb.arena_id.
+void assign_arena_id(Superblock& sb);
+
+/// The arena identity as 32 lowercase hex digits; empty when unassigned.
+[[nodiscard]] std::string arena_id_hex(const Superblock& sb);
 
 // ---- Superblock flags (sb_flags) --------------------------------------------
 //

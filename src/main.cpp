@@ -1272,6 +1272,7 @@ int cmd_doctor(int argc, char *argv[], const std::string &config_path) {
     bool lineage = false, provenance = false;
     uint64_t lineage_bytes = 0, provenance_lines = 0;
     uint64_t lineage_bound = 0;  // superblock lineage_digest (0 = unbound)
+    std::string arena_id;        // superblock arena_id (empty = unassigned, legacy)
     std::string lineage_binding = "unbound";  // bound | mismatch | unbound
   } arena;
   if (!arena_path.empty()) {
@@ -1294,6 +1295,7 @@ int cmd_doctor(int argc, char *argv[], const std::string &config_path) {
           arena.format_version = sb.version;
           arena.epoch = sb.sb_epoch;
           arena.lineage_bound = sb.lineage_digest;
+          arena.arena_id = apeiron::core::arena_id_hex(sb);
           arena.dim = sb.embedding_dim;
           arena.live = sb.entity_count;
           arena.capacity = sb.entity_capacity;
@@ -1307,6 +1309,7 @@ int cmd_doctor(int argc, char *argv[], const std::string &config_path) {
         arena.format_version = sb.version;
         arena.epoch = sb.sb_epoch;
         arena.lineage_bound = sb.lineage_digest;
+        arena.arena_id = apeiron::core::arena_id_hex(sb);
         arena.dim = session->embed_dim();
         arena.live = sb.entity_count;
         arena.capacity = sb.entity_capacity;
@@ -1407,6 +1410,7 @@ int cmd_doctor(int argc, char *argv[], const std::string &config_path) {
         w.key("lineage_companion"); w.value(arena.lineage);
         w.key("lineage_bytes");    w.value(arena.lineage_bytes);
         w.key("lineage_binding");  w.value(arena.lineage_binding);
+        w.key("arena_id");         w.value(arena.arena_id);
         w.key("provenance_log");   w.value(arena.provenance);
         w.key("provenance_lines"); w.value(arena.provenance_lines);
       }
@@ -1462,6 +1466,10 @@ int cmd_doctor(int argc, char *argv[], const std::string &config_path) {
     }
     std::cout << "  Format v" << arena.format_version << ", epoch "
               << arena.epoch << ", dimension " << arena.dim << "\n"
+              << "  Identity: "
+              << (arena.arena_id.empty() ? std::string("unassigned (legacy; a writable open assigns one)")
+                                         : arena.arena_id)
+              << "\n"
               << "  Entities: " << arena.live << " live of " << arena.capacity
               << "; index nodes " << arena.index_nodes << " ("
               << arena.dead_index_nodes << " retired)\n"

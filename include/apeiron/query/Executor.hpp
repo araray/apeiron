@@ -220,6 +220,12 @@ struct QueryResult {
     /// ARC-01); 0 when the context does not track one.
     uint64_t generation = 0;
 
+    /// Identity of the arena the statement read (spec ID-04), 32 hex
+    /// digits; empty when the context has none. With `generation` and a
+    /// row's `E@I` reference it makes the full (arena, generation, entity,
+    /// incarnation) reference a caller can hold outside the view.
+    std::string arena{};
+
     /// Outcome or error class (spec S1-13): what a client branches on.
     /// Executor::run/execute always set it; `success` mirrors
     /// status_ok(status) for v1 callers.
@@ -421,6 +427,10 @@ struct ExecutorContext {
     /// at admission and stamped on QueryResult::generation. Sessions and
     /// pinned views set it; unset leaves results at 0 ("unknown").
     std::function<uint64_t()> generation;
+
+    /// The arena's identity, 32 hex digits (spec ID-04), stamped on
+    /// QueryResult::arena; empty when the context has none.
+    std::string arena_id;
 
     /// Graph-structure rerank weight for NEAREST (T1B-11 CH→HNSW feedback
     /// loop): adjusted score = distance − weight·bonus(edge type from

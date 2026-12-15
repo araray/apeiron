@@ -85,6 +85,12 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
         return std::nullopt;
     }
 
+    // Identity (spec ID-04): a legacy file has none; a writable open
+    // assigns one so references into it can name their arena.
+    if (!options.read_only && core::arena_id_hex(session.arena_->superblock()).empty()) {
+        core::assign_arena_id(session.arena_->superblock());
+        session.arena_->flush();
+    }
     const auto& sb = session.arena_->superblock();
     if (sb.entity_count == 0) {
         why = "arena has no entities";
@@ -605,6 +611,7 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
     session.identity_->source = graph_source_name(session.graph_source_);
     IdentityState* id_state = session.identity_.get();
     session.exec_ctx_.generation = [id_state] { return id_state->refresh().generation; };
+    session.exec_ctx_.arena_id = core::arena_id_hex(session.arena_->superblock());
     // S1-12: a deferred k-NN graph is derived before the first statement
     // that reads it, ahead of admission so the result's generation names
     // the derived state. HELP reads nothing.
@@ -653,6 +660,7 @@ std::string ArenaSession::introspect_json(std::string_view backend) const {
     w.key("graph_source");        w.value(graph_source_name(graph_source_));
     w.key("graph_source_detail"); w.value(graph_source_detail_);
     w.key("generation");          w.value(id.generation);
+    w.key("arena");               w.value(exec_ctx_.arena_id);
     w.key("field_revision");      w.value(id.field_revision);
     w.key("nodes");               w.value(graph_->num_nodes());
     w.key("edges");               w.value(static_cast<uint64_t>(pairs));
@@ -705,6 +713,7 @@ std::shared_ptr<const PinnedView> ArenaSession::pin() const {
     }
     auto data = std::make_shared<PinnedView::Data>();
     data->identity = id;
+    data->arena_id = exec_ctx_.arena_id;
     data->graph = *graph_;
     data->communities = *communities_;
     data->live = entity_index_->live;

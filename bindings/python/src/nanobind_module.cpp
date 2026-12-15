@@ -1149,6 +1149,10 @@ NB_MODULE(_native, m) {
             return r.generation;
         }, "Generation of the session state the statement read (spec "
            "ARC-01); 0 when the executor does not track one")
+        .def_prop_ro("arena", [](const aq::QueryResult& r) {
+            return r.arena;
+        }, "Identity of the arena the statement read, 32 hex digits (spec "
+           "ID-04); empty when the executor has none")
         .def_prop_ro("status", [](const aq::QueryResult& r) {
             return std::string(aq::status_name(
                 !r.success && aq::status_ok(r.status) ? aq::Status::Internal : r.status));
