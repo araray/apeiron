@@ -96,7 +96,8 @@ Change one variable at a time. Start with the search width: `aprn recall PATH --
 | `No embedding provider available` | C ABI context without a text callback | Use a query vector or configure a CLI or C++ session. |
 | `No Mapper result` | A new executor was created | Run both statements in the same `shell`, TUI or C++ executor. |
 | Community labels vanish | The session was opened without `--write` | Rerun `COMMUNITY` on a copy under `cql`, `shell` or `tui --write` (or [writable C++](../reference/cpp.md#save-community-labels)) and check for `persisted to TopologyComponent`. |
-| Too few indexed rows | HNSW or entity capacity reached | Check ingest counts and warnings. Rebuild with more capacity. |
+| `HNSW index full` | The run needs more index nodes than the graph region holds | Nothing was written. Rebuild with a larger `arena.size_mb`. |
+| Too few indexed rows | The index's upper-layer pool ran out mid-run (a warning names the count) | Rebuild with more capacity. |
 | `Blob heap full` | Text or vector budget exhausted | Estimate bytes per chunk, reduce overlap or enlarge the arena. |
 | Layout appears as boxes | Font or terminal lacks Braille | Try a UTF-8 terminal with a Braille-capable font and `--no-color`. |
 | Wrong library or missing symbol | Multiple builds or stale bindings | Set `APRN_LIB` to an absolute path. Rebuild the library and consumer together. |
