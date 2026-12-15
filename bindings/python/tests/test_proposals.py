@@ -1,0 +1,42 @@
+"""Spec v1.1 Part 10: proposal sets and review decisions from Python."""
+
+from __future__ import annotations
+
+import pytest
+
+import apeiron_native as ap
+
+
+def test_propose_review_and_check(ingested_path):
+    path, _ = ingested_path
+    session = ap.ArenaSession.open(path, read_only=False)
+    edges = session.run("SELECT * FROM edges")
+    first = session.propose(max=5)
+    assert first["set"].startswith("pset:") and first["existed"] is False
+    assert first["status"] == "complete"
+    assert 0 < len(first["proposals"]) <= 5
+    again = session.propose(max=5)
+    assert again["set"] == first["set"] and again["existed"] is True
+    # Proposing changes no relation.
+    assert len(session.run("SELECT * FROM edges").rows) == len(edges.rows)
+
+    p = first["proposals"][0]
+    assert p["state"] == "proposed" and p["revision"] == 0
+    assert p["witnesses"] and len(p["witnesses"][0]) >= 3
+
+    with pytest.raises(RuntimeError, match="cannot go from proposed to accepted"):
+        session.review(p["id"], "accepted", reason="skip")
+    r = session.review(p["id"], "in_review", expect_rev=0, op_id="py-1")
+    assert r["state"] == "in_review" and r["revision"] == 1
+    with pytest.raises(RuntimeError, match="stale revision"):
+        session.review(p["id"], "accepted", reason="x", expect_rev=0)
+    session.review(p["id"], "accepted", reason="useful bridge", expect_rev=1,
+                   evidence=["notebook p.3"])
+
+    accepted = session.proposals(state="accepted")
+    assert [x["id"] for x in accepted] == [p["id"]]
+    assert accepted[0]["history"][1]["evidence"] == ["notebook p.3"]
+    assert session.check_proposals() == []
+    with pytest.raises(ValueError):
+        session.proposals(state="maybe")
+    session.close()

@@ -661,6 +661,7 @@ if(BUILD_TESTING)
         tests/test_assertions.cpp
         tests/test_link_scores.cpp
         tests/test_routes.cpp
+        tests/test_proposals.cpp
         # T2-09: shell REPL (escape routing, history, NL hook, completion)
         tests/test_shell.cpp
         # T2-12: JSON output / export / info introspection tests
