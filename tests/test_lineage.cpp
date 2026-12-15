@@ -950,3 +950,55 @@ TEST(SourceRevision, FieldEditAdvancesTheGeneration)
     ASSERT_TRUE(after.success);
     EXPECT_NE(after.generation, before.generation);
 }
+
+// ---- Extracted streams are re-derived for --check-source ---------------------
+
+TEST(LineageRederive, MarkdownAndHtmlStreamsAreReExtractedAndCompared)
+{
+    struct Case { const char* ext; std::string body; std::string markup_only; std::string text_edit; };
+    const std::string para = "Graphs carry relations between passages, and each passage keeps "
+                             "its source so a citation can be checked again later on.";
+    const std::vector<Case> cases = {
+        {".md", "# Notes\n\n" + para + "\n", "## Notes\n\n" + para + "\n",
+         "# Notes\n\n" + para + " Edited.\n"},
+        {".html", "<html><body><h1>Notes</h1><p>" + para + "</p></body></html>",
+         "<html><body><h1 class=\"t\">Notes</h1><p>" + para + "</p></body></html>",
+         "<html><body><h1>Notes</h1><p>" + para + " Edited.</p></body></html>"},
+    };
+    for (const auto& k : cases) {
+        SCOPED_TRACE(k.ext);
+        TempFile src(k.ext);
+        TempFile arena_file(".aprn");
+        std::ofstream(src.path(), std::ios::binary) << k.body;
+        {
+            core::ArenaOptions opts;
+            opts.path = arena_file.path();
+            opts.size_mb = 8;
+            opts.entity_capacity = 256;
+            core::HyperArena arena(opts);
+            systems::IngestConfig cfg;
+            cfg.chunk = {.chunk_size = 48, .chunk_overlap = 8, .min_chunk_len = 8};
+            cfg.hnsw.dim = kDim;
+            systems::IngestPipeline pipeline(
+                arena, std::make_unique<systems::StubEmbeddingProvider>(kDim, 1), cfg);
+            auto r = pipeline.ingest_file(src.path());
+            ASSERT_TRUE(r.has_value()) << r.error();
+            arena.flush();
+        }
+        const auto index = systems::LineageIndex::load(arena_file.path());
+        ASSERT_NE(index.find(0), nullptr);
+        const auto check = [&] { return systems::cite(index, 0, "x", true).source_check; };
+        const auto c = systems::cite(index, 0, "x", true);
+        ASSERT_TRUE(c.source.has_value());
+        EXPECT_EQ(c.source->format, std::string(k.ext) == ".md" ? "markdown" : "html");
+        EXPECT_EQ(check(), "matches");
+        // Markup that extracts to the same stream still matches.
+        std::ofstream(src.path(), std::ios::binary | std::ios::trunc) << k.markup_only;
+        EXPECT_EQ(check(), "matches");
+        std::ofstream(src.path(), std::ios::binary | std::ios::trunc) << k.text_edit;
+        EXPECT_EQ(check(), "changed");
+        std::filesystem::remove(src.path());
+        EXPECT_EQ(check(), "missing");
+        EXPECT_EQ(systems::cite(index, 0, "x", false).source_check, "unchecked");
+    }
+}
