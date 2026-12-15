@@ -16,6 +16,7 @@
 #include "apeiron/systems/Ingest.hpp"
 #include "apeiron/systems/Lineage.hpp"
 #include "apeiron/core/HyperArena.hpp"
+#include "apeiron/core/HNSWIndex.hpp"
 #include "apeiron/core/Types.hpp"
 #include "test_helpers.hpp"
 
@@ -1591,4 +1592,43 @@ TEST(IngestStop, AFailedEmbeddingLeavesTheArenaUnchanged)
         EXPECT_EQ(fields(*arena), before) << (parallel ? "parallel" : "sequential");
         std::filesystem::remove(systems::lineage_path(f.path()));
     }
+}
+
+// ---- An index that cannot hold the run is refused before any write ----------
+
+TEST(IngestStop, IndexShortfallIsRefusedBeforeAnyWrite)
+{
+    TempFile f(".aprn");
+    ArenaOptions opts;
+    opts.path = f.path();
+    opts.size_mb = 2;             // a small graph region ...
+    opts.entity_capacity = 8192;  // ... under a large entity table
+    HyperArena arena(opts);
+    IngestConfig cfg;
+    cfg.hnsw.dim = 4;
+    cfg.hnsw.M = 64;              // 528-byte node entries
+    cfg.chunk.min_chunk_len = 1;
+    const uint64_t room = HNSWIndex::node_room(arena, cfg.hnsw);
+    ASSERT_GT(room, 50u);
+    ASSERT_LT(room, 4000u);
+    std::vector<std::string> many;
+    for (uint64_t i = 0; i < room + 10; ++i) many.push_back("note " + std::to_string(i));
+
+    const SbFields before = fields(arena);
+    IngestPipeline pipeline(arena, std::make_unique<StubEmbeddingProvider>(4), cfg);
+    auto r = pipeline.ingest_documents(many);
+    ASSERT_FALSE(r.has_value());
+    EXPECT_NE(r.error().find("HNSW index full"), std::string::npos) << r.error();
+    EXPECT_NE(r.error().find("nothing was written"), std::string::npos) << r.error();
+    EXPECT_EQ(fields(arena), before);
+
+    // A run that fits indexes every passage.
+    many.resize(40);
+    IngestPipeline fits(arena, std::make_unique<StubEmbeddingProvider>(4), cfg);
+    auto ok = fits.ingest_documents(many);
+    ASSERT_TRUE(ok.has_value()) << ok.error();
+    EXPECT_EQ(ok->hnsw_nodes, ok->entities_stored);
+    // The index now exists: its own free entries are the room.
+    EXPECT_EQ(HNSWIndex::node_room(arena, cfg.hnsw), room - 40);
+    std::filesystem::remove(systems::lineage_path(f.path()));
 }
