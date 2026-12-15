@@ -170,6 +170,8 @@ public:
     [[nodiscard]] const core::HyperArena& arena() const noexcept { return *arena_; }
 
     [[nodiscard]] core::HNSWIndex& hnsw() noexcept { return *hnsw_; }
+    /// The k of the k-NN graph this session derives (Options::graph_k).
+    [[nodiscard]] uint32_t graph_k() const noexcept { return opts_.graph_k; }
     [[nodiscard]] const core::HNSWIndex& hnsw() const noexcept { return *hnsw_; }
 
     /// The working graph. On a read-only session over an arena with no
