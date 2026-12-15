@@ -560,6 +560,31 @@ bool backend_compiled(std::string_view backend) noexcept {
   return false;
 }
 
+bool backend_supported(std::string_view backend) noexcept {
+  if (!backend_compiled(backend)) {
+    return false;
+  }
+  if (backend == "auto" || backend == k_baseline.name) {
+    return true;
+  }
+#if defined(APEIRON_FMV_RUNTIME)
+#if defined(APEIRON_KERN_AVX2)
+  if (backend == k_avx2.name) {
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+  }
+#endif
+#if defined(APEIRON_KERN_AVX512)
+  if (backend == k_avx512.name) {
+    return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq");
+  }
+#endif
+  return false;
+#else
+  // Compile-time tier: the clone the build targets is the one detect() picks.
+  return backend == detect()->name;
+#endif
+}
+
 } // namespace detail
 
 // ============================================================================

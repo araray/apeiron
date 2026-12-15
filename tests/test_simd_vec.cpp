@@ -379,14 +379,17 @@ TEST(SimdVec, ForcedScalar_MatchesNaive) {
     }
 }
 
-TEST(SimdVec, ForcedBackend_ScalarVsAvx2_Equivalence) {
-    // Executing the forced avx2 clone is only safe when the host CPU really
-    // has AVX2 — which is exactly when the auto resolver selected it.
-    if (!detail::backend_compiled("avx2")) {
-        GTEST_SKIP() << "avx2 clone not compiled by this toolchain";
+namespace {
+
+/// Compare a vector clone with the scalar kernels on every tail shape.
+/// Runs whenever the host can execute the clone, whichever one the
+/// resolver selected.
+void expect_clone_matches_scalar(const char* clone) {
+    if (!detail::backend_compiled(clone)) {
+        GTEST_SKIP() << clone << " clone not compiled by this toolchain";
     }
-    if (std::string(active_backend()) != "avx2") {
-        GTEST_SKIP() << "host CPU cannot execute the avx2 clone";
+    if (!detail::backend_supported(clone)) {
+        GTEST_SKIP() << "host CPU cannot execute the " << clone << " clone";
     }
 
     BackendGuard guard;
@@ -403,8 +406,8 @@ TEST(SimdVec, ForcedBackend_ScalarVsAvx2_Equivalence) {
         float s_norm = norm_sq(a.data(), dim);
         float s_cos = distance_cosine(a.data(), b.data(), dim);
 
-        ASSERT_TRUE(detail::force_backend_for_tests("avx2"));
-        EXPECT_STREQ(active_backend(), "avx2");
+        ASSERT_TRUE(detail::force_backend_for_tests(clone));
+        EXPECT_STREQ(active_backend(), clone);
         float v_dot = dot_product(a.data(), b.data(), dim);
         float v_l2 = distance_l2_sq(a.data(), b.data(), dim);
         float v_norm = norm_sq(a.data(), dim);
@@ -415,12 +418,33 @@ TEST(SimdVec, ForcedBackend_ScalarVsAvx2_Equivalence) {
         // below leave an order of magnitude of headroom while still
         // failing any real tail/lane bug.
         EXPECT_NEAR(s_dot, v_dot, std::abs(s_dot) * 1e-5f + 1e-6f)
-            << "dot dim=" << dim;
+            << clone << " dot dim=" << dim;
         EXPECT_NEAR(s_l2, v_l2, std::abs(s_l2) * 1e-5f + 1e-6f)
-            << "l2 dim=" << dim;
+            << clone << " l2 dim=" << dim;
         EXPECT_NEAR(s_norm, v_norm, std::abs(s_norm) * 1e-5f + 1e-6f)
-            << "norm dim=" << dim;
-        EXPECT_NEAR(s_cos, v_cos, 1e-5f) << "cosine dim=" << dim;
+            << clone << " norm dim=" << dim;
+        EXPECT_NEAR(s_cos, v_cos, 1e-5f) << clone << " cosine dim=" << dim;
+    }
+}
+
+} // namespace
+
+TEST(SimdVec, ForcedBackend_ScalarVsAvx2_Equivalence) {
+    expect_clone_matches_scalar("avx2");
+}
+
+TEST(SimdVec, ForcedBackend_ScalarVsAvx512_Equivalence) {
+    expect_clone_matches_scalar("avx512");
+}
+
+TEST(SimdVec, BackendSupportFollowsTheCpuNotTheSelection) {
+    // The selected backend is always executable, scalar always is, and a
+    // host that selected AVX-512 can also run the AVX2 clone when built.
+    EXPECT_TRUE(detail::backend_supported("scalar"));
+    EXPECT_TRUE(detail::backend_supported(active_backend()));
+    EXPECT_FALSE(detail::backend_supported("no-such-backend"));
+    if (std::string(active_backend()) == "avx512" && detail::backend_compiled("avx2")) {
+        EXPECT_TRUE(detail::backend_supported("avx2"));
     }
 }
 

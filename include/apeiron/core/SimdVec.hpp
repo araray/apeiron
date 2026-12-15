@@ -113,6 +113,12 @@ bool force_backend_for_tests(std::string_view backend) noexcept;
 /// is compiled into this build and can be selected. "auto" is always true.
 [[nodiscard]] bool backend_compiled(std::string_view backend) noexcept;
 
+/// True when the named backend is compiled AND this CPU can execute it.
+/// A host whose resolver picks AVX-512 also runs the AVX2 clone, so tests
+/// compare every clone the host supports, not only the selected one
+/// (conformance review 7fea3c6: the AVX2 comparison skipped on AVX-512).
+[[nodiscard]] bool backend_supported(std::string_view backend) noexcept;
+
 } // namespace detail
 
 } // namespace apeiron::core::simd
