@@ -103,8 +103,14 @@ std::set<std::size_t> forbidden_cuts(std::string_view t)
         if (t.substr(p, 3) == "\xE2\x80\x8D") out.insert(p);      // before ZWJ
         if (p >= 3 && t.substr(p - 3, 3) == "\xE2\x80\x8D") out.insert(p);  // after ZWJ
         if (t.substr(p, 4) == "\xF0\x9F\x8F\xBD") out.insert(p);  // before skin tone
-        if (p >= 4 && t.substr(p, 3) == "\xF0\x9F\x87" && t.substr(p - 4, 3) == "\xF0\x9F\x87")
-            out.insert(p);                                         // between flag halves
+        if (p >= 4 && t.substr(p, 3) == "\xF0\x9F\x87" && t.substr(p - 4, 3) == "\xF0\x9F\x87") {
+            // Between flag halves: regional indicators pair from the start
+            // of their run (UAX #29 GB12/13), so an odd count before p
+            // means p splits a flag; between two whole flags is a boundary.
+            std::size_t run = 0;
+            for (std::size_t q = p; q >= 4 && t.substr(q - 4, 3) == "\xF0\x9F\x87"; q -= 4) ++run;
+            if (run % 2 == 1) out.insert(p);
+        }
     }
     return out;
 }
