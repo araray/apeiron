@@ -90,6 +90,19 @@ Each record is one logical relation (spec v1.1 GRA-01: "a single logical symmetr
 
 Curation commands also mutate this store: `EdgeType::Manual` (value 4) records manual links. A writable session keeps the committed relations separately from its working graph; link, unlink and delete apply their change to both and then rewrite the store in place from the committed relations alone, so predicted links and path conductivities never reach the file as a side effect. Notes, tags and metadata edits do not touch the store. Only an explicit `persist_edges()` call saves the whole working graph — deletions leave no tombstone rows behind, they are only recorded in the [provenance log](../guides/operations.md#curation-and-the-provenance-log).
 
+### Assertions behind a relation
+
+The store holds one record per relation (pair, type, direction). The reasons behind a relation live in a companion, `ARENA.assertions.jsonl` (spec GRA-04), an append-only log whose first line binds it to the superblock `arena_id`:
+
+```json
+{"kind":"header","format":"aprn/assertions/1","arena":"<32 hex>"}
+{"kind":"assert","id":1,"src":3,"src_inc":0,"dst":7,"dst_inc":0,"type":"Manual","symmetric":true,"weight":1,"origin":"recorded","actor":"cli","op":"link","op_id":"","rationale":"","evidence":[],"at":"..."}
+{"kind":"revise","id":1,"weight":0.5,"actor":"api","op_id":"","at":"..."}
+{"kind":"end","id":1,"state":"withdrawn","reason":"...","actor":"cli","op_id":"","at":"..."}
+```
+
+A relation is present while one of its assertions is active, at the maximum active weight. Endpoints are `entity@incarnation`, so an assertion about a deleted row (retired on delete) or an earlier holder of a recycled id never supports the current row. A placeholder with `"origin":"unrecorded"` marks a relation that existed before its first recorded assertion; no origin is invented for it. The store says whether a relation is present, the ledger says why: a link appends its assertion before the store is published, an unlink publishes before it appends the end, and an assertion left active without its relation (a stop between the two) is reported as unmaterialized and does not count. A companion bound to another arena or with a line that does not parse makes relation edits fail with nothing changed. Without the file the arena reads as before and every relation's origin is unrecorded. Viewer snapshots, which keep one edge per relation, carry `"assertions":{"active":N,"collapsed":M}` to report how many assertions the export folded away.
+
 ## Vector and text addresses
 
 A normal fresh ingestion appends three contiguous blocks. Let `B = blob_heap_offset`, `D = embedding_dim` and `V = vector_base_offset`.

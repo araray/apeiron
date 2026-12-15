@@ -72,12 +72,13 @@ SELECT * FROM nodes LIMIT 20 OFFSET 40
 
 Use `*` for full rows. The parser also accepts `nodes`, `edges` or `clusters` as targets. The **FROM source** controls the returned row type. `graph` behaves like `nodes`. In an arena session a node row also carries `ref`, its [protected reference](#protected-references) `E@I`. A symmetric relation (both arcs carry the same type) is shown once with the lower endpoint first; a one-sided arc is always shown, from its own source.
 
-Edge rows carry seven columns: `source`, `target`, `weight`, `conductivity`, `type`, `key` and `suppressed`.
+Edge rows carry eight columns: `source`, `target`, `weight`, `conductivity`, `type`, `key`, `suppressed` and `assertions`.
 
 - `key` is the relation's stable key, 16 hex digits. It is derived from the endpoints (entity ids when the graph maps them), the type and the direction, so it does not change between sessions or builds. Both arcs of a symmetric relation share it.
 - `suppressed` names the other relation types on the same arc, as in `HNSW+Hallucinated`.
+- `assertions` lists the ids of the active assertions behind the relation, comma-separated (`1,4`), or is empty when none is recorded: a derived relation, or one that predates the assertion ledger. See [`aprn relations`](reference/cli.md#relations).
 
-Relations of different types on one pair coexist. The analytic view, and every operator that walks the graph, sees one relation per arc, chosen by precedence: `Manual`, then `Original`, `Physarum`, `HNSW` and `Hallucinated`. A `LINK` over a derived kNN edge therefore keeps that edge underneath, and it persists with the store. A repeat of a relation already present changes nothing.
+Relations of different types on one pair coexist. The analytic view, and every operator that walks the graph, sees one relation per arc, chosen by precedence: `Manual`, then `Original`, `Physarum`, `HNSW` and `Hallucinated`. A `LINK` over a derived kNN edge therefore keeps that edge underneath, and it persists with the store. A repeated `LINK` of a relation already present adds an assertion, not an arc: the relation's weight is the largest weight among its active assertions.
 
 `LIMIT n` caps the rows returned and `OFFSET m` skips the first `m` of them; `OFFSET` requires a `LIMIT`, `LIMIT 0` means unlimited, and both counts must be non-negative. `LIMIT` applies to plain rows and to aggregate groups alike.
 
@@ -299,7 +300,7 @@ LINK 3 7
 LINK 3 7 WEIGHT 0.5 TYPE Hallucinated
 ```
 
-Adds an edge between two node ids — default `WEIGHT 1`, `TYPE Manual`. The type names are the `SELECT` edge types; an unknown name fails. The edge and its provenance line go through Curation. A relation of another type already on the pair is kept: the one with the higher precedence is visible (see [SELECT](#select)).
+Adds an edge between two node ids — default `WEIGHT 1`, `TYPE Manual`. The type names are the `SELECT` edge types; an unknown name fails. The edge, its [assertion](reference/cli.md#link) (actor `cql`) and its provenance line go through Curation. The message names the assertion id. A relation of another type already on the pair is kept: the one with the higher precedence is visible (see [SELECT](#select)).
 
 ### UNLINK
 
@@ -307,9 +308,12 @@ Adds an edge between two node ids — default `WEIGHT 1`, `TYPE Manual`. The typ
 UNLINK 3 7
 UNLINK 3 7 TYPE Physarum
 UNLINK 3 7 ALL
+UNLINK ASSERTION 4
 ```
 
-Removes one relation between the two nodes, in both directions: by default the `Manual` one that `LINK` adds, or the one named by `TYPE`. Relations of other types on the pair stay, and the one with the highest precedence left becomes visible again, so removing a manual link over a proximity edge brings the proximity edge back. The message reports the half-edges removed and how many other relations remain. `ALL` severs every relation on the pair, visible or suppressed, of all types. Unlinking a relation that is not there changes nothing; an unknown type name fails.
+Removes one relation between the two nodes, in both directions: by default the `Manual` one that `LINK` adds, or the one named by `TYPE`. Relations of other types on the pair stay, and the one with the highest precedence left becomes visible again, so removing a manual link over a proximity edge brings the proximity edge back. The message reports the half-edges removed and how many other relations remain. `ALL` severs every relation on the pair, visible or suppressed, of all types. The assertions behind a removed relation are withdrawn. Unlinking a relation that is not there changes nothing; an unknown type name fails.
+
+`UNLINK ASSERTION n` withdraws one assertion (the `assertions` column of `SELECT * FROM edges` lists them). The relation stays while another active assertion supports it, at the largest weight left; the last withdrawal removes it. An unknown or already withdrawn id fails and changes nothing.
 
 ### DELETE
 
@@ -381,7 +385,7 @@ layout_cmd  = "LAYOUT" {named_arg}
 load        = "LOAD" string ["AS" identifier] ["MAPPING" string] ["DIM" integer]
 ref         = integer ["@" integer]
 link        = "LINK" ref ref ["WEIGHT" float] ["TYPE" identifier]
-unlink      = "UNLINK" ref ref [ "TYPE" identifier | "ALL" ]
+unlink      = "UNLINK" ( ref ref [ "TYPE" identifier | "ALL" ] | "ASSERTION" integer )
 delete      = "DELETE" ref
 insert      = "INSERT" "NODE" string ["VECTOR" "[" float {"," float} "]"] ["METADATA" string]
 update      = "UPDATE" ref "SET" ("METADATA" | "TAG" | "NOTE") string

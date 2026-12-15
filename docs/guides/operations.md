@@ -66,14 +66,16 @@ cmp "$arena" "$backup/notes.aprn"
 The curation commands — `link`, `unlink`, `delete`, `tag`, `note` and `edit-meta` — mutate an arena in place. Every successful operation appends exactly one JSON line to `PATH.log`, a sibling of the arena:
 
 ```json
-{"op":"link","entity":3,"args":{"a":3,"b":7,"weight":1},"timestamp":"2026-12-12T10:00:00Z"}
+{"op":"link","entity":3,"args":{"a":3,"b":7,"weight":1,"assertion":12},"timestamp":"2026-12-12T10:00:00Z"}
 ```
 
 The `op` field names the command, `entity` is the target entity ID, `args` carries the operation's arguments, and `timestamp` is UTC. The log is append-only and never rewritten; removals and deletions are recorded there, so the arena plus its log together tell the whole story. Ingestion is not a curation command, but an ingest that merges into an occupied arena appends an `ingest` line and a CQL `LOAD` a `load` line; the first ingest into a fresh path writes none.
 
 Each mutation commits only what it names. Notes, tags and metadata edits write their own field and leave the edge store alone. Links, unlinks and deletes apply their change to the arena's committed relations and rewrite the edge store in place (no tombstones, no stale rows). Links that `PREDICT` or the automata added in the same session, and conductivities `PATHFIND` changed, stay in that session's working graph: a later curation command does not save them. Reopening the arena returns the committed relations exactly. Entity IDs of survivors never change; deleting an entity severs its edges, drops its tags, notes and metadata, and shifts the graph node IDs of later entities down by one.
 
-Keep the `.log` file with the arena when copying or backing up a curated dataset; the arena itself does not record provenance. Keep `PATH.lineage.jsonl` as well: it holds each passage's source and byte range ([lineage](ingestion.md#trace-passages-to-their-sources)), and citations become `unknown` without it.
+A link also records an assertion in `PATH.assertions.jsonl`: who linked the pair, why and when, with the entity incarnations it was about. Several assertions can support one relation; withdrawing one (`aprn unlink --assertion N`) leaves the relation while another supports it. `aprn relations PATH A B` shows them, and `aprn doctor PATH` reports whether the ledger agrees with the graph ([storage](../design/storage.md#assertions-behind-a-relation)).
+
+Keep the `.log` and `.assertions.jsonl` files with the arena when copying or backing up a curated dataset; the arena itself does not record provenance. Keep `PATH.lineage.jsonl` as well: it holds each passage's source and byte range ([lineage](ingestion.md#trace-passages-to-their-sources)), and citations become `unknown` without it.
 
 ## Tune retrieval
 

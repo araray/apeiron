@@ -24,8 +24,9 @@ Use `./build/bin/aprn` from the project root or put `build/bin` on `PATH`. Run `
 | `export PATH` | Read | The session graph as CSV or JSON, stdout by default |
 | `render PATH` | Read | Braille graph on standard output |
 | `analyze FILE` | Data file only | Schema summary and a mapping TOML for structured ingestion |
-| `link PATH A B` | Write | A persisted manual edge between two entities |
-| `unlink PATH A B` | Write | Every edge between two entities severed |
+| `link PATH A B` | Write | A persisted manual edge between two entities, recorded as an assertion |
+| `unlink PATH A B` | Write | One relation (or all, or one assertion) between two entities removed |
+| `relations PATH A B` | Read | The relations on a pair and the assertions behind each |
 | `delete PATH ID` | Write | An entity removed and the store rewritten |
 | `tag PATH ID [TAG...]` | Write (set) / Read (list) | The entity's whole tag list replaced, or listed |
 | `note PATH ID [TEXT...]` | Write (append) / Read (list) | A note appended, or all notes listed |
@@ -187,7 +188,7 @@ aprn doctor [PATH] [--json] [--config FILE]
 - **Build:** version, Git revision at configure time (`+dirty` marks uncommitted changes), build type, compiler, architecture, the SIMD backends compiled in and the one selected on this CPU, the optional parts (TUI, `aprn-viz`, example plugins), the arena format and the CQL dialect.
 - **Live IPC:** three separate statements. The transport is compiled in. `ipc.enabled` is configured or not. The host permits a local socket or denies one: doctor binds a throwaway socket in the temporary directory and reports the error. A denied socket only affects the live view; file analysis works the same.
 - **Configuration:** the file in use and, for every registered key, its value and source: `file`, `env APRN_…`, `default` or `unset`. Text output lists the environment overrides and the unset keys and counts the rest. `--json` lists every key.
-- **Arena (with PATH):** format version, superblock epoch, dimension, identity (`arena_id`; empty for a legacy file that no writable open has assigned one), live entities and capacity, index nodes and retired nodes, graph source (as in [`graph info`](#graph), `none` for an arena without indexed entities) and whether it is built, the lineage companion and the provenance log line count.
+- **Arena (with PATH):** format version, superblock epoch, dimension, identity (`arena_id`; empty for a legacy file that no writable open has assigned one), live entities and capacity, index nodes and retired nodes, graph source (as in [`graph info`](#graph), `none` for an arena without indexed entities) and whether it is built, the lineage companion, the assertion companion (active and total assertions, and how many disagree with the graph; `--json` fields `assertions`, `assertions_active`, `assertions_total`, `assertion_issues`) and the provenance log line count.
 
 The exit status is 1 for a missing or unreadable arena or an unknown option, else 0.
 
@@ -318,9 +319,9 @@ aprn compact SOURCE DESTINATION [--json] [--config FILE]
 
 Deleting an entity below the highest live id leaves a gap, and an arena with gaps refuses `LOAD` and re-ingest. `compact` repairs that by copying (spec ING-04, "repair gaps"). `SOURCE` is opened read-only and never changes. `DESTINATION` must not exist. Each live row is copied in ascending id order, so new id *i* is the *i*-th live row. A row keeps its text, its stored vector (never re-embedded), metadata, tags and notes. The index and k-NN graph are rebuilt from that row order with the configured HNSW recipe (`M`, `ef_construction`, `max_layers`, `seed`, `selection`) and `ingest.graph_k`. The dimension, metric and `ef_search` stay the source's.
 
-Relations are split by origin. Curated relations are restored by identity through the map: `Manual` links, and `Original` input relations, which nothing could re-derive. Derived relations (`HNSW`, `Physarum`, `Hallucinated`) are not copied: the rebuild recomputes the neighborhood, and solver or prediction output can be run again. The destination records the source's last representation profile (producer, declared model, normalization), so it accepts appends under the same encoder.
+Relations are split by origin. Curated relations are restored by identity through the map: `Manual` links, and `Original` input relations, which nothing could re-derive. The assertion ledger is copied with them: each assertion keeps its id, actor, rationale and history, its endpoints remapped to the new rows, plus a `compacted-from:` evidence key naming the source assertion. Assertions about rows that did not survive are dropped. Derived relations (`HNSW`, `Physarum`, `Hallucinated`) are not copied: the rebuild recomputes the neighborhood, and solver or prediction output can be run again. The destination records the source's last representation profile (producer, declared model, normalization), so it accepts appends under the same encoder.
 
-Beside the destination, `DESTINATION.map.jsonl` holds one line per row: `{"old":E,"new":N,"passage":KEY,"source":LABEL}`. The passage key and source label come from the source's lineage companion; both are empty when it had none. The destination's own lineage records the compaction as one run. A failure removes everything it wrote. `--json` prints the counts: `rows`, `gaps`, `relations_restored`, `relations_rederived`, `tags_restored`, `notes_restored`, `producer`, `model` and `map`.
+Beside the destination, `DESTINATION.map.jsonl` holds one line per row: `{"old":E,"new":N,"passage":KEY,"source":LABEL}`. The passage key and source label come from the source's lineage companion; both are empty when it had none. The destination's own lineage records the compaction as one run. A failure removes everything it wrote. `--json` prints the counts: `rows`, `gaps`, `relations_restored`, `assertions_copied`, `relations_rederived`, `tags_restored`, `notes_restored`, `producer`, `model` and `map`.
 
 ## analyze
 
@@ -333,18 +334,31 @@ Reads a data file, not an arena. It samples the first 1,000 rows, widens each co
 ## link
 
 ```text
-aprn link PATH A B [--weight W]
+aprn link PATH A B [--weight W] [--rationale TEXT] [--op-id ID]
 ```
 
-Adds an undirected `Manual` edge between entities A and B, both directions, one row each in the persisted edge store. `--weight` (default 1) must be positive and finite; the stored length is `1/(1+weight)`. An exact duplicate reports nothing changed. A manual link sits over a derived edge of the same pair: it becomes the visible relation and the derived one is kept underneath, so `aprn unlink` brings it back. Every successful operation appends one line to the [provenance log](../guides/operations.md#curation-and-the-provenance-log).
+Adds an undirected `Manual` edge between entities A and B, both directions, and records why as an **assertion** in `PATH.assertions.jsonl` (spec GRA-04): its id, both endpoints as `entity@incarnation`, the type, weight, actor (`cli`), `--rationale` and time. The command prints the assertion id. `--weight` (default 1) must be positive and finite; the stored length is `1/(1+weight)`.
+
+A link on a pair that already has the `Manual` relation is a second, independent assertion of it, not a no-op: the graph keeps one relation, and its weight is the maximum weight of its active assertions. `--op-id` makes a retry safe: the same id again prints the recorded assertion and changes nothing, and the same id for a different link is refused. A relation that was present before any assertion was recorded (a legacy link or an ingested one) first gets a placeholder whose origin is `unrecorded`, so withdrawing the new assertion leaves it in place. A manual link sits over a derived edge of the same pair: it becomes the visible relation and the derived one is kept underneath, so `aprn unlink` brings it back. Every successful operation appends one line to the [provenance log](../guides/operations.md#curation-and-the-provenance-log), with the assertion id.
 
 ## unlink
 
 ```text
 aprn unlink PATH A B [--type TYPE | --all]
+aprn unlink PATH --assertion N [--reason TEXT]
 ```
 
-Removes the `Manual` relation between A and B (the one `aprn link` adds), both directions, and rewrites the store. A derived relation on the same pair stays and becomes visible again. `--type` removes a different single relation (`Original`, `HNSW`, `Hallucinated`, `Physarum` or `Manual`); `--all` severs every relation on the pair, of every type. With nothing to remove it reports nothing changed. Logged with the type (absent for `--all`) and the number of half-edges severed. See the [provenance log](../guides/operations.md#curation-and-the-provenance-log).
+Removes the `Manual` relation between A and B (the one `aprn link` adds), both directions, and rewrites the store. Its active assertions are withdrawn and named in the message. A derived relation on the same pair stays and becomes visible again. `--type` removes a different single relation (`Original`, `HNSW`, `Hallucinated`, `Physarum` or `Manual`); `--all` severs every relation on the pair, of every type, and withdraws every assertion on it. With nothing to remove it reports nothing changed.
+
+`--assertion N` withdraws one assertion. Its relation stays while another active assertion supports it, at the largest weight left; withdrawing the last one removes the relation. An assertion already withdrawn is refused. An assertion whose endpoint row was deleted or recycled supports nothing; withdrawing it retires it and changes no relation. `--reason` is recorded with the withdrawal. Logged with the type, the assertion id where one was named, and the number of half-edges severed. See the [provenance log](../guides/operations.md#curation-and-the-provenance-log).
+
+## relations
+
+```text
+aprn relations PATH A B [--json]
+```
+
+Read-only. Lists each relation type present between A and B: direction, weight, whether it is the visible one, and the ids of the active assertions that support it. A relation with none says `origin not recorded`: it was derived (k-NN, ingest) or predates the ledger. Then the full history of assertions on the pair, any state, with actor, time, rationale and end reason; then any disagreement between the ledger and the store. An active assertion whose relation is absent (the process stopped between recording it and publishing the store) is `unmaterialized`, and one naming an earlier row with the same id is `stale-endpoint`; neither counts as support. `--json` prints `relations`, `assertions` (with each one's stable `assertion:` key) and `issues`.
 
 ## delete
 
