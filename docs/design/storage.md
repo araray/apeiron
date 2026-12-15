@@ -30,9 +30,11 @@ The first 4,096 bytes contain an [aligned Superblock](../../include/apeiron/core
 | 176, 184 | `edge_store_used`, `edge_count` | Edge-store bytes in use and record count |
 | 192, 200, 208 | `sb_epoch`, `sb_checksum`, `backup_sb_offset` | [Copy-on-write](#copy-on-write-publication) epoch, checksum and backup page offset |
 | 216, 220 | `edge_record_size`, `sb_flags` (both u32) | Edge record width (24 while a store exists, else 0); flags: bit 0 `kSbFlagEdgeStoreCommitted` (see [store states](#store-states)), other bits 0 |
-| 224–4095 | `reserved` | Remaining 3,872 bytes |
+| 224 | `lineage_digest` | First 8 bytes of the SHA-256 of the lineage companion as the last recorded run left it; 0 = never bound (see [ingestion](../guides/ingestion.md#trace-passages-to-their-sources)) |
+| 232 | `arena_id` (16 bytes) | The arena's identity: 128 random bits drawn at creation. A file without one reads as unassigned, and the first writable session open assigns one. Copies of the file share it |
+| 248–4095 | `reserved` | Remaining 3,848 bytes |
 
-Region offsets are file-absolute. `text_offset_table` and `vector_base_offset` are blob-relative. On older arenas a zero width can trigger lookup in the HNSW header, a zero text count means no table, and vector base zero addresses the start of the blob. The extended fields at bytes 160–223 occupy previously reserved space. A zeroed extension is valid.
+Region offsets are file-absolute. `text_offset_table` and `vector_base_offset` are blob-relative. On older arenas a zero width can trigger lookup in the HNSW header, a zero text count means no table, and vector base zero addresses the start of the blob. The extended fields at bytes 160–247 occupy previously reserved space. A zeroed extension is valid.
 
 [Initialization and validation](../../src/core/Superblock.cpp) check format identity, ordering of regions and several usage bounds. Nonzero edge metadata is checked against the graph region. A nonzero backup offset must meet page-alignment and position checks. The extension fields are active in the current build: new arenas carve an [edge store](#edge-store) and maintain a [copy-on-write superblock](#copy-on-write-publication) with backup, epoch and checksum. A zeroed extension marks a legacy arena; it is migrated on its first writable open that builds a graph. Read-only opens never migrate. Treat the input as a trusted arena produced by a compatible build.
 
