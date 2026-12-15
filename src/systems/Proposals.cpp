@@ -13,6 +13,7 @@
 #include "apeiron/ArenaSession.hpp"
 #include "apeiron/core/Digest.hpp"
 #include "apeiron/systems/Curation.hpp"
+#include "apeiron/systems/Families.hpp"
 #include "apeiron/util/Json.hpp"
 
 #include <confy/Value.hpp>
@@ -143,6 +144,11 @@ std::string set_line(const ProposalSet& s) {
         w.key("paths");    w.value(p.paths);
         w.key("internal"); w.value(p.internal);
         w.key("witnesses"); write_witnesses(w, p.witnesses);
+        w.key("roots");
+        w.begin_array();
+        for (const auto& r : p.roots) w.value(r);
+        w.end_array();
+        w.key("unknown_witnesses"); w.value(p.unknown_witnesses);
         w.key("lineage");  w.value(p.lineage);
         w.key("prior");    w.value(p.prior);
         w.end_object();
@@ -209,13 +215,11 @@ bool proposal_transition_allowed(ProposalState from, ProposalState to) noexcept 
 }
 
 std::string proposal_lineage(const EntityRef& a, const EntityRef& b,
-                             const std::vector<std::vector<EntityRef>>& witnesses) {
-    std::set<EntityRef> internal;
-    for (const auto& path : witnesses)
-        for (std::size_t i = 1; i + 1 < path.size(); ++i) internal.insert(path[i]);
-    core::FramedDigest d("aprn/proposal-lineage/1");
-    d.u64(a.entity).u64(a.inc).u64(b.entity).u64(b.inc).u64(internal.size());
-    for (const auto& r : internal) d.u64(r.entity).u64(r.inc);
+                             const std::vector<std::string>& roots) {
+    const std::set<std::string> sorted(roots.begin(), roots.end());
+    core::FramedDigest d("aprn/proposal-lineage/2");
+    d.u64(a.entity).u64(a.inc).u64(b.entity).u64(b.inc).u64(sorted.size());
+    for (const auto& r : sorted) d.bytes(r);
     return core::to_hex(d.finish());
 }
 
@@ -226,6 +230,9 @@ std::string proposal_set_digest(const ProposalSet& s) {
     for (const auto& p : s.proposals) {
         d.u64(p.a.entity).u64(p.a.inc).u64(p.b.entity).u64(p.b.inc);
         d.bytes(score_text(p.score)).u64(p.paths).u64(p.internal).u64(p.witnesses.size());
+        d.u64(p.roots.size());
+        for (const auto& r : p.roots) d.bytes(r);
+        d.u64(p.unknown_witnesses);
         for (const auto& path : p.witnesses) {
             d.u64(path.size());
             for (const auto& r : path) d.u64(r.entity).u64(r.inc);
@@ -272,6 +279,9 @@ void ProposalStore::apply_line(const std::string& line) {
     if (!v.is_object()) throw std::runtime_error("not an object");
     const std::string kind = str_or(v, "kind");
     if (kind == "header") {
+        if (str_or(v, "format") == "aprn/proposals/1")
+            throw std::runtime_error("format aprn/proposals/1 was written by a development build "
+                                     "before evidence families; move it away and propose again");
         if (str_or(v, "format") != kProposalFormat)
             throw std::runtime_error("unknown format '" + str_or(v, "format") + "'");
         const std::string arena = str_or(v, "arena");
@@ -318,6 +328,10 @@ void ProposalStore::apply_line(const std::string& line) {
                         p.witnesses.push_back(std::move(path));
                     }
                 }
+                if (pv.contains("roots") && pv["roots"].is_array())
+                    for (const auto& r : pv["roots"])
+                        if (r.is_string()) p.roots.push_back(r.get<std::string>());
+                p.unknown_witnesses = static_cast<uint32_t>(u64_or(pv, "unknown_witnesses"));
                 p.lineage = str_or(pv, "lineage");
                 p.prior = str_or(pv, "prior");
                 if (p.rank != s.proposals.size() + 1) throw std::runtime_error("ranks out of order");
@@ -441,7 +455,7 @@ std::expected<std::string, std::string> ProposalStore::record_set(ProposalSet se
     // back; with a new lineage it is proposed again and names the prior.
     std::vector<Proposal> kept;
     for (auto& p : set.proposals) {
-        p.lineage = proposal_lineage(p.a, p.b, p.witnesses);
+        p.lineage = proposal_lineage(p.a, p.b, p.roots);
         p.prior.clear();
         const Proposal* same = nullptr;   // a standing decision on this lineage
         const Proposal* latest = nullptr; // the latest decided proposal of the pair
@@ -768,6 +782,7 @@ std::expected<ProposeReport, std::string> propose(const ArenaSession& s, const P
         return std::unexpected(std::string("stopped (") + core::stop_reason_name(r.stop_reason) +
                                "); nothing recorded");
     const auto inc = session_incarnations(s);
+    const auto families = evidence_families(s);
     ProposalSet set;
     set.method = link_method_id(cfg.method);
     set.universe = link_universe_name(cfg.universe);
@@ -805,6 +820,20 @@ std::expected<ProposeReport, std::string> propose(const ArenaSession& s, const P
             p.witnesses.push_back(std::move(refs));
         }
         if (!ok) continue;
+        // Independent roots: witness families other than the endpoints'.
+        const auto fa = families.of(p.a.entity);
+        const auto fb = families.of(p.b.entity);
+        std::set<std::string> roots;
+        std::set<EntityRef> unknown;
+        for (const auto& path : p.witnesses) {
+            for (std::size_t i = 1; i + 1 < path.size(); ++i) {
+                const auto f = families.of(path[i].entity);
+                if (!f) unknown.insert(path[i]);
+                else if (f != fa && f != fb) roots.insert(*f);
+            }
+        }
+        p.roots.assign(roots.begin(), roots.end());
+        p.unknown_witnesses = static_cast<uint32_t>(unknown.size());
         set.proposals.push_back(std::move(p));
     }
     ProposeReport rep;
@@ -904,6 +933,17 @@ std::string proposal_json(const ProposalStore& store, const Proposal& p, std::st
     w.key("paths");     w.value(p.paths);
     w.key("internal");  w.value(p.internal);
     w.key("witnesses"); write_witnesses(w, p.witnesses);
+    w.key("roots");
+    w.begin_array();
+    for (const auto& r : p.roots) w.value(r);
+    w.end_array();
+    w.key("independent_roots"); w.value(static_cast<uint64_t>(p.roots.size()));
+    w.key("unknown_witnesses"); w.value(p.unknown_witnesses);
+    w.key("eligible");  w.value(p.eligible());
+    w.key("ineligible_reason");
+    w.value(p.eligible() ? std::string()
+                         : std::string("no independent root: every witness shares an "
+                                       "endpoint's evidence family or has no recorded provenance"));
     w.key("lineage");   w.value(p.lineage);
     w.key("prior");     w.value(p.prior);
     w.key("state");     w.value(proposal_state_name(store.effective_state(p, now)));

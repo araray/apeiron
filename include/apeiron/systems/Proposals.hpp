@@ -30,12 +30,18 @@
 // Showing accepted associations is bounded by the EVO-02 budget
 // (select_overlay), and a branch may apply them (store X).
 //
+// Independent roots: each proposal lists the evidence families of its
+// internal witness rows (Families.hpp), leaving out the endpoints' own
+// families and rows of unknown provenance. A copied source joins the family
+// of its original, so it may raise a score (more paths) but never adds a
+// root. A proposal without roots is ineligible for automatic use.
+//
 // Lineage and negative decisions: a proposal's lineage is its endpoints and
-// the internal entities of its witnesses. When a new set would re-propose a
+// its roots. When a new set would re-propose a
 // pair that already has a standing decision under the same lineage
 // (in review, accepted, rejected or suspended) it is held back, naming that
 // proposal and its state: the reviewer has seen this evidence. With
-// different lineage (new evidence), or after a revocation or expiry, it is
+// different lineage (a new independent root), or after a revocation or expiry, it is
 // proposed again and names the latest decided proposal of the pair as
 // `prior`; the old decision stays intact. Held-back pairs depend on the
 // decisions recorded so far, so after a decision the same request yields a
@@ -74,7 +80,10 @@ class ArenaSession;
 
 namespace apeiron::systems {
 
-inline constexpr std::string_view kProposalFormat = "aprn/proposals/1";
+/// Format 2 adds roots (evidence families) and derives lineage from them;
+/// a format-1 companion, written only by development builds before roots,
+/// is refused with that explanation.
+inline constexpr std::string_view kProposalFormat = "aprn/proposals/2";
 
 /// Witness paths recorded per proposal at least (the roots of a decision).
 inline constexpr uint32_t kProposalWitnesses = 32;
@@ -115,8 +124,17 @@ struct Proposal {
     uint64_t    paths = 0;
     uint32_t    internal = 0;
     std::vector<std::vector<EntityRef>> witnesses;
-    std::string lineage;          ///< Digest of endpoints and witness internals
-    std::string prior;            ///< Rejected proposal this one reopens, if any
+    /// Independent roots: the evidence families (Families.hpp) of the
+    /// internal witness rows, other than the endpoints' own families,
+    /// sorted and distinct. Rows of unknown provenance add none.
+    std::vector<std::string> roots;
+    uint32_t    unknown_witnesses = 0;  ///< Internal witness rows without provenance
+    std::string lineage;          ///< Digest of the endpoints and the roots
+    std::string prior;            ///< Latest decided proposal of the pair this one follows
+
+    /// Eligible for automatic use only with an independent root; review
+    /// may still accept it.
+    [[nodiscard]] bool eligible() const noexcept { return !roots.empty(); }
     // Review state (from the decision events)
     ProposalState state = ProposalState::Proposed;
     uint32_t    revision = 0;     ///< Number of decision events
@@ -208,7 +226,7 @@ private:
 
 /// Digest of a proposal's lineage: endpoints and witness internals.
 [[nodiscard]] std::string proposal_lineage(const EntityRef& a, const EntityRef& b,
-                                           const std::vector<std::vector<EntityRef>>& witnesses);
+                                           const std::vector<std::string>& roots);
 
 // ---- EVO-02 bounded feedback ---------------------------------------------------
 

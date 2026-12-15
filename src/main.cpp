@@ -5474,16 +5474,17 @@ int cmd_propose(int argc, char *argv[]) {
               << "; changes no relation.\n";
     for (const auto &p : set.proposals) {
       std::cout << "  " << p.id << "  " << ref_text(p.a) << " -- " << ref_text(p.b)
-                << "  score=" << p.score << "  paths=" << p.paths;
+                << "  score=" << p.score << "  paths=" << p.paths << "  roots=" << p.roots.size();
       if (!p.witnesses.empty()) std::cout << "  via " << witness_text(p.witnesses.front());
+      if (!p.eligible()) std::cout << "  (no independent root)";
       std::cout << "  [" << sys::proposal_state_name(rep->store.effective_state(p, now)) << "]";
-      if (!p.prior.empty()) std::cout << "  reopens " << p.prior;
+      if (!p.prior.empty()) std::cout << "  follows " << p.prior;
       std::cout << "\n";
     }
     for (const auto &h : set.held_back)
       std::cout << "  held back " << ref_text(h.a) << " -- " << ref_text(h.b)
                 << ": already " << h.state << " as " << h.because
-                << " on the same evidence\n";
+                << " with the same independent roots\n";
     return 0;
   });
 }
@@ -5625,7 +5626,13 @@ int cmd_proposals(int argc, char *argv[]) {
         for (std::size_t i = 0; i < w.size(); ++i) std::cout << (i ? " - " : "") << ref_text(w[i]);
         std::cout << "\n";
       }
-      if (!p->prior.empty()) std::cout << "  reopens " << p->prior << "\n";
+      std::cout << "  independent roots: " << p->roots.size();
+      for (const auto &r : p->roots) std::cout << " " << r;
+      if (p->unknown_witnesses > 0)
+        std::cout << " (" << p->unknown_witnesses << " witness row(s) without provenance)";
+      if (!p->eligible()) std::cout << " — not eligible for automatic use";
+      std::cout << "\n";
+      if (!p->prior.empty()) std::cout << "  follows " << p->prior << "\n";
       for (const auto &d : p->history) {
         std::cout << "  r" << d.revision << " " << sys::proposal_state_name(d.to) << " by "
                   << d.actor << " at " << d.at;
