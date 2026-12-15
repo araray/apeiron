@@ -474,3 +474,35 @@ TEST(TypedCApi, StatusNamesMatchTheEngine)
     }
     EXPECT_STREQ(aprn_status_name(42), "unknown");
 }
+
+TEST(QueryLimits, PlanWorkIsEstimatedAndRefusedBeforeAnyComputation)
+{
+    auto g = ring(6);  // 6 nodes, 12 arcs
+    for (const uint64_t cap : {6ull, 479ull, 480ull, 0ull}) {
+        SCOPED_TRACE("max_plan_work=" + std::to_string(cap));
+        ExecutorContext ctx;
+        ctx.graph = &g;
+        ctx.limits.max_plan_work = cap;
+        Executor exec(std::move(ctx));
+        const auto over = [&](const char* q) { return exec.run(q).status == Status::Limit; };
+        const bool unlimited = cap == 0;
+        EXPECT_FALSE(over("SELECT * FROM nodes"));                     // 6
+        EXPECT_EQ(over("SELECT * FROM edges"), !unlimited && cap < 12);  // 12 arcs
+        EXPECT_EQ(over("MATCH (n)-[r]-(m)"), !unlimited && cap < 12);
+        // Exact layout: 10 x (6^2 + 12) = 480; Barnes-Hut: 10 x (6 x 4 + 12) = 360.
+        EXPECT_EQ(over("LAYOUT iterations=10"), !unlimited && cap < 480);
+        EXPECT_EQ(over("LAYOUT algorithm=bh iterations=10"), !unlimited && cap < 360);
+    }
+    ExecutorContext ctx;
+    ctx.graph = &g;
+    ctx.limits.max_plan_work = 100;
+    Executor exec(std::move(ctx));
+    const auto r = exec.run("LAYOUT iterations=10");
+    EXPECT_FALSE(r.success);
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(r.data));  // nothing computed
+    ASSERT_TRUE(r.error.has_value());
+    EXPECT_EQ(r.error->stage, "plan");
+    EXPECT_NE(r.message.find("about 480 units"), std::string::npos) << r.message;
+    EXPECT_NE(r.message.find("query.max_plan_work"), std::string::npos) << r.message;
+    EXPECT_NE(r.error->hint.find("algorithm=bh"), std::string::npos);
+}
