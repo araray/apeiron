@@ -2387,6 +2387,15 @@ IngestPipeline::ingest_structured(
                              (vec_bytes + sizeof(TextOffsetEntry));
         for (const auto& c : all_chunks) blob_need += c.text.size();
         for (const auto& d : documents) blob_need += d.metadata_json.size();
+        // Every passage needs an index node; an index that fills up
+        // midway would leave the rest stored but never searchable.
+        const uint64_t room = core::HNSWIndex::node_room(arena_, config_.hnsw);
+        if (total_chunks > room) {
+            return std::unexpected(
+                "HNSW index full: the run needs " + std::to_string(total_chunks) +
+                " index nodes and the arena's graph region has room for " +
+                std::to_string(room) + " (arena.size_mb); nothing was written");
+        }
         if (blob_need > arena_.blob_free()) {
             return std::unexpected(
                 "Blob heap too small: the run needs " + std::to_string(blob_need) +
@@ -2633,7 +2642,13 @@ IngestPipeline::ingest_structured(
         }
         auto node = hnsw_->insert(entity_ids_[i]);
         if (!node) {
-            // Index full — stop inserting
+            // Index full. The preflight checked node entries; the upper-
+            // layer pool, sized by random levels, can still run out. Say
+            // so rather than report a complete run.
+            std::cerr << "Warning: the HNSW index filled after " << i << " of "
+                      << result.entities_stored
+                      << " passages; the rest are stored but not searchable "
+                         "(enlarge arena.size_mb and re-ingest)\n";
             break;
         }
         ++result.hnsw_nodes;

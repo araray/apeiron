@@ -314,6 +314,13 @@ public:
     /// Maximum capacity (nodes).
     [[nodiscard]] uint32_t max_nodes() const noexcept;
 
+    /// How many more nodes the arena's graph region can hold, without
+    /// constructing (or initializing) an index: the existing index's free
+    /// node entries, or a fresh index's capacity under `config`. Node
+    /// entries only; the upper-layer pool is sized for the same count.
+    /// A preflight for ingest (review 7fea3c6 finding 01).
+    [[nodiscard]] static uint64_t node_room(const HyperArena& arena, const HNSWConfig& config);
+
     /// The current highest layer.
     [[nodiscard]] uint8_t current_max_layer() const noexcept;
 

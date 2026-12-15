@@ -126,6 +126,30 @@ HNSWIndex::HNSWIndex(HyperArena &arena, const HNSWConfig &config,
   }
 }
 
+uint64_t HNSWIndex::node_room(const HyperArena& arena, const HNSWConfig& config) {
+  std::size_t capacity = arena.graph_capacity();
+  const Superblock &sb = arena.superblock();
+  if (sb.edge_store_offset != 0 && sb.edge_store_capacity != 0) {
+    capacity -= static_cast<std::size_t>(sb.edge_store_capacity);
+  }
+  if (capacity < sizeof(HNSWHeader) + 64) return 0;
+  const auto *header = reinterpret_cast<const HNSWHeader *>(arena.graph_base());
+  if (header->magic == kHNSWMagic) {
+    const std::size_t entry = sizeof(HNSWNodeMeta) +
+                              static_cast<std::size_t>(header->M0) * sizeof(uint32_t);
+    // The persisted cap, and the live ceiling below an edge store.
+    const uint64_t by_header = header->max_nodes > header->node_count
+                                   ? header->max_nodes - header->node_count : 0;
+    const std::size_t used = sizeof(HNSWHeader) +
+                             static_cast<std::size_t>(header->node_count) * entry;
+    const uint64_t by_ceiling = capacity > used ? (capacity - used) / entry : 0;
+    return std::min(by_header, by_ceiling);
+  }
+  const std::size_t entry = sizeof(HNSWNodeMeta) +
+                            static_cast<std::size_t>(config.M0()) * sizeof(uint32_t);
+  return ((capacity - sizeof(HNSWHeader)) * 80 / 100) / entry;
+}
+
 std::size_t HNSWIndex::graph_region_ceiling() const noexcept {
   std::size_t capacity = arena_->graph_capacity();
   const Superblock &sb = arena_->superblock();
