@@ -236,6 +236,17 @@ auto d = sys::review(session, id, t);             // std::expected<Decision, std
 
 `propose` scores the committed evidence (`evidence_only` is forced) and records the set once (`rep->existed` on a repeat). `review` checks the state machine, the expected revision, the operation id, the reason and, for an acceptance, the roots. `reconcile(session, apply)` lists acceptances that lost their roots and suspends them when `apply` is set. `accepted_overlay(session, 64)` and `select_overlay(baseline, candidates, 64)` apply the EVO-02 budget (`overlay_budget`, `overlay_node_cap`). `load_proposals` reads the companion into a `ProposalStore`, whose `effective_state(p, now)` accounts for expiry.
 
+### CQL dialect 2
+
+[query/Cql2.hpp](../../include/apeiron/query/Cql2.hpp) is the dialect-2 front end. `cql2::parse(text, script_mode)` returns the statements with byte spans, `cql2::check(text, script_mode, env)` adds typed validation against the registry and plans the script against an `Environment` (active branch, branches, live named results, granted save root), and `cql2::normalize` prints a statement's canonical form. Every failure is a `cql2::Diagnostic` with `code`, `stage`, `span`, `line`, `column`, `expected` and `hint`. `cql2::registry()` and `cql2::registry_json()` describe every statement and option.
+
+```cpp
+namespace c2 = apeiron::query::cql2;
+auto r = c2::check("PREDICT max=10 AS bridges; FORK rain FROM base; USE rain; APPLY bridges", true, {});
+if (r.error) std::cerr << c2::diagnostic_json(*r.error);
+else std::cout << r.statements[0].options.at("method").text;  // "ch3_l2_v1", the default
+```
+
 ### Branches and experiments
 
 [systems/Branches.hpp](../../include/apeiron/systems/Branches.hpp) runs what-if experiments over a session's committed evidence without writing the arena (spec Part 14). An `Experiment` pins the baseline and starts with the read-only branch `base`:

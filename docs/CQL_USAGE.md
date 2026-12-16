@@ -397,6 +397,70 @@ UPDATE 4 SET NOTE "check citations"
 
 Sets exactly one field of one entity: `SET METADATA` replaces the metadata JSON object, `SET TAG` replaces the tag list with the given tag, and `SET NOTE` appends the text to the entity's note log.
 
+## Dialect 2
+
+Dialect 2 ([spec Part 15](../include/apeiron/query/Cql2.hpp)) is a smaller, strict language for investigations: named immutable results, branches over a pinned baseline, and scripts. It sits beside dialect 1 and is selected explicitly with `--dialect 2`; a statement is never retried in the other dialect. This build **checks** dialect 2 but does not yet run it: `aprn cql --dialect 2 --check` parses, validates and plans a statement or a script and prints its normal form, and running it without `--check` is refused with `UNSUPPORTED` (exit 4).
+
+```sh
+aprn cql --dialect 2 --check 'PATHFIND 0 TO 7 mode=alternatives alternatives=4 AS routes'
+aprn cql --dialect 2 --check --script fieldnotes.cql
+aprn cql --dialect 2 --registry          # statements, options, defaults, domains, tables
+```
+
+```ebnf
+submission = statement, EOF ;
+script     = statement, { ";", statement }, [ ";" ], EOF ;
+statement  = query | "EXPLAIN", query | "FORK", name, "FROM", name
+           | "USE", name | "DISCARD", name | "APPLY", name, options
+           | "EXCLUDE", kind, string, options
+           | "COMPARE", name, "WITH", name, options
+           | "SAVE", name, "AS", string | "UNDO" | "REDO" ;
+query      = operation, [ "AS", name ] ;
+operation  = "SEARCH", string, options | "NEAREST", node, options
+           | "EXPLORE", string, options | "PATHFIND", node, "TO", node, options
+           | "PREDICT", options | "HOMOLOGY", options | "COMMUNITY", options
+           | "MAPPER", options | "CONSISTENCY", options
+           | "STATS", options | "HELP", [ name ] | select ;
+select     = "SELECT", "*", "FROM", table, [ "WHERE", expr ], [ "LIMIT", uint ] ;
+table      = "nodes" | "edges" | "clusters" | "proposals" | "evidence" ;
+kind       = "EDGE" | "PASSAGE" | "FAMILY" ;
+expr       = term, { "OR", term } ;
+term       = factor, { "AND", factor } ;
+factor     = "NOT", factor | "(", expr, ")" | name, cmp, value
+           | name, "(", [ value, { ",", value } ], ")" ;
+cmp        = "=" | "!=" | "<>" | "<" | "<=" | ">" | ">=" ;
+options    = { name, "=", value } ;
+node       = uint | string ;
+value      = number | string | name | "TRUE" | "FALSE" | "NULL" ;
+```
+
+**Lexical rules.** Keywords are case-insensitive ASCII; names (branches, results, enum values such as `mode=dense`) are case-sensitive. Strings are double-quoted JSON strings and must decode to valid UTF-8; there are no single quotes, comments or interpolation. Numbers have no leading zeros. Semicolons separate statements only in a script (`--script FILE`): a single submission with a semicolon outside a string is a syntax error, and `SEARCH "a;b"` keeps its semicolon as text. `TRUE`, `FALSE`, `NULL` and `AS` cannot be names or option values. A quoted node is a durable passage ID (`"passage:<64 hex>"`); a number is a row of the pinned node table.
+
+**Options are closed and typed.** Each statement accepts only its registry options. An unknown name, a duplicate (after case folding), a wrong type, a value outside its domain, a negative count (refused before any unsigned conversion: `PREDICT max=-1`), a non-finite number and an option that does not apply in the chosen mode (`PATHFIND 0 TO 1 iterations=5` without `mode=flow`) are errors, never ignored. Omitted options take the registry defaults, which `--check --json` prints with `"explicit": false`. `PREDICT max=0` is valid and asks for nothing.
+
+| Statement | Options (default) |
+| --- | --- |
+| `SEARCH "text"` | `k` (10, 1–10000), `mode` (dense; exact; lexical and hybrid not yet), `ef` (with mode=dense), `filter` (no host filters yet) |
+| `NEAREST node` | `k` (5), `ef`, `rerank` (none; approved not yet) |
+| `EXPLORE "text"` | not yet implemented |
+| `PATHFIND node TO node` | `mode` (shortest, hops, widest, alternatives, flow), `view` (current, baseline), `iterations` (200, flow only), `alternatives` (3, alternatives only) |
+| `PREDICT` | `method` (ch3_l2_v1, ch3_l3_v1, ch2_l2_v1, common_neighbors, resource_allocation), `max` (100, may be 0), `threshold` (0), `universe` (global, local with `seed_node`, rerank with `pairs` = a named proposal result) |
+| `HOMOLOGY` | `space` (vectors), `mode` (exact), `max_dim` (1, 0–1), `sample`, `threshold` (0 is the zero grade; omitted is the full range), `seed` (42) |
+| `COMMUNITY` | `method` (louvain), `seed` (42); `resolution` not yet |
+| `MAPPER` | `lens` (degree, eccentricity, density, component), `intervals` (8), `overlap` (0.3, in [0,1)), `min_affinity` (0.5), `min_pts` (3) |
+| `CONSISTENCY` | `mode` (identity, metadata; coordinates not yet), `threshold` |
+| `STATS` | `scope` (available, graph) |
+| `SELECT * FROM table` | `WHERE` over the table's fields, `LIMIT` (100, 0 returns the empty schema) |
+| `APPLY name` | `max` (1), `edge` (`"A-B"`) |
+| `EXCLUDE EDGE\|PASSAGE\|FAMILY "target"` | `mode` (mask, recompute; recompute is for a passage or a family), `max_work` (recompute only) |
+| `COMPARE a WITH b` | `measures` (`"edges"`; paths and source_coverage need `reference` = a named path result; ranks, communities and topology not yet) |
+
+`SELECT` tables expose `nodes(id, passage_id, degree, community)`, `edges(edge_id, src, dst, layer, relation, affinity, length, disposition)`, `clusters(id, size, cell)`, `proposals(id, src, dst, score, eligible)` and `evidence(id, kind, family, status)`. Numbers compare with all six operators, strings and booleans with `=` and `!=`. A comparison with `NULL` is unknown and never selects a row; use `missing("field")`. `connected_to(node)` and `isolated()` need `FROM nodes`. Unknown fields and functions are errors.
+
+**Planning a script.** The whole script is checked before its first statement would run: a result name (`AS name`) is immutable and cannot be reused, `APPLY` needs a named proposal result defined earlier, `COMPARE reference=` a named path result, `FORK`, `USE` and `DISCARD` track the branches the script creates, and `APPLY`, `EXCLUDE`, `UNDO` and `REDO` on `base` are `IMMUTABLE_BASELINE` errors. Result names and branch names are separate namespaces; `base` is reserved. `SAVE name AS "path"` needs a destination granted with `--output-dir DIR`; the path must stay inside it, must not exist, and is never overwritten. Capabilities this engine does not implement are refused here, before any work.
+
+**Errors.** A failure is one diagnostic: `code`, `stage` (lex, parse, validate or plan), `message`, the byte range `begin`–`end` (authoritative), `line` and `column` (1-based, counting code points), `expected`, `hint` and the 0-based `statement` of a script. Codes: `SYNTAX`, `ENCODING`, `DUPLICATE_OPTION`, `UNKNOWN_OPTION`, `TYPE`, `RANGE`, `WRONG_MODE`, `REQUIRED`, `UNKNOWN_FIELD`, `UNKNOWN_FUNCTION`, `UNDEFINED_NAME`, `NAME_IN_USE`, `RESERVED_NAME`, `AMBIGUOUS`, `IMMUTABLE_BASELINE`, `DESTINATION_EXISTS`, `UNSUPPORTED`, `CAPABILITY` and `LIMIT`. The text form prints the line with a caret under the span. Exit status: 2 for syntax and validation errors, 4 for unsupported capabilities, 5 for limits, 6 for conflicts with existing state. The `[query]` limits `max_statement_bytes` (per statement), `max_tokens`, `max_ast_depth` and `max_rows` (largest `LIMIT`) apply; 0 disables one.
+
 ## Natural-language questions
 
 `aprn ask PATH "QUESTION"` — and, in an arena-backed `aprn shell`, any line that fails CQL parsing — routes through the Python NL agent. It prompts a translation model with this grammar, the arena's schema context and worked examples, executes the returned statement through the C ABI, and feeds the executor's exact error text back to the model when a statement is rejected, for up to `--max-rounds` attempts (default 3) before failing honestly. The backend runs without text or metadata callbacks, so generated statements leaning on `SEARCH` or `metadata[...]` predicates are rejected in that path; the validator loop then steers the model back toward the working grammar. See [`ask` in the CLI reference](reference/cli.md#ask) and the [agent README](../bindings/python/apeiron/README.md).
