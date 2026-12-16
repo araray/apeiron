@@ -388,6 +388,8 @@ add_library(apeiron_core_obj OBJECT
     # Phase 4: Interface (CQL Query Language)
     src/query/Lexer.cpp
     src/query/Parser.cpp
+    src/query/Cql2Parser.cpp
+    src/query/Cql2Check.cpp
     src/query/Executor.cpp
 
     # v0.9.0: Audit remediation — shared init helper, background automata

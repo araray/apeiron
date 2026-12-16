@@ -1,0 +1,946 @@
+// src/query/Cql2Check.cpp
+// ============================================================================
+// Apeiron — CQL dialect 2: the statement registry, typed validation and the
+// plan stage (see Cql2.hpp)
+// ============================================================================
+
+#include "apeiron/query/Cql2.hpp"
+
+#include "apeiron/util/Json.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+
+namespace apeiron::query::cql2 {
+
+namespace {
+
+// ---- Registry ------------------------------------------------------------------
+
+OptionSpec uint_opt(std::string name, double lo, double hi, std::string def, std::string doc) {
+    OptionSpec o;
+    o.name = std::move(name);
+    o.type = OptType::UInt;
+    o.min = lo;
+    o.max = hi;
+    o.default_value = std::move(def);
+    o.doc = std::move(doc);
+    return o;
+}
+
+OptionSpec num_opt(std::string name, double lo, double hi, std::string def, std::string doc,
+                   bool lo_excl = false, bool hi_excl = false) {
+    OptionSpec o;
+    o.name = std::move(name);
+    o.type = OptType::Number;
+    o.min = lo;
+    o.max = hi;
+    o.min_exclusive = lo_excl;
+    o.max_exclusive = hi_excl;
+    o.default_value = std::move(def);
+    o.doc = std::move(doc);
+    return o;
+}
+
+OptionSpec enum_opt(std::string name, std::vector<EnumValue> values, std::string def, std::string doc) {
+    OptionSpec o;
+    o.name = std::move(name);
+    o.type = OptType::Enum;
+    o.values = std::move(values);
+    o.default_value = std::move(def);
+    o.doc = std::move(doc);
+    return o;
+}
+
+OptionSpec typed_opt(std::string name, OptType t, std::string doc) {
+    OptionSpec o;
+    o.name = std::move(name);
+    o.type = t;
+    o.doc = std::move(doc);
+    return o;
+}
+
+OptionSpec when(OptionSpec o, std::string option, std::vector<std::string> values) {
+    o.when_option = std::move(option);
+    o.when_values = std::move(values);
+    return o;
+}
+
+OptionSpec unsupported(OptionSpec o, std::string note) {
+    o.supported = false;
+    o.note = std::move(note);
+    return o;
+}
+
+constexpr double kMaxK = 10000;
+
+std::vector<StatementSpec> build_registry() {
+    std::vector<StatementSpec> r;
+    const auto add = [&](std::string kw, std::string syntax, std::string kind, std::string effect,
+                         std::vector<OptionSpec> opts, std::string doc) -> StatementSpec& {
+        StatementSpec s;
+        s.keyword = std::move(kw);
+        s.syntax = std::move(syntax);
+        s.result_kind = std::move(kind);
+        s.effect = std::move(effect);
+        s.options = std::move(opts);
+        s.doc = std::move(doc);
+        r.push_back(std::move(s));
+        return r.back();
+    };
+    add("SEARCH", "SEARCH string options [AS name]", "hits", "read",
+        {uint_opt("k", 1, kMaxK, "10", "hits to return"),
+         enum_opt("mode",
+                  {{"dense", true, "the stored approximate index"},
+                   {"exact", true, "an exhaustive scan of the stored vectors"},
+                   {"lexical", false, "lexical retrieval is not implemented yet"},
+                   {"hybrid", false, "hybrid retrieval is not implemented yet"}},
+                  "dense", "retrieval mode"),
+         when(uint_opt("ef", 1, 100000, "", "search beam width of the dense index"), "mode", {"dense"}),
+         unsupported(typed_opt("filter", OptType::Text, "a host-bound filter by name"),
+                     "this host binds no filters")},
+        "Rank stored passages against the encoded query text.");
+    add("NEAREST", "NEAREST node options [AS name]", "hits", "read",
+        {uint_opt("k", 1, kMaxK, "5", "neighbours to return, self excluded"),
+         uint_opt("ef", 1, 100000, "", "search beam width"),
+         enum_opt("rerank",
+                  {{"none", true, "measured distance only"},
+                   {"approved", false, "reranking by approved relations is not implemented yet"}},
+                  "none", "reranking")},
+        "The nearest stored passages to one passage, with measured distances.");
+    {
+        auto& s = add("EXPLORE", "EXPLORE string options [AS name]", "hits", "read",
+                      {uint_opt("k", 1, kMaxK, "10", "hits to return"),
+                       uint_opt("hops", 0, 8, "2", "graph expansion depth"),
+                       uint_opt("additions", 0, 100000, "128", "most passages the expansion adds"),
+                       enum_opt("mode", {{"dense", true, ""}, {"lexical", false, ""}, {"hybrid", false, ""}},
+                                "hybrid", "seed retrieval mode")},
+                      "Retrieve, then expand through the graph with witnesses.");
+        s.supported = false;
+        s.note = "EXPLORE (retrieval with graph expansion) is not implemented yet";
+    }
+    add("PATHFIND", "PATHFIND node TO node options [AS name]", "path", "compute",
+        {enum_opt("mode",
+                  {{"shortest", true, "least total length"},
+                   {"hops", true, "fewest relations"},
+                   {"widest", true, "largest bottleneck affinity"},
+                   {"alternatives", true, "several loopless routes"},
+                   {"flow", true, "bounded Physarum flow, query-local"}},
+                  "shortest", "route objective"),
+         enum_opt("view", {{"current", true, "the active branch"}, {"baseline", true, "its pinned baseline"}},
+                  "current", "graph the route runs on"),
+         when(uint_opt("iterations", 1, 100000, "200", "flow iterations"), "mode", {"flow"}),
+         when(uint_opt("alternatives", 1, 64, "3", "routes to return"), "mode", {"alternatives"})},
+        "A query-local path report; nothing is written.");
+    add("PREDICT", "PREDICT options [AS name]", "proposals", "compute",
+        {enum_opt("method",
+                  {{"ch3_l2_v1", true, ""}, {"ch3_l3_v1", true, ""}, {"ch2_l2_v1", true, ""},
+                   {"common_neighbors", true, ""}, {"resource_allocation", true, ""}},
+                  "ch3_l2_v1", "link score"),
+         uint_opt("max", 0, 100000, "100", "most proposals; 0 is a valid empty request"),
+         num_opt("threshold", 0, HUGE_VAL, "0", "least eligible score"),
+         enum_opt("universe", {{"global", true, ""}, {"local", true, ""}, {"rerank", true, ""}}, "global",
+                  "candidate pairs"),
+         when(typed_opt("seed_node", OptType::Node, "seed of a local universe"), "universe", {"local"}),
+         when([] {
+             auto o = typed_opt("pairs", OptType::ResultRef, "a named proposal result to rescore");
+             o.result_kind = "proposals";
+             return o;
+         }(), "universe", {"rerank"})},
+        "A proposal report only: no relation is added anywhere.");
+    add("HOMOLOGY", "HOMOLOGY options [AS name]", "homology", "compute",
+        {enum_opt("space",
+                  {{"vectors", true, "Euclidean distances of the stored vectors"},
+                   {"graph_distance", false, "graph-distance filtrations are not implemented yet"},
+                   {"flag", false, "flag complexes of the graph are not implemented yet"}},
+                  "vectors", "metric space"),
+         enum_opt("mode",
+                  {{"exact", true, ""},
+                   {"prefix", false, "prefix filtrations are not implemented yet"},
+                   {"landmarks", false, "landmark complexes are not implemented yet"}},
+                  "exact", "construction"),
+         uint_opt("max_dim", 0, 1, "1", "highest dimension"),
+         uint_opt("sample", 1, 1000000, "", "passages sampled; omitted: all eligible"),
+         num_opt("threshold", 0, HUGE_VAL, "", "largest radius; 0 is the zero grade; omitted: full range"),
+         uint_opt("seed", 0, 18446744073709551615.0, "42", "sampling seed")},
+        "A persistence barcode with its completed grade and limits.");
+    add("COMMUNITY", "COMMUNITY options [AS name]", "communities", "compute",
+        {enum_opt("method", {{"louvain", true, ""}}, "louvain", "partition method"),
+         uint_opt("seed", 0, 18446744073709551615.0, "42", "visit order seed"),
+         unsupported(num_opt("resolution", 0, HUGE_VAL, "", "modularity resolution", true),
+                     "this Louvain implementation has resolution 1.0 only")},
+        "Labels with the objective and memberships.");
+    add("MAPPER", "MAPPER options [AS name]", "mapper", "compute",
+        {enum_opt("lens",
+                  {{"degree", true, ""}, {"eccentricity", true, ""}, {"density", true, ""},
+                   {"component", true, ""}},
+                  "degree", "filter function"),
+         uint_opt("intervals", 1, 1000, "8", "cover intervals"),
+         num_opt("overlap", 0, 1, "0.3", "interval overlap", false, true),
+         num_opt("min_affinity", 0, 1, "0.5", "least affinity clustered together"),
+         uint_opt("min_pts", 1, 1000000, "3", "least points of a dense core")},
+        "Overlapping memberships and noise.");
+    add("CONSISTENCY", "CONSISTENCY options [AS name]", "consistency", "compute",
+        {enum_opt("mode",
+                  {{"identity", true, "vectors with identity restriction maps"},
+                   {"coordinates", false, "coordinate restriction maps are not implemented yet"},
+                   {"metadata", true, "metadata fields over Z2"}},
+                  "identity", "stalks and maps"),
+         when(unsupported(typed_opt("maps", OptType::Text, "host-bound restriction maps by name"),
+                          "this host binds no restriction maps"),
+              "mode", {"coordinates"}),
+         num_opt("threshold", 0, HUGE_VAL, "", "residual above which a relation is flagged")},
+        "A residual report with units and coverage.");
+    add("STATS", "STATS options [AS name]", "stats", "read",
+        {enum_opt("scope",
+                  {{"available", true, "counts already known; no lazy work"},
+                   {"graph", true, "may materialize the graph"}},
+                  "available", "what to count")},
+        "Counts of the pinned state.");
+    add("HELP", "HELP [name]", "help", "read", {}, "This registry, or one statement of it.");
+    add("SELECT", "SELECT * FROM table [WHERE expr] [LIMIT uint] [AS name]", "table", "read", {},
+        "Rows of nodes, edges, clusters, proposals or evidence.");
+    add("EXPLAIN", "EXPLAIN query", "explain", "read", {},
+        "Run a read and return its plan and decision trail; never wraps a write.");
+    add("FORK", "FORK name FROM name", "branch", "branch", {}, "A new branch at another's head.");
+    add("USE", "USE name", "branch", "session", {}, "Make a branch active.");
+    add("DISCARD", "DISCARD name", "branch", "branch", {}, "Drop a branch; base is permanent.");
+    add("APPLY", "APPLY name options", "branch", "branch",
+        {uint_opt("max", 0, 10000, "1", "most overlay links added"),
+         typed_opt("edge", OptType::Text, "only this pair, \"A-B\" by row")},
+        "Add proposed links of a named proposal result to the active branch.");
+    add("EXCLUDE", "EXCLUDE EDGE|PASSAGE|FAMILY string options", "branch", "branch",
+        {enum_opt("mode", {{"mask", true, "hide"}, {"recompute", true, "hide and re-derive k-NN relations"}},
+                  "mask", "exclusion"),
+         when(uint_opt("max_work", 0, 18446744073709551615.0, "", "most distance evaluations; 0: none"),
+              "mode", {"recompute"})},
+        "Hide an edge, a passage or a source family in the active branch.");
+    {
+        OptionSpec m;
+        m.name = "measures";
+        m.type = OptType::List;
+        m.values = {{"edges", true, ""},
+                    {"paths", true, ""},
+                    {"source_coverage", true, ""},
+                    {"ranks", false, "rank comparison is not implemented yet"},
+                    {"communities", false, "community comparison is not implemented yet"},
+                    {"topology", false, "topology comparison is not implemented yet"}};
+        m.default_value = "edges";
+        m.doc = "comma-separated measures";
+        OptionSpec ref = typed_opt("reference", OptType::ResultRef, "a named path result");
+        ref.result_kind = "path";
+        add("COMPARE", "COMPARE name WITH name options", "comparison", "read", {m, ref},
+            "Compare two branches.");
+    }
+    add("SAVE", "SAVE name AS string", "saved", "file", {},
+        "Write a named result or a branch's experiment record to a granted destination.");
+    add("UNDO", "UNDO", "branch", "branch", {}, "Step the active branch back.");
+    add("REDO", "REDO", "branch", "branch", {}, "Step it forward again.");
+    return r;
+}
+
+const std::map<std::string, std::vector<FieldSpec>>& tables() {
+    static const std::map<std::string, std::vector<FieldSpec>> t = {
+        {"nodes", {{"id", "uint"}, {"passage_id", "key", true}, {"degree", "uint"},
+                   {"community", "uint", true}}},
+        {"edges", {{"edge_id", "key"}, {"src", "uint"}, {"dst", "uint"}, {"layer", "string"},
+                   {"relation", "string"}, {"affinity", "number"}, {"length", "number"},
+                   {"disposition", "string"}}},
+        {"clusters", {{"id", "uint"}, {"size", "uint"}, {"cell", "string", true}}},
+        {"proposals", {{"id", "string"}, {"src", "uint"}, {"dst", "uint"}, {"score", "number"},
+                       {"eligible", "bool"}}},
+        {"evidence", {{"id", "uint"}, {"kind", "string"}, {"family", "string", true},
+                      {"status", "string"}}},
+    };
+    return t;
+}
+
+Diagnostic diag(std::string code, std::string stage, std::string message, std::optional<Span> span,
+                std::string expected = {}, std::string hint = {}) {
+    Diagnostic d;
+    d.code = std::move(code);
+    d.stage = std::move(stage);
+    d.message = std::move(message);
+    d.span = span;
+    d.expected = std::move(expected);
+    d.hint = std::move(hint);
+    return d;
+}
+
+std::string domain(const OptionSpec& o) {
+    std::string out;
+    for (const auto& v : o.values) out += (out.empty() ? "" : ", ") + v.name;
+    return out;
+}
+
+std::string bounds(const OptionSpec& o) {
+    const auto num = [](double x) {
+        if (std::isinf(x)) return std::string("inf");
+        if (x == std::floor(x) && std::fabs(x) < 1e18) return std::to_string(static_cast<long long>(x));
+        std::string s = std::to_string(x);
+        while (s.back() == '0') s.pop_back();
+        return s;
+    };
+    if (o.type == OptType::UInt && o.max >= 1.8e19) return "an unsigned integer";
+    std::string lo = o.min_exclusive ? "(" : "[";
+    std::string hi = o.max_exclusive || std::isinf(o.max) ? ")" : "]";
+    return lo + num(o.min) + ", " + num(o.max) + hi;
+}
+
+bool passage_key(const std::string& s) {
+    std::string_view v = s;
+    if (v.starts_with("passage:")) v.remove_prefix(8);
+    return v.size() == 64 &&
+           std::all_of(v.begin(), v.end(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+}
+
+/// Type and range-check `v` for `o`.
+std::optional<Diagnostic> resolve(const OptionSpec& o, const Value& v, Resolved& out) {
+    out.type = o.type;
+    out.span = v.span;
+    const std::string who = "option " + o.name;
+    if (v.kind == Value::Kind::Null)
+        return diag("TYPE", "validate", who + " cannot be NULL", v.span, opt_type_name(o.type),
+                    "omit the option for its default");
+    switch (o.type) {
+        case OptType::UInt: {
+            if (v.kind != Value::Kind::Number)
+                return diag("TYPE", "validate", who + " takes an unsigned integer", v.span, bounds(o));
+            if (v.text[0] == '-')
+                return diag("RANGE", "validate", o.name + " must be nonnegative", v.span, bounds(o));
+            if (v.text.find_first_of(".eE") != std::string::npos)
+                return diag("TYPE", "validate", who + " takes an integer, not " + v.text, v.span, bounds(o));
+            uint64_t x = 0;
+            for (const char c : v.text) {
+                if (x > (UINT64_MAX - uint64_t(c - '0')) / 10)
+                    return diag("RANGE", "validate", who + " overflows: " + v.text, v.span, bounds(o));
+                x = x * 10 + uint64_t(c - '0');
+            }
+            if (double(x) < o.min || (o.max < 1.8e19 && double(x) > o.max))
+                return diag("RANGE", "validate", who + " = " + v.text + " is outside " + bounds(o),
+                            v.span, bounds(o));
+            out.uint = x;
+            return std::nullopt;
+        }
+        case OptType::Number: {
+            if (v.kind != Value::Kind::Number)
+                return diag("TYPE", "validate", who + " takes a number", v.span, bounds(o));
+            const double x = std::strtod(v.text.c_str(), nullptr);
+            if (!std::isfinite(x))
+                return diag("RANGE", "validate", who + " = " + v.text + " is not finite", v.span, bounds(o));
+            const bool low = o.min_exclusive ? x <= o.min : x < o.min;
+            const bool high = o.max_exclusive ? x >= o.max : x > o.max;
+            if (low || high)
+                return diag("RANGE", "validate", who + " = " + v.text + " is outside " + bounds(o),
+                            v.span, bounds(o));
+            out.number = x == 0 ? 0.0 : x;  // -0 is 0
+            return std::nullopt;
+        }
+        case OptType::Bool:
+            if (v.kind != Value::Kind::True && v.kind != Value::Kind::False)
+                return diag("TYPE", "validate", who + " takes TRUE or FALSE", v.span, "TRUE or FALSE");
+            out.boolean = v.kind == Value::Kind::True;
+            return std::nullopt;
+        case OptType::Enum: {
+            if (v.kind != Value::Kind::Name && v.kind != Value::Kind::String)
+                return diag("TYPE", "validate", who + " takes a name", v.span, domain(o));
+            for (const auto& e : o.values)
+                if (e.name == v.text) {
+                    out.text = v.text;
+                    return std::nullopt;
+                }
+            std::string hint;
+            for (const auto& e : o.values) {
+                std::string a = e.name, b = v.text;
+                for (auto& c : b) c = char(std::tolower(static_cast<unsigned char>(c)));
+                if (a == b) hint = "values are case-sensitive: " + e.name;
+            }
+            return diag("RANGE", "validate", who + " has no value '" + v.text + "'", v.span, domain(o), hint);
+        }
+        case OptType::Text:
+            if (v.kind != Value::Kind::Name && v.kind != Value::Kind::String)
+                return diag("TYPE", "validate", who + " takes a string", v.span, "string");
+            out.text = v.text;
+            return std::nullopt;
+        case OptType::Node:
+            if (v.kind == Value::Kind::String) {
+                if (!passage_key(v.text))
+                    return diag("TYPE", "validate", who + ": a quoted node is a passage ID", v.span,
+                                "\"passage:<64 hex>\"");
+                out.text = v.text;
+                out.node_quoted = true;
+                return std::nullopt;
+            }
+            if (v.kind != Value::Kind::Number || v.text[0] == '-' ||
+                v.text.find_first_of(".eE") != std::string::npos)
+                return diag("TYPE", "validate", who + " takes a row number or a quoted passage ID", v.span,
+                            "unsigned integer or \"passage:<64 hex>\"");
+            out.text = v.text;
+            return std::nullopt;
+        case OptType::ResultRef:
+            if (v.kind != Value::Kind::Name)
+                return diag("TYPE", "validate", who + " takes the name of a " + o.result_kind + " result",
+                            v.span, "name");
+            out.text = v.text;
+            return std::nullopt;
+        case OptType::List: {
+            if (v.kind != Value::Kind::Name && v.kind != Value::Kind::String)
+                return diag("TYPE", "validate", who + " takes a comma-separated string", v.span, domain(o));
+            std::string item;
+            const auto flush = [&]() -> std::optional<Diagnostic> {
+                const auto b = item.find_first_not_of(' '), e = item.find_last_not_of(' ');
+                const std::string t = b == std::string::npos ? "" : item.substr(b, e - b + 1);
+                item.clear();
+                if (t.empty()) return diag("RANGE", "validate", who + " has an empty item", v.span, domain(o));
+                if (std::none_of(o.values.begin(), o.values.end(), [&](const EnumValue& e) { return e.name == t; }))
+                    return diag("RANGE", "validate", who + " has no value '" + t + "'", v.span, domain(o));
+                if (std::find(out.list.begin(), out.list.end(), t) != out.list.end())
+                    return diag("RANGE", "validate", who + " lists '" + t + "' twice", v.span, domain(o));
+                out.list.push_back(t);
+                return std::nullopt;
+            };
+            for (const char c : v.text) {
+                if (c == ',') {
+                    if (auto e = flush()) return e;
+                } else {
+                    item += c;
+                }
+            }
+            if (auto e = flush()) return e;
+            return std::nullopt;
+        }
+    }
+    return std::nullopt;
+}
+
+Value default_value(const OptionSpec& o) {
+    Value v;
+    v.text = o.default_value;
+    if (o.type == OptType::UInt || o.type == OptType::Number) v.kind = Value::Kind::Number;
+    else if (o.type == OptType::List || o.type == OptType::Text) v.kind = Value::Kind::String;
+    else v.kind = Value::Kind::Name;
+    return v;
+}
+
+bool applies(const OptionSpec& o, const std::map<std::string, Resolved>& done) {
+    if (o.when_option.empty()) return true;
+    const auto it = done.find(o.when_option);
+    return it != done.end() &&
+           std::find(o.when_values.begin(), o.when_values.end(), it->second.text) != o.when_values.end();
+}
+
+std::optional<Diagnostic> resolve_options(const StatementSpec& spec, const std::vector<Option>& given,
+                                          std::map<std::string, Resolved>& out) {
+    std::map<std::string, const Option*> by_name;
+    for (const auto& o : given) {
+        if (by_name.count(o.name))
+            return diag("DUPLICATE_OPTION", "validate", "option " + o.name + " is given twice", o.name_span,
+                        {}, "keep one " + o.name + "=");
+        by_name[o.name] = &o;
+        if (std::none_of(spec.options.begin(), spec.options.end(),
+                         [&](const OptionSpec& s) { return s.name == o.name; })) {
+            std::string names;
+            for (const auto& s : spec.options) names += (names.empty() ? "" : ", ") + s.name;
+            return diag("UNKNOWN_OPTION", "validate", spec.keyword + " has no option " + o.name, o.name_span,
+                        names.empty() ? "no options" : names);
+        }
+    }
+    // Unconditional options first, so conditions can read them.
+    for (const int pass : {0, 1}) {
+        for (const auto& s : spec.options) {
+            if ((pass == 0) != s.when_option.empty()) continue;
+            const auto it = by_name.find(s.name);
+            if (it != by_name.end()) {
+                if (!applies(s, out)) {
+                    std::string vals;
+                    for (const auto& w : s.when_values) vals += (vals.empty() ? "" : " or ") + s.when_option + "=" + w;
+                    const auto cur = out.find(s.when_option);
+                    return diag("WRONG_MODE", "validate",
+                                s.name + " applies only with " + vals + " (here " + s.when_option + "=" +
+                                    (cur == out.end() ? "unset" : cur->second.text) + ")",
+                                it->second->name_span, vals, "drop " + s.name + " or change " + s.when_option);
+                }
+                Resolved r;
+                if (auto e = resolve(s, it->second->value, r)) return e;
+                r.explicit_value = true;
+                out[s.name] = std::move(r);
+            } else if (!s.default_value.empty() && applies(s, out)) {
+                Resolved r;
+                if (auto e = resolve(s, default_value(s), r)) return e;  // registry bug
+                out[s.name] = std::move(r);
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+// ---- SELECT -----------------------------------------------------------------------
+
+std::optional<Diagnostic> check_expr(const Expr& e, const std::string& table) {
+    const auto& fields = tables().at(table);
+    const auto field = [&](const std::string& n) -> const FieldSpec* {
+        for (const auto& f : fields)
+            if (f.name == n) return &f;
+        return nullptr;
+    };
+    std::string names;
+    for (const auto& f : fields) names += (names.empty() ? "" : ", ") + f.name;
+    switch (e.kind) {
+        case Expr::Kind::Or:
+        case Expr::Kind::And:
+        case Expr::Kind::Not:
+            for (const auto& c : e.children)
+                if (auto d = check_expr(*c, table)) return d;
+            return std::nullopt;
+        case Expr::Kind::Compare: {
+            const FieldSpec* f = field(e.name);
+            if (!f) return diag("UNKNOWN_FIELD", "validate", table + " has no field " + e.name, e.name_span, names);
+            const Value& v = e.args[0];
+            if (v.kind == Value::Kind::Null) return std::nullopt;  // unknown, never true
+            const bool numeric = f->type == "uint" || f->type == "number";
+            if (numeric && v.kind != Value::Kind::Number)
+                return diag("TYPE", "validate", e.name + " is a number", v.span, "number or NULL");
+            if (f->type == "bool" && v.kind != Value::Kind::True && v.kind != Value::Kind::False)
+                return diag("TYPE", "validate", e.name + " is TRUE or FALSE", v.span, "TRUE, FALSE or NULL");
+            if ((f->type == "string" || f->type == "key") && v.kind != Value::Kind::String &&
+                v.kind != Value::Kind::Name)
+                return diag("TYPE", "validate", e.name + " is a string", v.span, "string or NULL");
+            if (!numeric && e.op != "=" && e.op != "!=" && e.op != "<>")
+                return diag("TYPE", "validate", e.name + " compares only with = and !=", e.span, "= or !=");
+            return std::nullopt;
+        }
+        case Expr::Kind::Call: {
+            if (e.name == "missing") {
+                if (e.args.size() != 1 || e.args[0].kind != Value::Kind::String)
+                    return diag("TYPE", "validate", "missing takes one quoted field name", e.span, "missing(\"field\")");
+                if (!field(e.args[0].text))
+                    return diag("UNKNOWN_FIELD", "validate", table + " has no field " + e.args[0].text,
+                                e.args[0].span, names);
+                return std::nullopt;
+            }
+            if (e.name == "connected_to" || e.name == "isolated") {
+                if (table != "nodes")
+                    return diag("TYPE", "validate", e.name + " needs a node context (FROM nodes)", e.name_span,
+                                "missing(\"field\")");
+                if (e.name == "isolated" && !e.args.empty())
+                    return diag("TYPE", "validate", "isolated takes no argument", e.span, "isolated()");
+                if (e.name == "connected_to") {
+                    if (e.args.size() != 1)
+                        return diag("TYPE", "validate", "connected_to takes one node", e.span, "connected_to(node)");
+                    const Value& v = e.args[0];
+                    const bool row = v.kind == Value::Kind::Number && v.text[0] != '-' &&
+                                     v.text.find_first_of(".eE") == std::string::npos;
+                    if (!row && !(v.kind == Value::Kind::String && passage_key(v.text)))
+                        return diag("TYPE", "validate", "connected_to takes a row or a quoted passage ID",
+                                    v.span, "unsigned integer or \"passage:<64 hex>\"");
+                }
+                return std::nullopt;
+            }
+            return diag("UNKNOWN_FUNCTION", "validate", "no function " + e.name + "()", e.name_span,
+                        table == "nodes" ? "missing, connected_to, isolated" : "missing");
+        }
+    }
+    return std::nullopt;
+}
+
+const StatementSpec& spec_of(const Statement& s) {
+    if (s.kind == Kind::Query || s.kind == Kind::Explain) return *find_spec(op_name(s.operation->op));
+    return *find_spec(kind_name(s.kind));
+}
+
+bool valid_branch(const std::string& n) {
+    if (n.empty() || n.size() > 64) return false;
+    return std::all_of(n.begin(), n.end(), [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+    });
+}
+
+}  // namespace
+
+// ---- Public ---------------------------------------------------------------------------
+
+const char* opt_type_name(OptType t) noexcept {
+    switch (t) {
+        case OptType::UInt: return "uint";
+        case OptType::Number: return "number";
+        case OptType::Bool: return "bool";
+        case OptType::Enum: return "enum";
+        case OptType::Text: return "string";
+        case OptType::Node: return "node";
+        case OptType::ResultRef: return "result";
+        case OptType::List: return "list";
+    }
+    return "uint";
+}
+
+const std::vector<StatementSpec>& registry() {
+    static const std::vector<StatementSpec> r = build_registry();
+    return r;
+}
+
+const StatementSpec* find_spec(std::string_view keyword) {
+    for (const auto& s : registry())
+        if (s.keyword == keyword) return &s;
+    return nullptr;
+}
+
+const std::vector<FieldSpec>* table_fields(std::string_view table) {
+    const auto it = tables().find(std::string(table));
+    return it == tables().end() ? nullptr : &it->second;
+}
+
+std::optional<Diagnostic> validate(const Statement& s, Checked& out) {
+    out.statement = s;
+    out.options.clear();
+    const StatementSpec& spec = spec_of(s);
+    out.result_kind = s.kind == Kind::Explain ? "explain" : spec.result_kind;
+    out.effect = spec.effect;
+    const std::vector<Option>& given = s.operation ? s.operation->options : s.options;
+    if (auto e = resolve_options(spec, given, out.options)) return e;
+    if (s.operation) {
+        const Operation& o = *s.operation;
+        if (o.op == Op::Select) {
+            if (o.where)
+                if (auto e = check_expr(*o.where, o.table)) return e;
+            Resolved lim;
+            lim.type = OptType::UInt;
+            lim.uint = o.limit.value_or(100);
+            lim.explicit_value = o.limit.has_value();
+            lim.span = o.limit_span;
+            out.options["limit"] = lim;
+        }
+        if (o.op == Op::Help && !o.topic.empty()) {
+            std::string up = o.topic;
+            for (auto& c : up) c = char(std::toupper(static_cast<unsigned char>(c)));
+            if (!find_spec(up) && !table_fields(o.topic))
+                return diag("UNDEFINED_NAME", "validate", "no help topic " + o.topic, o.topic_span,
+                            "a statement keyword or a table");
+        }
+        if (o.op == Op::Predict) {
+            const std::string& u = out.options.at("universe").text;
+            if (u == "local" && !out.options.count("seed_node"))
+                return diag("REQUIRED", "validate", "universe=local needs seed_node", o.span, "seed_node=");
+            if (u == "rerank" && !out.options.count("pairs"))
+                return diag("REQUIRED", "validate", "universe=rerank needs pairs (a named proposal result)",
+                            o.span, "pairs=");
+        }
+        for (const auto* n : {o.from ? &*o.from : nullptr, o.to ? &*o.to : nullptr}) {
+            if (!n) continue;
+            if (n->quoted && !passage_key(n->text))
+                return diag("TYPE", "validate", "a quoted node is a passage ID", n->span, "\"passage:<64 hex>\"");
+            if (!n->quoted && (n->text.size() > 10 || std::strtoull(n->text.c_str(), nullptr, 10) > UINT32_MAX))
+                return diag("RANGE", "validate", "row " + n->text + " is out of range", n->span,
+                            "a row of the node table");
+        }
+    }
+    if (s.kind == Kind::Exclude && s.target_kind == "edge" && out.options.at("mode").text == "recompute")
+        return diag("WRONG_MODE", "validate", "mode=recompute applies to a passage or a family; an edge is masked",
+                    out.options.at("mode").span, "mode=mask");
+    if (s.kind == Kind::Apply) {
+        if (const auto it = out.options.find("edge"); it != out.options.end()) {
+            const std::string& t = it->second.text;
+            const auto dash = t.find('-');
+            const auto digits = [](std::string_view x) {
+                return !x.empty() && x.size() <= 10 && std::all_of(x.begin(), x.end(), [](char c) { return c >= '0' && c <= '9'; });
+            };
+            if (dash == std::string::npos || !digits(std::string_view(t).substr(0, dash)) ||
+                !digits(std::string_view(t).substr(dash + 1)) || t.substr(0, dash) == t.substr(dash + 1))
+                return diag("TYPE", "validate", "edge is \"A-B\", two different rows", it->second.span, "\"A-B\"");
+        }
+    }
+    if (s.kind == Kind::Compare) {
+        const auto& m = out.options.at("measures").list;
+        const auto& values = spec.options[0].values;
+        const bool unsupported_measure = std::any_of(m.begin(), m.end(), [&](const std::string& x) {
+            return std::any_of(values.begin(), values.end(),
+                               [&](const EnumValue& v) { return v.name == x && !v.supported; });
+        });
+        const bool needs = !unsupported_measure && std::any_of(m.begin(), m.end(), [](const std::string& x) {
+            return x == "paths" || x == "ranks" || x == "source_coverage";
+        });
+        const auto ref = out.options.find("reference");
+        if (needs && ref == out.options.end())
+            return diag("REQUIRED", "validate", "paths, ranks and source_coverage need reference=", s.span,
+                        "reference=<named path result>");
+        if (!needs && !unsupported_measure && ref != out.options.end())
+            return diag("WRONG_MODE", "validate", "reference applies only with paths, ranks or source_coverage",
+                        ref->second.span, "measures including paths");
+    }
+    return std::nullopt;
+}
+
+std::optional<std::filesystem::path> save_destination(std::string_view uri, const std::filesystem::path& root,
+                                                      std::string& why) {
+    std::string_view p = uri;
+    if (p.starts_with("file://")) p.remove_prefix(7);
+    else if (p.find("://") != std::string_view::npos) {
+        why = "only file destinations are supported";
+        return std::nullopt;
+    }
+    if (p.empty()) {
+        why = "an empty destination";
+        return std::nullopt;
+    }
+    std::error_code ec;
+    const auto base = std::filesystem::weakly_canonical(root, ec).lexically_normal();
+    std::filesystem::path dest(p);
+    if (dest.is_relative()) dest = base / dest;
+    dest = std::filesystem::weakly_canonical(dest, ec).lexically_normal();
+    const auto rel = dest.lexically_relative(base);
+    if (rel.empty() || *rel.begin() == ".." || rel == ".") {
+        why = std::string(uri) + " is outside the granted destination " + base.string();
+        return std::nullopt;
+    }
+    return dest;
+}
+
+CheckResult check(std::string_view text, bool script_mode, const Environment& env0, const Limits& limits) {
+    CheckResult out;
+    ParseResult parsed = parse(text, script_mode, limits);
+    if (parsed.error) {
+        out.error = parsed.error;
+        return out;
+    }
+    Environment env = env0;
+    std::set<std::filesystem::path> destinations;
+    for (std::size_t i = 0; i < parsed.script.statements.size(); ++i) {
+        const Statement& s = parsed.script.statements[i];
+        Checked c;
+        auto fail = [&](Diagnostic d) {
+            d.statement = i;
+            locate(d, text);
+            out.statements.clear();
+            out.effects.clear();
+            out.error = std::move(d);
+            return out;
+        };
+        if (auto e = validate(s, c)) return fail(*e);
+        const StatementSpec& spec = spec_of(s);
+        if (s.operation) {
+            const Operation& o = *s.operation;
+            if (!spec.supported) return fail(diag("UNSUPPORTED", "plan", spec.note, o.span));
+            for (const auto& os : spec.options) {
+                const auto it = c.options.find(os.name);
+                if (it == c.options.end()) continue;
+                if (!os.supported) return fail(diag("UNSUPPORTED", "plan", os.name + ": " + os.note, it->second.span));
+                for (const auto& ev : os.values)
+                    if (!ev.supported && it->second.text == ev.name)
+                        return fail(diag("UNSUPPORTED", "plan", os.name + "=" + ev.name + ": " + ev.note,
+                                         it->second.span, domain(os)));
+                if (os.type == OptType::ResultRef) {
+                    const auto r = env.results.find(it->second.text);
+                    if (r == env.results.end())
+                        return fail(diag("UNDEFINED_NAME", "plan", "no result named " + it->second.text,
+                                         it->second.span, "a " + os.result_kind + " result"));
+                    if (r->second != os.result_kind)
+                        return fail(diag("TYPE", "plan", it->second.text + " is a " + r->second + " result, not " +
+                                                             os.result_kind, it->second.span, os.result_kind));
+                }
+            }
+            if (o.op == Op::Select && c.options.at("limit").uint > limits.max_rows)
+                return fail(diag("LIMIT", "plan", "LIMIT " + std::to_string(c.options.at("limit").uint) +
+                                                      " is above max_rows " + std::to_string(limits.max_rows),
+                                 o.limit_span, "at most " + std::to_string(limits.max_rows)));
+            if (!s.alias.empty()) {
+                if (env.results.count(s.alias))
+                    return fail(diag("NAME_IN_USE", "plan", "a result named " + s.alias + " exists; results are immutable",
+                                     s.alias_span, {}, "choose another name"));
+                env.results[s.alias] = c.result_kind;
+            }
+        }
+        const auto base_write = [&]() -> std::optional<Diagnostic> {
+            if (env.active != "base") return std::nullopt;
+            return diag("IMMUTABLE_BASELINE", "plan",
+                        std::string(kind_name(s.kind)) + " on base: the baseline is read-only", s.span, {},
+                        "FORK a branch from base and USE it");
+        };
+        const auto branch = [&](const std::string& n, Span sp) -> std::optional<Diagnostic> {
+            if (env.branches.count(n)) return std::nullopt;
+            return diag("UNDEFINED_NAME", "plan", "no branch named " + n, sp, "a branch");
+        };
+        switch (s.kind) {
+            case Kind::Fork:
+                if (s.name == "base")
+                    return fail(diag("RESERVED_NAME", "plan", "base is the baseline's name", s.name_span));
+                if (!valid_branch(s.name))
+                    return fail(diag("RANGE", "plan", "a branch name has at most 64 characters", s.name_span));
+                if (env.branches.count(s.name))
+                    return fail(diag("NAME_IN_USE", "plan", "branch " + s.name + " exists", s.name_span, {},
+                                     "DISCARD it first or choose another name"));
+                if (auto e = branch(s.other, s.other_span)) return fail(*e);
+                env.branches.insert(s.name);
+                break;
+            case Kind::Use:
+                if (auto e = branch(s.name, s.name_span)) return fail(*e);
+                env.active = s.name;
+                break;
+            case Kind::Discard:
+                if (s.name == "base")
+                    return fail(diag("IMMUTABLE_BASELINE", "plan", "the baseline cannot be discarded", s.name_span));
+                if (auto e = branch(s.name, s.name_span)) return fail(*e);
+                env.branches.erase(s.name);
+                if (env.active == s.name) env.active = "base";
+                break;
+            case Kind::Apply: {
+                if (auto e = base_write()) return fail(*e);
+                const auto r = env.results.find(s.name);
+                if (r == env.results.end())
+                    return fail(diag("UNDEFINED_NAME", "plan", "no result named " + s.name, s.name_span,
+                                     "a proposals result", "name a PREDICT with AS"));
+                if (r->second != "proposals")
+                    return fail(diag("TYPE", "plan", s.name + " is a " + r->second + " result, not proposals",
+                                     s.name_span, "proposals"));
+                break;
+            }
+            case Kind::Exclude:
+            case Kind::Undo:
+            case Kind::Redo:
+                if (auto e = base_write()) return fail(*e);
+                break;
+            case Kind::Compare: {
+                if (auto e = branch(s.name, s.name_span)) return fail(*e);
+                if (auto e = branch(s.other, s.other_span)) return fail(*e);
+                const auto& m = c.options.at("measures");
+                const OptionSpec& ms = spec.options[0];
+                for (const auto& x : m.list)
+                    for (const auto& ev : ms.values)
+                        if (ev.name == x && !ev.supported)
+                            return fail(diag("UNSUPPORTED", "plan", "measures " + x + ": " + ev.note, m.span));
+                if (const auto ref = c.options.find("reference"); ref != c.options.end()) {
+                    const auto r = env.results.find(ref->second.text);
+                    if (r == env.results.end())
+                        return fail(diag("UNDEFINED_NAME", "plan", "no result named " + ref->second.text,
+                                         ref->second.span, "a path result"));
+                    if (r->second != "path")
+                        return fail(diag("TYPE", "plan", ref->second.text + " is a " + r->second +
+                                                             " result, not path", ref->second.span, "path"));
+                }
+                break;
+            }
+            case Kind::Save: {
+                if (!env.save_root)
+                    return fail(diag("CAPABILITY", "plan", "no destination is granted for SAVE", s.text_span, {},
+                                     "grant a directory (aprn: --output-dir DIR)"));
+                std::string why;
+                const auto dest = save_destination(s.text, *env.save_root, why);
+                if (!dest) return fail(diag("CAPABILITY", "plan", why, s.text_span));
+                std::error_code ec;
+                if (std::filesystem::exists(*dest, ec) || destinations.count(*dest))
+                    return fail(diag("DESTINATION_EXISTS", "plan", dest->string() + " exists; SAVE never overwrites",
+                                     s.text_span, {}, "choose a new name"));
+                destinations.insert(*dest);
+                const bool result = env.results.count(s.name), br = env.branches.count(s.name);
+                if (result && br)
+                    return fail(diag("AMBIGUOUS", "plan", s.name + " names both a result and a branch", s.name_span,
+                                     {}, "rename the result"));
+                if (!result && !br)
+                    return fail(diag("UNDEFINED_NAME", "plan", "no result or branch named " + s.name, s.name_span));
+                break;
+            }
+            default: break;
+        }
+        out.effects.insert(c.effect);
+        out.statements.push_back(std::move(c));
+    }
+    return out;
+}
+
+std::string diagnostic_json(const Diagnostic& d) {
+    util::JsonWriter w;
+    w.begin_object();
+    w.key("code"); w.value(d.code);
+    w.key("stage"); w.value(d.stage);
+    w.key("message"); w.value(d.message);
+    w.key("begin");
+    if (d.span) w.value(d.span->begin); else w.null_value();
+    w.key("end");
+    if (d.span) w.value(d.span->end); else w.null_value();
+    w.key("line"); w.value(d.line);
+    w.key("column"); w.value(d.column);
+    w.key("expected"); w.value(d.expected);
+    w.key("hint"); w.value(d.hint);
+    w.key("statement"); w.value(static_cast<uint64_t>(d.statement));
+    w.end_object();
+    return w.take();
+}
+
+std::string registry_json() {
+    util::JsonWriter w;
+    w.begin_object();
+    w.key("dialect"); w.value(static_cast<uint32_t>(kDialect));
+    w.key("statements");
+    w.begin_array();
+    for (const auto& s : registry()) {
+        w.begin_object();
+        w.key("keyword"); w.value(s.keyword);
+        w.key("syntax"); w.value(s.syntax);
+        w.key("result"); w.value(s.result_kind);
+        w.key("effect"); w.value(s.effect);
+        w.key("supported"); w.value(s.supported);
+        if (!s.note.empty()) { w.key("note"); w.value(s.note); }
+        w.key("doc"); w.value(s.doc);
+        w.key("options");
+        w.begin_array();
+        for (const auto& o : s.options) {
+            w.begin_object();
+            w.key("name"); w.value(o.name);
+            w.key("type"); w.value(opt_type_name(o.type));
+            w.key("supported"); w.value(o.supported);
+            if (!o.note.empty()) { w.key("note"); w.value(o.note); }
+            if (!o.default_value.empty()) { w.key("default"); w.value(o.default_value); }
+            if (o.type == OptType::UInt || o.type == OptType::Number) { w.key("domain"); w.value(bounds(o)); }
+            if (!o.values.empty()) {
+                w.key("values");
+                w.begin_array();
+                for (const auto& v : o.values) {
+                    w.begin_object();
+                    w.key("name"); w.value(v.name);
+                    w.key("supported"); w.value(v.supported);
+                    if (!v.note.empty()) { w.key("note"); w.value(v.note); }
+                    w.end_object();
+                }
+                w.end_array();
+            }
+            if (!o.result_kind.empty()) { w.key("result"); w.value(o.result_kind); }
+            if (!o.when_option.empty()) {
+                w.key("when");
+                w.begin_object();
+                w.key("option"); w.value(o.when_option);
+                w.key("values");
+                w.begin_array();
+                for (const auto& v : o.when_values) w.value(v);
+                w.end_array();
+                w.end_object();
+            }
+            w.key("doc"); w.value(o.doc);
+            w.end_object();
+        }
+        w.end_array();
+        w.end_object();
+    }
+    w.end_array();
+    w.key("tables");
+    w.begin_object();
+    for (const auto& [t, fields] : tables()) {
+        w.key(t);
+        w.begin_array();
+        for (const auto& f : fields) {
+            w.begin_object();
+            w.key("name"); w.value(f.name);
+            w.key("type"); w.value(f.type);
+            w.key("nullable"); w.value(f.nullable);
+            w.end_object();
+        }
+        w.end_array();
+    }
+    w.end_object();
+    w.key("functions");
+    w.begin_array();
+    for (const auto* f : {"missing(\"field\")", "connected_to(node)", "isolated()"}) w.value(f);
+    w.end_array();
+    w.end_object();
+    return w.take();
+}
+
+}  // namespace apeiron::query::cql2

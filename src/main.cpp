@@ -11,6 +11,7 @@
 #include "apeiron/BuildInfo.hpp"
 #include "apeiron/ConfigKeys.hpp"
 #include "apeiron/util/Json.hpp"
+#include "apeiron/query/Cql2.hpp"
 #include "apeiron/core/GraphQuality.hpp"
 #include "apeiron/systems/Compact.hpp"
 #include "apeiron/systems/GraphComparison.hpp"
@@ -136,6 +137,9 @@ void print_usage() {
          "file\n"
       << "  aprn cql    [-f arena.aprn] <query>   Run a CQL query "
          "(one-shot)\n"
+      << "  aprn cql --dialect 2 --check <stmt> | --script FILE [--output-dir DIR] [--json]\n"
+      << "                                        Check CQL 2 (syntax, options, names, capabilities);\n"
+      << "                                        --registry prints its statements and options\n"
       << "                                        [--json: machine-readable "
          "JSON result]\n"
       << "                                        [--introspect: session "
@@ -3585,7 +3589,222 @@ void wire_snapshot_export(apeiron::query::ExecutorContext &ctx,
   };
 }
 
+/// Exit status of a dialect-2 diagnostic (spec UX-01): 2 syntax or
+/// configuration, 4 unavailable capability, 5 limit, 6 stale or conflict.
+int cql2_exit(const apeiron::query::cql2::Diagnostic &d) {
+  if (d.code == "UNSUPPORTED" || d.code == "CAPABILITY") return 4;
+  if (d.code == "LIMIT") return 5;
+  if (d.code == "IMMUTABLE_BASELINE" || d.code == "NAME_IN_USE" ||
+      d.code == "DESTINATION_EXISTS")
+    return 6;
+  return 2;
+}
+
+/// A diagnostic for people: location, the line with a caret, expectation
+/// and hint.
+std::string cql2_render(const apeiron::query::cql2::Diagnostic &d,
+                        std::string_view text) {
+  std::ostringstream out;
+  out << "error[" << d.code << "] " << d.stage;
+  if (d.span) out << " at " << d.line << ":" << d.column;
+  out << ": " << d.message << "\n";
+  if (d.span) {
+    const std::size_t b = std::min<std::size_t>(d.span->begin, text.size());
+    std::size_t ls = text.rfind('\n', b == 0 ? 0 : b - 1);
+    ls = (ls == std::string_view::npos || b == 0) ? 0 : ls + 1;
+    if (b > 0 && text[b - 1] == '\n') ls = b;
+    std::size_t le = text.find('\n', b);
+    if (le == std::string_view::npos) le = text.size();
+    out << "  " << text.substr(ls, le - ls) << "\n  ";
+    // Caret under the span, one per code point.
+    const auto width = [&](std::size_t from, std::size_t to) {
+      std::size_t n = 0;
+      for (std::size_t i = from; i < to && i < text.size(); ++i)
+        if ((static_cast<unsigned char>(text[i]) & 0xC0) != 0x80) ++n;
+      return n;
+    };
+    out << std::string(width(ls, b), ' ')
+        << std::string(std::max<std::size_t>(1, width(b, std::min<std::size_t>(d.span->end, le))), '^')
+        << "\n";
+  }
+  if (!d.expected.empty()) out << "  expected: " << d.expected << "\n";
+  if (!d.hint.empty()) out << "  hint: " << d.hint << "\n";
+  std::string r = out.str();
+  r.pop_back();
+  return r;
+}
+
+/// `aprn cql --dialect 2 ...` (spec Part 15): check a statement or a
+/// script, or print the registry. Execution of dialect 2 is refused with a
+/// capability error until the session that runs it exists.
+int cmd_cql2(int argc, char *argv[], const std::string &config_path) {
+  namespace c2 = apeiron::query::cql2;
+  std::string query, script_path, arena_path;
+  std::optional<std::filesystem::path> output_dir;
+  bool json_out = false, check_only = false, registry = false;
+  for (int i = 2; i < argc; ++i) {
+    std::string arg = argv[i];
+    if (arg == "--dialect" || arg == "--config") {
+      ++i;
+    } else if (arg == "--check") {
+      check_only = true;
+    } else if (arg == "--registry") {
+      registry = true;
+    } else if (arg == "--json") {
+      json_out = true;
+    } else if (arg == "--format" && i + 1 < argc) {
+      const std::string f = argv[++i];
+      if (f != "json" && f != "text") {
+        std::cerr << "Error: --format is json or text\n";
+        return 2;
+      }
+      json_out = f == "json";
+    } else if (arg == "--script" && i + 1 < argc) {
+      script_path = argv[++i];
+    } else if (arg == "--output-dir" && i + 1 < argc) {
+      output_dir = argv[++i];
+    } else if ((arg == "-f" || arg == "--file") && i + 1 < argc) {
+      arena_path = argv[++i];
+    } else if (arg.starts_with("--")) {
+      std::cerr << "Error: unknown option for --dialect 2: " << arg << "\n";
+      return 2;
+    } else {
+      if (!query.empty()) query += ' ';
+      query += arg;
+    }
+  }
+  if (registry) {
+    std::cout << c2::registry_json() << "\n";
+    return 0;
+  }
+  if (!arena_path.empty() && !std::filesystem::exists(arena_path)) {
+    std::cerr << "Error: arena not found: " << arena_path << "\n";
+    return 3;
+  }
+  const bool script_mode = !script_path.empty();
+  if (script_mode && !query.empty()) {
+    std::cerr << "Error: give a statement or --script FILE, not both\n";
+    return 2;
+  }
+  if (script_mode) {
+    std::ifstream in(script_path, std::ios::binary);
+    if (!in) {
+      std::cerr << "Error: cannot read script " << script_path << "\n";
+      return 3;
+    }
+    std::ostringstream buf;
+    buf << in.rdbuf();
+    query = buf.str();
+  }
+  if (query.empty()) {
+    std::cerr << "Error: empty CQL statement. Try: aprn cql --dialect 2 --check HELP\n";
+    return 2;
+  }
+  auto cfg = load_config(config_path);
+  const auto limit = [&cfg](const char *key, int64_t fallback, uint64_t cap) {
+    const int64_t v = cfg.get<int64_t>(key, fallback);
+    return v <= 0 ? cap : std::min<uint64_t>(static_cast<uint64_t>(v), cap);
+  };
+  c2::Limits limits;
+  limits.max_statement_bytes = static_cast<uint32_t>(limit("query.max_statement_bytes", 65536, UINT32_MAX));
+  limits.max_tokens = static_cast<uint32_t>(limit("query.max_tokens", 100000, UINT32_MAX));
+  limits.max_ast_depth = static_cast<uint32_t>(limit("query.max_ast_depth", 64, UINT32_MAX));
+  limits.max_rows = limit("query.max_rows", 10000, UINT64_MAX);
+  c2::Environment env;
+  env.save_root = output_dir;
+  const auto result = c2::check(query, script_mode, env, limits);
+  // Echo the dialect and effect set (spec: a dialect boundary).
+  std::string effects;
+  for (const auto &e : result.effects) effects += (effects.empty() ? "" : ", ") + e;
+  if (result.error) {
+    if (json_out) {
+      std::cout << "{\"dialect\":2,\"ok\":false,\"error\":"
+                << c2::diagnostic_json(*result.error) << "}\n";
+    } else {
+      if (script_mode) std::cerr << "statement " << result.error->statement + 1 << ": ";
+      std::cerr << cql2_render(*result.error, query) << "\n";
+    }
+    return cql2_exit(*result.error);
+  }
+  if (!check_only) {
+    const std::string why =
+        "executing dialect 2 is not available in this build; --check validates "
+        "statements and scripts";
+    if (json_out) {
+      c2::Diagnostic d;
+      d.code = "UNSUPPORTED";
+      d.stage = "plan";
+      d.message = why;
+      std::cout << "{\"dialect\":2,\"ok\":false,\"error\":" << c2::diagnostic_json(d) << "}\n";
+    } else {
+      std::cerr << "error[UNSUPPORTED] plan: " << why << "\n";
+    }
+    return 4;
+  }
+  if (json_out) {
+    apeiron::util::JsonWriter w;
+    w.begin_object();
+    w.key("dialect"); w.value(static_cast<uint32_t>(c2::kDialect));
+    w.key("ok"); w.value(true);
+    w.key("effects");
+    w.begin_array();
+    for (const auto &e : result.effects) w.value(e);
+    w.end_array();
+    w.key("statements");
+    w.begin_array();
+    for (const auto &st : result.statements) {
+      w.begin_object();
+      w.key("statement"); w.value(c2::normalize(st.statement));
+      w.key("result"); w.value(st.result_kind);
+      w.key("effect"); w.value(st.effect);
+      w.key("options");
+      w.begin_object();
+      for (const auto &[name, r] : st.options) {
+        w.key(name);
+        w.begin_object();
+        w.key("type"); w.value(c2::opt_type_name(r.type));
+        w.key("value");
+        switch (r.type) {
+          case c2::OptType::UInt: w.value(r.uint); break;
+          case c2::OptType::Number: w.value(r.number); break;
+          case c2::OptType::Bool: w.value(r.boolean); break;
+          case c2::OptType::List:
+            w.begin_array();
+            for (const auto &x : r.list) w.value(x);
+            w.end_array();
+            break;
+          default: w.value(r.text); break;
+        }
+        w.key("explicit"); w.value(r.explicit_value);
+        w.end_object();
+      }
+      w.end_object();
+      w.end_object();
+    }
+    w.end_array();
+    w.end_object();
+    std::cout << w.take() << "\n";
+  } else {
+    std::cout << "dialect 2: " << result.statements.size() << " statement(s) check; effects: "
+              << effects << "\n";
+    for (const auto &st : result.statements)
+      std::cout << "  " << c2::normalize(st.statement) << "\n";
+  }
+  return 0;
+}
+
 int cmd_cql(int argc, char *argv[], const std::string &config_path) {
+  // Dialect selection first (spec Part 15): never an implicit retry in the
+  // other dialect.
+  for (int i = 2; i < argc; ++i) {
+    if (std::string(argv[i]) != "--dialect") continue;
+    const std::string d = i + 1 < argc ? argv[i + 1] : "";
+    if (d == "2") return cmd_cql2(argc, argv, config_path);
+    if (d != "1") {
+      std::cerr << "Error: --dialect is 1 or 2\n";
+      return 2;
+    }
+  }
   // Parse -f <arena>, --embed-cmd <cmd>, --json flags; collect the rest
   // as query
   std::string arena_path;
@@ -3609,8 +3828,8 @@ int cmd_cql(int argc, char *argv[], const std::string &config_path) {
       json_out = true;
     } else if (arg == "--write") {
       write_mode = true;
-    } else if (arg == "--config") {
-      ++i; // Handled globally in main()
+    } else if (arg == "--config" || arg == "--dialect") {
+      ++i; // Handled globally in main(); --dialect 1 above
     } else {
       if (!query_str.empty()) query_str += ' ';
       query_str += arg;
