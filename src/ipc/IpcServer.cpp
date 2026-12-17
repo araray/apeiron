@@ -9,6 +9,7 @@
 //
 // ============================================================================
 
+#include "apeiron/core/Workers.hpp"
 #include "apeiron/ipc/IpcServer.hpp"
 
 #include <algorithm>
@@ -628,7 +629,11 @@ void IpcServer::run_commands(const std::shared_ptr<Client>& client)
             client->cmd_stop = std::stop_source{};
             token = client->cmd_stop.get_token();
         }
-        const CommandResult result = execute_command(request, std::move(token));
+        // ARC-02: a viewer's command is interactive work.
+        const CommandResult result = [&] {
+            const core::ForegroundScope interactive;
+            return execute_command(request, std::move(token));
+        }();
         {
             std::lock_guard<std::mutex> lock(client->cmd_mutex);
             client->cmd_running.reset();

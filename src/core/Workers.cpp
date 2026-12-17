@@ -18,6 +18,7 @@ namespace apeiron::core {
 namespace {
 
 std::atomic<uint32_t> g_helpers{0};
+thread_local uint32_t t_foreground = 0;
 
 /// ceil(quota / period) from a cgroup v2 cpu.max line, or nullopt ("max").
 std::optional<uint32_t> quota_cpus(const std::string& line) {
@@ -90,11 +91,42 @@ uint32_t worker_limit() noexcept {
     return n;
 }
 
+std::vector<uint32_t> partition_by_work(std::span<const uint64_t> work, uint64_t target, uint32_t max_units) {
+    std::vector<uint32_t> starts;
+    const auto n = static_cast<uint32_t>(work.size());
+    if (n == 0) return starts;
+    target = std::max<uint64_t>(target, 1);
+    max_units = std::max(max_units, 1u);
+    starts.push_back(0);
+    uint64_t acc = 0;
+    uint32_t count = 0;
+    for (uint32_t u = 0; u < n; ++u) {
+        // A hub starts a block of its own; as its estimate alone reaches the
+        // target, the next unit starts another.
+        const bool hub = work[u] >= target;
+        if (count > 0 && (hub || acc >= target || count >= max_units)) {
+            starts.push_back(u);
+            acc = 0;
+            count = 0;
+        }
+        acc += work[u];
+        ++count;
+    }
+    return starts;
+}
+
+uint32_t foreground_reserve() noexcept { return worker_limit() >= 3 ? 1u : 0u; }
+
+ForegroundScope::ForegroundScope() noexcept { ++t_foreground; }
+ForegroundScope::~ForegroundScope() { --t_foreground; }
+bool in_foreground() noexcept { return t_foreground > 0; }
+
 uint32_t helpers_in_use() noexcept { return g_helpers.load(std::memory_order_acquire); }
 
 WorkerLease::WorkerLease(uint32_t wanted) noexcept {
     if (wanted <= 1) return;
-    const uint32_t budget = worker_limit() - 1;
+    // Background leases leave the foreground lane's reserve free.
+    const uint32_t budget = worker_limit() - 1 - (in_foreground() ? 0u : foreground_reserve());
     uint32_t used = g_helpers.load(std::memory_order_acquire);
     while (true) {
         const uint32_t free = used >= budget ? 0 : budget - used;

@@ -414,7 +414,39 @@ LinkScoreResult score_links(const core::Graph& graph, const LinkScoreConfig& cfg
     if (groups == 0) return result;
 
     const std::size_t k = cfg.max;
-    const uint32_t num_blocks = (groups + kBlockGroups - 1) / kBlockGroups;
+    core::WorkerLease lease(groups < kParallelMinGroups ? 1u : effective_threads(cfg.threads));
+    const uint32_t threads = lease.threads();
+    // ARC-02: blocks by estimated path counts, so a hub's group is a block
+    // of its own instead of holding a run of light groups behind it. The
+    // estimate counts the paths from a source: its wedges (sum of its
+    // neighbours' degrees) for length 2, one hop further for length 3; an
+    // explicit list scales its targets by the source's degree. Blocks are
+    // ranges of ascending sources, so the merge and the max_work cut do not
+    // depend on them.
+    std::vector<uint32_t> block_start;
+    {
+        std::vector<uint64_t> w2(n, 0);
+        for (uint32_t z = 0; z < n; ++z)
+            for (const uint32_t* b = p.begin(z); b != p.end(z); ++b) w2[z] += p.degree(*b);
+        std::vector<uint64_t> est(groups, 1);
+        for (uint32_t g = 0; g < groups; ++g) {
+            const uint32_t u = group_source[g];
+            if (explicit_pairs) {
+                est[g] += static_cast<uint64_t>(group_targets[g].size()) * (p.degree(u) + 1);
+            } else if (h >= 3) {
+                for (const uint32_t* b = p.begin(u); b != p.end(u); ++b) est[g] += w2[*b];
+            } else {
+                est[g] += w2[u];
+            }
+        }
+        uint64_t total = 0;
+        for (const uint64_t e : est) total += e;
+        // Several blocks per worker, so stealing evens out the rest.
+        const uint64_t target = threads > 1 ? total / (static_cast<uint64_t>(threads) * 16) + 1 : total + 1;
+        block_start = core::partition_by_work(est, target, kBlockGroups);
+    }
+    const auto num_blocks = static_cast<uint32_t>(block_start.size());
+    const auto block_end = [&](uint32_t b) { return b + 1 < num_blocks ? block_start[b + 1] : groups; };
     std::vector<std::vector<GroupScan>> blocks(num_blocks);
     std::atomic<uint32_t> next_block{0};
     std::atomic<uint64_t> done_work{0};
@@ -470,8 +502,8 @@ LinkScoreResult score_links(const core::Graph& graph, const LinkScoreConfig& cfg
             }
             const uint32_t b = next_block.fetch_add(1u, std::memory_order_relaxed);
             if (b >= num_blocks) break;
-            const uint32_t begin = b * kBlockGroups;
-            const uint32_t end = std::min(groups, begin + kBlockGroups);
+            const uint32_t begin = block_start[b];
+            const uint32_t end = block_end(b);
             auto& records = blocks[b];
             records.reserve(end - begin);
             uint64_t work = 0;
@@ -488,8 +520,6 @@ LinkScoreResult score_links(const core::Graph& graph, const LinkScoreConfig& cfg
         }
     };
 
-    core::WorkerLease lease(groups < kParallelMinGroups ? 1u : effective_threads(cfg.threads));
-    const uint32_t threads = lease.threads();
     {
         std::vector<std::thread> pool;
         if (threads > 1) pool.reserve(threads - 1);
@@ -509,7 +539,7 @@ LinkScoreResult score_links(const core::Graph& graph, const LinkScoreConfig& cfg
     uint64_t work = 0;
     bool cut = false;
     for (uint32_t b = 0; b < num_blocks && !cut; ++b) {
-        const uint32_t begin = b * kBlockGroups;
+        const uint32_t begin = block_start[b];
         for (std::size_t r = 0; r < blocks[b].size(); ++r) {
             GroupScan& rec = blocks[b][r];
             if (cfg.max_work != kUnlimitedWork && work + rec.candidates > cfg.max_work) {
@@ -523,7 +553,7 @@ LinkScoreResult score_links(const core::Graph& graph, const LinkScoreConfig& cfg
             result.incomplete_pairs += rec.incomplete;
             for (auto& c : rec.best) push_bounded(heap, k, std::move(c));
         }
-        if (!cut && blocks[b].size() < std::min(groups, begin + kBlockGroups) - begin) {
+        if (!cut && blocks[b].size() < block_end(b) - begin) {
             result.status = PredictStatus::Partial;
             result.next_source = group_source[begin + blocks[b].size()];
             cut = true;

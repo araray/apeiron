@@ -3,6 +3,7 @@
 // Apeiron — TuiApp Implementation
 // ============================================================================
 
+#include "apeiron/core/Workers.hpp"
 #include "apeiron/ui/TuiApp.hpp"
 
 #include <algorithm>
@@ -746,6 +747,7 @@ std::string TuiApp::handle_command_pane_line(const std::string &line) {
 
   std::string response;
   if (impl_->command_handler) {
+    const core::ForegroundScope interactive;  // ARC-02: the foreground lane
     response = impl_->command_handler(line);
   } else {
     response = "Unknown command: " + line;

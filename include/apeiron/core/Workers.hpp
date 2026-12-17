@@ -20,6 +20,8 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
+#include <vector>
 #include <string_view>
 
 namespace apeiron::core {
@@ -40,6 +42,35 @@ inline constexpr uint32_t kDefaultWorkerCap = 8;
 
 /// Helpers leased right now, across the process.
 [[nodiscard]] uint32_t helpers_in_use() noexcept;
+
+/// The foreground lane (spec ARC-02: "Maintain a foreground lane for
+/// interactive work"). With a limit of 3 or more, one helper is held back
+/// from background work: a lease taken on a thread inside a ForegroundScope
+/// (an interactive request: a TUI command, an IPC command from the viewer)
+/// may use it; any other lease leaves it free. So a batch section running
+/// beside an interactive request never takes every helper.
+[[nodiscard]] uint32_t foreground_reserve() noexcept;
+
+/// Marks the calling thread as interactive while it lives (nestable).
+class ForegroundScope {
+public:
+    ForegroundScope() noexcept;
+    ~ForegroundScope();
+    ForegroundScope(const ForegroundScope&) = delete;
+    ForegroundScope& operator=(const ForegroundScope&) = delete;
+};
+
+/// Whether the calling thread is inside a ForegroundScope.
+[[nodiscard]] bool in_foreground() noexcept;
+
+/// Cut units into blocks by their estimated work (spec ARC-02: "Partition by
+/// estimated wedge or path counts at hubs"). Returns the first unit of each
+/// block, ascending, starting at 0. A block closes when its estimate reaches
+/// `target` or it holds `max_units`; a unit whose estimate alone reaches the
+/// target (a hub) is a block of its own, so one hub cannot hold a long run
+/// of light units behind it. Every block holds at least one unit.
+[[nodiscard]] std::vector<uint32_t> partition_by_work(std::span<const uint64_t> work, uint64_t target,
+                                                      uint32_t max_units);
 
 /// A lease of helper threads for one parallel section. The calling thread
 /// always works, so threads() is at least 1 and at most `wanted`; helpers
