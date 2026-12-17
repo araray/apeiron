@@ -3,6 +3,8 @@
 // ============================================================================
 
 #include "apeiron/systems/Compact.hpp"
+
+#include "apeiron/core/AtomicFile.hpp"
 #include "apeiron/systems/Proposals.hpp"
 
 #include "apeiron/ArenaSession.hpp"
@@ -46,16 +48,6 @@ bool curated(core::EdgeType t) noexcept
     return t == core::EdgeType::Manual || t == core::EdgeType::Original;
 }
 
-void remove_outputs(const std::filesystem::path& dst)
-{
-    std::error_code ec;
-    std::filesystem::remove(dst, ec);
-    std::filesystem::remove(lineage_path(dst), ec);
-    std::filesystem::remove(provenance_log_path(dst), ec);
-    std::filesystem::remove(compact_map_path(dst), ec);
-    std::filesystem::remove(AssertionLedger::path_for(dst), ec);
-    std::filesystem::remove(ProposalStore::path_for(dst), ec);
-}
 
 struct Row {
     EntityId old_id;
@@ -279,21 +271,61 @@ compact_arena(const std::filesystem::path& source, const std::filesystem::path& 
         return std::unexpected(destination.string() +
                                " exists; compaction writes a new arena and never overwrites");
     }
-    if (std::filesystem::exists(ProposalStore::path_for(destination), ec)) {
-        return std::unexpected(ProposalStore::path_for(destination).string() +
-                               " exists; it belongs to another arena, move it away first");
-    }
     if (std::filesystem::equivalent(source, destination, ec)) {
         return std::unexpected("source and destination are the same file");
     }
+    // Spec STO-01: the new arena and its companions are built under a
+    // sibling staging directory and take their names only once complete,
+    // the arena last. A process that dies while building leaves the staging
+    // directory, and one that dies while naming leaves companions without
+    // an arena: both are refused below, never mistaken for a compaction.
+    const std::filesystem::path stage_dir = destination.string() + ".compacting";
+    if (std::filesystem::exists(stage_dir, ec))
+        return std::unexpected(stage_dir.string() + " exists: an earlier compaction to " + destination.string() +
+                               " was interrupted; remove it and run again");
+    for (const auto& side : companion_paths(destination))
+        if (std::filesystem::exists(side, ec))
+            return std::unexpected(side.string() + " exists; it belongs to another arena or an interrupted "
+                                                   "compaction, move it away first");
+    if (!std::filesystem::create_directory(stage_dir, ec))
+        return std::unexpected("cannot create " + stage_dir.string() + ": " + ec.message());
+    const std::filesystem::path staged = stage_dir / destination.filename();
+    const auto drop_stage = [&] { std::filesystem::remove_all(stage_dir, ec); };
+    std::expected<CompactReport, std::string> r = std::unexpected(std::string("not run"));
     try {
-        auto r = compact_into(source, destination, std::move(config));
-        if (!r) remove_outputs(destination);
-        return r;
+        r = compact_into(source, staged, std::move(config));
     } catch (const std::exception& e) {
-        remove_outputs(destination);
-        return std::unexpected(std::string("compaction failed: ") + e.what());
+        r = std::unexpected(std::string("compaction failed: ") + e.what());
     }
+    if (!r) {
+        drop_stage();
+        return r;
+    }
+    if (compact_stage_hook) compact_stage_hook(staged);
+    // Name the companions first, the arena last.
+    const auto staged_sides = companion_paths(staged);
+    const auto final_sides = companion_paths(destination);
+    for (std::size_t i = 0; i < staged_sides.size(); ++i) {
+        if (!std::filesystem::exists(staged_sides[i], ec)) continue;
+        if (auto why = core::adopt_no_replace(staged_sides[i], final_sides[i])) {
+            for (std::size_t j = 0; j < i; ++j) std::filesystem::remove(final_sides[j], ec);
+            drop_stage();
+            return std::unexpected("cannot name the compacted arena's companion: " + *why);
+        }
+    }
+    if (auto why = core::adopt_no_replace(staged, destination)) {
+        for (const auto& side : final_sides) std::filesystem::remove(side, ec);
+        drop_stage();
+        return std::unexpected("cannot name the compacted arena: " + *why);
+    }
+    drop_stage();  // what remains is the session's lock file
+    return r;
+}
+
+std::vector<std::filesystem::path> companion_paths(const std::filesystem::path& arena)
+{
+    return {lineage_path(arena), provenance_log_path(arena), compact_map_path(arena),
+            AssertionLedger::path_for(arena), ProposalStore::path_for(arena)};
 }
 
 }  // namespace apeiron::systems

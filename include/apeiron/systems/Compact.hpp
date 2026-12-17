@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -69,5 +70,14 @@ compact_arena(const std::filesystem::path& source, const std::filesystem::path& 
 
 /// `<destination>.map.jsonl`: one JSON object per row, ascending old id.
 [[nodiscard]] std::filesystem::path compact_map_path(const std::filesystem::path& destination);
+
+/// The companion files written beside a compacted arena: lineage,
+/// provenance log, id map, assertion ledger and proposals.
+[[nodiscard]] std::vector<std::filesystem::path> companion_paths(const std::filesystem::path& arena);
+
+/// Test hook: called with the staged arena once it is complete, before it
+/// and its companions take their names (a process that dies there must
+/// leave no arena at the destination).
+inline std::function<void(const std::filesystem::path&)> compact_stage_hook;
 
 }  // namespace apeiron::systems
