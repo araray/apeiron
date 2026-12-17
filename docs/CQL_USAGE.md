@@ -454,7 +454,7 @@ value      = number | string | name | "TRUE" | "FALSE" | "NULL" ;
 | `SELECT * FROM table` | `WHERE` over the table's fields, `LIMIT` (100, 0 returns the empty schema) |
 | `APPLY name` | `max` (1), `edge` (`"A-B"`) |
 | `EXCLUDE EDGE\|PASSAGE\|FAMILY "target"` | `mode` (mask, recompute; recompute is for a passage or a family), `max_work` (recompute only) |
-| `COMPARE a WITH b` | `measures` (`"edges"`; paths and source_coverage need `reference` = a named path result; ranks, communities and topology not yet) |
+| `COMPARE a WITH b` | `measures` (`"edges"`; paths and source_coverage need `reference` = a named path result; ranks needs `reference` = a named hits result, so it is compared in its own statement; communities and topology not yet) |
 
 `SELECT` tables expose `nodes(id, passage_id, degree, community)`, `edges(edge_id, src, dst, layer, relation, affinity, length, disposition)`, `clusters(id, size, cell)` (the Mapper interval), `proposals(id, src, dst, score, eligible)` and `evidence(id, kind, family, status)`. Numbers compare with all six operators, strings and booleans with `=` and `!=`. A comparison with `NULL` is unknown and never selects a row; use `missing("field")`. `connected_to(node)` and `isolated()` need `FROM nodes`. Unknown fields and functions are errors.
 
@@ -481,7 +481,7 @@ python3 scripts/check_result.py out.jsonl
 - `HOMOLOGY` draws its `sample` by seed among the eligible rows (more than there are is `RANGE`). A bounded `threshold` marks bars alive at the cutoff `right_censored`; a computation cut short is `PARTIAL`.
 - `SELECT` reads the tables above with three-valued `WHERE`. `community` comes from the latest `COMMUNITY` on this branch at its current head, `proposals` from the latest `PREDICT`. A latest result from an older head is ignored with the warning `STALE_IMPLICIT_RESULT`; with none, the warning is `NO_CURRENT_RESULT`.
 - `APPLY name` adds up to `max` eligible proposals of the named result to the branch overlay; `EXCLUDE` masks a passage (a row or a key), an edge (`"A-B"` by rows, or an `edge:` key) or a family (its `family:` key from `SELECT * FROM evidence`). An operation that changes nothing is `changed: false` and leaves nothing to `UNDO`.
-- `COMPARE a WITH b` describes `a` against `b`: `added` edges are in `a` and not in `b`.
+- `COMPARE a WITH b` describes `a` against `b`: `added` edges are in `a` and not in `b`. `measures="ranks" reference=s` replays the statement that produced the hits result `s` (SEARCH, NEAREST or EXPLORE, with its options) on both branches and joins the two lists by passage identity: each row has `left_rank` and `right_rank` (null where the passage is missing on that side) and both scores, left-ranked rows first; `both`, `moved`, `left_only` and `right_only` count them. A replay that is `DEGRADED` or `PARTIAL` makes the comparison conditional, and its warnings are repeated with the branch name.
 - `EXPLAIN` runs the read and wraps its result with the plan and the trail of decisions.
 - `SAVE name AS "file"` writes the named result's envelope, or a branch's experiment, to a new file (`O_EXCL`, fsync) and reports its `sha256:` digest and size.
 
