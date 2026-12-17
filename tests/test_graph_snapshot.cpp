@@ -1220,3 +1220,38 @@ TEST(GraphSnapshot, AdoptLayoutKeepsSharedCoordinatesAndPlacesNewNodesAtTheirNei
     EXPECT_EQ(copy.adopt_layout(other), 0u);
     EXPECT_EQ(copy.nodes[0].pos_x, now.nodes[0].pos_x);
 }
+
+// Snapshots are written beside their target and renamed over it, so a
+// viewer never reads a torn file and a write that cannot finish leaves the
+// previous snapshot whole. A directory the writer may not add to refuses a
+// rewrite that truncating in place would have let through.
+TEST(GraphSnapshot, ARewriteThatCannotFinishLeavesThePreviousFileWhole) {
+    if (::geteuid() == 0) GTEST_SKIP() << "permissions do not bind root";
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("aprn-snap-atomic-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const auto path = dir / "view.aprn-snap";
+    const Snapshot first = rich_snapshot();
+    first.write_msgpack(path);
+    const auto slurp = [&] {
+        std::ifstream in(path, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(in)), {});
+    };
+    const std::string before = slurp();
+    // Only the snapshot itself: no temporary left beside it.
+    std::size_t entries = 0;
+    for ([[maybe_unused]] const auto& e : std::filesystem::directory_iterator(dir)) ++entries;
+    EXPECT_EQ(entries, 1u);
+
+    std::filesystem::permissions(dir, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
+    Snapshot second;
+    EXPECT_THROW(second.write_msgpack(path), std::runtime_error);
+    EXPECT_THROW(second.write_json(dir / "view.json"), std::runtime_error);
+    std::filesystem::permissions(dir, std::filesystem::perms::owner_all);
+    EXPECT_EQ(slurp(), before);
+    const auto back = Snapshot::read_msgpack(path);
+    ASSERT_TRUE(back.has_value()) << back.error();
+    expect_identical(first, *back);
+    std::filesystem::remove_all(dir);
+}

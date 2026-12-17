@@ -1310,6 +1310,35 @@ TEST_F(CQLExecutorTest, ExportUnwritablePathFails) {
     EXPECT_NE(result.message.find("cannot write"), std::string::npos);
 }
 
+// An export is written beside its target and renamed over it: one that
+// cannot finish leaves the previous file whole, and none leaves a temporary.
+TEST_F(CQLExecutorTest, AnExportThatCannotFinishLeavesThePreviousFileWhole) {
+    if (::geteuid() == 0) GTEST_SKIP() << "permissions do not bind root";
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("aprn-export-atomic-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const auto path = dir / "nodes.csv";
+    Executor exec(ctx);
+    const std::string q = "EXPORT SELECT * FROM nodes INTO \"" + path.string() + "\"";
+    ASSERT_TRUE(exec.run(q).success);
+    std::size_t entries = 0;
+    for ([[maybe_unused]] const auto& e : std::filesystem::directory_iterator(dir)) ++entries;
+    EXPECT_EQ(entries, 1u);
+    const auto slurp = [&] {
+        std::ifstream in(path, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(in)), {});
+    };
+    const std::string before = slurp();
+    ASSERT_FALSE(before.empty());
+    std::filesystem::permissions(dir, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
+    auto again = exec.run("EXPORT SELECT * FROM nodes LIMIT 1 INTO \"" + path.string() + "\"");
+    std::filesystem::permissions(dir, std::filesystem::perms::owner_all);
+    EXPECT_FALSE(again.success);
+    EXPECT_EQ(slurp(), before);
+    std::filesystem::remove_all(dir);
+}
+
 // ---- T2-15: DML refusal without hooks (the default read-only session) -------------
 
 TEST_F(CQLExecutorTest, DmlRefusedWithoutHooks) {
