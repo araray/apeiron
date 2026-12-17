@@ -1179,3 +1179,44 @@ TEST(GraphSnapshot, TheByteProfileAccountsForEveryByteOfTheImage) {
     EXPECT_EQ(q.geometry, p.geometry);
     EXPECT_EQ(q.total, p.total + 10);
 }
+
+TEST(GraphSnapshot, AdoptLayoutKeepsSharedCoordinatesAndPlacesNewNodesAtTheirNeighbours) {
+    using apeiron::core::GraphSnapshot;
+    GraphSnapshot ref;
+    for (uint32_t i = 0; i < 3; ++i) {
+        GraphSnapshot::Node nd{};
+        nd.id = i;
+        nd.pos_x = 10.0f * static_cast<float>(i + 1);
+        nd.pos_y = 5.0f;
+        ref.nodes.push_back(nd);
+    }
+    GraphSnapshot now;
+    for (uint32_t i = 0; i < 6; ++i) {
+        GraphSnapshot::Node nd{};
+        nd.id = i;
+        nd.pos_x = 99.0f;
+        nd.pos_y = 99.0f;
+        now.nodes.push_back(nd);
+    }
+    now.edges.push_back({3, 0, 1, 1, 1, 0});  // 3 between 0 and 2
+    now.edges.push_back({3, 2, 1, 1, 1, 0});
+    now.edges.push_back({4, 3, 1, 1, 1, 0});  // 4 hangs off 3 (placed first: ascending id)
+    // 5 has no neighbours: keeps its own position.
+    EXPECT_EQ(now.adopt_layout(ref), 3u);
+    for (uint32_t i = 0; i < 3; ++i) {
+        EXPECT_EQ(now.nodes[i].pos_x, ref.nodes[i].pos_x);
+        EXPECT_EQ(now.nodes[i].pos_y, ref.nodes[i].pos_y);
+    }
+    EXPECT_FLOAT_EQ(now.nodes[3].pos_x, 20.0f);  // (10 + 30) / 2
+    EXPECT_FLOAT_EQ(now.nodes[3].pos_y, 5.0f);
+    EXPECT_FLOAT_EQ(now.nodes[4].pos_x, 20.0f);  // at 3, placed just before it
+    EXPECT_FLOAT_EQ(now.nodes[5].pos_x, 99.0f);
+    // A reference sharing nothing keeps nothing.
+    GraphSnapshot other;
+    GraphSnapshot::Node far{};
+    far.id = 77;
+    other.nodes.push_back(far);
+    auto copy = now;
+    EXPECT_EQ(copy.adopt_layout(other), 0u);
+    EXPECT_EQ(copy.nodes[0].pos_x, now.nodes[0].pos_x);
+}

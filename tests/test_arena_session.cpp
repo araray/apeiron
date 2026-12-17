@@ -926,3 +926,96 @@ TEST_F(ArenaSessionTest, SnapshotResultsCarryTheReebEdgesOnceAndRefuseAPartialBa
     bad.persistence = &partial;
     EXPECT_THROW((void)core::GraphSnapshot::from_session(*session, bad, false), std::invalid_argument);
 }
+
+// Spec (UX performance evidence): "reuse pinned coordinates across
+// comparisons". A second export with layout_from keeps the first one's
+// coordinates for every node they share; a new node sits at its placed
+// neighbours' centroid.
+TEST_F(ArenaSessionTest, ExportSnapshotLayoutFromKeepsTheEarlierCoordinates) {
+    ingest_document(sample_document());
+    auto session = ArenaSession::open(arena_file_.string());
+    ASSERT_TRUE(session.has_value());
+    auto& ctx = session->executor_context();
+    ctx.export_snapshot = [&session](const std::string& path, const std::string&, bool include_layout,
+                                     const core::GraphSnapshot::Results& results)
+        -> query::ExecutorContext::MutationResult {
+        auto snap = core::GraphSnapshot::from_session(*session, results, include_layout);
+        snap.write_msgpack(path);
+        return "snapshot -> " + path;
+    };
+    query::Executor executor(ctx);
+    TempFile first(".aprn-snap");
+    ASSERT_TRUE(executor.run("EXPORT SNAPSHOT INTO \"" + first.string() + "\"").success);
+    const auto a = core::GraphSnapshot::read_msgpack(first.string());
+    ASSERT_TRUE(a.has_value());
+    const uint32_t before = session->node_count();
+
+    // The compared state: one more node, linked to node 0 and node 1.
+    std::vector<float> vec(kDim, 0.25f);
+    auto added = session->insert_node("gamma node", vec, true, "", false);
+    ASSERT_TRUE(added.has_value()) << added.error();
+    for (const uint32_t to : {0u, 1u})
+        ASSERT_TRUE(systems::link_typed(*session, *added, to, 1.0f, static_cast<uint8_t>(core::EdgeType::Manual)));
+
+    TempFile second(".aprn-snap");
+    auto res = executor.run("EXPORT SNAPSHOT INTO \"" + second.string() + "\" layout_from=\"" + first.string() + "\"");
+    ASSERT_TRUE(res.success) << res.message;
+    EXPECT_NE(res.message.find(std::to_string(before) + " nodes kept the coordinates of " + first.string()),
+              std::string::npos)
+        << res.message;
+    const auto b = core::GraphSnapshot::read_msgpack(second.string());
+    ASSERT_TRUE(b.has_value());
+    ASSERT_EQ(b->nodes.size(), before + 1u);
+    for (uint32_t i = 0; i < before; ++i) {
+        EXPECT_EQ(b->nodes[i].pos_x, a->nodes[i].pos_x) << i;
+        EXPECT_EQ(b->nodes[i].pos_y, a->nodes[i].pos_y) << i;
+    }
+    // The new node's neighbours were all placed from the reference.
+    const auto& g = b->nodes[*added];
+    double sx = 0.0, sy = 0.0;
+    uint32_t k = 0;
+    for (const auto& e : b->edges) {
+        const uint32_t other = e.source == *added ? e.target : e.target == *added ? e.source : UINT32_MAX;
+        if (other == UINT32_MAX) continue;
+        sx += a->nodes[other].pos_x;
+        sy += a->nodes[other].pos_y;
+        ++k;
+    }
+    ASSERT_GE(k, 2u);
+    EXPECT_FLOAT_EQ(g.pos_x, static_cast<float>(sx / k));
+    EXPECT_FLOAT_EQ(g.pos_y, static_cast<float>(sy / k));
+
+    // Without layout_from the layout is computed afresh: the shared nodes
+    // move (the added node changes the force balance).
+    TempFile third(".aprn-snap");
+    ASSERT_TRUE(executor.run("EXPORT SNAPSHOT INTO \"" + third.string() + "\"").success);
+    const auto c = core::GraphSnapshot::read_msgpack(third.string());
+    ASSERT_TRUE(c.has_value());
+    bool moved = false;
+    for (uint32_t i = 0; i < before; ++i)
+        moved = moved || c->nodes[i].pos_x != a->nodes[i].pos_x || c->nodes[i].pos_y != a->nodes[i].pos_y;
+    EXPECT_TRUE(moved);
+
+    // A reference node the graph does not hold is not counted as kept; a
+    // JSON reference reads as well.
+    auto extra = *a;
+    core::GraphSnapshot::Node ghost{};
+    ghost.id = 999999;
+    extra.nodes.push_back(ghost);
+    TempFile ref_json(".aprn-snap.json");
+    extra.write_json(ref_json.string());
+    TempFile fifth(".aprn-snap");
+    auto counted = executor.run("EXPORT SNAPSHOT INTO \"" + fifth.string() + "\" layout_from=\"" +
+                                ref_json.string() + "\"");
+    ASSERT_TRUE(counted.success) << counted.message;
+    EXPECT_NE(counted.message.find("; " + std::to_string(before) + " nodes kept"), std::string::npos)
+        << counted.message;
+
+    // An unreadable reference is refused before anything is written.
+    TempFile fourth(".aprn-snap");
+    auto refused = executor.run("EXPORT SNAPSHOT INTO \"" + fourth.string() +
+                                "\" layout_from=\"/nonexistent/x.aprn-snap\"");
+    EXPECT_FALSE(refused.success);
+    EXPECT_EQ(refused.status, query::Status::Unavailable);
+    EXPECT_NE(refused.message.find("layout_from"), std::string::npos);
+}

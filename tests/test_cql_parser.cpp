@@ -1159,3 +1159,17 @@ TEST(CQLParser, DumpAstLayout) {
     EXPECT_NE(dump.find("iterations=50"), std::string::npos);
     EXPECT_EQ(dump.find("theta="), std::string::npos);
 }
+
+TEST(CQLParser, SnapshotExportLayoutFrom) {
+    auto stmt = parse_ok("EXPORT SNAPSHOT INTO \"b.aprn-snap\" layout_from=\"a.aprn-snap\"");
+    auto& s = std::get<SnapshotExportStmt>(stmt);
+    EXPECT_EQ(s.layout_from, "a.aprn-snap");
+    EXPECT_TRUE(s.layout);
+    EXPECT_TRUE(std::get<SnapshotExportStmt>(parse_ok("EXPORT SNAPSHOT")).layout_from.empty());
+    // No coordinates to keep without a layout; a path is a non-empty string.
+    for (const char* bad : {"EXPORT SNAPSHOT layout=false layout_from=\"a.aprn-snap\"",
+                            "EXPORT SNAPSHOT layout_from=3", "EXPORT SNAPSHOT layout_from=\"\"",
+                            "EXPORT SNAPSHOT layout_from=\"a\" layout_from=\"b\""}) {
+        EXPECT_FALSE(parse(bad).has_value()) << bad;
+    }
+}
