@@ -691,6 +691,9 @@ TEST(Cql2Exit, CodesFollowUx01) {
     for (const auto* c : {"SYNTAX", "RANGE", "TYPE", "UNKNOWN_NODE", "INVALID_TARGET", "UNDEFINED_NAME"})
         EXPECT_EQ(exit_code_for(c), 2) << c;
     EXPECT_EQ(exit_code_for("IO"), 3);
+    EXPECT_EQ(exit_code_for("NOT_FOUND"), 3);
+    EXPECT_EQ(exit_code_for("REPLAY_UNAVAILABLE"), 6);
+    EXPECT_EQ(exit_code_for("RECORD_MISMATCH"), 6);
     for (const auto* c : {"UNSUPPORTED", "CAPABILITY", "UNAVAILABLE"}) EXPECT_EQ(exit_code_for(c), 4) << c;
     EXPECT_EQ(exit_code_for("LIMIT"), 5);
     for (const auto* c : {"IMMUTABLE_BASELINE", "NAME_IN_USE", "DESTINATION_EXISTS", "STALE", "STALE_PARENT",
@@ -778,6 +781,13 @@ TEST_F(Cql2Ring, ARunStopTokenStopsThatRunOnly) {
 }
 
 #include "apeiron/bindings/apeiron_c.h"
+#include "apeiron/bindings/apeiron_v2.h"
+
+#include <cstddef>
+#include <set>
+
+#include <confy/Value.hpp>
+#include "apeiron/util/Json.hpp"
 
 #include <atomic>
 #include <regex>
@@ -1799,4 +1809,295 @@ TEST_F(Cql2Ring, TheTerminalAndTheViewerShowTheSameInspection) {
     EXPECT_NE(failed->text.find("1 of 2 statement(s) completed; stopped at the first error"), std::string::npos)
         << failed->text;
     EXPECT_FALSE(query::cql2::client_command(q, "STATS"));
+}
+
+// ---- The typed-result C ABI (aprn_v2_*, API-01/API-02) -------------------------------
+
+namespace {
+
+static_assert(offsetof(aprn_v2_options, struct_size) == 0);
+static_assert(offsetof(aprn_v2_options, abi_major) == 4);
+static_assert(offsetof(aprn_v2_options, max_scratch_bytes) == 8);
+static_assert(offsetof(aprn_v2_options, max_workers) == 16);
+static_assert(offsetof(aprn_v2_options, flags) == 20);
+static_assert(offsetof(aprn_v2_options, options_json) == 24);
+static_assert(sizeof(void*) != 8 || sizeof(aprn_v2_options) == 40);
+
+aprn_v2_bytes bytes(const std::string& s) { return {reinterpret_cast<const uint8_t*>(s.data()), s.size()}; }
+
+std::string json_of(const aprn_v2_result* r) {
+    aprn_v2_bytes b{};
+    if (r == nullptr || aprn_v2_result_json(r, &b) != 0) return {};
+    return {reinterpret_cast<const char*>(b.data), b.size};
+}
+
+struct V2 {
+    aprn_v2_session* s = nullptr;
+    aprn_v2_result* error = nullptr;
+    int32_t status = 0;
+    V2(const std::string& path, uint32_t flags, const std::string& options_json,
+       uint32_t struct_size = sizeof(aprn_v2_options)) {
+        aprn_v2_options o{};
+        o.struct_size = struct_size;
+        o.abi_major = APRN_V2_ABI_MAJOR;
+        o.flags = flags;
+        o.options_json = bytes(options_json);
+        status = aprn_v2_open(bytes(path), &o, &s, &error);
+    }
+    ~V2() {
+        aprn_v2_close(s);
+        aprn_v2_result_release(error);
+    }
+    V2(const V2&) = delete;
+    V2& operator=(const V2&) = delete;
+    /// One statement: status and envelope.
+    std::pair<int32_t, std::string> run(const std::string& cql, const aprn_v2_cancel* token = nullptr) const {
+        aprn_v2_result* r = nullptr;
+        const int32_t st = aprn_v2_execute(s, bytes(cql), token, &r);
+        std::string j = json_of(r);
+        EXPECT_EQ(aprn_v2_result_status(r), st);
+        aprn_v2_result_release(r);
+        return {st, j};
+    }
+};
+
+/// Open with a hand-made options struct; returns the status and the error envelope.
+std::pair<int32_t, std::string> open_with(const std::string& path, aprn_v2_options o,
+                                          const aprn_v2_options* pass = reinterpret_cast<const aprn_v2_options*>(1)) {
+    aprn_v2_session* s = reinterpret_cast<aprn_v2_session*>(1);
+    aprn_v2_result* e = reinterpret_cast<aprn_v2_result*>(1);
+    const int32_t st = aprn_v2_open(bytes(path), pass == reinterpret_cast<const aprn_v2_options*>(1) ? &o : pass,
+                                    &s, &e);
+    std::string j = json_of(e);
+    EXPECT_TRUE(st == 0 ? s != nullptr && e == nullptr : s == nullptr);
+    aprn_v2_close(st == 0 ? s : nullptr);
+    aprn_v2_result_release(e);
+    return {st, j};
+}
+
+aprn_v2_options base_options(uint32_t flags = 0) {
+    aprn_v2_options o{};
+    o.struct_size = sizeof(aprn_v2_options);
+    o.abi_major = APRN_V2_ABI_MAJOR;
+    o.flags = flags;
+    return o;
+}
+
+}  // namespace
+
+TEST_F(Cql2Ring, TheV2AbiChecksItsOptionsAndReportsOpenErrorsAsEnvelopes) {
+    const std::string path = arena_file_.string();
+    EXPECT_EQ(aprn_v2_abi_major(), 2u);
+    const auto code = [](int32_t want, const std::pair<int32_t, std::string>& got, const std::string& part) {
+        EXPECT_EQ(got.first, want) << got.second;
+        EXPECT_TRUE(has(got.second, "\"status\":\"ERROR\",\"context\":null")) << got.second;
+        EXPECT_TRUE(has(got.second, "\"stage\":\"open\"")) << got.second;
+        EXPECT_TRUE(has(got.second, part)) << got.second;
+    };
+    std::vector<std::string> envelopes;
+    const auto keep = [&](std::pair<int32_t, std::string> r) {
+        envelopes.push_back(r.second);
+        return r;
+    };
+    code(-1, keep(open_with(path, base_options(), nullptr)), "options is NULL");
+    auto o = base_options();
+    o.struct_size = 8;
+    code(-1, keep(open_with(path, o)), "is below the 24 bytes through flags");
+    o = base_options();
+    o.abi_major = 1;
+    code(-9, keep(open_with(path, o)), "\"code\":\"UNSUPPORTED_VERSION\"");
+    o = base_options(0x6);
+    code(-1, keep(open_with(path, o)), "unknown flags 0x6");
+    o = base_options();
+    o.max_workers = 4;
+    code(-2, keep(open_with(path, o)), "pass 0 for the defaults");
+    o = base_options();
+    o.max_scratch_bytes = 1 << 20;
+    code(-2, open_with(path, o), "pass 0 for the defaults");
+    // A path with an embedded NUL is refused with its byte offset.
+    code(-1, keep(open_with(path + std::string("\0x", 2), base_options())),
+         "\"begin\":" + std::to_string(path.size()) + ",\"end\":" + std::to_string(path.size() + 1));
+    code(-1, open_with("", base_options()), "path is empty");
+    {
+        aprn_v2_session* s = nullptr;
+        auto oo = base_options();
+        EXPECT_EQ(aprn_v2_open(aprn_v2_bytes{nullptr, 3}, &oo, &s, nullptr), -1);
+        EXPECT_EQ(aprn_v2_open(bytes(path), &oo, nullptr, nullptr), -1);
+    }
+    code(-3, keep(open_with(path + ".missing", base_options())), "\"code\":\"IO\"");
+    // options_json: strict.
+    const auto with_json = [&](const std::string& j) {
+        auto oo = base_options();
+        oo.options_json = bytes(j);
+        return open_with(path, oo);
+    };
+    code(-1, with_json(R"({"graph_k":3,"graph_k":4})"), "repeats the member \\\"graph_k\\\"");
+    code(-1, with_json(R"({"limits":{"max_rows":1,"max_rows":2}})"), "repeats the member \\\"max_rows\\\"");
+    code(-1, with_json(R"({"max_workers":2})"), "duplicates the options field");
+    code(-1, with_json(R"({"colour":"red"})"), "unknown member \\\"colour\\\"");
+    code(-1, with_json(R"({"graph_k":"3"})"), "must be a non-negative integer");
+    code(-1, with_json(R"({"graph_k":-3})"), "must be a non-negative integer");
+    code(-1, with_json(R"({"graph_k":0})"), "between 1 and 1024");
+    code(-1, with_json(R"({"output_dir":7})"), "must be a string");
+    code(-1, with_json(R"({"output_dir":"a\u0000b"})"), "must be a string without NUL");
+    code(-1, with_json(R"({"limits":{"max_rows":"x"}})"), "an object of limit names to integers");
+    code(-1, with_json(R"({"limits":{"max_bananas":1}})"), "unknown limit max_bananas");
+    code(-1, with_json("[1]"), "is not a JSON object");
+    code(-1, with_json("{"), "is not valid JSON");
+    EXPECT_EQ(with_json("").first, 0);
+    EXPECT_EQ(with_json("{}").first, 0);
+    EXPECT_EQ(with_json(R"({"graph_k":3,"deadline_ms":0,"apply_budget":8,"limits":{"max_rows":5}})").first, 0);
+    // A caller built before options_json: the trailing member is not read.
+    o = base_options();
+    o.options_json = aprn_v2_bytes{reinterpret_cast<const uint8_t*>(0x10), 99};
+    o.struct_size = offsetof(aprn_v2_options, options_json);
+    EXPECT_EQ(open_with(path, o).first, 0);
+    // A newer, larger struct is read up to the known size.
+    o = base_options();
+    o.struct_size = sizeof(aprn_v2_options) + 16;
+    EXPECT_EQ(open_with(path, o).first, 0);
+    expect_contract(envelopes);
+}
+
+TEST_F(Cql2Ring, TheV2AbiReturnsTheCppSessionsTypedResultsWithTheirStatus) {
+    const std::vector<std::string> statements = {
+        "STATS", "PATHFIND 0 TO 10 AS r", "PREDICT max=10 AS p", "FORK b FROM base", "USE b",
+        "APPLY p max=1", "EXPLAIN PATHFIND 0 TO 10", "COMPARE b WITH base measures=\"edges,paths\" reference=r",
+        "HOMOLOGY sample=8", "UNDO"};
+    Session cpp(*s_, options());
+    V2 c(arena_file_.string(), APRN_V2_FLAG_EXPERIMENTS, R"({"operation_prefix":"t","graph_k":3})");
+    ASSERT_EQ(c.status, 0) << json_of(c.error);
+    std::vector<std::string> got;
+    for (const auto& st : statements) {
+        const auto want = cpp.run(st, false);
+        const auto [status, json] = c.run(st);
+        EXPECT_EQ(status, 0) << st << ": " << json;
+        EXPECT_EQ(without_at(json + "\n"), without_at(last(want).json + "\n")) << st;
+        got.push_back(json);
+    }
+    // Domain errors: typed, with the status of their class.
+    const auto expect = [&](const std::string& st, int32_t status, const std::string& code_name) {
+        const auto [s, j] = c.run(st);
+        EXPECT_EQ(s, status) << st << ": " << j;
+        EXPECT_TRUE(has(j, "\"code\":\"" + code_name + "\"")) << j;
+        got.push_back(j);
+    };
+    expect("FROBNICATE", -1, "SYNTAX");
+    expect("UNDO", -6, "NOTHING_TO_UNDO");
+    expect("SAVE r AS \"r.json\"", -2, "CAPABILITY");
+    expect("STATS; STATS", -1, "SYNTAX");  // one statement per call
+    {
+        const auto [s, j] = c.run(std::string("STATS\0", 6));
+        EXPECT_EQ(s, -1);
+        EXPECT_TRUE(has(j, "\"begin\":5,\"end\":6")) << j;
+        got.push_back(j);
+    }
+    expect_contract(got);
+    // PARTIAL is its own status.
+    V2 cut(arena_file_.string(), 0, R"({"limits":{"max_rows":5}})");
+    ASSERT_EQ(cut.status, 0);
+    const auto [ps, pj] = cut.run("COMMUNITY");
+    EXPECT_EQ(ps, 2) << pj;
+    EXPECT_TRUE(has(pj, "\"status\":\"PARTIAL\""));
+    // Null handles and outputs.
+    aprn_v2_result* r = reinterpret_cast<aprn_v2_result*>(1);
+    EXPECT_EQ(aprn_v2_execute(nullptr, bytes("STATS"), nullptr, &r), -1);
+    EXPECT_TRUE(has(json_of(r), "session is NULL"));
+    aprn_v2_result_release(r);
+    EXPECT_EQ(aprn_v2_execute(c.s, bytes("STATS"), nullptr, nullptr), -1);
+    EXPECT_EQ(aprn_v2_execute(c.s, aprn_v2_bytes{nullptr, 4}, nullptr, &r), -1);
+    aprn_v2_result_release(r);
+    aprn_v2_bytes b{reinterpret_cast<const uint8_t*>(1), 9};
+    EXPECT_EQ(aprn_v2_result_json(nullptr, &b), -1);
+    EXPECT_EQ(b.data, nullptr);
+    EXPECT_EQ(b.size, 0u);
+    EXPECT_EQ(aprn_v2_result_status(nullptr), -1);
+    aprn_v2_cancel_request(nullptr);
+}
+
+TEST_F(Cql2Ring, AV2ResultOutlivesItsSessionAndACancelStopsOnlyItsCall) {
+    aprn_v2_result* kept = nullptr;
+    {
+        V2 c(arena_file_.string(), 0, "");
+        ASSERT_EQ(c.status, 0);
+        ASSERT_EQ(aprn_v2_execute(c.s, bytes("PATHFIND 0 TO 10"), nullptr, &kept), 0);
+        aprn_v2_cancel* t = aprn_v2_cancel_new();
+        ASSERT_NE(t, nullptr);
+        aprn_v2_cancel_request(t);
+        const auto [s, j] = c.run("STATS", t);
+        EXPECT_EQ(s, -5) << j;
+        EXPECT_TRUE(has(j, "\"code\":\"INTERRUPTED\""));
+        aprn_v2_cancel_release(t);
+        EXPECT_EQ(c.run("STATS").first, 0);
+    }
+    // The session is closed; the result is still whole.
+    const std::string j = json_of(kept);
+    EXPECT_TRUE(has(j, "\"kind\":\"path\"")) << j;
+    aprn_v2_result_release(kept);
+}
+
+TEST_F(Cql2Ring, InspectModeRefusesBranchStatementsAndCapabilitiesSaySo) {
+    ScratchDir dir;
+    V2 inspect(arena_file_.string(), 0, "");
+    ASSERT_EQ(inspect.status, 0);
+    for (const std::string st : {"FORK b FROM base", "UNDO", "REDO", "RESTORE b FROM \"x.json\""}) {
+        const auto [s, j] = inspect.run(st);
+        EXPECT_EQ(s, -2) << st << ": " << j;
+        EXPECT_TRUE(has(j, "experiments are not enabled")) << j;
+    }
+    EXPECT_EQ(inspect.run("USE base").first, 0);
+    EXPECT_EQ(inspect.run("PATHFIND 0 TO 10").first, 0);
+    const auto caps = [](const V2& v) {
+        aprn_v2_result* r = nullptr;
+        EXPECT_EQ(aprn_v2_capabilities(v.s, &r), 0);
+        const auto j = confy::Value::parse(json_of(r));
+        aprn_v2_result_release(r);
+        return j;
+    };
+    const auto names = [](const confy::Value& a) {
+        std::set<std::string> out;
+        for (const auto& x : a) out.insert(x.get<std::string>());
+        return out;
+    };
+    const auto ci = caps(inspect);
+    EXPECT_EQ(ci["schema"].get<std::string>(), "aprn.capabilities/1");
+    EXPECT_EQ(ci["abi"]["major"].get<int>(), 2);
+    EXPECT_EQ(ci["dialect"].get<int>(), 2);
+    EXPECT_EQ(ci["result_schema"].get<std::string>(), "aprn.result/2.0");
+    EXPECT_FALSE(ci["flags"]["transient_experiments"].get<bool>());
+    EXPECT_FALSE(ci["callbacks"]["embed"].get<bool>());
+    EXPECT_FALSE(ci["callbacks"]["save"].get<bool>());
+    EXPECT_TRUE(ci["session"].contains("graph_source"));
+    EXPECT_TRUE(ci["session"].contains("generation"));
+    const auto si = names(ci["statements"]);
+    EXPECT_TRUE(si.count("PATHFIND") && si.count("USE") && si.count("COMPARE"));
+    EXPECT_FALSE(si.count("FORK") || si.count("APPLY") || si.count("RESTORE") || si.count("SAVE"));
+    const auto vi = names(ci["variants"]);
+    EXPECT_TRUE(vi.count("path") && vi.count("error") && vi.count("hits"));
+    EXPECT_FALSE(vi.count("saved") || vi.count("restored"));
+
+    V2 full(arena_file_.string(), APRN_V2_FLAG_EXPERIMENTS,
+            "{\"output_dir\":" + util::json_quote(dir.path().string()) + "}");
+    ASSERT_EQ(full.status, 0) << json_of(full.error);
+    const auto cf = caps(full);
+    EXPECT_TRUE(cf["flags"]["transient_experiments"].get<bool>());
+    EXPECT_TRUE(cf["callbacks"]["save"].get<bool>());
+    const auto sf = names(cf["statements"]);
+    EXPECT_TRUE(sf.count("FORK") && sf.count("APPLY") && sf.count("RESTORE") && sf.count("SAVE"));
+    const auto vf = names(cf["variants"]);
+    EXPECT_TRUE(vf.count("saved") && vf.count("restored") && vf.count("branch"));
+    // Every variant the capabilities name is defined by the result schema.
+    std::ifstream schema_in(std::string(APEIRON_SOURCE_DIR) + "/contracts/result.schema.json");
+    const auto schema = confy::Value::parse(schema_in);
+    for (const auto& v : vf) EXPECT_TRUE(schema["$defs"].contains(v)) << v;
+    // Saved and restored across two v2 sessions.
+    EXPECT_EQ(full.run("FORK b FROM base").first, 0);
+    EXPECT_EQ(full.run("SAVE b AS \"b.json\"").first, 0);
+    V2 other(arena_file_.string(), APRN_V2_FLAG_EXPERIMENTS,
+             "{\"output_dir\":" + util::json_quote(dir.path().string()) + "}");
+    const auto [rs, rj] = other.run("RESTORE b FROM \"b.json\"");
+    EXPECT_EQ(rs, 0) << rj;
+    EXPECT_TRUE(has(rj, "\"kind\":\"restored\""));
+    // A file that is not there: a file error.
+    EXPECT_EQ(other.run("RESTORE c FROM \"none.json\"").first, -3);
 }

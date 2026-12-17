@@ -746,6 +746,15 @@ if(BUILD_TESTING)
 
     include(GoogleTest)
     gtest_discover_tests(apeiron_tests)
+
+    # API-02: apeiron_v2.h compiles as C with the published struct layout,
+    # and a C caller links and runs against the shared library.
+    enable_language(C)
+    add_executable(c_abi_v2_layout tests/c_abi_v2_layout.c)
+    set_target_properties(c_abi_v2_layout PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+    target_include_directories(c_abi_v2_layout PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(c_abi_v2_layout PRIVATE apeiron)
+    add_test(NAME c_abi_v2_layout COMMAND c_abi_v2_layout)
 endif()
 
 # ==== Begin Plugins (T2-16) ================================================
