@@ -663,13 +663,12 @@ TEST_F(ArenaSessionTest, ExportSnapshotEndToEnd) {
     auto& ctx = session->executor_context();
     ctx.export_snapshot =
         [&session](const std::string& path, const std::string& format,
-                   bool include_layout, bool include_persistence,
-                   bool include_mapper)
+                   bool include_layout,
+                   const core::GraphSnapshot::Results& results)
             -> query::ExecutorContext::MutationResult {
         try {
             auto snap = core::GraphSnapshot::from_session(
-                *session, include_persistence, include_mapper,
-                include_layout);
+                *session, results, include_layout);
             snap.arena_path = session->arena_path();
             if (format == "json") {
                 snap.write_json(path);
@@ -727,4 +726,203 @@ TEST_F(ArenaSessionTest, ExportSnapshotEndToEnd) {
     EXPECT_EQ(jback->nodes.size(), session->node_count());
     EXPECT_EQ(jback->edges.size(), expected_edges);
     EXPECT_EQ(jback->arena_path, arena_file_.string());
+}
+
+// Wave 98 (snapshot persistence): EXPORT SNAPSHOT persistence=true /
+// mapper=true carry the session's latest complete HOMOLOGY / MAPPER result
+// with its provenance, and refuse when there is none, when the graph
+// changed since, or when the barcode is incomplete.
+TEST_F(ArenaSessionTest, ExportSnapshotCarriesHomologyAndMapperWithProvenance) {
+    ingest_document(sample_document());
+    auto session = ArenaSession::open(arena_file_.string());
+    ASSERT_TRUE(session.has_value());
+    auto& ctx = session->executor_context();
+    ctx.export_snapshot =
+        [&session](const std::string& path, const std::string& format, bool layout,
+                   const core::GraphSnapshot::Results& results) -> query::ExecutorContext::MutationResult {
+        auto snap = core::GraphSnapshot::from_session(*session, results, layout);
+        if (format == "json") snap.write_json(path); else snap.write_msgpack(path);
+        return std::string("ok");
+    };
+    query::Executor executor(ctx);
+    auto& ectx = executor.context();  // the executor holds its own copy
+    TempFile snap_file(".aprn-snap");
+    TempFile json_file(".aprn-snap.json");
+    const auto export_to = [&](const TempFile& f, const std::string& flags) {
+        const bool json = f.string().ends_with(".json");
+        return executor.run("EXPORT SNAPSHOT INTO \"" + f.string() + "\"" +
+                            (json ? " format=json " : " ") + flags);
+    };
+
+    // Nothing computed yet: refused, nothing written.
+    auto none = export_to(snap_file, "persistence=true");
+    EXPECT_FALSE(none.success);
+    EXPECT_EQ(none.status, query::Status::Unavailable);
+    EXPECT_NE(none.message.find("needs a HOMOLOGY result in this session"), std::string::npos);
+    auto no_mapper = export_to(snap_file, "mapper=true");
+    EXPECT_FALSE(no_mapper.success);
+    EXPECT_NE(no_mapper.message.find("needs a MAPPER result"), std::string::npos);
+    EXPECT_FALSE(std::filesystem::exists(snap_file.path()));
+
+    auto ph = executor.run("HOMOLOGY max_dim=1");
+    ASSERT_TRUE(ph.success) << ph.message;
+    ASSERT_EQ(ectx.homology_report_owned->status, systems::HomologyStatus::Complete);
+    auto mp = executor.run("MAPPER lens=degree intervals=3 overlap=0.4 eps=0.45 min_pts=2");
+    ASSERT_TRUE(mp.success) << mp.message;
+    const auto& report = *ectx.homology_report_owned;
+    const auto& mapper = *ectx.mapper_result_owned;
+
+    // The session's own context (what a caller without the executor, such
+    // as an IPC snapshot, reads) carries a current result when it holds one.
+    ctx.homology_report_owned = ectx.homology_report_owned;
+    ctx.homology_provenance = ectx.homology_provenance;
+    ctx.mapper_result_owned = ectx.mapper_result_owned;
+    ctx.mapper_provenance = ectx.mapper_provenance;
+    {
+        auto snap = core::GraphSnapshot::from_session(*session, true, true, false);
+        EXPECT_TRUE(snap.persistence_source.known);
+        EXPECT_EQ(snap.persistence_bars.size(), report.intervals.size());
+        EXPECT_TRUE(snap.mapper_source.known);
+        EXPECT_EQ(snap.mapper_nodes.size(), mapper.nodes.size());
+        auto without = core::GraphSnapshot::from_session(*session, false, false, false);
+        EXPECT_FALSE(without.persistence_source.known);
+        EXPECT_TRUE(without.mapper_nodes.empty());
+    }
+    ASSERT_FALSE(report.intervals.empty());
+    ASSERT_FALSE(mapper.nodes.empty());
+
+    // Both formats carry the bars (the essential H0 bar stays infinite),
+    // the Reeb nodes and edges, and where they came from.
+    for (const TempFile* f : {&snap_file, &json_file}) {
+        auto r = export_to(*f, "persistence=true mapper=true");
+        ASSERT_TRUE(r.success) << r.message;
+        const bool json = f == &json_file;
+        auto back = json ? core::GraphSnapshot::read_json(f->string())
+                         : core::GraphSnapshot::read_msgpack(f->string());
+        ASSERT_TRUE(back.has_value()) << back.error();
+        ASSERT_EQ(back->persistence_bars.size(), report.intervals.size());
+        std::size_t infinite = 0;
+        for (std::size_t i = 0; i < report.intervals.size(); ++i) {
+            EXPECT_EQ(back->persistence_bars[i].dimension, report.intervals[i].dimension);
+            EXPECT_FLOAT_EQ(back->persistence_bars[i].birth, report.intervals[i].birth);
+            if (std::isinf(report.intervals[i].death)) {
+                ++infinite;
+                EXPECT_TRUE(std::isinf(back->persistence_bars[i].death)) << (json ? "json" : "msgpack");
+            } else {
+                EXPECT_FLOAT_EQ(back->persistence_bars[i].death, report.intervals[i].death);
+            }
+        }
+        EXPECT_GE(infinite, 1u);
+        EXPECT_TRUE(back->persistence_source.known);
+        EXPECT_EQ(back->persistence_source.statement.rfind("HOMOLOGY max_dim=1 threshold=full sample=", 0), 0u)
+            << back->persistence_source.statement;
+        EXPECT_EQ(back->persistence_source.rows, ectx.homology_provenance.rows);
+        EXPECT_LT(back->persistence_radius, 0.0f);  // full range
+
+        ASSERT_EQ(back->mapper_nodes.size(), mapper.nodes.size());
+        for (std::size_t i = 0; i < mapper.nodes.size(); ++i) {
+            EXPECT_EQ(back->mapper_nodes[i].id, mapper.nodes[i].id);
+            EXPECT_EQ(back->mapper_nodes[i].interval_index, mapper.nodes[i].interval_index);
+            EXPECT_EQ(back->mapper_nodes[i].members, mapper.nodes[i].members);
+        }
+        EXPECT_EQ(back->mapper_edges.size(), mapper.reeb_graph.num_edges() / 2);
+        EXPECT_TRUE(back->mapper_source.known);
+        EXPECT_EQ(back->mapper_source.statement, "MAPPER lens=degree intervals=3 overlap=0.4 eps=0.45 min_pts=2");
+        EXPECT_EQ(back->mapper_source.rows, session->node_count());
+    }
+
+    // Without the flags nothing is exported, and the file says so.
+    ASSERT_TRUE(export_to(snap_file, "").success);
+    {
+        auto back = core::GraphSnapshot::read_msgpack(snap_file.string());
+        ASSERT_TRUE(back.has_value());
+        EXPECT_FALSE(back->persistence_source.known);
+        EXPECT_FALSE(back->mapper_source.known);
+        EXPECT_TRUE(back->persistence_bars.empty());
+    }
+
+    // A bounded radius is recorded.
+    ASSERT_TRUE(executor.run("HOMOLOGY max_dim=1 threshold=0.5").success);
+    if (ectx.homology_report_owned->status == systems::HomologyStatus::Complete) {
+        ASSERT_TRUE(export_to(json_file, "persistence=true").success);
+        auto back = core::GraphSnapshot::read_json(json_file.string());
+        ASSERT_TRUE(back.has_value()) << back.error();
+        EXPECT_FLOAT_EQ(back->persistence_radius, 0.5f);
+        EXPECT_NE(back->persistence_source.statement.find("threshold=0.5"), std::string::npos);
+    }
+
+    // The graph changes: both results are stale and refused.
+    std::vector<float> vec(kDim, 0.25f);
+    ASSERT_TRUE(session->insert_node("gamma node", vec, true, "", false).has_value());
+    for (const char* flag : {"persistence=true", "mapper=true"}) {
+        auto stale = export_to(snap_file, flag);
+        EXPECT_FALSE(stale.success) << flag;
+        EXPECT_EQ(stale.status, query::Status::Stale) << flag;
+        EXPECT_NE(stale.message.find("the graph changed since"), std::string::npos) << stale.message;
+    }
+    // The IPC path (flags as "if present") leaves a stale result out.
+    {
+        auto snap = core::GraphSnapshot::from_session(*session, true, true, false);
+        EXPECT_FALSE(snap.persistence_source.known);
+        EXPECT_FALSE(snap.mapper_source.known);
+        EXPECT_TRUE(snap.mapper_nodes.empty());
+    }
+
+    // An incomplete barcode is never exported.
+    ASSERT_TRUE(executor.run("HOMOLOGY max_dim=1").success);
+    auto partial = std::make_shared<systems::PersistenceReport>(*ectx.homology_report_owned);
+    partial->status = systems::HomologyStatus::H1Refused;
+    partial->detail = "triangles exceed the cap";
+    ectx.homology_report_owned = partial;
+    ctx.homology_report_owned = partial;
+    ctx.homology_provenance = ectx.homology_provenance;
+    auto refused = export_to(snap_file, "persistence=true");
+    EXPECT_FALSE(refused.success);
+    EXPECT_NE(refused.message.find("the last HOMOLOGY is h1_refused (triangles exceed the cap)"),
+              std::string::npos)
+        << refused.message;
+    EXPECT_FALSE(core::GraphSnapshot::from_session(*session, true, false, false).persistence_source.known);
+}
+
+TEST_F(ArenaSessionTest, SnapshotResultsCarryTheReebEdgesOnceAndRefuseAPartialBarcode) {
+    ingest_document(sample_document());
+    auto session = ArenaSession::open(arena_file_.string());
+    ASSERT_TRUE(session.has_value());
+
+    systems::MapperResult mapper;
+    mapper.reeb_graph = core::Graph(3);
+    mapper.reeb_graph.add_edge(0, 1, 0.5f, 2.0f, core::EdgeType::Original);
+    mapper.reeb_graph.add_edge(1, 2, 0.25f, 4.0f, core::EdgeType::Original);
+    mapper.nodes = {{0, 0, {0, 1}, 0.5f}, {1, 1, {1, 2}, 1.5f}, {2, 2, {2, 3}, 2.5f}};
+    core::GraphSnapshot::Results results;
+    results.mapper = &mapper;
+    results.mapper_source = {false, "MAPPER test", 4};
+    const auto snap = core::GraphSnapshot::from_session(*session, results, false);
+    ASSERT_TRUE(snap.mapper_source.known);
+    EXPECT_EQ(snap.mapper_source.statement, "MAPPER test");
+    ASSERT_EQ(snap.mapper_nodes.size(), 3u);
+    EXPECT_EQ(snap.mapper_nodes[1].members, (std::vector<uint32_t>{1, 2}));
+    ASSERT_EQ(snap.mapper_edges.size(), 2u);  // each Reeb edge once
+    EXPECT_EQ(snap.mapper_edges[0].source, 0u);
+    EXPECT_EQ(snap.mapper_edges[0].target, 1u);
+    EXPECT_FLOAT_EQ(snap.mapper_edges[1].length, 4.0f);
+
+    // Round trip in both formats.
+    TempFile m(".aprn-snap");
+    TempFile j(".aprn-snap.json");
+    snap.write_msgpack(m.path());
+    snap.write_json(j.path());
+    for (auto back : {core::GraphSnapshot::read_msgpack(m.string()),
+                      core::GraphSnapshot::read_json(j.string())}) {
+        ASSERT_TRUE(back.has_value()) << back.error();
+        EXPECT_EQ(back->mapper_edges.size(), 2u);
+        EXPECT_EQ(back->mapper_source.rows, 4u);
+        EXPECT_FALSE(back->persistence_source.known);
+    }
+
+    systems::PersistenceReport partial;
+    partial.status = systems::HomologyStatus::Truncated;
+    core::GraphSnapshot::Results bad;
+    bad.persistence = &partial;
+    EXPECT_THROW((void)core::GraphSnapshot::from_session(*session, bad, false), std::invalid_argument);
 }

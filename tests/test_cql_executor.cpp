@@ -1936,13 +1936,13 @@ TEST_F(CQLExecutorTest, SnapshotExportStubSuccess) {
     int calls = 0;
     ctx.export_snapshot =
         [&](const std::string& path, const std::string& format,
-            bool layout, bool persistence, bool mapper) -> ExecutorContext::MutationResult {
+            bool layout, const core::GraphSnapshot::Results& results) -> ExecutorContext::MutationResult {
         ++calls;
         seen_path = path;
         seen_format = format;
         seen_layout = layout;
-        seen_persistence = persistence;
-        seen_mapper = mapper;
+        seen_persistence = results.persistence != nullptr;
+        seen_mapper = results.mapper != nullptr;
         std::ofstream out(path, std::ios::binary | std::ios::trunc);
         out << "aprn-snap-stub";
         return "Snapshot written to " + path + " (" + format + ")";
@@ -1969,11 +1969,11 @@ TEST_F(CQLExecutorTest, SnapshotExportStubReceivesAllFlags) {
     bool seen_layout = false, seen_persistence = false, seen_mapper = false;
     ctx.export_snapshot =
         [&](const std::string&, const std::string& format,
-            bool layout, bool persistence, bool mapper) -> ExecutorContext::MutationResult {
+            bool layout, const core::GraphSnapshot::Results& results) -> ExecutorContext::MutationResult {
         seen_format = format;
         seen_layout = layout;
-        seen_persistence = persistence;
-        seen_mapper = mapper;
+        seen_persistence = results.persistence != nullptr;
+        seen_mapper = results.mapper != nullptr;
         return "ok";
     };
     Executor exec(ctx);
@@ -2003,7 +2003,7 @@ TEST_F(CQLExecutorTest, SnapshotExportDefaultPathsFollowFormat) {
     std::vector<std::string> seen_paths;
     ctx.export_snapshot =
         [&](const std::string& path, const std::string&,
-            bool, bool, bool) -> ExecutorContext::MutationResult {
+            bool, const core::GraphSnapshot::Results&) -> ExecutorContext::MutationResult {
         seen_paths.push_back(path);
         return "ok";
     };
@@ -2018,7 +2018,7 @@ TEST_F(CQLExecutorTest, SnapshotExportDefaultPathsFollowFormat) {
 TEST_F(CQLExecutorTest, SnapshotExportHookErrorPropagates) {
     ctx.export_snapshot =
         [](const std::string&, const std::string&,
-            bool, bool, bool) -> ExecutorContext::MutationResult {
+            bool, const core::GraphSnapshot::Results&) -> ExecutorContext::MutationResult {
         return std::unexpected(std::string("disk full while writing snapshot"));
     };
     Executor exec(ctx);
@@ -2040,7 +2040,7 @@ TEST_F(CQLExecutorTest, SnapshotExportExtensionMismatchRejected) {
     int calls = 0;
     ctx.export_snapshot =
         [&](const std::string&, const std::string&,
-            bool, bool, bool) -> ExecutorContext::MutationResult {
+            bool, const core::GraphSnapshot::Results&) -> ExecutorContext::MutationResult {
         ++calls;
         return "ok";
     };
@@ -2068,7 +2068,7 @@ TEST_F(CQLExecutorTest, SnapshotExportOtherExtensionPassesThrough) {
     std::string seen_path;
     ctx.export_snapshot =
         [&](const std::string& path, const std::string&,
-            bool, bool, bool) -> ExecutorContext::MutationResult {
+            bool, const core::GraphSnapshot::Results&) -> ExecutorContext::MutationResult {
         seen_path = path;
         return "ok";
     };
@@ -2086,7 +2086,7 @@ TEST_F(CQLExecutorTest, SnapshotExportFlagsFirstIntoLastReachesHook) {
     std::vector<std::string> seen_paths;
     ctx.export_snapshot =
         [&](const std::string& path, const std::string& format,
-            bool, bool, bool) -> ExecutorContext::MutationResult {
+            bool, const core::GraphSnapshot::Results&) -> ExecutorContext::MutationResult {
             seen_paths.push_back(path + ":" + format);
             return "ok";
         };
