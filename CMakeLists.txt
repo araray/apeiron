@@ -698,6 +698,7 @@ if(BUILD_TESTING)
         tests/test_mcp.cpp
         tests/test_rerank.cpp
         tests/test_shadow.cpp
+        tests/test_filter.cpp
         tests/test_write_journal.cpp
         tests/test_ingest_checkpoints.cpp
         tests/test_lexical.cpp

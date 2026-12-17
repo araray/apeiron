@@ -391,16 +391,11 @@ TEST(Cql2, SelectFieldsAndFunctionsArePerTable) {
     ok("SELECT * FROM evidence WHERE family = \"fam:1\" AND status = live");
 }
 
-TEST(Cql2, UnimplementedCapabilitiesAreRefusedBeforeDispatch) {
-    for (const char* q : {"SEARCH \"a\" filter=recent"}) {
-        const auto d = fails(q);
-        EXPECT_EQ(d.code, "UNSUPPORTED") << q;
-        EXPECT_EQ(d.stage, "plan") << q;
-        EXPECT_FALSE(d.message.empty());
-    }
-    // Nothing in a script runs when a later statement is unsupported.
-    const auto d = fails("STATS; SEARCH \"a\" filter=recent", true);
-    EXPECT_EQ(d.statement, 1u);
+TEST(Cql2, HostBoundNamesAreCheckedAtRunTime) {
+    // A filter is a name the host binds (resolved at run time, UNDEFINED_NAME
+    // when unbound), so the check accepts any name, as it does maps=.
+    ok("SEARCH \"a\" filter=recent");
+    ok("STATS; SEARCH \"a\" filter=recent", true);
     // Coordinates consistency needs a map, and a map needs that mode.
     EXPECT_EQ(fails("CONSISTENCY mode=coordinates").code, "REQUIRED");
     EXPECT_EQ(fails("CONSISTENCY maps=m").code, "WRONG_MODE");
@@ -504,7 +499,7 @@ TEST(Cql2Cli, CheckPrintsJsonAndExitsByErrorClass) {
     EXPECT_FALSE(j["ok"].get<bool>());
     EXPECT_EQ(j["error"]["code"].get<std::string>(), "RANGE");
     EXPECT_EQ(j["error"]["begin"].get<int64_t>(), 12);
-    EXPECT_EQ(run_aprn("cql --dialect 2 --check 'SEARCH \"x\" filter=recent'").first, 4);
+    EXPECT_EQ(run_aprn("cql --dialect 2 --check 'SEARCH \"x\" filter=recent'").first, 0);
     EXPECT_EQ(run_aprn("cql --dialect 2 --check 'APPLY c'").first, 6);
     EXPECT_EQ(run_aprn("cql --dialect 2 --check 'SELECT * FROM nodes LIMIT 20000'").first, 5);
     EXPECT_EQ(run_aprn("cql --dialect 3 STATS").first, 2);

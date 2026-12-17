@@ -140,8 +140,9 @@ def test_errors_are_typed_with_byte_ranges(session):
     run = session.run('SEARCH "été" k=-1')
     err = run.results[0].error
     assert (err.code, err.begin, err.end) == ("RANGE", 17, 19)
-    with pytest.raises(c2.Cql2CapabilityError):
-        session.execute("SEARCH \"x\" filter=recent")
+    with pytest.raises(c2.Cql2InputError) as unbound:   # a filter the host did not bind
+        session.execute("SEARCH \"x\" filter=recent mode=lexical")
+    assert unbound.value.code == "UNDEFINED_NAME"
     # A runtime error stops the script; the statements before it stay done.
     run = session.run("FORK a FROM base; USE a; UNDO; FORK z FROM base", script=True)
     assert run.exit_code == 6 and len(run) == 3 and not run.complete
