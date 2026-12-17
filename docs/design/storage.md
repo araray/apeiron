@@ -232,6 +232,26 @@ Every reference must name a section of the right type, with matching row counts.
 
 The result lists the sections whose bytes were checked. A lazy run checks only the manifest.
 
+### Writing format 2
+
+The sealing writer (`core::v2::encode` and `write_sealed`) lays out only what the reader accepts, and proves it: it verifies its own image in full before returning or publishing it. A writer fault is therefore a refused write, never a file the reader rejects. The layout is:
+
+- passages ordered by digest, then revision, then input order, so distinct revisions of one sentence stay distinct rows;
+- the row maps follow that order;
+- section ids 1 (manifest), 2 (passages), 3 (text), 4 (sources), then two per profile (vectors, row map), with text and sources present only when used;
+- the manifest in canonical form, with caller members merged in (a reserved name is refused).
+
+The same snapshot always gives the same bytes. Publishing writes a temporary file beside the target, flushes it and links it into place ([AtomicFile](../../include/apeiron/core/AtomicFile.hpp)): the file appears whole or not at all, and an existing file is never replaced.
+
+`aprn export ARENA --format v2 -o FILE` exports a format 1 arena this way ([ExportV2](../../include/apeiron/systems/ExportV2.hpp)), following the spec's compatibility rule: "open read-only, expose identity confidence, export v2 to another path". Each live row becomes one passage, and its identity confidence is recorded:
+
+- **`lineage`.** A row whose lineage verifies keeps the ledger's passage key and source revision.
+- **`text`.** Any other row is keyed by its text alone: `passage_key(T, 0, length, T)`, where T is its text digest, which is also its revision.
+
+Every passage has an `aprn.evidence/1` record. It holds the source entity, the identity confidence and the lineage status. When the ledger has them, it also holds the source stream (label, format, digest, bytes, revision, record key) with the byte range, chunk and run. It holds the row's metadata when the row has any.
+
+The single profile takes the source's dimension and metric, and the recorded representation profile's id when there is one. Format 2 has no section yet for relations, tags, notes, assertions or proposal sets. Each is counted under the manifest's `omitted` member and in the command's report, never dropped silently. The source arena is not changed.
+
 ## Compatibility checks
 
 When changing the format, review [layout tests](../../tests/test_superblock.cpp), [session reopen tests](../../tests/test_arena_session.cpp), [topology tests](../../tests/test_topology_persistence.cpp) and the [Python offset reader](../../bindings/python/apeiron_native/ctypes_api/_layout.py) together. Test fresh files and a preserved prior-version fixture. Verify read-only reopen, exact vector bytes, snippets and ID translation before changing the format version or offsets.

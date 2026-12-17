@@ -241,15 +241,24 @@ python3 scripts/check_result.py out.jsonl      # schema and semantic checks of e
 ## export
 
 ```text
-aprn export PATH [-o OUT | --output OUT] [--format csv|json] [--config FILE]
+aprn export PATH [-o OUT | --output OUT] [--format csv|json|v2] [--config FILE]
 ```
+
+`--format v2` is different from the graph dumps below. It writes the whole arena as a [format 2 sealed snapshot](../design/storage.md#writing-format-2) to `-o OUT`; standard output is refused. The arena is read-only throughout, and an existing `OUT` is never replaced. The report gives:
+
+- the row count;
+- how many rows kept their verified lineage identity and how many are keyed by their text alone;
+- the profile;
+- what format 2 cannot hold yet: curated and derived relations, tags, notes, assertions and proposal sets.
+
+The written file verifies with [`aprn verify --full`](#verify).
 
 Opens the arena read-only through a session and dumps the loaded graph. Without `-o` (or with `-o -`) the dump goes to standard output for piping; with a file target the command prints a one-line confirmation instead. A conventional target is `PATH.export.csv` or `PATH.export.json`.
 
 | Option | Default | Effect |
 | --- | --- | --- |
 | `-o`, `--output` | `-` (stdout) | Destination file, or `-` for standard output |
-| `--format` | `csv` | `csv` or `json`, case-insensitive |
+| `--format` | `csv` | `csv` or `json`, case-insensitive; `v2` writes a sealed snapshot (needs `-o`) |
 
 CSV output is two blocks: a nodes block, a blank line, then an edges block, each with its own header. JSON output is one object, `{"nodes":{"columns":[...],"rows":[...]},"edges":{"columns":[...],"rows":[...]}}`, with the same columns as the CSV headers.
 
