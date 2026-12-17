@@ -1,4 +1,5 @@
 // src/query/Bundle.cpp — review bundles (spec v1.1 EXP-02)
+#include "apeiron/core/AtomicFile.hpp"
 #include "apeiron/query/Bundle.hpp"
 
 #include "apeiron/core/Digest.hpp"
@@ -201,10 +202,10 @@ std::expected<Written, Error> write(ArenaSession& session, const fs::path& exper
     std::error_code ec;
     fs::create_directories(out_dir, ec);
     if (ec) return std::unexpected(Error{3, "cannot create " + out_dir.string() + ": " + ec.message()});
+    // Each file whole or not at all; the manifest, written last, names the
+    // digests of the others.
     const auto put = [&](const char* name, const std::string& body) {
-        std::ofstream f(out_dir / name, std::ios::binary | std::ios::trunc);
-        f << body;
-        return static_cast<bool>(f);
+        return !core::publish_atomically(out_dir / name, std::as_bytes(std::span<const char>(body)));
     };
     if (!put("experiment.json", *record) || !put("witnesses.jsonl", lines) || !put("bundle.json", manifest))
         return std::unexpected(Error{3, "cannot write the bundle in " + out_dir.string()});

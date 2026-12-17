@@ -43,6 +43,7 @@
 // ============================================================================
 
 #include "apeiron/core/GraphSnapshot.hpp"
+#include "apeiron/core/AtomicFile.hpp"
 
 #include "apeiron/ArenaSession.hpp"
 #include "apeiron/systems/Curation.hpp"
@@ -1489,17 +1490,9 @@ void GraphSnapshot::write_msgpack(const std::filesystem::path& path) const {
     // The file image is the wire image (phase 9c): buffer first, then bytes.
     std::vector<std::byte> image;
     write_msgpack_bytes(image);
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        throw std::runtime_error("GraphSnapshot::write_msgpack: cannot open '" +
-                                path.string() + "' for writing");
-    }
-    out.write(reinterpret_cast<const char*>(image.data()),
-            static_cast<std::streamsize>(image.size()));
-    if (!out) {
-        throw std::runtime_error("GraphSnapshot::write_msgpack: failed to "
-                                "write '" + path.string() + "'");
-    }
+    // Written beside and renamed over: a viewer never reads a torn file.
+    if (auto why = publish_atomically(path, std::span<const std::byte>(image)))
+        throw std::runtime_error("GraphSnapshot::write_msgpack: " + *why);
 }
 
 std::expected<GraphSnapshot, std::string>
@@ -1775,16 +1768,9 @@ void GraphSnapshot::write_json(const std::filesystem::path& path) const {
 
     w.end_object();
 
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        throw std::runtime_error("GraphSnapshot::write_json: cannot open '" +
-                                path.string() + "' for writing");
-    }
-    out.write(w.str().data(), static_cast<std::streamsize>(w.str().size()));
-    if (!out) {
-        throw std::runtime_error("GraphSnapshot::write_json: failed to "
-                                "write '" + path.string() + "'");
-    }
+    const std::string text = w.str();
+    if (auto why = publish_atomically(path, std::as_bytes(std::span<const char>(text))))
+        throw std::runtime_error("GraphSnapshot::write_json: " + *why);
 }
 
 std::expected<GraphSnapshot, std::string> GraphSnapshot::read_json(

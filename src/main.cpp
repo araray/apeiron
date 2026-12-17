@@ -2524,12 +2524,12 @@ int cmd_export(int argc, char *argv[], const std::string &config_path) {
       std::cout << payload << tail;
       return 0;
     }
-    std::ofstream out(out_path);
-    if (!out) {
-      std::cerr << "Error: cannot write to: " << out_path << "\n";
+    // Written beside and renamed over: a crash never leaves a truncated export.
+    const std::string whole = payload + tail;
+    if (auto why = apeiron::core::publish_atomically(out_path, std::as_bytes(std::span<const char>(whole)))) {
+      std::cerr << "Error: cannot write to: " << out_path << " (" << *why << ")\n";
       return 1;
     }
-    out << payload << tail;
     std::cout << "Wrote " << session->graph().num_nodes() << " nodes and "
               << session->graph().num_edges() << " directed edges to: "
               << out_path << "\n";
@@ -4112,11 +4112,9 @@ void pipeline_step_export(const confy::Value &t,
     std::cout << payload << tail;
     return;
   }
-  std::ofstream out(dest);
-  if (!out) {
-    throw std::runtime_error("cannot write to: " + dest);
-  }
-  out << payload << tail;
+  const std::string whole = payload + tail;
+  if (auto why = apeiron::core::publish_atomically(dest, std::as_bytes(std::span<const char>(whole))))
+    throw std::runtime_error("cannot write to: " + dest + " (" + *why + ")");
   std::cout << "  Wrote " << session->graph().num_nodes() << " nodes and "
             << session->graph().num_edges() << " directed edges to: "
             << dest << "\n";
@@ -5219,11 +5217,9 @@ apeiron::ui::ExitMode run_tui_dashboard(
                 session_ptr->executor_context().snippet_max_len);
           }
         }
-        std::ofstream out_file(out_path);
-        if (!out_file) {
-          return "Error: cannot write " + out_path;
-        }
-        out_file << payload;
+        if (auto why = apeiron::core::publish_atomically(
+                out_path, std::as_bytes(std::span<const char>(payload))))
+          return "Error: cannot write " + out_path + " (" + *why + ")";
         return "exported " +
                std::string(induced ? "subgraph" : "graph") + " to " +
                out_path;
@@ -6389,12 +6385,10 @@ int cmd_analyze(int argc, char* argv[]) {
     std::cout << "\n" << toml;
     return 0;
   }
-  std::ofstream out(output_path);
-  if (!out) {
-    std::cerr << "Error: cannot write to: " << output_path << "\n";
+  if (auto why = apeiron::core::publish_atomically(output_path, std::as_bytes(std::span<const char>(toml)))) {
+    std::cerr << "Error: cannot write to: " << output_path << " (" << *why << ")\n";
     return 1;
   }
-  out << toml;
   std::cout << "\nWrote schema mapping to: " << output_path << "\n";
   return 0;
 }

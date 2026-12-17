@@ -3,6 +3,7 @@
 // Apeiron — CQL Executor Implementation
 // ============================================================================
 
+#include "apeiron/core/AtomicFile.hpp"
 #include "apeiron/core/Metrics.hpp"
 #include "apeiron/core/Trace.hpp"
 #include "apeiron/query/Executor.hpp"
@@ -3320,17 +3321,10 @@ QueryResult Executor::exec_export(const ExportStmt& stmt) {
         }
     }
 
-    std::ofstream out(stmt.path, std::ios::binary | std::ios::trunc);
-    if (!out) {
+    // Written beside and renamed over: a crash never leaves a torn export.
+    if (core::publish_atomically(stmt.path, std::as_bytes(std::span<const char>(payload)))) {
         return QueryResult{.success = false,
                            .message = "cannot write '" + stmt.path + "'",
-                           .data = {}, .status = Status::Io};
-    }
-    out << payload;
-    out.flush();
-    if (!out.good()) {
-        return QueryResult{.success = false,
-                           .message = "failed writing '" + stmt.path + "'",
                            .data = {}, .status = Status::Io};
     }
 

@@ -17,6 +17,7 @@
 // (CMake fetches it only under APEIRON_BUILD_VIZ).
 //
 // ============================================================================
+#include "apeiron/core/AtomicFile.hpp"
 #include "apeiron/viz/GraphExport.hpp"
 
 // Shortest round-trip number form (e.g. 0.25f -> "0.25").
@@ -306,17 +307,8 @@ void save_snapshot(const core::GraphSnapshot& snap,
     // read_msgpack both restore exactly this file.
     std::vector<std::byte> image;
     snap.write_msgpack_bytes(image);
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        throw std::runtime_error("viz::save_snapshot: cannot open '" +
-                                path.string() + "' for writing");
-    }
-    out.write(reinterpret_cast<const char*>(image.data()),
-             static_cast<std::streamsize>(image.size()));
-    if (!out) {
-        throw std::runtime_error("viz::save_snapshot: failed to write '" +
-                                path.string() + "'");
-    }
+    if (auto why = core::publish_atomically(path, std::span<const std::byte>(image)))
+        throw std::runtime_error("viz::save_snapshot: " + *why);
 }
 
 bool write_png(std::span<const std::uint8_t> rgb, int width, int height,
