@@ -637,6 +637,43 @@ TEST_F(Cql2Ring, SaveWritesANewFileUnderTheGrantedRoot) {
     EXPECT_EQ(last(r).exit_code, 4);
 }
 
+TEST_F(Cql2Ring, RestoreReopensASavedBranchInAnotherSession) {
+    ScratchDir dir;
+    {
+        Session q(*s_, options(dir.path()));
+        ok(q, "FORK b FROM base; USE b; EXCLUDE PASSAGE \"3\"; EXCLUDE EDGE \"5-6\"; SAVE b AS \"b.json\"");
+    }
+    Session q(*s_, options(dir.path()));
+    auto r = ok(q, "RESTORE c FROM \"b.json\"; USE c; PATHFIND 0 TO 10");
+    const std::string j = r.outcomes[0].json;
+    EXPECT_EQ(r.outcomes[0].kind, "restored");
+    EXPECT_TRUE(has(j, "\"branch\":\"c\",\"saved_branch\":\"b\"")) << j;
+    EXPECT_TRUE(has(j, "\"operations\":2")) << j;
+    EXPECT_TRUE(has(j, "\"roles\":[\"masked\"")) << j;
+    EXPECT_TRUE(has(j, "\"unlinked\"")) << j;
+    std::ifstream in(dir.path() / "b.json", std::ios::binary);
+    std::ostringstream body;
+    body << in.rdbuf();
+    EXPECT_EQ(field(j, "digest"), "sha256:" + core::to_hex(core::Sha256::of(body.str())));
+    // A read on the restored branch is computed from the restored head.
+    EXPECT_TRUE(has(r.outcomes[2].json, "\"snapshot\":\"" + field(j, "head") + "\"")) << r.outcomes[2].json;
+    expect_contract({j});
+    // Refused before anything runs: a used name, a missing file, a path outside the root, no grant.
+    r = q.run("STATS; RESTORE c FROM \"b.json\"", true);
+    EXPECT_EQ(last(r).code, "NAME_IN_USE");
+    EXPECT_EQ(r.statements, 0u);
+    r = q.run("RESTORE d FROM \"nope.json\"", true);
+    EXPECT_EQ(last(r).code, "NOT_FOUND");
+    r = q.run("RESTORE d FROM \"../b.json\"", true);
+    EXPECT_EQ(last(r).code, "CAPABILITY");
+    Session none(*s_, options());
+    r = none.run("RESTORE d FROM \"b.json\"", true);
+    EXPECT_EQ(last(r).code, "CAPABILITY");
+    // SAVE then RESTORE in one script: the file the plan will write counts.
+    r = q.run("FORK e FROM base; SAVE e AS \"e.json\"; RESTORE f FROM \"e.json\"", true);
+    EXPECT_EQ(r.statements, 3u) << last(r).json;
+}
+
 TEST_F(Cql2Ring, AStoppedStatementIsInterrupted) {
     std::stop_source stop;
     stop.request_stop();

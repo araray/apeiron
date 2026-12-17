@@ -21,7 +21,9 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 
@@ -663,4 +665,242 @@ TEST_F(RingBranches, AnAcceptedPairRelatedByNewerEvidenceIsSkipped) {
     EXPECT_TRUE(a->noop);
     ASSERT_EQ(a->skipped.size(), 1u);
     EXPECT_EQ(a->skipped[0].reason, "the pair is already related by evidence in this view");
+}
+
+// ---- Restore: durable experiments (S3) -------------------------------------------------
+
+namespace {
+
+std::string read_text(const std::filesystem::path& p) {
+    std::stringstream t;
+    t << std::ifstream(p).rdbuf();
+    return t.str();
+}
+
+void write_text(const std::filesystem::path& p, const std::string& t) {
+    std::ofstream out(p, std::ios::trunc);
+    out << t;
+}
+
+/// Every relation of a view with its weight and length, by entity.
+std::set<std::tuple<EntityId, EntityId, int, float, float>> weighted(const core::Graph& g) {
+    std::set<std::tuple<EntityId, EntityId, int, float, float>> out;
+    g.for_each_edge([&](uint32_t u, const core::HalfEdge& e) {
+        out.insert({g.node_entity(u), g.node_entity(e.target), static_cast<int>(e.type), e.weight, e.length});
+    });
+    return out;
+}
+
+bool same_witnesses(const std::vector<SourceWitness>& a, const std::vector<SourceWitness>& b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i)
+        if (a[i].entity != b[i].entity || a[i].passage != b[i].passage || a[i].roles != b[i].roles) return false;
+    return true;
+}
+
+}  // namespace
+
+TEST_F(RingBranches, ASavedExperimentReopensInAFreshSessionWithTheSameHeadViewAndWitnesses) {
+    TempFile out(".json");
+    std::filesystem::remove(out.path());
+    std::string head;
+    std::vector<SourceWitness> witnesses;
+    std::set<std::tuple<EntityId, EntityId, int, float, float>> relations;
+    std::vector<EntityId> masked;
+    {
+        auto s = open();
+        Experiment x(*s);
+        auto rep = propose(*s, ch3());
+        ASSERT_TRUE(x.fork("rain", "base").has_value());
+        ASSERT_TRUE(x.use("rain").has_value());
+        ApplyOptions o = only(ent_[0], ent_[10]);
+        o.op_id = "bridge-1";
+        ASSERT_TRUE(x.apply(*rep->set, o).has_value());
+        ASSERT_TRUE(x.fork("child", "rain").has_value());
+        ASSERT_TRUE(x.use("child").has_value());
+        ASSERT_TRUE(x.exclude(ExcludeKind::Passage, std::to_string(ent_[7]), {}).has_value());
+        ASSERT_TRUE(x.exclude(ExcludeKind::Edge, std::to_string(ent_[3]) + "-" + std::to_string(ent_[4]), {}).has_value());
+        auto saved = x.save("child", out.path());
+        ASSERT_TRUE(saved.has_value()) << saved.error().message;
+        head = saved->head;
+        auto w = x.witnesses("child");
+        ASSERT_TRUE(w.has_value());
+        witnesses = *w;
+        relations = weighted(**x.view("child"));
+        masked = *x.masked("child");
+    }
+    // The witnesses name every row the operations touched, with its lineage key.
+    ASSERT_FALSE(witnesses.empty());
+    std::map<EntityId, std::vector<std::string>> roles;
+    for (const auto& w : witnesses) {
+        EXPECT_FALSE(w.passage.empty()) << w.entity;
+        roles[w.entity] = w.roles;
+    }
+    EXPECT_NE(std::find(roles[ent_[0]].begin(), roles[ent_[0]].end(), "linked"), roles[ent_[0]].end());
+    EXPECT_NE(std::find(roles[ent_[7]].begin(), roles[ent_[7]].end(), "masked"), roles[ent_[7]].end());
+    EXPECT_NE(std::find(roles[ent_[3]].begin(), roles[ent_[3]].end(), "unlinked"), roles[ent_[3]].end());
+    // The applied link's witness paths name their rows.
+    bool witness = false;
+    for (const auto& w : witnesses)
+        witness = witness || std::find(w.roles.begin(), w.roles.end(), "witness") != w.roles.end();
+    EXPECT_TRUE(witness);
+
+    auto file = read_experiment(out.path());
+    ASSERT_TRUE(file.has_value()) << file.error().message;
+    EXPECT_TRUE(file->replayable);
+    EXPECT_EQ(file->branch, "child");
+    EXPECT_EQ(file->head, head);
+    EXPECT_EQ(file->operations, 3u);
+    EXPECT_EQ(file->digest, core::to_hex(core::Sha256::of(read_text(out.path()))));
+
+    // A fresh session (another process in practice) reopens it.
+    auto s = open();
+    Experiment y(*s);
+    auto r = y.restore("again", *file);
+    ASSERT_TRUE(r.has_value()) << r.error().message;
+    EXPECT_EQ(r->head, head);
+    EXPECT_EQ(*y.head("again"), head);
+    EXPECT_EQ(r->operations, 3u);
+    EXPECT_EQ(r->branch, "child");
+    EXPECT_TRUE(same_witnesses(r->witnesses, witnesses));
+    EXPECT_EQ(weighted(**y.view("again")), relations);
+    EXPECT_EQ(*y.masked("again"), masked);
+    EXPECT_EQ(y.active(), "base") << "restoring selects nothing";
+    // The restored branch is a normal branch: undo, compare, save again.
+    auto cmp = y.compare("again", "base", {});
+    ASSERT_TRUE(cmp.has_value());
+    EXPECT_FALSE(cmp->added.empty());
+    EXPECT_FALSE(cmp->removed.empty());
+    ASSERT_TRUE(y.use("again").has_value());
+    ASSERT_TRUE(y.undo().has_value());
+    EXPECT_NE(*y.head("again"), head);
+    ASSERT_TRUE(y.redo().has_value());
+    EXPECT_EQ(*y.head("again"), head);
+    TempFile again(".json");
+    std::filesystem::remove(again.path());
+    auto resaved = y.save("again", again.path());
+    ASSERT_TRUE(resaved.has_value());
+    EXPECT_EQ(resaved->head, head);
+
+    EXPECT_EQ(y.restore("again", *file).error().code, "branch_exists");
+    EXPECT_EQ(y.restore("base", *file).error().code, "invalid_name");
+    EXPECT_EQ(y.restore("9x", *file).error().code, "invalid_name");
+}
+
+TEST_F(KnnBranches, ARecomputedNeighbourhoodIsRestoredWithItsWeights) {
+    TempFile out(".json");
+    std::filesystem::remove(out.path());
+    std::set<std::tuple<EntityId, EntityId, int, float, float>> relations;
+    {
+        auto s = open();
+        Experiment x(*s);
+        ASSERT_TRUE(x.fork("rc", "base").has_value());
+        ASSERT_TRUE(x.use("rc").has_value());
+        ExcludeOptions rc;
+        rc.mode = ExcludeMode::Recompute;
+        auto r = x.exclude(ExcludeKind::Passage, std::to_string(ent_[2]), rc);
+        ASSERT_TRUE(r.has_value()) << r.error().message;
+        ASSERT_GT(r->relations_recomputed, 0u);
+        ASSERT_TRUE(x.save("rc", out.path()).has_value());
+        relations = weighted(**x.view("rc"));
+    }
+    auto s = open();
+    Experiment y(*s);
+    auto file = read_experiment(out.path());
+    ASSERT_TRUE(file.has_value());
+    auto r = y.restore("rc", *file);
+    ASSERT_TRUE(r.has_value()) << r.error().message;
+    EXPECT_EQ(weighted(**y.view("rc")), relations);
+    bool recomputed = false;
+    for (const auto& w : r->witnesses)
+        for (const auto& role : w.roles) recomputed = recomputed || role == "recomputed";
+    EXPECT_TRUE(recomputed);
+}
+
+TEST_F(RingBranches, ARecordThatDoesNotReplayIsRefusedWithItsReason) {
+    TempFile out(".json");
+    std::filesystem::remove(out.path());
+    {
+        auto s = open();
+        Experiment x(*s);
+        auto rep = propose(*s, ch3());
+        ASSERT_TRUE(x.fork("rain", "base").has_value());
+        ASSERT_TRUE(x.use("rain").has_value());
+        ASSERT_TRUE(x.apply(*rep->set, only(ent_[0], ent_[10])).has_value());
+        ASSERT_TRUE(x.exclude(ExcludeKind::Passage, std::to_string(ent_[7]), {}).has_value());
+        ASSERT_TRUE(x.save("rain", out.path()).has_value());
+    }
+    const std::string text = read_text(out.path());
+    const auto tampered = [&](const std::string& from, const std::string& to) {
+        std::string t = text;
+        const auto at = t.find(from);
+        EXPECT_NE(at, std::string::npos) << from;
+        if (at != std::string::npos) t.replace(at, from.size(), to);
+        TempFile f(".json");
+        write_text(f.path(), t);
+        auto file = read_experiment(f.path());
+        return file;
+    };
+    auto s = open();
+    Experiment y(*s);
+    const auto code_of = [&](const std::expected<ExperimentFile, BranchError>& f) -> std::string {
+        if (!f) return f.error().code;
+        auto r = y.restore("probe", *f);
+        if (r) {
+            (void)y.discard("probe");
+            return "restored";
+        }
+        return r.error().code + ": " + r.error().message;
+    };
+    // An operation whose recorded digest no longer matches what it rebuilds to.
+    auto v = confy::Value::parse(text);
+    const std::string op_digest = v["operations"][1]["digest"].get<std::string>();
+    std::string flipped = op_digest;
+    flipped[0] = flipped[0] == '0' ? '1' : '0';
+    EXPECT_NE(code_of(tampered(op_digest, flipped)).find("record_mismatch: operation 1 rebuilds to digest"),
+              std::string::npos);
+    // A head that does not follow from the operations.
+    const std::string head = v["head"].get<std::string>();
+    std::string other = head;
+    other[5] = other[5] == 'a' ? 'b' : 'a';
+    EXPECT_NE(code_of(tampered("\"head\":\"" + head + "\",\"complete\"", "\"head\":\"" + other + "\",\"complete\""))
+                  .find("record_mismatch: the rebuilt head is"),
+              std::string::npos);
+    // A masked row this baseline does not hold.
+    const std::string masked = "\"rows_masked\":[" + std::to_string(ent_[7]) + "]";
+    EXPECT_NE(code_of(tampered(masked, "\"rows_masked\":[99999]")).find("masked row 99999 is not in this baseline"),
+              std::string::npos);
+    // A link to another incarnation of its row: named, not just a digest that differs.
+    const auto inc_at = text.find("\"a_inc\":");
+    ASSERT_NE(inc_at, std::string::npos);
+    const std::string inc_field = text.substr(inc_at, text.find(',', inc_at) - inc_at);
+    EXPECT_NE(code_of(tampered(inc_field, "\"a_inc\":77")).find("record_mismatch: an applied link names row"),
+              std::string::npos);
+    // A record from before the replay fields: readable, not replayable.
+    auto legacy = tampered("\"replay\":\"aprn/experiment-replay/1\",", "");
+    ASSERT_TRUE(legacy.has_value());
+    EXPECT_FALSE(legacy->replayable);
+    EXPECT_NE(code_of(legacy).find("replay_unavailable: the record predates the replay fields"), std::string::npos);
+    // Not a record.
+    EXPECT_EQ(code_of(tampered("aprn/experiment/1", "aprn/other/1")), "invalid_record");
+    TempFile none(".json");
+    EXPECT_EQ(read_experiment(none.path().string() + ".none").error().code, "io");
+    // The untouched record restores.
+    EXPECT_EQ(code_of(read_experiment(out.path())), "restored");
+
+    // Another baseline: inspection only, with the prerequisites named.
+    {
+        auto w = open(false);
+        ASSERT_TRUE(w.has_value());
+        ASSERT_TRUE(systems::link(*w, ent_[1], ent_[12], 0.5f).has_value());
+    }
+    auto s2 = open();
+    Experiment z(*s2);
+    auto file = read_experiment(out.path());
+    ASSERT_TRUE(file.has_value());
+    auto r = z.restore("late", *file);
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error().code, "replay_unavailable");
+    EXPECT_NE(r.error().message.find("re-execution is unavailable (missing:"), std::string::npos) << r.error().message;
+    EXPECT_NE(r.error().message.find("projection " + file->projection), std::string::npos) << r.error().message;
 }

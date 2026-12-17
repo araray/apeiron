@@ -258,3 +258,42 @@ def test_a_bound_restriction_map_serves_coordinates_consistency(notes):
         assert e.value.code == "UNDEFINED_NAME"
         with pytest.raises(ValueError):
             q.bind_map("bad", [0, 1], target=[0])
+
+
+def test_a_terminal_and_a_notebook_reopen_the_same_experiment(notes, aprn_cli_module, tmp_path, monkeypatch):
+    """S3: a saved experiment reopens from the terminal and from Python with
+    the same head and the same source witnesses."""
+    monkeypatch.chdir(REPO)
+    save = ("PREDICT method=ch3_l2_v1 max=10 AS bridges;\nFORK rain FROM base;\nUSE rain;\n"
+            "APPLY bridges max=1;\nEXCLUDE PASSAGE \"3\";\nSAVE rain AS \"rain.json\";\n")
+    script = tmp_path / "save.cql"
+    script.write_text(save)
+    cli = subprocess.run(
+        [str(aprn_cli_module), "run", "-f", str(notes), "--dialect", "2", "--embed-cmd", ENCODER,
+         "--output-dir", str(tmp_path), "--script", str(script)],
+        cwd=REPO, capture_output=True, text=True, timeout=120)
+    assert cli.returncode == 0, cli.stderr + cli.stdout
+    saved = json.loads(cli.stdout.splitlines()[-1])["result"]
+    reopen = tmp_path / "reopen.cql"
+    reopen.write_text("RESTORE again FROM \"rain.json\";\n")
+    terminal = subprocess.run(
+        [str(aprn_cli_module), "run", "-f", str(notes), "--dialect", "2", "--embed-cmd", ENCODER,
+         "--output-dir", str(tmp_path), "--script", str(reopen)],
+        cwd=REPO, capture_output=True, text=True, timeout=120)
+    assert terminal.returncode == 0, terminal.stderr + terminal.stdout
+    from_terminal = json.loads(terminal.stdout.splitlines()[-1])["result"]
+    with c2.Cql2Session(notes, output_dir=tmp_path, embed_cmd=ENCODER) as q:
+        restored = q.execute("RESTORE again FROM \"rain.json\"").results[0]
+        assert restored.kind == "restored"
+        notebook = restored.data
+        q.execute("USE again")
+        assert q.run("PATHFIND 0 TO 7").results[0].context.snapshot == notebook["head"]
+    assert notebook["digest"] == saved["digest"] == from_terminal["digest"]
+    assert notebook["head"] == from_terminal["head"]
+    assert notebook["operations"] == 2
+    def flat(ws):
+        return [(w["entity"], w["passage"], tuple(w["roles"])) for w in ws]
+    assert flat(notebook["witnesses"]) == flat(from_terminal["witnesses"])
+    roles = [r for w in notebook["witnesses"] for r in w["roles"]]
+    assert "masked" in roles and "linked" in roles
+    assert all(w["passage"] for w in notebook["witnesses"])

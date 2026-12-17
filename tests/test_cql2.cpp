@@ -477,7 +477,7 @@ TEST(Cql2, HelpTopicsAndTheRegistryAgree) {
     EXPECT_EQ(keywords, (std::set<std::string>{"SEARCH", "NEAREST", "EXPLORE", "PATHFIND", "PREDICT", "HOMOLOGY",
                                                "COMMUNITY", "MAPPER", "CONSISTENCY", "STATS", "HELP", "SELECT",
                                                "EXPLAIN", "FORK", "USE", "DISCARD", "APPLY", "EXCLUDE", "COMPARE",
-                                               "SAVE", "UNDO", "REDO"}));
+                                               "SAVE", "RESTORE", "UNDO", "REDO"}));
     EXPECT_EQ(j["tables"]["nodes"].size(), 4u);
     // Every statement's defaults validate on their own.
     for (const char* q : {"SEARCH \"q\"", "NEAREST 0", "PATHFIND 0 TO 1", "PREDICT", "HOMOLOGY", "COMMUNITY",
