@@ -1,0 +1,725 @@
+// tests/test_cql2_session.cpp
+// ============================================================================
+// Executing CQL dialect 2 (spec v1.1 Part 15 CQL-01/02, Part 16 API-01,
+// Part 14 EXP-01; S2 deliverable 17): the aprn.result/2.0 envelope, the
+// check-then-run contract, named results, branches through statements, the
+// SELECT tables, and the CLI (`aprn cql --dialect 2`, `aprn run`).
+// ============================================================================
+
+#include "apeiron/Apeiron.hpp"
+#include "apeiron/core/Digest.hpp"
+#include "apeiron/query/Cql2Session.hpp"
+#include "apeiron/systems/Assertions.hpp"
+#include "apeiron/systems/Branches.hpp"
+#include "apeiron/systems/Lineage.hpp"
+#include "apeiron/systems/Proposals.hpp"
+
+#include "test_helpers.hpp"
+
+#include <gtest/gtest.h>
+
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <unistd.h>
+
+using namespace apeiron;
+using namespace apeiron::query::cql2;
+using apeiron::test::TempFile;
+
+namespace {
+
+constexpr uint32_t kDim = 8;
+
+struct ScratchDir {
+    std::filesystem::path p;
+    ScratchDir() {
+        p = std::filesystem::temp_directory_path() /
+            ("aprn-cql2s-" + std::to_string(::getpid()) + "-" + std::to_string(reinterpret_cast<uintptr_t>(this)));
+        std::filesystem::create_directories(p);
+    }
+    ~ScratchDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(p, ec);
+    }
+    const std::filesystem::path& path() const { return p; }
+};
+
+/// The string value of the first `"key":"..."` at or after `from`.
+std::string field(const std::string& json, const std::string& key, std::size_t from = 0) {
+    const std::string pat = "\"" + key + "\":\"";
+    const auto at = json.find(pat, from);
+    if (at == std::string::npos) return {};
+    const auto b = at + pat.size();
+    return json.substr(b, json.find('"', b) - b);
+}
+
+/// The raw token of the first `"key":<value>` (numbers, null, true, false).
+std::string token(const std::string& json, const std::string& key) {
+    const std::string pat = "\"" + key + "\":";
+    const auto at = json.find(pat);
+    if (at == std::string::npos) return {};
+    const auto b = at + pat.size();
+    return json.substr(b, json.find_first_of(",}]", b) - b);
+}
+
+/// The string that starts right after `marker` and ends at the next quote.
+std::string after(const std::string& json, const std::string& marker) {
+    const auto at = json.find(marker);
+    if (at == std::string::npos) return {};
+    const auto b = at + marker.size();
+    return json.substr(b, json.find('"', b) - b);
+}
+
+bool has(const std::string& s, const std::string& part) { return s.find(part) != std::string::npos; }
+
+std::size_t count(const std::string& s, const std::string& part) {
+    std::size_t n = 0;
+    for (auto at = s.find(part); at != std::string::npos; at = s.find(part, at + part.size())) ++n;
+    return n;
+}
+
+/// Run scripts/check_result.py on the lines; nullopt when it cannot run
+/// (no python3 or no jsonschema), else its verdict.
+std::optional<bool> contract_check(const std::vector<std::string>& lines, std::string* why = nullptr) {
+    ScratchDir dir;
+    const auto file = dir.path() / "records.jsonl";
+    {
+        std::ofstream out(file);
+        for (const auto& l : lines) out << l << "\n";
+    }
+    const std::string cmd = "python3 \"" + std::string(APEIRON_SOURCE_DIR) + "/scripts/check_result.py\" \"" +
+                            file.string() + "\" 2>&1";
+    FILE* pipe = popen(cmd.c_str(), "r");
+    if (!pipe) return std::nullopt;
+    std::string out;
+    char buf[1024];
+    std::size_t n = 0;
+    while ((n = std::fread(buf, 1, sizeof(buf), pipe)) > 0) out.append(buf, n);
+    const int status = pclose(pipe);
+    const int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    if (code == 77 || code == 127 || code == -1) return std::nullopt;
+    if (why) *why = out;
+    return code == 0;
+}
+
+/// Every record meets the contract, when the checker can run.
+void expect_contract(const std::vector<std::string>& lines) {
+    std::string why;
+    const auto verdict = contract_check(lines, &why);
+    if (verdict) {
+        EXPECT_TRUE(*verdict) << why;
+    }
+}
+
+std::vector<std::string> jsons(const RunReport& r) {
+    std::vector<std::string> out;
+    for (const auto& o : r.outcomes) out.push_back(o.json);
+    return out;
+}
+
+/// 20 rows, one source each; a ring with chords i -> i+5 (every degree 4).
+class Cql2Ring : public ::testing::Test {
+protected:
+    TempFile arena_file_;
+    std::vector<EntityId> ent_;
+    std::optional<ArenaSession> s_;
+
+    void SetUp() override {
+        core::ArenaOptions opts;
+        opts.path = arena_file_.path();
+        opts.size_mb = 8;
+        opts.entity_capacity = 1024;
+        {
+            core::HyperArena arena(opts);
+            std::deque<TempFile> docs;
+            for (uint32_t i = 0; i < 20; ++i) {
+                docs.emplace_back(".txt");
+                std::ofstream(docs.back().path())
+                    << "Station " << i << " logs reading " << i * 13 + 7 << " near marker " << i % 4 << ".";
+            }
+            systems::IngestConfig cfg;
+            cfg.chunk.chunk_size = 128;
+            cfg.chunk.chunk_overlap = 16;
+            cfg.chunk.min_chunk_len = 16;
+            cfg.build_graph = true;
+            cfg.graph_k = 3;
+            cfg.hnsw.dim = kDim;
+            systems::IngestPipeline pipeline(arena, std::make_unique<systems::StubEmbeddingProvider>(kDim, 42), cfg);
+            for (const auto& d : docs) {
+                auto r = pipeline.ingest_file(d.path());
+                ASSERT_TRUE(r.has_value()) << r.error();
+            }
+            core::Graph g = pipeline.graph();
+            g.clear_edges();
+            for (uint32_t i = 0; i < 20; ++i) {
+                g.add_edge(i, (i + 1) % 20, 1.0f, 1.0f, core::EdgeType::Original);
+                g.add_edge(i, (i + 5) % 20, 1.0f, 1.0f, core::EdgeType::Original);
+            }
+            for (uint32_t i = 0; i < 20; ++i) ent_.push_back(g.node_entity(i));
+            auto saved = core::EdgeStore::save_graph(arena, g);
+            ASSERT_TRUE(saved.ok) << saved.error;
+            arena.flush();
+        }
+        ArenaSession::Options o;
+        o.read_only = true;
+        o.graph_k = 3;
+        s_ = ArenaSession::open(arena_file_.string(), o);
+        ASSERT_TRUE(s_.has_value());
+    }
+
+    void TearDown() override {
+        s_.reset();
+        std::error_code ec;
+        for (const auto& p : {systems::ProposalStore::path_for(arena_file_.path()),
+                              systems::AssertionLedger::path_for(arena_file_.path()),
+                              systems::provenance_log_path(arena_file_.path()),
+                              systems::lineage_path(arena_file_.path())})
+            std::filesystem::remove(p, ec);
+    }
+
+    SessionOptions options(std::optional<std::filesystem::path> root = std::nullopt) {
+        SessionOptions o;
+        o.clock = [] { return std::string("2026-12-16T00:00:00Z"); };
+        o.operation_prefix = "t";
+        o.save_root = std::move(root);
+        return o;
+    }
+
+    static const Outcome& last(const RunReport& r) { return r.outcomes.back(); }
+
+    static RunReport ok(Session& q, std::string_view text, bool script = true) {
+        auto r = q.run(text, script);
+        EXPECT_TRUE(r.complete) << (r.outcomes.empty() ? std::string("no outcome") : r.outcomes.back().json);
+        return r;
+    }
+};
+
+}  // namespace
+
+// ---- The envelope -----------------------------------------------------------------------
+
+TEST_F(Cql2Ring, TheSpecScriptShapeRunsAndEveryRecordMeetsTheContract) {
+    Session q(*s_, options());
+    const auto r = ok(q,
+                      "USE base; STATS; PATHFIND 0 TO 10 mode=shortest AS original; "
+                      "PREDICT method=ch3_l2_v1 max=10 AS bridges; FORK rain FROM base; USE rain; "
+                      "APPLY bridges max=1; EXPLAIN PATHFIND 0 TO 10 mode=shortest; "
+                      "COMPARE rain WITH base measures=\"edges,paths,source_coverage\" reference=original; "
+                      "UNDO; COMPARE rain WITH base measures=\"edges\"; USE base; DISCARD rain");
+    ASSERT_EQ(r.outcomes.size(), 13u);
+    ASSERT_EQ(r.statements, 13u);
+    for (std::size_t i = 0; i < r.outcomes.size(); ++i) {
+        const auto& o = r.outcomes[i];
+        EXPECT_EQ(o.status, "OK") << o.json;
+        EXPECT_EQ(o.exit_code, 0);
+        EXPECT_EQ(o.statement, i);
+        EXPECT_EQ(o.operation_id, "t." + std::to_string(i + 1));
+        EXPECT_TRUE(o.json.starts_with("{\"schema\":\"aprn.result/2.0\",\"operation_id\":\"t." + std::to_string(i + 1) + "\""))
+            << o.json;
+        EXPECT_EQ(field(o.json, "at"), "2026-12-16T00:00:00Z");
+        for (const auto* k : {"corpus", "snapshot", "projection", "scope", "recipe"}) {
+            const auto v = field(o.json, k);
+            ASSERT_EQ(v.size(), std::string(k).size() + 1 + 64) << k << " in " << o.json;
+            EXPECT_TRUE(v.starts_with(std::string(k) + ":"));
+        }
+    }
+    const std::vector<std::string> kinds = {"branch", "stats",  "path",   "proposals", "branch", "branch", "branch",
+                                            "explain", "comparison", "branch", "comparison", "branch", "branch"};
+    for (std::size_t i = 0; i < kinds.size(); ++i) EXPECT_EQ(r.outcomes[i].kind, kinds[i]) << i;
+    // The scope names the branch: USE rain and USE base differ, the base
+    // statements agree; the snapshot is the branch head.
+    EXPECT_EQ(field(r.outcomes[0].json, "scope"), field(r.outcomes[1].json, "scope"));
+    EXPECT_NE(field(r.outcomes[5].json, "scope"), field(r.outcomes[1].json, "scope"));
+    EXPECT_NE(field(r.outcomes[6].json, "snapshot"), field(r.outcomes[5].json, "snapshot"));  // APPLY moved the head
+    EXPECT_EQ(field(r.outcomes[9].json, "snapshot"), field(r.outcomes[5].json, "snapshot"));  // UNDO went back
+    // The recipe digests the normalized statement and its options.
+    EXPECT_NE(field(r.outcomes[2].json, "recipe"), field(r.outcomes[7].json, "recipe"));
+    std::string why;
+    const auto verdict = contract_check(jsons(r), &why);
+    if (!verdict) GTEST_SKIP() << "python3 with jsonschema is unavailable";
+    EXPECT_TRUE(*verdict) << why;
+}
+
+TEST_F(Cql2Ring, ACheckErrorRunsNothingAndHasNoContext) {
+    Session q(*s_, options());
+    const auto r = q.run("FORK a FROM base; PREDICT max=-1", true);
+    ASSERT_EQ(r.outcomes.size(), 1u);
+    EXPECT_FALSE(r.complete);
+    EXPECT_EQ(r.statements, 0u);
+    const auto& o = r.outcomes[0];
+    EXPECT_EQ(o.status, "ERROR");
+    EXPECT_EQ(o.code, "RANGE");
+    EXPECT_EQ(o.exit_code, 2);
+    EXPECT_EQ(o.statement, 1u);
+    ASSERT_TRUE(o.diagnostic.has_value());
+    EXPECT_EQ(o.diagnostic->line, 1u);
+    EXPECT_TRUE(has(o.json, "\"context\":null"));
+    EXPECT_TRUE(has(o.json, "\"stage\":\"validate\""));
+    EXPECT_TRUE(has(o.json, "\"message\":\"max must be nonnegative\""));
+    EXPECT_EQ(token(o.json, "begin"), "30");  // the bytes of -1 in the script
+    EXPECT_EQ(token(o.json, "end"), "32");
+    // The FORK before it never ran (CQL-01: the whole script is checked first).
+    EXPECT_EQ(q.experiment().branches().size(), 1u);
+    expect_contract(jsons(r));
+}
+
+TEST_F(Cql2Ring, ARuntimeErrorStopsTheScriptAndEarlierWorkStays) {
+    Session q(*s_, options());
+    const auto r = q.run("FORK a FROM base; USE a; UNDO; FORK b FROM base", true);
+    ASSERT_EQ(r.outcomes.size(), 3u);
+    EXPECT_FALSE(r.complete);
+    EXPECT_EQ(r.statements, 4u);
+    const auto& o = last(r);
+    EXPECT_EQ(o.code, "NOTHING_TO_UNDO");
+    EXPECT_EQ(o.exit_code, 6);
+    EXPECT_EQ(o.statement, 2u);
+    EXPECT_FALSE(has(o.json, "\"context\":null"));  // pinned: a runtime error has a context
+    EXPECT_TRUE(has(o.json, "\"begin\":25,\"end\":29"));
+    const auto env = q.environment();
+    EXPECT_EQ(env.active, "a");
+    EXPECT_TRUE(env.branches.count("a"));
+    EXPECT_FALSE(env.branches.count("b"));
+}
+
+TEST_F(Cql2Ring, NamedResultsAreImmutableAcrossSubmissions) {
+    Session q(*s_, options());
+    ok(q, "PATHFIND 0 TO 3 AS p", false);
+    const std::string first = q.result_json("p");
+    ASSERT_FALSE(first.empty());
+    EXPECT_EQ(q.environment().results.at("p"), "path");
+    const auto r = q.run("PATHFIND 0 TO 4 AS p", false);
+    EXPECT_EQ(last(r).code, "NAME_IN_USE");
+    EXPECT_EQ(last(r).exit_code, 6);
+    EXPECT_EQ(q.result_json("p"), first);
+    EXPECT_TRUE(q.result_json("nothing").empty());
+}
+
+TEST_F(Cql2Ring, TheSessionRetainsABoundedNumberOfNamedResults) {
+    auto o = options();
+    o.limits.max_results = 2;
+    Session q(*s_, o);
+    ok(q, "STATS AS a; STATS AS b");
+    const auto r = q.run("STATS AS c", false);
+    EXPECT_EQ(last(r).code, "LIMIT");
+    EXPECT_EQ(last(r).exit_code, 5);
+}
+
+// ---- Reads -------------------------------------------------------------------------------
+
+TEST_F(Cql2Ring, PredictIsAReportThatRecordsNothing) {
+    Session q(*s_, options());
+    const auto store = systems::ProposalStore::path_for(arena_file_.path());
+    auto r = ok(q, "PREDICT max=0 AS none", false);
+    EXPECT_TRUE(has(last(r).json, "\"result\":{\"kind\":\"proposals\",\"rows\":[],\"evaluated\":0}")) << last(r).json;
+    r = ok(q, "PREDICT max=10 AS some", false);
+    const std::string j = last(r).json;
+    EXPECT_EQ(count(j, "\"edge_id\":\"edge:"), 10u);
+    EXPECT_TRUE(has(j, "\"probability\":null,\"calibration\":null"));
+    EXPECT_FALSE(std::filesystem::exists(store)) << "PREDICT wrote the proposal store";
+    // The same request over the same evidence is the same report.
+    Session q2(*s_, options());
+    const auto again = ok(q2, "PREDICT max=10", false);
+    const auto rows = [](const std::string& s) { return s.substr(s.find("\"result\"")); };
+    EXPECT_EQ(rows(last(again).json), rows(j));
+    expect_contract({j});
+}
+
+TEST_F(Cql2Ring, PredictUniversesUseTheirSeedAndPairs) {
+    Session q(*s_, options());
+    auto r = ok(q, "PREDICT max=100 AS all; PREDICT universe=local seed_node=0 max=100 AS local; "
+                   "SELECT * FROM nodes WHERE id = 0");
+    const auto& sel = last(r).json;
+    const auto at0 = sel.find("[[0,\"");
+    ASSERT_NE(at0, std::string::npos) << sel;
+    const std::string k0 = sel.substr(at0 + 5, sel.find('"', at0 + 5) - at0 - 5);
+    const std::string local = q.result_json("local");
+    ASSERT_FALSE(k0.empty());
+    for (auto at = local.find("\"src\":"); at != std::string::npos; at = local.find("\"src\":", at + 1)) {
+        const auto src = field(local, "src", at), dst = field(local, "dst", at);
+        EXPECT_TRUE(src == k0 || dst == k0) << src << " " << dst;
+    }
+    EXPECT_GT(count(local, "\"src\":"), 0u);
+    // A rerank rescores exactly the named pairs.
+    r = ok(q, "PREDICT universe=rerank pairs=local max=100", false);
+    EXPECT_EQ(count(last(r).json, "\"src\":"), count(local, "\"src\":"));
+}
+
+TEST_F(Cql2Ring, PathsFollowTheContractForFoundSingletonAndMissingRoutes) {
+    Session q(*s_, options());
+    auto r = ok(q, "PATHFIND 0 TO 10; PATHFIND 4 TO 4; PATHFIND 0 TO 10 mode=hops; PATHFIND 0 TO 10 mode=alternatives "
+                   "alternatives=3");
+    EXPECT_EQ(token(r.outcomes[0].json, "hops"), "2");  // 0 -> 5 -> 10
+    EXPECT_EQ(count(r.outcomes[0].json, "\"edge:"), 2u);
+    EXPECT_TRUE(has(r.outcomes[1].json, "\"edges\":[],\"cost\":0,\"hops\":0,\"converged\":null"));
+    EXPECT_TRUE(has(r.outcomes[2].json, "\"cost\":2,\"hops\":2"));
+    EXPECT_EQ(r.outcomes[3].kind, "routes");
+    EXPECT_EQ(count(r.outcomes[3].json, "\"nodes\":"), 3u);
+    EXPECT_TRUE(has(r.outcomes[3].json, "\"exact\":true"));
+    // Isolate row 10 in a branch: OK, empty, null cost and NO_PATH.
+    r = ok(q, "FORK cut FROM base; USE cut; EXCLUDE PASSAGE \"10\"; PATHFIND 0 TO 10; PATHFIND 0 TO 10 view=baseline");
+    const auto& none = r.outcomes[3];
+    EXPECT_EQ(none.status, "OK");
+    EXPECT_TRUE(has(none.json, "\"warnings\":[\"NO_PATH\"]"));
+    EXPECT_TRUE(has(none.json, "\"nodes\":[],\"edges\":[],\"cost\":null,\"hops\":0"));
+    EXPECT_TRUE(has(r.outcomes[4].json, "\"hops\":2"));  // the baseline still has the route
+    std::vector<std::string> all = jsons(r);
+    expect_contract(all);
+}
+
+TEST_F(Cql2Ring, RouteEdgesAreTheEdgesOfTheTable) {
+    // Against the stored direction (10 -> 5 -> 0), a symmetric relation
+    // keeps its id: the route's edges are rows of the edges table.
+    Session q(*s_, options());
+    const auto r = ok(q, "PATHFIND 10 TO 0; SELECT * FROM edges LIMIT 100");
+    const std::string& path = r.outcomes[0].json;
+    const std::string& table = r.outcomes[1].json;
+    std::size_t seen = 0;
+    for (auto at = path.find("\"edge:"); at != std::string::npos; at = path.find("\"edge:", at + 1)) {
+        const std::string id = path.substr(at + 1, path.find('"', at + 1) - at - 1);
+        EXPECT_TRUE(has(table, "\"" + id + "\"")) << id;
+        ++seen;
+    }
+    EXPECT_EQ(seen, 2u);
+}
+
+TEST_F(Cql2Ring, NodesResolveByRowKeyAndNothingElse) {
+    Session q(*s_, options());
+    auto r = ok(q, "SELECT * FROM nodes WHERE id = 7", false);
+    const std::string j = last(r).json;
+    const std::string key = after(j, "[[7,\"");
+    ASSERT_TRUE(key.starts_with("passage:") || key.starts_with("row:")) << key;
+    r = ok(q, "PATHFIND 7 TO 7 AS byrow; PATHFIND \"" + key + "\" TO \"" + key + "\" AS bykey");
+    EXPECT_TRUE(has(r.outcomes[1].json, "\"nodes\":[\"" + key + "\"]"));
+    EXPECT_TRUE(has(r.outcomes[0].json, "\"nodes\":[\"" + key + "\"]"));
+    r = q.run("NEAREST 20", false);
+    EXPECT_EQ(last(r).code, "UNKNOWN_NODE");
+    EXPECT_EQ(last(r).exit_code, 2);
+    r = q.run("NEAREST \"row:" + std::string(64, 'a') + "\"", false);
+    EXPECT_EQ(last(r).code, "UNKNOWN_NODE");
+}
+
+TEST_F(Cql2Ring, SearchRanksWithTheSessionEncoderInBothModes) {
+    // The ring was ingested with the stub encoder, which the session also
+    // has: SEARCH can encode. (Without an encoder it is UNAVAILABLE, exit
+    // 4: see the CLI test.)
+    Session q(*s_, options());
+    const auto r = ok(q, "SEARCH \"station marker\" k=3; SEARCH \"station marker\" k=3 mode=exact; "
+                         "SEARCH \"station marker\" k=3 mode=dense ef=200");
+    for (const auto& o : r.outcomes) {
+        EXPECT_EQ(o.kind, "hits");
+        EXPECT_EQ(count(o.json, "\"rank\":"), 3u);
+        EXPECT_TRUE(has(o.json, "\"metric\":\"cosine\""));
+        EXPECT_TRUE(has(o.json, "\"score_kind\":\"cosine_similarity\""));
+    }
+    // On 20 rows the index finds the exact top 3.
+    const auto rows = [](const std::string& j) { return j.substr(j.find("\"rows\""), j.find("\"candidate_count\"") - j.find("\"rows\"")); };
+    EXPECT_EQ(rows(r.outcomes[0].json), rows(r.outcomes[1].json));
+    expect_contract(jsons(r));
+    // A masked row leaves the ranking and the next one takes its place.
+    const std::string top = field(r.outcomes[0].json, "passage_id");
+    const auto m = ok(q, "FORK m FROM base; USE m; EXCLUDE PASSAGE \"" + top + "\"; SEARCH \"station marker\" k=3");
+    EXPECT_EQ(count(last(m).json, "\"rank\":"), 3u);
+    EXPECT_FALSE(has(last(m).json, top));
+}
+
+TEST_F(Cql2Ring, NearestLeavesOutItselfAndMaskedRows) {
+    Session q(*s_, options());
+    auto r = ok(q, "NEAREST 3 k=5", false);
+    EXPECT_EQ(count(last(r).json, "\"passage_id\""), 5u);
+    EXPECT_TRUE(has(last(r).json, "\"rank\":1,"));
+    EXPECT_TRUE(has(last(r).json, "\"rank\":5,"));
+    const std::string first = field(last(r).json, "passage_id");
+    // The row itself is never its own neighbour.
+    const auto self = ok(q, "SELECT * FROM nodes WHERE id = 3", false);
+    const std::string key3 = after(last(self).json, "[[3,\"");
+    ASSERT_TRUE(key3.starts_with("passage:")) << last(self).json;
+    EXPECT_FALSE(has(last(r).json, key3));
+    // Mask the nearest row in a branch: it leaves the ranking there.
+    r = ok(q, "FORK m FROM base; USE m; EXCLUDE PASSAGE \"" + first + "\"; NEAREST 3 k=5");
+    EXPECT_FALSE(has(last(r).json, first));
+    EXPECT_EQ(count(last(r).json, "\"passage_id\""), 5u);
+    expect_contract(jsons(r));
+}
+
+TEST_F(Cql2Ring, HomologySamplesBySeedWithinTheEligiblePopulation) {
+    Session q(*s_, options());
+    auto r = q.run("HOMOLOGY sample=21", false);
+    EXPECT_EQ(last(r).code, "RANGE");
+    r = ok(q, "HOMOLOGY sample=8 seed=1; HOMOLOGY sample=8 seed=1; HOMOLOGY sample=8 seed=2; HOMOLOGY max_dim=0");
+    EXPECT_EQ(field(r.outcomes[0].json, "sample"), field(r.outcomes[1].json, "sample"));
+    EXPECT_NE(field(r.outcomes[0].json, "sample"), field(r.outcomes[2].json, "sample"));
+    EXPECT_EQ(count(r.outcomes[0].json, "\"dimension\":0"), 8u);  // one H0 bar per sampled row
+    EXPECT_EQ(count(r.outcomes[3].json, "\"dimension\":0"), 20u);
+    EXPECT_EQ(count(r.outcomes[3].json, "\"dimension\":1"), 0u);
+    EXPECT_EQ(count(r.outcomes[3].json, "\"end_kind\":\"essential\""), 1u);  // full range: one component
+    // A bounded radius censors what is alive at the cutoff.
+    r = ok(q, "HOMOLOGY threshold=0", false);
+    EXPECT_EQ(count(last(r).json, "\"end_kind\":\"essential\""), 0u);
+    EXPECT_GT(count(last(r).json, "\"end_kind\":\"right_censored\""), 0u);
+    expect_contract(jsons(r));
+}
+
+TEST_F(Cql2Ring, CommunityMapperAndConsistencyReport) {
+    Session q(*s_, options());
+    auto r = ok(q, "COMMUNITY seed=7; MAPPER intervals=4 min_pts=2; CONSISTENCY threshold=0.5; STATS scope=graph");
+    EXPECT_EQ(count(r.outcomes[0].json, "\"community\":"), 20u);
+    EXPECT_EQ(token(r.outcomes[0].json, "total"), "20");
+    EXPECT_TRUE(has(r.outcomes[1].json, "\"min_affinity\":0.5,\"min_pts\":2"));
+    EXPECT_TRUE(has(r.outcomes[2].json, "\"threshold\":0.5"));
+    EXPECT_TRUE(has(r.outcomes[2].json, "\"without_inconsistency\":null"));
+    EXPECT_TRUE(has(r.outcomes[3].json, "\"degree\":{\"min\":4,\"max\":4,\"mean\":4}"));
+    EXPECT_TRUE(has(r.outcomes[3].json, "\"relations\":40,\"by_type\":{\"original\":40}"));
+    expect_contract(jsons(r));
+}
+
+TEST_F(Cql2Ring, ListsAboveMaxRowsArePartial) {
+    auto o = options();
+    o.limits.max_rows = 5;
+    Session q(*s_, o);
+    const auto r = ok(q, "COMMUNITY", false);
+    EXPECT_EQ(last(r).status, "PARTIAL");
+    EXPECT_EQ(last(r).exit_code, 5);
+    EXPECT_EQ(count(last(r).json, "\"community\":"), 5u);
+    EXPECT_TRUE(has(last(r).json, "\"warnings\":[\"ROWS_CUT: 5 of 20"));
+    expect_contract(jsons(r));
+}
+
+// ---- SELECT ---------------------------------------------------------------------------------
+
+TEST_F(Cql2Ring, SelectHasNullLogicLimitsAndStableRows) {
+    Session q(*s_, options());
+    auto r = ok(q,
+                "SELECT * FROM nodes WHERE community = 0; SELECT * FROM nodes WHERE NOT community = 0; "
+                "SELECT * FROM nodes WHERE missing(\"community\") LIMIT 3; SELECT * FROM nodes LIMIT 0; "
+                "SELECT * FROM edges WHERE src = 0 OR affinity >= 1 LIMIT 100");
+    EXPECT_TRUE(has(r.outcomes[0].json, "\"rows\":[],\"total\":0"));
+    EXPECT_TRUE(has(r.outcomes[1].json, "\"rows\":[],\"total\":0"));  // NOT unknown is unknown
+    EXPECT_TRUE(has(r.outcomes[2].json, "\"total\":20,\"limit\":3"));
+    EXPECT_EQ(count(r.outcomes[2].json, ",null]"), 3u);
+    EXPECT_TRUE(has(r.outcomes[3].json, "\"columns\":[\"id\",\"passage_id\",\"degree\",\"community\"],\"rows\":[],\"total\":20,\"limit\":0"));
+    EXPECT_TRUE(has(r.outcomes[4].json, "\"total\":40"));  // one row per logical edge
+    EXPECT_EQ(count(r.outcomes[4].json, "\"evidence\"]"), 40u);
+    // After COMMUNITY on this branch and head, labels are known.
+    r = ok(q, "COMMUNITY; SELECT * FROM nodes WHERE missing(\"community\"); SELECT * FROM nodes WHERE connected_to(0) "
+              "AND NOT isolated()");
+    EXPECT_TRUE(has(r.outcomes[1].json, "\"total\":0"));
+    EXPECT_TRUE(has(r.outcomes[2].json, "\"total\":4"));
+    for (const auto* n : {"[1,", "[5,", "[15,", "[19,"}) EXPECT_TRUE(has(r.outcomes[2].json, n)) << n;
+    expect_contract(jsons(r));
+}
+
+TEST_F(Cql2Ring, ImplicitResultsDoNotSurviveAHeadChange) {
+    Session q(*s_, options());
+    auto r = ok(q, "PREDICT max=5 AS p; FORK b FROM base; USE b; COMMUNITY; SELECT * FROM nodes WHERE missing(\"community\")");
+    EXPECT_TRUE(has(last(r).json, "\"total\":0"));
+    r = ok(q, "APPLY p max=1; SELECT * FROM nodes WHERE missing(\"community\")");
+    EXPECT_TRUE(has(last(r).json, "\"total\":20"));
+    EXPECT_TRUE(has(last(r).json, "STALE_IMPLICIT_RESULT"));
+    // Proposals of base are not this branch's latest.
+    r = ok(q, "SELECT * FROM proposals", false);
+    EXPECT_TRUE(has(last(r).json, "NO_CURRENT_RESULT"));
+}
+
+TEST_F(Cql2Ring, EvidenceAndEdgesShowBranchDispositions) {
+    Session q(*s_, options());
+    auto r = ok(q, "PREDICT max=5 AS p; FORK b FROM base; USE b; APPLY p max=1; "
+                   "SELECT * FROM edges WHERE disposition = \"overlay\"; EXCLUDE PASSAGE \"3\"; "
+                   "SELECT * FROM evidence WHERE status = \"excluded\"; SELECT * FROM nodes LIMIT 100");
+    EXPECT_TRUE(has(r.outcomes[4].json, "\"total\":1"));
+    EXPECT_TRUE(has(r.outcomes[4].json, "\"inferred\",\"hallucinated\""));
+    EXPECT_TRUE(has(r.outcomes[6].json, "\"total\":1"));
+    EXPECT_TRUE(has(r.outcomes[7].json, "\"total\":19"));
+    EXPECT_FALSE(has(r.outcomes[7].json, "[3,"));
+}
+
+// ---- Branches -------------------------------------------------------------------------------
+
+TEST_F(Cql2Ring, ApplyChangesOnlyTheBranchAndANoopLeavesNoUndo) {
+    Session q(*s_, options());
+    auto r = ok(q, "PREDICT max=10 AS p; FORK b FROM base; USE b; APPLY p max=0");
+    EXPECT_TRUE(has(last(r).json, "\"changed\":false"));
+    r = q.run("UNDO", false);
+    EXPECT_EQ(last(r).code, "NOTHING_TO_UNDO");
+    r = ok(q, "APPLY p max=1; STATS");
+    EXPECT_TRUE(has(r.outcomes[0].json, "\"changed\":true"));
+    EXPECT_EQ(count(r.outcomes[0].json, "\"applied\":[\"pset:"), 1u);
+    EXPECT_TRUE(has(r.outcomes[1].json, "\"overlay\":1"));
+    r = ok(q, "USE base; STATS");
+    EXPECT_TRUE(has(last(r).json, "\"overlay\":0"));
+    // The base is read-only, checked before anything runs.
+    r = q.run("APPLY p", false);
+    EXPECT_EQ(last(r).code, "IMMUTABLE_BASELINE");
+    EXPECT_TRUE(has(last(r).json, "\"context\":null"));
+}
+
+TEST_F(Cql2Ring, CompareDescribesTheNamedBranchAgainstTheOther) {
+    Session q(*s_, options());
+    auto r = ok(q, "PATHFIND 0 TO 10 AS ref; PREDICT max=10 AS p; FORK b FROM base; USE b; APPLY p max=1; "
+                   "COMPARE b WITH base measures=\"edges,paths,source_coverage\" reference=ref; "
+                   "COMPARE base WITH b");
+    const auto& ab = r.outcomes[5].json;
+    const auto& ba = r.outcomes[6].json;
+    EXPECT_TRUE(has(ab, "\"left\":\"b\",\"right\":\"base\""));
+    EXPECT_EQ(count(ab.substr(ab.find("\"added\""), ab.find("\"removed\"") - ab.find("\"added\"")), "\"edge_id\""), 1u);
+    EXPECT_TRUE(has(ab, "\"removed\":[]"));
+    EXPECT_TRUE(has(ab, "\"disposition\":\"overlay\""));
+    EXPECT_TRUE(has(ba, "\"added\":[]"));
+    EXPECT_TRUE(has(ba, "\"paths\":null,\"source_coverage\":null"));
+    expect_contract(jsons(r));
+}
+
+TEST_F(Cql2Ring, ExcludeTakesRowsKeysAndEdgeIds) {
+    Session q(*s_, options());
+    auto r = ok(q, "FORK b FROM base; USE b; SELECT * FROM edges WHERE relation = \"original\" LIMIT 1");
+    const std::string e = "edge:" + after(last(r).json, "[[\"edge:");
+    ASSERT_TRUE(e.starts_with("edge:")) << e;
+    r = ok(q, "EXCLUDE EDGE \"" + e + "\"; SELECT * FROM edges LIMIT 100; EXCLUDE EDGE \"2-3\"; STATS");
+    EXPECT_TRUE(has(r.outcomes[1].json, "\"total\":39"));
+    EXPECT_FALSE(has(r.outcomes[1].json, e));
+    EXPECT_TRUE(has(r.outcomes[3].json, "\"relations\":38"));
+    r = q.run("EXCLUDE EDGE \"edge:" + std::string(64, '0') + "\"", false);
+    EXPECT_EQ(last(r).code, "INVALID_TARGET");
+    r = q.run("EXCLUDE EDGE \"0-99\"", false);
+    EXPECT_EQ(last(r).code, "INVALID_TARGET");
+    r = ok(q, "SELECT * FROM evidence LIMIT 1", false);
+    const std::string j = last(r).json;
+    const std::string fam = "family:" + after(j, "\"family:");
+    ASSERT_TRUE(fam.starts_with("family:")) << j;
+    r = ok(q, "EXCLUDE FAMILY \"" + fam + "\"", false);
+    EXPECT_EQ(count(last(r).json, "\"masked_rows\":[\""), 1u);
+}
+
+TEST_F(Cql2Ring, ExplainRunsTheReadAndReturnsItsTrail) {
+    Session q(*s_, options());
+    auto r = ok(q, "PREDICT max=10 AS p; FORK b FROM base; USE b; APPLY p max=1; EXPLAIN PATHFIND 0 TO 10");
+    const std::string j = last(r).json;
+    EXPECT_EQ(last(r).kind, "explain");
+    EXPECT_TRUE(has(j, "\"plan\":{\"operation\":\"PATHFIND\",\"branch\":\"b\",\"view\":\"current\",\"effect\":\"compute\""));
+    EXPECT_TRUE(has(j, "\"trail\":[\"view: branch b"));
+    EXPECT_TRUE(has(j, "\"result\":{\"kind\":\"path\""));
+    EXPECT_TRUE(has(j, "objective: shortest (length)"));
+    r = q.run("EXPLAIN APPLY p", false);
+    EXPECT_EQ(last(r).code, "SYNTAX");
+    expect_contract({j});
+}
+
+TEST_F(Cql2Ring, SaveWritesANewFileUnderTheGrantedRoot) {
+    ScratchDir dir;
+    Session q(*s_, options(dir.path()));
+    auto r = ok(q, "PATHFIND 0 TO 10 AS r; FORK b FROM base; SAVE r AS \"r.json\"; SAVE b AS \"b.json\"");
+    const auto body = [](const std::filesystem::path& p) {
+        std::ifstream in(p, std::ios::binary);
+        std::ostringstream s;
+        s << in.rdbuf();
+        return s.str();
+    };
+    const std::string saved = body(dir.path() / "r.json");
+    EXPECT_EQ(saved, q.result_json("r") + "\n");
+    EXPECT_EQ(field(r.outcomes[2].json, "digest"), "sha256:" + core::to_hex(core::Sha256::of(saved)));
+    EXPECT_TRUE(has(r.outcomes[2].json, "\"source\":\"result\""));
+    EXPECT_TRUE(has(r.outcomes[3].json, "\"source\":\"branch\""));
+    EXPECT_TRUE(body(dir.path() / "b.json").starts_with("{\"format\":\"aprn/experiment/1\""));
+    EXPECT_EQ(token(r.outcomes[2].json, "bytes"), std::to_string(saved.size()));
+    // An existing file is refused before anything runs; so is escaping the root.
+    r = q.run("STATS AS x; SAVE x AS \"r.json\"", true);
+    EXPECT_EQ(last(r).code, "DESTINATION_EXISTS");
+    EXPECT_EQ(r.statements, 0u);
+    r = q.run("STATS AS y; SAVE y AS \"../y.json\"", true);
+    EXPECT_EQ(last(r).code, "CAPABILITY");
+    Session none(*s_, options());
+    r = none.run("STATS AS z; SAVE z AS \"z.json\"", true);
+    EXPECT_EQ(last(r).code, "CAPABILITY");
+    EXPECT_EQ(last(r).exit_code, 4);
+}
+
+TEST_F(Cql2Ring, AStoppedStatementIsInterrupted) {
+    std::stop_source stop;
+    stop.request_stop();
+    auto o = options();
+    o.stop = stop.get_token();
+    Session q(*s_, o);
+    const auto r = q.run("STATS; COMMUNITY", true);
+    ASSERT_EQ(r.outcomes.size(), 2u);
+    EXPECT_EQ(r.outcomes[0].status, "OK");  // nothing to stop in a count
+    EXPECT_EQ(last(r).code, "INTERRUPTED");
+    EXPECT_EQ(last(r).exit_code, 130);
+}
+
+TEST(Cql2Exit, CodesFollowUx01) {
+    for (const auto* c : {"SYNTAX", "RANGE", "TYPE", "UNKNOWN_NODE", "INVALID_TARGET", "UNDEFINED_NAME"})
+        EXPECT_EQ(exit_code_for(c), 2) << c;
+    EXPECT_EQ(exit_code_for("IO"), 3);
+    for (const auto* c : {"UNSUPPORTED", "CAPABILITY", "UNAVAILABLE"}) EXPECT_EQ(exit_code_for(c), 4) << c;
+    EXPECT_EQ(exit_code_for("LIMIT"), 5);
+    for (const auto* c : {"IMMUTABLE_BASELINE", "NAME_IN_USE", "DESTINATION_EXISTS", "STALE", "STALE_PARENT",
+                          "PARENT_MISMATCH", "NOTHING_TO_UNDO", "NOTHING_TO_REDO", "OP_CONFLICT", "INCOMPLETE_SET"})
+        EXPECT_EQ(exit_code_for(c), 6) << c;
+    EXPECT_EQ(exit_code_for("NUMERICAL"), 7);
+    EXPECT_EQ(exit_code_for("INTERRUPTED"), 130);
+}
+
+// ---- The CLI ----------------------------------------------------------------------------------
+
+#ifndef _WIN32
+TEST(Cql2Cli, TheFieldNotesScriptRunsAsJsonLines) {
+    if (apeiron::test::aprn_binary_path().empty()) GTEST_SKIP() << "aprn binary not built";
+    if (std::system("python3 -c 'pass' >/dev/null 2>&1") != 0) GTEST_SKIP() << "python3 unavailable";
+    ScratchDir dir;
+    const std::string src = APEIRON_SOURCE_DIR;
+    const std::string arena = (dir.path() / "notes.aprn").string();
+    const std::string enc = "--embed-cmd \"python3 " + src + "/docs/examples/terms.py\"";
+    const std::string cfg = "--config " + src + "/docs/examples/fieldnotes.toml";
+    auto [code, out] = apeiron::test::run_aprn("ingest " + src + "/docs/examples/fieldnotes.jsonl -o " + arena + " " +
+                                               cfg + " " + enc);
+    ASSERT_EQ(code, 0) << out;
+    const auto script = dir.path() / "fieldnotes.cql";
+    std::ofstream(script) << "USE base;\nSTATS;\nSEARCH \"ice ocean salt\" k=3 mode=dense AS matches;\n"
+                             "PATHFIND 0 TO 7 mode=shortest AS original;\nPREDICT method=ch3_l2_v1 max=10 AS bridges;\n"
+                             "FORK rain FROM base;\nUSE rain;\nAPPLY bridges max=1;\n"
+                             "EXPLAIN PATHFIND 0 TO 7 mode=shortest;\n"
+                             "COMPARE rain WITH base measures=\"edges,paths,source_coverage\" reference=original;\n"
+                             "UNDO;\nCOMPARE rain WITH base measures=\"edges\";\nUSE base;\nDISCARD rain;\n";
+    std::tie(code, out) = apeiron::test::run_aprn("run -f " + arena + " " + cfg + " --dialect 2 " + enc + " --script " +
+                                                  script.string());
+    ASSERT_EQ(code, 0) << out;
+    std::vector<std::string> lines;
+    std::istringstream in(out);
+    for (std::string l; std::getline(in, l);) lines.push_back(l);
+    ASSERT_EQ(lines.size(), 14u) << out;
+    EXPECT_TRUE(has(lines[2], "\"kind\":\"hits\""));
+    EXPECT_EQ(count(lines[2], "\"rank\":"), 3u);
+    EXPECT_TRUE(has(lines[2], "\"citations\":[{\"source\":\"source:"));  // lineage spans
+    EXPECT_TRUE(has(lines[7], "\"applied\":[\"pset:"));
+    EXPECT_TRUE(has(lines[9], "\"left\":\"rain\",\"right\":\"base\""));
+    expect_contract(lines);
+    // The same statement through `aprn cql`: one record.
+    std::tie(code, out) = apeiron::test::run_aprn("cql -f " + arena + " " + cfg + " --dialect 2 --format json 'NEAREST 0 k=5'");
+    EXPECT_EQ(code, 0);
+    EXPECT_EQ(count(out, "\"schema\":\"aprn.result/2.0\""), 1u);
+    EXPECT_EQ(count(out, "\"passage_id\""), 5u);
+    // Text by default; errors keep their exit codes; no demo fallback.
+    std::tie(code, out) = apeiron::test::run_aprn("cql -f " + arena + " --dialect 2 'PREDICT max=-1'");
+    EXPECT_EQ(code, 2);
+    std::tie(code, out) = apeiron::test::run_aprn("cql --dialect 2 'STATS'");
+    EXPECT_EQ(code, 2);
+    std::tie(code, out) = apeiron::test::run_aprn("run -f " + arena + " --script " + script.string());
+    EXPECT_EQ(code, 2);  // aprn run needs --dialect 2
+    std::tie(code, out) = apeiron::test::run_aprn("cql -f " + arena + " --dialect 2 'SEARCH \"x\"'");
+    EXPECT_EQ(code, 4);  // no encoder given
+    std::tie(code, out) = apeiron::test::run_aprn("cql -f " + (dir.path() / "missing.aprn").string() + " --dialect 2 STATS");
+    EXPECT_EQ(code, 3);
+    // A partial result exits 5 unless accepted.
+    const auto small = dir.path() / "small.toml";
+    std::ofstream(small) << "[query]\nmax_rows = 3\n";
+    std::tie(code, out) = apeiron::test::run_aprn("cql -f " + arena + " --config " + small.string() + " --dialect 2 COMMUNITY");
+    EXPECT_EQ(code, 5);
+    EXPECT_TRUE(has(out, "[PARTIAL: ROWS_CUT"));
+    std::tie(code, out) = apeiron::test::run_aprn("cql -f " + arena + " --config " + small.string() +
+                                                  " --dialect 2 --allow-partial COMMUNITY");
+    EXPECT_EQ(code, 0);
+}
+#endif

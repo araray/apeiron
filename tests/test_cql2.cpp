@@ -506,8 +506,8 @@ TEST(Cql2Cli, CheckPrintsJsonAndExitsByErrorClass) {
     EXPECT_EQ(run_aprn("cql --dialect 2 --check 'APPLY c'").first, 6);
     EXPECT_EQ(run_aprn("cql --dialect 2 --check 'SELECT * FROM nodes LIMIT 20000'").first, 5);
     EXPECT_EQ(run_aprn("cql --dialect 3 STATS").first, 2);
-    // Valid, but not executable in this build: a capability error, not a v1 retry.
-    EXPECT_EQ(run_aprn("cql --dialect 2 STATS").first, 4);
+    // Valid, but execution needs an arena: no demo fallback, and no v1 retry.
+    EXPECT_EQ(run_aprn("cql --dialect 2 STATS").first, 2);
     auto [ok_rc, ok_out] = run_aprn("cql --dialect 2 --check --json 'PATHFIND 0 TO 7 mode=flow AS r'");
     EXPECT_EQ(ok_rc, 0);
     auto k = confy::Value::parse(ok_out);
