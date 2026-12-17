@@ -60,7 +60,7 @@ fn normalized(lines: &[String]) -> Vec<String> {
         let mut n = String::with_capacity(s.len());
         let mut i = 0;
         while i < b.len() {
-            let prefix = ["corpus:", "snapshot:"].iter().find(|p| s[i..].starts_with(**p));
+            let prefix = ["corpus:", "snapshot:", "replay:"].iter().find(|p| s[i..].starts_with(**p));
             if let Some(p) = prefix {
                 let d = i + p.len();
                 let hex = d + 64 <= b.len()
@@ -165,10 +165,12 @@ fn normalization_matches_the_specification() {
         format!("{{\"operation_id\":\"g.1\",\"context\":{{\"corpus\":\"corpus:{a}\",\"snapshot\":\"snapshot:{b}\",\"at\":\"2026-12-17T00:00:00Z\"}},\"result\":{{\"trail\":[\"view: branch base at head {}, 3 rows\"]}}}}", "b".repeat(16)),
         format!("{{\"operation_id\":\"g.2\",\"result\":{{\"kind\":\"saved\",\"path\":\"/tmp/x/r.json\",\"digest\":\"sha256:{a}\",\"head\":\"snapshot:{b}\"}}}}"),
         format!("{{\"result\":{{\"kind\":\"path\",\"path\":\"keep\",\"digest\":\"keep\",\"x\":\"snapshot:{a}f\"}}}}"),
+        format!("{{\"result\":{{\"kind\":\"packet\",\"replay\":\"replay:{}\",\"x\":\"corpus:{a}\"}}}}", "c".repeat(64)),
     ]);
     assert_eq!(got[0], "{\"operation_id\":\"-\",\"context\":{\"corpus\":\"corpus:#1\",\"snapshot\":\"snapshot:#2\",\"at\":\"-\"},\"result\":{\"trail\":[\"view: branch base at head #2, 3 rows\"]}}");
     assert_eq!(got[1], "{\"operation_id\":\"-\",\"result\":{\"kind\":\"saved\",\"path\":\"-\",\"digest\":\"-\",\"head\":\"snapshot:#2\"}}");
     assert_eq!(got[2], format!("{{\"result\":{{\"kind\":\"path\",\"path\":\"keep\",\"digest\":\"keep\",\"x\":\"snapshot:{a}f\"}}}}"));
+    assert_eq!(got[3], "{\"result\":{\"kind\":\"packet\",\"replay\":\"replay:#3\",\"x\":\"corpus:#1\"}}");
 }
 
 #[test]

@@ -692,6 +692,7 @@ if(BUILD_TESTING)
         tests/test_cql2.cpp
         tests/test_cql2_session.cpp
         tests/test_golden.cpp
+        tests/test_packet.cpp
         tests/test_write_journal.cpp
         tests/test_ingest_checkpoints.cpp
         tests/test_lexical.cpp

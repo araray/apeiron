@@ -27,3 +27,5 @@ UNDO
 UNDO
 USE base
 DISCARD again
+PACKET "why is the ocean salty" budget=400 facets="salt|ice" against="the ocean is fresh water" task="golden"
+PACKET "ocean" budget=60 facets="salt|zzzqqq" mode=lexical tokenizer=bytes

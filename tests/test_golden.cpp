@@ -92,7 +92,7 @@ std::vector<std::string> normalized(const std::vector<std::string>& lines) {
         // One left-to-right scan, so numbering follows first appearance.
         for (std::size_t at = 0; at < s.size(); ++at) {
             std::size_t b = std::string::npos;
-            for (const std::string_view prefix : {"corpus:", "snapshot:"})
+            for (const std::string_view prefix : {"corpus:", "snapshot:", "replay:"})
                 if (s.compare(at, prefix.size(), prefix) == 0) b = at + prefix.size();
             if (b == std::string::npos || b + 64 > s.size()) continue;
             bool hex = true;
@@ -224,12 +224,14 @@ TEST(Golden, NormalizationNumbersArenaDigestsAndBlanksTheCallsOwnFields) {
         R"({"operation_id":"g.2","result":{"kind":"saved","path":"/tmp/x/r.json","digest":"sha256:)" + a +
             R"(","head":"snapshot:)" + b + R"("}})",
         R"({"result":{"kind":"path","path":"keep","digest":"keep","x":"snapshot:)" + a + R"(f"}})",
+        R"({"result":{"kind":"packet","replay":"replay:)" + std::string(64, 'c') + R"(","x":"corpus:)" + a + R"("}})",
     });
     EXPECT_EQ(n[0], R"({"operation_id":"-","context":{"corpus":"corpus:#1","snapshot":"snapshot:#2","at":"-"},)"
                     R"("result":{"trail":["view: branch base at head #2, 3 rows"]}})");
     EXPECT_EQ(n[1], R"({"operation_id":"-","result":{"kind":"saved","path":"-","digest":"-","head":"snapshot:#2"}})");
     // Only a saved or restored result loses its path and digest; 65 hex digits are not a digest.
     EXPECT_EQ(n[2], R"({"result":{"kind":"path","path":"keep","digest":"keep","x":"snapshot:)" + a + R"(f"}})");
+    EXPECT_EQ(n[3], R"({"result":{"kind":"packet","replay":"replay:#3","x":"corpus:#1"}})");
 }
 
 TEST(Golden, TheFieldNotesRequestsGiveTheExpectedRecords) {

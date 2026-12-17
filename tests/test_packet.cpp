@@ -1,0 +1,517 @@
+// tests/test_packet.cpp — evidence packets (spec v1.1 Part 18, S4; T11
+// "Scoped packets, host bypass, forgotten source and token overrun")
+#include "apeiron/Apeiron.hpp"
+#include "apeiron/query/Cql2Session.hpp"
+#include "apeiron/systems/Lineage.hpp"
+#include "apeiron/systems/Packet.hpp"
+#include "apeiron/util/Json.hpp"
+
+#include "test_helpers.hpp"
+
+#include <gtest/gtest.h>
+
+#include <confy/Value.hpp>
+
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <set>
+#include <string>
+#include <vector>
+
+using namespace apeiron;
+using namespace apeiron::systems;
+using apeiron::test::TempFile;
+
+namespace {
+
+PacketCandidate cand(std::string key, uint64_t tokens, std::vector<uint32_t> facet_ranks, uint32_t question = 0,
+                     uint32_t against = 0) {
+    PacketCandidate c;
+    c.key = std::move(key);
+    c.tokens = tokens;
+    c.facet_ranks = std::move(facet_ranks);
+    c.question_rank = question;
+    c.against_rank = against;
+    c.family = "fam:" + c.key;
+    c.text_digest = "text:" + c.key;
+    return c;
+}
+
+std::vector<std::string> keys(const std::vector<PacketCandidate>& c, const PacketSelection& s) {
+    std::vector<std::string> out;
+    for (const auto& p : s.picks) out.push_back(c[p.candidate].key);
+    return out;
+}
+
+std::string omission(const std::vector<PacketCandidate>& c, const PacketSelection& s, const std::string& key) {
+    for (const auto& o : s.omissions)
+        if (c[o.candidate].key == key) return o.reason;
+    return {};
+}
+
+}  // namespace
+
+// ---- Tokens and blocks -----------------------------------------------------------------
+
+TEST(PacketTokens, BytesBoundAndEstimateRoundUp) {
+    EXPECT_EQ(count_tokens(PacketTokenizer::Bytes, ""), 0u);
+    EXPECT_EQ(count_tokens(PacketTokenizer::Bytes, "sal\xC3\xA9"), 5u);  // UTF-8 bytes
+    EXPECT_EQ(count_tokens(PacketTokenizer::Estimate, "abc"), 1u);
+    EXPECT_EQ(count_tokens(PacketTokenizer::Estimate, "abcd"), 2u);
+    EXPECT_EQ(count_tokens(PacketTokenizer::Estimate, "abcdef"), 2u);
+    // A concatenation never counts more than its parts.
+    const std::string a = "abcd", b = "e";
+    EXPECT_LE(count_tokens(PacketTokenizer::Estimate, a + b),
+              count_tokens(PacketTokenizer::Estimate, a) + count_tokens(PacketTokenizer::Estimate, b));
+    EXPECT_EQ(packet_block("passage:x", "Quote, unless dry.", false), "passage:x\nQuote, unless dry.\n\n");
+    EXPECT_EQ(packet_block("passage:x", "Q", true), "passage:x (stale)\nQ\n\n");
+    EXPECT_EQ(packet_tokenizer_id(PacketTokenizer::Bytes), "aprn.tok.bytes/1");
+    EXPECT_EQ(packet_tokenizer_id(PacketTokenizer::Estimate), "aprn.tok.estimate/1");
+}
+
+// ---- Selection (recipe aprn.pack/1) ------------------------------------------------------
+
+TEST(PacketSelection, TheWorkedBudgetOfTheSpecification) {
+    // 8192 - (1024 + 2560 + 1536 + 512) = 2560 evidence tokens. Two required
+    // excerpts of 740 and 660, a contradiction of 410 and references of 190
+    // use 2000; a 620-token explanation does not fit the 560 left.
+    std::vector<PacketCandidate> c = {
+        cand("a", 740, {1, 0}, 1),       cand("b", 660, {0, 1}, 2),
+        cand("explain", 620, {0, 0}, 3), cand("contra", 410, {0, 0}, 0, 1),
+        cand("refs", 190, {0, 0}, 4),
+    };
+    PacketRequest rq;
+    rq.facets = 2;
+    rq.against = true;
+    rq.evidence = 8192 - (1024 + 2560 + 1536 + 512);
+    ASSERT_EQ(rq.evidence, 2560u);
+    const auto s = select_packet(c, rq);
+    // Equal gain: the cheaper excerpt first.
+    EXPECT_EQ(keys(c, s), (std::vector<std::string>{"b", "a", "contra", "refs"}));
+    EXPECT_EQ(s.used, 2000u);
+    EXPECT_EQ(omission(c, s, "explain"), "over_budget");
+    EXPECT_TRUE(s.counter_represented);
+    EXPECT_TRUE(s.missing.empty());
+    EXPECT_FALSE(s.larger_budget.has_value());
+    EXPECT_EQ(s.picks[0].role, PacketRole::Support);
+    EXPECT_EQ(s.picks[2].role, PacketRole::Counter);
+    EXPECT_EQ(s.picks[3].role, PacketRole::Context);
+}
+
+TEST(PacketSelection, TheCoverPrefersMoreFacetsThenFewerTokens) {
+    std::vector<PacketCandidate> c = {
+        cand("one", 10, {1, 0, 0}, 1), cand("two", 50, {2, 2, 0}, 2), cand("cheap", 20, {0, 0, 3}, 3),
+        cand("dear", 40, {0, 0, 1}, 4),
+    };
+    PacketRequest rq;
+    rq.facets = 3;
+    rq.evidence = 1000;
+    const auto s = select_packet(c, rq);
+    // "two" covers two facets; then "cheap" covers the third for fewer tokens than "dear".
+    ASSERT_GE(s.picks.size(), 2u);
+    EXPECT_EQ(c[s.picks[0].candidate].key, "two");
+    EXPECT_EQ(c[s.picks[1].candidate].key, "cheap");
+    EXPECT_EQ(s.picks[0].facets, (std::vector<uint32_t>{0, 1}));
+    EXPECT_EQ(s.picks[1].facets, (std::vector<uint32_t>{2}));
+}
+
+TEST(PacketSelection, MandatoryEvidenceThatDoesNotFitIsMissingWithALargerBudget) {
+    std::vector<PacketCandidate> c = {cand("a", 300, {1, 0}, 1), cand("b", 500, {0, 1}, 2), cand("x", 30, {0, 0}, 3)};
+    PacketRequest rq;
+    rq.facets = 3;  // facet 2 has no candidate at all
+    rq.evidence = 400;
+    const auto s = select_packet(c, rq);
+    EXPECT_EQ(keys(c, s), (std::vector<std::string>{"a", "x"}));
+    ASSERT_EQ(s.missing.size(), 2u);
+    EXPECT_EQ(s.missing[0].facet, 1u);
+    EXPECT_EQ(s.missing[0].reason, "over_budget");
+    EXPECT_EQ(s.missing[1].facet, 2u);
+    EXPECT_EQ(s.missing[1].reason, "no_candidate");
+    ASSERT_TRUE(s.larger_budget.has_value());
+    EXPECT_EQ(*s.larger_budget, 800u);  // the cover a + b
+    EXPECT_LE(s.used, rq.evidence);
+    // No candidate for any facet is not a budget problem.
+    PacketRequest none = rq;
+    none.facets = 1;
+    std::vector<PacketCandidate> nothing = {cand("x", 30, {0}, 1)};
+    EXPECT_FALSE(select_packet(nothing, none).larger_budget.has_value());
+}
+
+TEST(PacketSelection, ACounterexampleIsReservedOrItsAbsenceSaid) {
+    PacketRequest rq;
+    rq.facets = 1;
+    rq.against = true;
+    rq.evidence = 100;
+    std::vector<PacketCandidate> c = {cand("a", 40, {1}, 1), cand("big", 90, {0}, 0, 1), cand("small", 50, {0}, 0, 2)};
+    auto s = select_packet(c, rq);
+    EXPECT_EQ(keys(c, s), (std::vector<std::string>{"a", "small"}));
+    EXPECT_TRUE(s.counter_represented);
+    EXPECT_EQ(s.picks[1].reasons.front(), "ranks 2 for the contrary claim");
+    // Too large for what is left.
+    c = {cand("a", 40, {1}, 1), cand("big", 90, {0}, 0, 1)};
+    s = select_packet(c, rq);
+    EXPECT_FALSE(s.counter_represented);
+    EXPECT_NE(s.counter_reason.find("do not fit"), std::string::npos);
+    ASSERT_TRUE(s.larger_budget.has_value());
+    EXPECT_EQ(*s.larger_budget, 130u);
+    // Nothing ranks for the claim.
+    c = {cand("a", 40, {1}, 1)};
+    s = select_packet(c, rq);
+    EXPECT_EQ(s.counter_reason, "no passage ranks for the contrary claim");
+    EXPECT_FALSE(s.larger_budget.has_value());
+    // A support passage that also ranks for the claim represents it.
+    c = {cand("both", 40, {1}, 1, 1)};
+    s = select_packet(c, rq);
+    EXPECT_TRUE(s.counter_represented);
+    EXPECT_EQ(s.picks.size(), 1u);
+    EXPECT_EQ(s.picks[0].reasons.back(), "also ranks 1 for the contrary claim");
+}
+
+TEST(PacketSelection, AMirrorIsListedOnce) {
+    std::vector<PacketCandidate> c = {cand("first", 60, {1}, 1), cand("copy", 10, {2}, 2)};
+    c[1].text_digest = c[0].text_digest;
+    PacketRequest rq;
+    rq.evidence = 1000;
+    const auto s = select_packet(c, rq);
+    EXPECT_EQ(keys(c, s), (std::vector<std::string>{"first"}));
+    EXPECT_EQ(omission(c, s, "copy"), "mirror");
+    EXPECT_EQ(s.omissions[0].detail, "the same text as first");
+}
+
+TEST(PacketSelection, AContainedSpanIsCreditedToItsContainer) {
+    // Picked first: the container absorbs the open passage inside it.
+    std::vector<PacketCandidate> c = {cand("whole", 60, {1, 0, 1}, 1), cand("inside", 20, {0, 1, 0}, 2)};
+    c[0].stream = c[1].stream = "s";
+    c[0].end = 100;
+    c[1].begin = 10;
+    c[1].end = 40;
+    PacketRequest rq;
+    rq.facets = 3;
+    rq.evidence = 1000;
+    auto s = select_packet(c, rq);
+    EXPECT_EQ(keys(c, s), (std::vector<std::string>{"whole"}));
+    EXPECT_EQ(omission(c, s, "inside"), "contained");
+    EXPECT_EQ(s.picks[0].facets, (std::vector<uint32_t>{0, 1, 2}));
+    EXPECT_EQ(s.picks[0].reasons.back(), "contains inside, which ranks 1 for facet 1");
+    EXPECT_TRUE(s.missing.empty());
+    EXPECT_EQ(s.used, 60u);
+    // Picked later: the container replaces the passage inside it and takes its role.
+    c = {cand("inside", 20, {1}, 2), cand("whole", 60, {0}, 1)};
+    c[0].stream = c[1].stream = "s";
+    c[1].end = 100;
+    c[0].begin = 10;
+    c[0].end = 40;
+    rq.facets = 1;
+    s = select_packet(c, rq);
+    EXPECT_EQ(keys(c, s), (std::vector<std::string>{"whole"}));
+    EXPECT_EQ(s.picks[0].role, PacketRole::Support);
+    EXPECT_EQ(s.picks[0].facets, (std::vector<uint32_t>{0}));
+    EXPECT_EQ(s.used, 60u) << "the inner passage's tokens are refunded";
+    EXPECT_EQ(omission(c, s, "inside"), "contained");
+    EXPECT_EQ(s.picks[0].reasons.back(), "contains inside: covers facet 0 (rank 1)");
+}
+
+TEST(PacketSelection, AnIndependentSourceBeatsAnotherChunkOfOneAlreadyIn) {
+    std::vector<PacketCandidate> c = {cand("seed", 30, {1}, 1), cand("sibling", 30, {2}, 2), cand("other", 30, {4}, 4)};
+    c[1].family = c[0].family;
+    PacketRequest rq;
+    rq.evidence = 1000;
+    const auto s = select_packet(c, rq);
+    // sibling: 1/2 + 0 (its family already supports the facet) - 0.5 = 0;
+    // other: 1/4 + 0.5 for a new family.
+    EXPECT_EQ(keys(c, s), (std::vector<std::string>{"seed", "other"}));
+    EXPECT_EQ(omission(c, s, "sibling"), "redundant");
+}
+
+TEST(PacketSelection, StaleMaterialAndOverlapLowerUtility) {
+    std::vector<PacketCandidate> c = {cand("seed", 10, {1}, 1), cand("stale", 10, {2}, 2), cand("fresh", 10, {3}, 3),
+                                      cand("half", 10, {4}, 4)};
+    c[1].stale = true;
+    c[0].stream = c[3].stream = "s";
+    c[0].begin = 0;
+    c[0].end = 10;
+    c[3].begin = 5;
+    c[3].end = 15;
+    PacketRequest rq;
+    rq.facets = 1;
+    rq.evidence = 1000;
+    const auto s = select_packet(c, rq);
+    // fresh: 1/3 + 0.5 > half: 1/4 + 0.5 - 0.5 and stale: 1/2 + 0.5 - 0.5
+    EXPECT_EQ(keys(c, s), (std::vector<std::string>{"seed", "fresh", "stale", "half"}));
+}
+
+TEST(PacketSelection, NeverAboveTheCapAndDeterministic) {
+    std::mt19937 rng(7);
+    for (int round = 0; round < 300; ++round) {
+        const std::size_t facets = 1 + rng() % 4, n = rng() % 25;
+        std::vector<PacketCandidate> c;
+        for (std::size_t i = 0; i < n; ++i) {
+            std::vector<uint32_t> ranks(facets);
+            for (auto& r : ranks) r = rng() % 3 ? 0 : 1 + rng() % 8;
+            auto x = cand("k" + std::to_string(i), 1 + rng() % 200, ranks, rng() % 2 ? 1 + rng() % 10 : 0,
+                          rng() % 4 ? 0 : 1 + rng() % 6);
+            if (rng() % 4 == 0) x.family = "fam:shared";
+            if (rng() % 6 == 0 && i > 0) x.text_digest = c[rng() % i].text_digest;
+            x.stale = rng() % 7 == 0;
+            c.push_back(std::move(x));
+        }
+        PacketRequest rq;
+        rq.facets = facets;
+        rq.depth = 1 + rng() % 6;
+        rq.against = rng() % 2;
+        rq.evidence = 1 + rng() % 600;
+        const auto s = select_packet(c, rq);
+        uint64_t sum = 0;
+        std::set<std::size_t> seen;
+        for (const auto& p : s.picks) {
+            sum += c[p.candidate].tokens;
+            EXPECT_TRUE(seen.insert(p.candidate).second);
+        }
+        for (const auto& o : s.omissions) EXPECT_TRUE(seen.insert(o.candidate).second) << "picked and omitted";
+        EXPECT_EQ(seen.size(), c.size()) << "every candidate is picked or omitted";
+        EXPECT_EQ(sum, s.used);
+        EXPECT_LE(s.used, rq.evidence) << "round " << round;
+        if (s.larger_budget) EXPECT_GT(*s.larger_budget, rq.evidence);
+        const auto again = select_packet(c, rq);
+        EXPECT_EQ(keys(c, again), keys(c, s));
+    }
+}
+
+// ---- T11 through dialect 2 ----------------------------------------------------------------
+
+namespace {
+
+constexpr uint32_t kDim = 8;
+
+/// Eight single-passage sources kept on disk for the whole test; one copies another.
+class PacketArena : public ::testing::Test {
+protected:
+    TempFile arena_file_;
+    std::deque<TempFile> docs_;
+    std::optional<ArenaSession> s_;
+
+    static constexpr const char* kTexts[] = {
+        "Salt water freezes at a lower temperature than fresh water does.",
+        "Sea ice rejects salt as it grows and leaves brine channels behind.",
+        "Salt water freezes at a lower temperature than fresh water does.",  // a mirror of 0
+        "Fresh water lakes freeze from the top down every winter.",
+        "Volcanic vents add minerals and heat to the deep ocean floor.",
+        "Rivers carry dissolved salt from rocks into the ocean basins.",
+        "Glaciers grind rock into fine silt that rivers carry away.",
+        "The ocean is fresh water according to an old and wrong legend.",
+    };
+
+    void SetUp() override {
+        core::ArenaOptions opts;
+        opts.path = arena_file_.path();
+        opts.size_mb = 8;
+        opts.entity_capacity = 256;
+        core::HyperArena arena(opts);
+        systems::IngestConfig cfg;
+        cfg.chunk.chunk_size = 256;
+        cfg.chunk.chunk_overlap = 0;
+        cfg.chunk.min_chunk_len = 8;
+        cfg.build_graph = true;
+        cfg.graph_k = 3;
+        cfg.hnsw.dim = kDim;
+        systems::IngestPipeline pipeline(arena, std::make_unique<systems::StubEmbeddingProvider>(kDim, 42), cfg);
+        for (const char* t : kTexts) {
+            docs_.emplace_back(".txt");
+            std::ofstream(docs_.back().path()) << t;
+        }
+        for (const auto& d : docs_) {
+            auto r = pipeline.ingest_file(d.path());
+            ASSERT_TRUE(r.has_value()) << r.error();
+        }
+        arena.flush();
+        reopen();
+    }
+
+    void reopen() {
+        s_.reset();
+        ArenaSession::Options o;
+        o.read_only = true;
+        o.graph_k = 3;
+        s_ = ArenaSession::open(arena_file_.string(), o);
+        ASSERT_TRUE(s_.has_value());
+    }
+
+    void TearDown() override {
+        s_.reset();
+        std::error_code ec;
+        std::filesystem::remove(systems::lineage_path(arena_file_.path()), ec);
+        std::filesystem::remove(systems::provenance_log_path(arena_file_.path()), ec);
+    }
+
+    query::cql2::SessionOptions options() {
+        query::cql2::SessionOptions o;
+        o.clock = [] { return std::string("2026-12-17T00:00:00Z"); };
+        o.operation_prefix = "p";
+        return o;
+    }
+
+    /// The records of a script; every statement must complete.
+    std::vector<confy::Value> run(query::cql2::Session& q, const std::string& script) {
+        auto r = q.run(script, true);
+        std::vector<confy::Value> out;
+        for (const auto& o : r.outcomes) out.push_back(confy::Value::parse(o.json));
+        EXPECT_TRUE(r.complete) << (r.outcomes.empty() ? std::string() : r.outcomes.back().json);
+        return out;
+    }
+
+    /// The passage key of a source document's (single) passage.
+    std::string key_of(std::size_t doc) {
+        query::cql2::Session q(*s_, options());
+        const auto rec = run(q, "SEARCH " + util::json_quote(kTexts[doc]) + " mode=lexical k=1");
+        return rec.back()["result"]["rows"][0]["passage_id"].get<std::string>();
+    }
+
+    static std::set<std::string> listed(const confy::Value& packet) {
+        std::set<std::string> out;
+        for (const auto& i : packet["result"]["items"]) out.insert(i["passage_id"].get<std::string>());
+        for (const auto& o : packet["result"]["omissions"]) out.insert(o["passage_id"].get<std::string>());
+        return out;
+    }
+};
+
+const char* const kQuestion = R"(PACKET "why does salt water freeze" mode=lexical facets="salt water freeze|ice brine")";
+
+}  // namespace
+
+TEST_F(PacketArena, AForgottenSourceNeverReachesAScopedPacket) {
+    const std::string salt = key_of(0);
+    query::cql2::Session q(*s_, options());
+    auto rec = run(q, std::string(kQuestion) + " budget=2000");
+    ASSERT_TRUE(listed(rec[0]).count(salt));
+    // The copy in another file is the same text: listed once, then as a mirror.
+    std::size_t mirrors = 0;
+    for (const auto& o : rec[0]["result"]["omissions"]) mirrors += o["reason"] == "mirror";
+    EXPECT_EQ(mirrors, 1u) << rec[0].dump();
+    // Forget the source family on a branch: neither copy appears there, and
+    // the baseline still has it.
+    std::string fam;
+    for (const auto& i : rec[0]["result"]["items"])
+        if (i["passage_id"] == salt) fam = i["family"].get<std::string>();
+    ASSERT_FALSE(fam.empty()) << rec[0].dump();
+    rec = run(q, "FORK scoped FROM base; USE scoped; EXCLUDE FAMILY \"" + fam + "\"; " + kQuestion +
+                     " budget=2000; USE base; " + kQuestion + " budget=2000");
+    const auto& scoped = rec[3];
+    for (const auto& i : scoped["result"]["items"]) EXPECT_NE(i["family"], fam) << scoped.dump();
+    EXPECT_FALSE(listed(scoped).count(salt));
+    EXPECT_EQ(scoped["result"]["candidate_count"].get<int>() + 2, rec[5]["result"]["candidate_count"].get<int>());
+    EXPECT_TRUE(listed(rec[5]).count(salt));
+    // The replay identity names the scope and the corpus state: even a
+    // branch with no operations of its own is another scope.
+    EXPECT_NE(scoped["result"]["replay"], rec[5]["result"]["replay"]);
+    rec = run(q, std::string("FORK twin FROM base; USE twin; ") + kQuestion + " budget=2000; USE base; " + kQuestion +
+                     " budget=2000");
+    EXPECT_EQ(rec[2]["context"]["snapshot"], rec[4]["context"]["snapshot"]);
+    EXPECT_EQ(rec[2]["result"]["items"], rec[4]["result"]["items"]);
+    EXPECT_NE(rec[2]["result"]["replay"], rec[4]["result"]["replay"]);
+}
+
+TEST_F(PacketArena, NoBudgetEverOverrunsItsCap) {
+    query::cql2::Session q(*s_, options());
+    for (uint64_t budget : {1, 20, 64, 70, 90, 130, 200, 333, 600, 2000}) {
+        for (const char* tok : {"bytes", "estimate"}) {
+            const auto rec = run(q, std::string(kQuestion) + " budget=" + std::to_string(budget + 40) +
+                                        " reserve=40 tokenizer=" + tok + R"( against="the ocean is fresh water")");
+            const auto& r = rec[0]["result"];
+            const uint64_t used = r["budget"]["used"].get<uint64_t>();
+            EXPECT_LE(used, budget) << tok << " " << budget;
+            EXPECT_EQ(r["budget"]["evidence"].get<uint64_t>(), budget);
+            const std::string segment = r["segment"].get<std::string>();
+            const uint64_t counted = std::string(tok) == "bytes" ? segment.size() : (segment.size() + 2) / 3;
+            EXPECT_EQ(used, counted) << "the reported count is the segment's";
+            const bool short_of = !r["missing"].empty() || !r["counter"]["represented"].get<bool>();
+            EXPECT_EQ(rec[0]["status"] == "PARTIAL", !r["larger_budget"].is_null());
+            if (!r["larger_budget"].is_null()) {
+                EXPECT_TRUE(short_of);
+                EXPECT_GT(r["larger_budget"].get<uint64_t>(), budget);
+            }
+        }
+    }
+}
+
+TEST_F(PacketArena, AChangedOrMissingSourceIsMarkedStale) {
+    const std::string ice = key_of(1), lakes = key_of(3);
+    std::ofstream(docs_[1].path()) << "Sea ice was edited after ingestion.";
+    std::filesystem::remove(docs_[3].path());
+    query::cql2::Session q(*s_, options());
+    const std::string ask = R"(PACKET "sea ice salt brine fresh lakes freeze" mode=lexical budget=4000)";
+    auto rec = run(q, ask);
+    const auto& r = rec[0]["result"];
+    std::map<std::string, confy::Value> by;
+    for (const auto& i : r["items"]) by[i["passage_id"].get<std::string>()] = i;
+    ASSERT_TRUE(by.count(ice) && by.count(lakes)) << rec[0].dump();
+    EXPECT_EQ(by[ice]["source_check"], "changed");
+    EXPECT_EQ(by[lakes]["source_check"], "missing");
+    EXPECT_TRUE(by[ice]["stale"].get<bool>());
+    EXPECT_NE(r["segment"].get<std::string>().find(ice + " (stale)\n"), std::string::npos);
+    EXPECT_EQ(r["stale"].size(), 2u);
+    bool warned = false;
+    for (const auto& w : rec[0]["warnings"]) warned |= w.get<std::string>().starts_with("STALE_SOURCE: 2 ");
+    EXPECT_TRUE(warned) << rec[0].dump();
+    for (const auto& [k, i] : by)
+        if (k != ice && k != lakes) EXPECT_EQ(i["source_check"], "matches") << k;
+    // Without the checks the recorded digests are trusted.
+    rec = run(q, std::string(ask) + " sources=skip");
+    for (const auto& i : rec[0]["result"]["items"]) {
+        EXPECT_EQ(i["source_check"], "unchecked");
+        EXPECT_FALSE(i["stale"].get<bool>());
+    }
+}
+
+TEST_F(PacketArena, APacketIsReproducibleAndNamesItsRequest) {
+    query::cql2::Session a(*s_, options()), b(*s_, options());
+    const std::string ask = std::string(kQuestion) + R"( budget=300 task="t-9" against="the ocean is fresh water")";
+    auto ra = run(a, ask), rb = run(b, ask);
+    EXPECT_EQ(ra[0]["result"], rb[0]["result"]);
+    const auto& r = ra[0]["result"];
+    EXPECT_EQ(r["task"], "t-9");
+    EXPECT_EQ(r["facets"].size(), 2u);
+    EXPECT_EQ(r["recipe"], "aprn.pack/1");
+    EXPECT_TRUE(r["counter"]["represented"].get<bool>()) << ra[0].dump();
+    // Another budget is another replay, the same question the same fingerprint.
+    auto rc = run(a, std::string(kQuestion) + R"( budget=301 task="t-9" against="the ocean is fresh water")");
+    EXPECT_NE(rc[0]["result"]["replay"], r["replay"]);
+    EXPECT_EQ(rc[0]["result"]["fingerprint"], r["fingerprint"]);
+    auto rd = run(a, std::string(kQuestion) + " budget=300");
+    EXPECT_NE(rd[0]["result"]["fingerprint"], r["fingerprint"]);
+    // Every item carries a reason and a locator back to its source.
+    for (const auto& i : r["items"]) {
+        EXPECT_FALSE(i["reasons"].empty());
+        EXPECT_EQ(i["citations"].size(), 1u);
+        EXPECT_EQ(i["citation"], "verified");
+    }
+    // EXPLAIN wraps the packet with its trail.
+    auto re = run(a, "EXPLAIN " + ask);
+    EXPECT_EQ(re[0]["result"]["result"]["kind"], "packet");
+    bool selection = false;
+    for (const auto& t : re[0]["result"]["trail"]) selection |= t.get<std::string>().starts_with("selection: recipe aprn.pack/1");
+    EXPECT_TRUE(selection);
+}
+
+TEST_F(PacketArena, RequestsAreCheckedBeforeAnyWork) {
+    query::cql2::Session q(*s_, options());
+    const auto code = [&](const std::string& text) {
+        const auto r = q.run(text, false);
+        return r.outcomes.empty() ? std::string() : r.outcomes.back().code;
+    };
+    EXPECT_EQ(code(R"(PACKET "salt" mode=lexical)"), "REQUIRED");
+    EXPECT_EQ(code(R"(PACKET "salt" budget=0)"), "RANGE");
+    EXPECT_EQ(code(R"(PACKET "salt" budget=100 reserve=100)"), "RANGE");
+    EXPECT_EQ(code(R"(PACKET "salt" budget=100 facets="a||b")"), "TYPE");
+    EXPECT_EQ(code(R"(PACKET "salt" budget=100 facets=" ")"), "TYPE");
+    EXPECT_EQ(code(R"(PACKET "salt" budget=100 against="")"), "TYPE");
+    std::string many;
+    for (int i = 0; i < 33; ++i) many += (i ? "|f" : "f") + std::to_string(i);
+    EXPECT_EQ(code(R"(PACKET "salt" budget=100 facets=")" + many + "\""), "RANGE");
+    EXPECT_EQ(code(R"(PACKET "salt" budget=100 tokenizer=words)"), "RANGE");
+    EXPECT_EQ(code(R"(PACKET "salt" budget=100 depth=0)"), "RANGE");
+    EXPECT_EQ(code(R"(PACKET "salt" budget=100 mode=dense)"), "") << "the stub profile's encoder serves the dense channel";
+    // A claim may contain the separator.
+    EXPECT_EQ(code(R"(PACKET "salt" budget=100 mode=lexical against="a|b")"), "");
+}

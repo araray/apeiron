@@ -475,13 +475,13 @@ TEST(Cql2, HelpTopicsAndTheRegistryAgree) {
     for (std::size_t i = 0; i < j["statements"].size(); ++i)
         keywords.insert(j["statements"][i]["keyword"].get<std::string>());
     EXPECT_EQ(keywords, (std::set<std::string>{"SEARCH", "NEAREST", "EXPLORE", "PATHFIND", "PREDICT", "HOMOLOGY",
-                                               "COMMUNITY", "MAPPER", "CONSISTENCY", "STATS", "HELP", "SELECT",
+                                               "COMMUNITY", "MAPPER", "CONSISTENCY", "STATS", "HELP", "SELECT", "PACKET",
                                                "EXPLAIN", "FORK", "USE", "DISCARD", "APPLY", "EXCLUDE", "COMPARE",
                                                "SAVE", "RESTORE", "UNDO", "REDO"}));
     EXPECT_EQ(j["tables"]["nodes"].size(), 4u);
     // Every statement's defaults validate on their own.
     for (const char* q : {"SEARCH \"q\"", "NEAREST 0", "PATHFIND 0 TO 1", "PREDICT", "HOMOLOGY", "COMMUNITY",
-                          "MAPPER", "CONSISTENCY", "STATS"}) {
+                          "MAPPER", "CONSISTENCY", "STATS", "PACKET \"q\" budget=10"}) {
         auto r = ok(q);
         const auto* spec = find_spec(op_name(r.statements[0].statement.operation->op));
         for (const auto& o : spec->options)
