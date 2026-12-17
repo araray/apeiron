@@ -2212,3 +2212,51 @@ TEST_F(Cql2Ring, AnExplanationOverItsBudgetComesInChunksBoundToTheSnapshot) {
     refused("EXPLAIN budget=64 after=\"cursor:0000\" STATS", "TYPE");
     refused("EXPLAIN budget=10 STATS", "RANGE");
 }
+
+// ---- PRD-02: changed inputs before any delta ---------------------------------------
+
+TEST_F(Cql2Ring, ACompareListsTheChangedInputsBeforeItsDeltas) {
+    Session q(*s_, options());
+    auto r = ok(q, "FORK a FROM base; USE a; EXCLUDE EDGE \"2-3\"; EXCLUDE PASSAGE \"7\"; "
+                   "FORK b FROM a; FORK c FROM base; USE c; EXCLUDE EDGE \"2-3\"; EXCLUDE PASSAGE \"9\"; "
+                   "COMPARE a WITH base; COMPARE base WITH a; COMPARE b WITH a; COMPARE a WITH c");
+    const auto res = [&](std::size_t i) { return confy::Value::parse(r.outcomes[i].json)["result"]; };
+    // a against base: a's two operations, on a's side, in view order; the
+    // list comes before the measures in the record.
+    const std::string& ab = r.outcomes[9].json;
+    EXPECT_LT(ab.find("\"changes\""), ab.find("\"measures\""));
+    auto ch = res(9)["changes"];
+    ASSERT_EQ(ch.size(), 2u) << ab;
+    EXPECT_EQ(ch[0]["side"].get<std::string>(), "left");
+    EXPECT_EQ(ch[0]["input"].get<std::string>(), "operation");
+    EXPECT_EQ(ch[0]["op"].get<std::string>(), "exclude");
+    EXPECT_EQ(ch[0]["target"].get<std::string>(), "edge 2-3");
+    EXPECT_EQ(ch[1]["target"].get<std::string>(), "passage 7");
+    EXPECT_FALSE(res(9)["edges"]["removed"].empty());
+    // Swapped, the same operations are on the right.
+    ch = res(10)["changes"];
+    ASSERT_EQ(ch.size(), 2u);
+    EXPECT_EQ(ch[0]["side"].get<std::string>(), "right");
+    EXPECT_EQ(ch[1]["side"].get<std::string>(), "right");
+    // Inherited operations are not changes; with none, there is no delta.
+    EXPECT_TRUE(res(11)["changes"].empty()) << r.outcomes[11].json;
+    EXPECT_TRUE(res(11)["edges"]["added"].empty());
+    EXPECT_TRUE(res(11)["edges"]["removed"].empty());
+    // The same exclusion made separately on c matches a's by content; each
+    // side's own passage exclusion is listed, the named side's first.
+    ch = res(12)["changes"];
+    ASSERT_EQ(ch.size(), 2u) << r.outcomes[12].json;
+    EXPECT_EQ(ch[0]["side"].get<std::string>(), "left");
+    EXPECT_EQ(ch[0]["target"].get<std::string>(), "passage 7");
+    EXPECT_EQ(ch[1]["side"].get<std::string>(), "right");
+    EXPECT_EQ(ch[1]["target"].get<std::string>(), "passage 9");
+    expect_contract(jsons(r));
+    // An exclusion repeated on d changes nothing and is not an operation,
+    // so d differs from c as a does.
+    const auto d = ok(q, "FORK d FROM a; USE d; EXCLUDE EDGE \"2-3\"; COMPARE d WITH c");
+    EXPECT_TRUE(has(d.outcomes[2].json, "\"changed\":false")) << d.outcomes[2].json;
+    ch = confy::Value::parse(last(d).json)["result"]["changes"];
+    std::vector<std::string> got;
+    for (const auto& c : ch) got.push_back(c["side"].get<std::string>() + " " + c["target"].get<std::string>());
+    EXPECT_EQ(got, (std::vector<std::string>{"left passage 7", "right passage 9"})) << last(d).json;
+}

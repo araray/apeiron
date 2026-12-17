@@ -523,6 +523,24 @@ TEST_F(RingBranches, ANewerParentLeavesOldReadsCoherentAndRefusesOldWrites) {
     EXPECT_TRUE(x.sync());
     EXPECT_NE(x.baseline_head(), old_base);
     EXPECT_EQ(*x.head("base"), x.baseline_head());
+    // PRD-02: a comparison across the two pins lists both baselines, then
+    // rain's operation, before its delta.
+    {
+        auto cmp = x.compare("base", "rain", {});
+        ASSERT_TRUE(cmp.has_value());
+        EXPECT_FALSE(cmp->same_baseline);
+        ASSERT_EQ(cmp->changes.size(), 3u);
+        EXPECT_TRUE(cmp->changes[0].left);
+        EXPECT_EQ(cmp->changes[0].input, "baseline");
+        EXPECT_EQ(cmp->changes[0].head, x.baseline_head());
+        EXPECT_FALSE(cmp->changes[1].left);
+        EXPECT_EQ(cmp->changes[1].input, "baseline");
+        EXPECT_EQ(cmp->changes[1].head, old_base);
+        EXPECT_LT(cmp->changes[1].generation, cmp->changes[0].generation);
+        EXPECT_EQ(cmp->changes[2].input, "operation");
+        EXPECT_EQ(cmp->changes[2].op, "apply");
+        EXPECT_FALSE(cmp->changes[2].left);
+    }
     // The old branch still reads what it read.
     EXPECT_EQ(*x.head("rain"), h1);
     EXPECT_EQ(relset(**x.view("rain")), before);
