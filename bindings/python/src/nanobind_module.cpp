@@ -1785,7 +1785,7 @@ NB_MODULE(_native, m) {
         .def("review", [](PySession& s, std::string proposal, std::string to,
                           std::string reason, std::vector<std::string> evidence,
                           std::optional<uint32_t> expect_rev, std::string op_id,
-                          std::string valid_until, std::string actor) {
+                          std::string valid_until, std::string actor, std::vector<std::string> grants) {
             namespace sy = apeiron::systems;
             const auto st = sy::parse_proposal_state(to);
             if (!st || *st == sy::ProposalState::Proposed)
@@ -1799,20 +1799,28 @@ NB_MODULE(_native, m) {
             t.rationale = std::move(reason);
             t.evidence = std::move(evidence);
             t.valid_until = std::move(valid_until);
+            for (const auto& g : grants) {
+                const auto bits = sy::parse_grants(g);
+                if (!bits) throw std::invalid_argument("grants take navigate, rank and assert");
+                t.grants |= *bits;
+            }
             auto d = sy::review(s.get(), proposal, t);
             if (!d) throw std::runtime_error(d.error());
             nb::dict out;
             out["proposal"] = proposal;
             out["state"] = sy::proposal_state_name(d->to);
             out["revision"] = d->revision;
+            if (d->to == sy::ProposalState::Accepted) out["grants"] = sy::grant_names(d->grants);
             out["at"] = d->at;
             return out;
         }, "proposal"_a, "to"_a, "reason"_a = "", "evidence"_a = std::vector<std::string>{},
            "expect_rev"_a = nb::none(), "op_id"_a = "", "valid_until"_a = "",
-           "actor"_a = "python",
+           "actor"_a = "python", "grants"_a = std::vector<std::string>{},
            "Record one review decision (spec EVO-01). A stale expect_rev, a "
            "transition outside the state machine or an acceptance without "
-           "its roots raises and records nothing")
+           "its roots raises and records nothing. grants (accepting only, "
+           "ID-03): navigate (default), rank, assert (needs evidence); each "
+           "authorizes only its own use")
         .def("check_proposals", [](PySession& s, bool apply) {
             namespace sy = apeiron::systems;
             auto issues = sy::reconcile(s.get(), apply);

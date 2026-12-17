@@ -534,7 +534,7 @@ BranchResult<ApplyReport> Experiment::apply_accepted(const ProposalStore& store,
     core::FramedDigest d("aprn/accepted-overlay/1");
     for (const auto& set : store.sets())
         for (const auto& p : set.proposals)
-            if (store.effective_state(p, when) == ProposalState::Accepted) {
+            if (store.grants(p, when) & kGrantNavigate) {  // ID-03: APPLY accepted applies navigation grants
                 cands.push_back(&p);
                 d.bytes(p.id).u64(p.revision);
             }

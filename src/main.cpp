@@ -6492,6 +6492,27 @@ int cmd_relations(int argc, char *argv[]) {
       return 1;
     }
     const std::string arena_id = apeiron::core::arena_id_hex(s.arena().superblock());
+    // ID-03: accepted proposals on this pair whose acceptance grants assert
+    // are displayed as reviewed assertions; navigate or rank alone is not.
+    struct Reviewed {
+      std::string proposal;
+      apeiron::systems::Decision decision;
+    };
+    std::vector<Reviewed> reviewed;
+    if (auto store = apeiron::systems::load_proposals(s)) {
+      const std::string now = apeiron::systems::utc_now();
+      const auto lo = std::min(*a, *b), hi = std::max(*a, *b);
+      for (const auto &set : store->sets())
+        for (const auto &p : set.proposals) {
+          if (p.a.entity != lo || p.b.entity != hi) continue;
+          if (!(store->grants(p, now) & apeiron::systems::kGrantAssert)) continue;
+          for (auto it = p.history.rbegin(); it != p.history.rend(); ++it)
+            if (it->to == apeiron::systems::ProposalState::Accepted) {
+              reviewed.push_back({p.id, *it});
+              break;
+            }
+        }
+    }
     if (json) {
       apeiron::util::JsonWriter w;
       w.begin_object();
@@ -6528,11 +6549,28 @@ int cmd_relations(int argc, char *argv[]) {
         w.end_object();
       }
       w.end_array();
+      w.key("reviewed_assertions");
+      w.begin_array();
+      for (const auto &r : reviewed) {
+        w.begin_object();
+        w.key("proposal"); w.value(r.proposal);
+        w.key("grants"); w.value(apeiron::systems::grant_names(r.decision.grants));
+        w.key("actor"); w.value(r.decision.actor);
+        w.key("rationale"); w.value(r.decision.rationale);
+        w.key("evidence");
+        w.begin_array();
+        for (const auto &e : r.decision.evidence) w.value(e);
+        w.end_array();
+        w.key("valid_until"); w.value(r.decision.valid_until);
+        w.key("at"); w.value(r.decision.at);
+        w.end_object();
+      }
+      w.end_array();
       w.end_object();
       std::cout << w.str() << "\n";
       return 0;
     }
-    if (rep->relations.empty()) {
+    if (rep->relations.empty() && reviewed.empty()) {
       std::cout << "No relation between " << *a << " and " << *b << "\n";
     }
     for (const auto &r : rep->relations) {
@@ -6562,6 +6600,12 @@ int cmd_relations(int argc, char *argv[]) {
     }
     for (const auto &i : rep->issues) {
       std::cout << "  issue: assertion " << i.id << " " << i.kind << ": " << i.detail << "\n";
+    }
+    for (const auto &r : reviewed) {
+      std::cout << "reviewed assertion " << r.proposal << " by " << (r.decision.actor.empty() ? "-" : r.decision.actor)
+                << " at " << r.decision.at << " — " << r.decision.rationale << " (evidence:";
+      for (const auto &e : r.decision.evidence) std::cout << " " << e << ";";
+      std::cout << " not a relation of the corpus)\n";
     }
     return 0;
   });
@@ -7098,10 +7142,18 @@ int cmd_review(int argc, char *argv[]) {
       json = true;
     } else if ((arg == "--to" || arg == "--reason" || arg == "--evidence" ||
                 arg == "--expect-rev" || arg == "--op-id" || arg == "--valid-until" ||
-                arg == "--actor") &&
+                arg == "--actor" || arg == "--grant") &&
                i + 1 < argc) {
       const std::string v = argv[++i];
       if (arg == "--to") to = v;
+      else if (arg == "--grant") {
+        const auto g = sys::parse_grants(v);
+        if (!g) {
+          std::cerr << "Error: --grant takes navigate, rank and assert, comma-separated\n";
+          return 1;
+        }
+        t.grants |= *g;
+      }
       else if (arg == "--reason") t.rationale = v;
       else if (arg == "--evidence") t.evidence.push_back(v);
       else if (arg == "--op-id") t.op_id = v;
@@ -7127,7 +7179,7 @@ int cmd_review(int argc, char *argv[]) {
     std::cerr << "Error: usage: aprn review <path> <proposal> --to "
                  "in_review|accepted|rejected|suspended|revoked|expired\n"
                  "       [--reason TEXT] [--evidence TEXT]... [--expect-rev N] [--op-id ID]\n"
-                 "       [--valid-until ISO-8601] [--json]\n";
+                 "       [--valid-until ISO-8601] [--grant navigate,rank,assert] [--json]\n";
     return 1;
   }
   t.to = *state;
@@ -7143,6 +7195,9 @@ int cmd_review(int argc, char *argv[]) {
       w.key("proposal"); w.value(positional[1]);
       w.key("state"); w.value(sys::proposal_state_name(d->to));
       w.key("revision"); w.value(d->revision);
+      if (d->to == sys::ProposalState::Accepted) {
+        w.key("grants"); w.value(sys::grant_names(d->grants));
+      }
       w.key("at"); w.value(d->at);
       w.end_object();
       std::cout << w.str() << "\n";
@@ -7150,8 +7205,13 @@ int cmd_review(int argc, char *argv[]) {
     }
     std::cout << positional[1] << " is " << sys::proposal_state_name(d->to) << " (revision "
               << d->revision << ")";
-    if (d->to == sys::ProposalState::Accepted)
-      std::cout << ": a reviewed navigation association, not a relation of the corpus";
+    if (d->to == sys::ProposalState::Accepted) {
+      std::cout << ", granted " << sys::grant_names(d->grants) << ":";
+      if (d->grants & sys::kGrantNavigate) std::cout << " shown as a reviewed association;";
+      if (d->grants & sys::kGrantRank) std::cout << " a ranking feature in rerank=approved;";
+      if (d->grants & sys::kGrantAssert) std::cout << " displayed as a reviewed assertion;";
+      std::cout << " not a relation of the corpus";
+    }
     std::cout << "\n";
     return 0;
   });

@@ -24,9 +24,19 @@
 //      time, rationale and evidence. A stale expected revision is refused;
 //      a repeated operation id returns the recorded decision.
 //
-// Nothing here writes the graph. An accepted proposal is a reviewed
-// navigation association, not a relation of the baseline and never a
-// factual assertion; it supports no later prediction (predictions read B).
+// Nothing here writes the graph. An accepted proposal is not a relation of
+// the baseline; it supports no later prediction (predictions read B).
+//
+// Grants (ID-03): an acceptance names what it authorizes, each separately:
+//   navigate  shown as a reviewed association (the EVO-02 overlay) and
+//             applied by APPLY accepted
+//   rank      a ranking feature: support in rerank=approved
+//   assert    displayed as a reviewed assertion (aprn relations); needs the
+//             reviewer's own evidence, because the witness paths that make
+//             two passages worth reading together cannot establish that one
+//             entails the other
+// Granting one grants none of the others. An acceptance recorded before
+// grants existed reads as navigate, which is what acceptance meant then.
 // Showing accepted associations is bounded by the EVO-02 budget
 // (select_overlay), and a branch may apply them (store X).
 //
@@ -105,8 +115,18 @@ struct EntityRef {
     auto operator<=>(const EntityRef&) const = default;
 };
 
+/// ID-03 grants of an acceptance (a bit set).
+enum ProposalGrant : uint8_t { kGrantNavigate = 1, kGrantRank = 2, kGrantAssert = 4 };
+inline constexpr uint8_t kGrantAll = kGrantNavigate | kGrantRank | kGrantAssert;
+
+/// "navigate,rank,assert" order; empty for none.
+[[nodiscard]] std::string grant_names(uint8_t grants);
+/// Comma-separated names; nullopt on an unknown or empty name.
+[[nodiscard]] std::optional<uint8_t> parse_grants(std::string_view text);
+
 struct Decision {
     ProposalState to = ProposalState::Proposed;
+    uint8_t     grants = 0;       ///< Accepted: what it authorizes (ID-03); 0 otherwise
     uint32_t    revision = 0;     ///< Revision this event created
     std::string actor;
     std::string op_id;
@@ -204,7 +224,14 @@ public:
         std::vector<std::string> evidence;
         std::string valid_until;
         std::string now;                              ///< Empty: the clock
+        /// Accepting: the grants; 0 means navigate. Refused on any other
+        /// transition. assert needs evidence.
+        uint8_t grants = 0;
     };
+
+    /// The grants in force: those of the latest acceptance while the
+    /// proposal is (effectively) accepted, else 0.
+    [[nodiscard]] uint8_t grants(const Proposal& p, std::string_view now) const;
 
     /// Append one decision. Checks the state machine (against the
     /// effective state), the expected revision and the operation id.
@@ -320,6 +347,12 @@ reconcile(const ArenaSession& s, bool apply, std::string_view now = {});
 /// committed baseline.
 [[nodiscard]] std::expected<std::vector<OverlayDisposition>, std::string>
 accepted_overlay(const ArenaSession& s, uint64_t absolute, std::string_view now = {});
+
+/// ID-03: the entity pairs (a < b) whose acceptance grants rank at `now`,
+/// while both endpoints are still the rows that were accepted (same
+/// incarnation): a deleted or recycled endpoint drops its pair.
+[[nodiscard]] std::vector<std::pair<EntityId, EntityId>>
+rank_granted_pairs(const ProposalStore& store, const IncarnationFn& incarnation, std::string_view now);
 
 /// JSON object for one proposal (with its state at `now`).
 [[nodiscard]] std::string proposal_json(const ProposalStore& store, const Proposal& p,

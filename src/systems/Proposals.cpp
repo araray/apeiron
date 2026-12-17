@@ -110,6 +110,13 @@ std::string decision_line(std::string_view proposal, const Decision& d) {
     for (const auto& e : d.evidence) w.value(e);
     w.end_array();
     w.key("valid_until"); w.value(d.valid_until);
+    if (d.to == ProposalState::Accepted) {
+        w.key("grants");
+        w.begin_array();
+        for (const uint8_t g : {kGrantNavigate, kGrantRank, kGrantAssert})
+            if (d.grants & g) w.value(grant_names(g));
+        w.end_array();
+    }
     w.key("at");          w.value(d.at);
     w.end_object();
     return w.take();
@@ -369,6 +376,19 @@ void ProposalStore::apply_line(const std::string& line) {
                 if (e.is_string()) d.evidence.push_back(e.get<std::string>());
         d.valid_until = str_or(v, "valid_until");
         d.at = str_or(v, "at");
+        if (d.to == ProposalState::Accepted) {
+            // Before grants (ID-03), an acceptance was a navigation association.
+            d.grants = kGrantNavigate;
+            if (v.contains("grants") && v["grants"].is_array()) {
+                d.grants = 0;
+                for (const auto& g : v["grants"]) {
+                    const auto one = g.is_string() ? parse_grants(g.get<std::string>()) : std::nullopt;
+                    if (!one) throw std::runtime_error("unknown grant");
+                    d.grants |= *one;
+                }
+                if (d.grants == 0) throw std::runtime_error("an acceptance without grants");
+            }
+        }
         // Replay trusts the recorded order; expiry is a recorded event too.
         p->state = d.to;
         p->revision = d.revision;
@@ -401,6 +421,37 @@ const Proposal* ProposalStore::find(std::string_view proposal_id) const noexcept
 
 Proposal* ProposalStore::find_mut(std::string_view proposal_id) noexcept {
     return const_cast<Proposal*>(std::as_const(*this).find(proposal_id));
+}
+
+uint8_t ProposalStore::grants(const Proposal& p, std::string_view now) const {
+    if (effective_state(p, now) != ProposalState::Accepted) return 0;
+    for (auto it = p.history.rbegin(); it != p.history.rend(); ++it)
+        if (it->to == ProposalState::Accepted) return it->grants;
+    return 0;
+}
+
+std::string grant_names(uint8_t grants) {
+    std::string out;
+    for (const auto& [bit, name] : {std::pair{kGrantNavigate, "navigate"}, std::pair{kGrantRank, "rank"},
+                                    std::pair{kGrantAssert, "assert"}})
+        if (grants & bit) out += (out.empty() ? "" : ",") + std::string(name);
+    return out;
+}
+
+std::optional<uint8_t> parse_grants(std::string_view text) {
+    uint8_t out = 0;
+    std::size_t at = 0;
+    while (at <= text.size()) {
+        const auto comma = text.find(',', at);
+        const auto name = text.substr(at, comma == std::string_view::npos ? std::string_view::npos : comma - at);
+        if (name == "navigate") out |= kGrantNavigate;
+        else if (name == "rank") out |= kGrantRank;
+        else if (name == "assert") out |= kGrantAssert;
+        else return std::nullopt;
+        if (comma == std::string_view::npos) break;
+        at = comma + 1;
+    }
+    return out;
 }
 
 ProposalState ProposalStore::effective_state(const Proposal& p, std::string_view now) const {
@@ -542,7 +593,16 @@ std::expected<Decision, std::string> ProposalStore::decide(std::string_view prop
     if (!t.valid_until.empty() && t.to != ProposalState::Accepted) {
         return std::unexpected("valid_until applies only to an acceptance");
     }
-    Decision d{.to = t.to, .revision = p->revision + 1, .actor = t.actor, .op_id = t.op_id,
+    if (t.grants != 0 && t.to != ProposalState::Accepted) {
+        return std::unexpected("grants apply only to an acceptance");
+    }
+    if ((t.grants & ~kGrantAll) != 0) return std::unexpected("unknown grant");
+    const uint8_t grants = t.to == ProposalState::Accepted ? (t.grants ? t.grants : uint8_t{kGrantNavigate}) : uint8_t{0};
+    if ((grants & kGrantAssert) && t.evidence.empty()) {
+        return std::unexpected("an assert grant needs the reviewer's own evidence (--evidence): the witness paths that "
+                               "make two passages worth reading together cannot establish that one entails the other");
+    }
+    Decision d{.to = t.to, .grants = grants, .revision = p->revision + 1, .actor = t.actor, .op_id = t.op_id,
                .rationale = t.rationale, .evidence = t.evidence, .valid_until = t.valid_until,
                .at = now};
     if (auto w = append_line(decision_line(p->id, d)); !w) return std::unexpected(w.error());
@@ -921,7 +981,7 @@ accepted_overlay(const ArenaSession& s, uint64_t absolute, std::string_view now)
     std::vector<OverlayCandidate> cands;
     for (const auto& set : store->sets()) {
         for (const auto& p : set.proposals) {
-            if (store->effective_state(p, when) != ProposalState::Accepted) continue;
+            if (!(store->grants(p, when) & kGrantNavigate)) continue;  // ID-03: shown only when navigation is granted
             const auto u = s.node_of(p.a.entity);
             const auto v = s.node_of(p.b.entity);
             if (!u || !v) continue;
@@ -932,6 +992,18 @@ accepted_overlay(const ArenaSession& s, uint64_t absolute, std::string_view now)
         }
     }
     return select_overlay(g, std::move(cands), absolute);
+}
+
+std::vector<std::pair<EntityId, EntityId>>
+rank_granted_pairs(const ProposalStore& store, const IncarnationFn& incarnation, std::string_view now) {
+    std::vector<std::pair<EntityId, EntityId>> out;
+    for (const auto& set : store.sets())
+        for (const auto& p : set.proposals) {
+            if (!(store.grants(p, now) & kGrantRank)) continue;
+            if (incarnation(p.a.entity) != p.a.inc || incarnation(p.b.entity) != p.b.inc) continue;
+            out.emplace_back(p.a.entity, p.b.entity);
+        }
+    return out;
 }
 
 std::string proposal_json(const ProposalStore& store, const Proposal& p, std::string_view now) {
@@ -974,10 +1046,14 @@ std::string proposal_json(const ProposalStore& store, const Proposal& p, std::st
         for (const auto& e : d.evidence) w.value(e);
         w.end_array();
         w.key("valid_until"); w.value(d.valid_until);
+        if (d.to == ProposalState::Accepted) {
+            w.key("grants"); w.value(grant_names(d.grants));
+        }
         w.key("at");          w.value(d.at);
         w.end_object();
     }
     w.end_array();
+    w.key("grants"); w.value(grant_names(store.grants(p, now)));
     w.end_object();
     return w.take();
 }

@@ -322,6 +322,23 @@ struct Session::Impl {
     uint64_t generation = 0;
     systems::LineageIndex lineage;
     systems::EvidenceFamilies families;
+    /// ID-03: pairs of rows whose accepted proposal grants rank (a ranking
+    /// feature in rerank=approved), by row pair (low, high); loaded once.
+    std::optional<std::set<std::pair<uint32_t, uint32_t>>> rank_grants;
+
+    const std::set<std::pair<uint32_t, uint32_t>>& ranked_pairs() {
+        if (rank_grants) return *rank_grants;
+        rank_grants.emplace();
+        auto store = systems::load_proposals(s);
+        if (!store) return *rank_grants;
+        const std::string now = opt.clock ? opt.clock() : systems::utc_now();
+        for (const auto& [a, b] : systems::rank_granted_pairs(*store, systems::session_incarnations(s), now)) {
+            const auto u = s.node_of(a);
+            const auto v = s.node_of(b);
+            if (u && v) rank_grants->insert({std::min(*u, *v), std::max(*u, *v)});
+        }
+        return *rank_grants;
+    }
     systems::IncarnationFn inc;
     std::unordered_map<EntityId, uint32_t> node_of;
     std::vector<std::string> node_keys;          ///< Lazily filled
@@ -1848,6 +1865,10 @@ std::optional<std::string> Session::Impl::approved_arc(const core::Graph& g, uin
             return edge_key(u, v, e.type, back);
         }
     }
+    // An accepted proposal granted rank (ID-03) counts too; navigate or
+    // assert alone does not make it a ranking feature.
+    if (ranked_pairs().count({std::min(a, b), std::max(a, b)}))
+        return edge_key(std::min(a, b), std::max(a, b), core::EdgeType::Hallucinated, true);
     return std::nullopt;
 }
 
