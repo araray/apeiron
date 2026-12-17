@@ -44,7 +44,7 @@ Look for `Iterations: 37`. Adding `iterations=12` to the statement should produc
 | `ingest.chunk_overlap` | 64 | Prefer a value smaller than the shortest typical chunk |
 | `ingest.min_chunk_len` | 32 | Shortest chunk a whitespace break may produce. No chunk is ever dropped. |
 | `ingest.graph_k` | 10 | Index hits per passage when `ingest` builds the stored graph. Sessions (`cql`, `shell`, `tui`) load the stored edges and use this only to rebuild the graph of an arena without an edge store. |
-| `ingest.threads` | 1 | Worker threads for the parallel ingest stages. Values above 1 keep the arena content identical to a sequential run; clamped to hardware concurrency (16 at most). |
+| `ingest.threads` | 1 | Worker threads for the parallel ingest stages. Values above 1 keep the arena content identical to a sequential run; clamped to the engine's worker limit (see [Workers](#workers)). |
 
 `--dim` applies after the runtime fallback. A file provider takes its dimension from the file header. `APEIRON_EMBED_DIM` is a separate CMake setting for the typed C++ `VectorComponent`. It does not choose an embedding model or resize the blob vectors.
 
@@ -90,6 +90,12 @@ An attached HNSW index uses the persisted header. Rebuild into a fresh arena to 
 | `tui.refresh_rate_ms` | 16 | Dashboard redraw interval in milliseconds (`tui` and the shell's `:tui`) |
 
 `community.algorithm` defaults to `"louvain"`. Louvain is the only implementation. The CLI reserves `tui.braille_enabled` (true), `tui.color_mode` (`"truecolor"`), `dbscan.auto_epsilon_k` (5) and `dbscan.auto_epsilon_percentile` (0.9). Changing these keys currently has no effect on the CLI. Point-mode DBSCAN exposes its own C++ options.
+
+## Workers
+
+Every parallel section of the engine draws its helper threads from one process-wide budget (spec ARC-02). The sections are link scoring and prediction, the parallel map-reduce under sheaf consistency, and the ingest stages. The limit, the calling thread included, is the smaller of 8 and the process's CPU allowance, and never below 1. The allowance is the CPU affinity mask, bounded by a cgroup v2 `cpu.max` quota when one is set. The `APRN_WORKERS` environment variable (a whole number from 1 to 64) replaces the cap of 8; the allowance still bounds it. It is read once per process.
+
+The calling thread always works. A section that starts while others hold helpers, or inside another one, gets only what is left, at worst none, and then runs on its caller alone; a single request cannot multiply the pool. A `threads` setting (`ingest.threads`, or a prediction's or sheaf check's worker count) asks for at most that many workers, and 0 where accepted asks for the limit. No result depends on the number of workers: sections merge by stable key or in unit order.
 
 ## Plugins
 
