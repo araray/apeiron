@@ -100,6 +100,9 @@
         },
         {
           "$ref": "#/$defs/packet"
+        },
+        {
+          "$ref": "#/$defs/reranked"
         }
       ]
     }
@@ -1382,6 +1385,9 @@
             },
             {
               "$ref": "#/$defs/packet"
+            },
+            {
+              "$ref": "#/$defs/reranked"
             }
           ]
         }
@@ -2665,6 +2671,189 @@
         "replay": {
           "type": "string",
           "pattern": "^replay:[0-9a-f]{64}$"
+        }
+      }
+    },
+    "reranked": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "receipt",
+        "bypass",
+        "reason",
+        "rows",
+        "candidate_count"
+      ],
+      "properties": {
+        "kind": {
+          "const": "reranked"
+        },
+        "receipt": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "upstream",
+            "candidates",
+            "snapshot",
+            "resolved",
+            "missing",
+            "stale"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^receipt:[0-9a-f]{64}$"
+            },
+            "upstream": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "candidates": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 1000,
+              "items": {
+                "type": "string",
+                "pattern": "^passage:[0-9a-f]{64}$"
+              }
+            },
+            "snapshot": {
+              "type": "string",
+              "pattern": "^snapshot:"
+            },
+            "resolved": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "missing": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^passage:[0-9a-f]{64}$"
+              }
+            },
+            "stale": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^passage:[0-9a-f]{64}$"
+              }
+            }
+          }
+        },
+        "bypass": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "passage_id",
+              "rank",
+              "origin",
+              "upstream_rank",
+              "score",
+              "score_kind",
+              "channel_ranks",
+              "citations",
+              "witnesses"
+            ],
+            "properties": {
+              "passage_id": {
+                "type": "string",
+                "pattern": "^passage:[0-9a-f]{64}$"
+              },
+              "rank": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "origin": {
+                "enum": [
+                  "upstream",
+                  "expansion"
+                ]
+              },
+              "upstream_rank": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1
+              },
+              "score": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "score_kind": {
+                "enum": [
+                  "rrf",
+                  "upstream"
+                ]
+              },
+              "channel_ranks": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "upstream",
+                  "dense",
+                  "lexical"
+                ],
+                "properties": {
+                  "upstream": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 1
+                  },
+                  "dense": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 1
+                  },
+                  "lexical": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 1
+                  }
+                }
+              },
+              "citations": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/span"
+                }
+              },
+              "witnesses": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/key"
+                }
+              }
+            }
+          }
+        },
+        "candidate_count": {
+          "type": "integer",
+          "minimum": 1
         }
       }
     }

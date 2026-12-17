@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <set>
 
 namespace apeiron::query::cql2 {
 
@@ -149,6 +150,26 @@ std::vector<StatementSpec> build_registry() {
         "An evidence packet for a question (recipe aprn.pack/1): a facet cover, an optional counterexample and "
         "context by utility per token, with locators, reasons, omissions and missing facets, never above the "
         "token cap.");
+    add("RERANK", "RERANK string options [AS name]", "reranked", "read",
+        {typed_opt("candidates", OptType::Text,
+                   "an upstream ranked list (required): passage keys, best first, separated by commas"),
+         typed_opt("upstream", OptType::Text, "the upstream system's revision, recorded in the receipt"),
+         uint_opt("k", 1, kMaxK, "10", "rows to return"),
+         num_opt("weight", 0, 100, "1", "weight of the upstream order in the fusion; 0 ranks by the channels alone"),
+         uint_opt("expand", 0, 128, "0", "graph expansion budget: most passages added from the candidates' links"),
+         enum_opt("mode",
+                  {{"dense", true, "the dense channel"},
+                   {"lexical", true, "BM25; needs no encoder"},
+                   {"hybrid", true, "both channels"}},
+                  "hybrid", "the channels fused with the upstream order"),
+         enum_opt("sources",
+                  {{"check", true, "read each cited source file back; a changed or missing one is drift"},
+                   {"skip", true, "trust the recorded digests"}},
+                  "check", "whether candidates' source files are read back")},
+        "Rerank an upstream system's ranked candidates (INT-01): the upstream order fused with this engine's "
+        "channels, with a receipt binding the upstream revision and order to this generation, an optional graph "
+        "expansion under its own budget, and the upstream order returned unchanged when a candidate is missing "
+        "or stale here.");
     add("PATHFIND", "PATHFIND node TO node options [AS name]", "path", "compute",
         {enum_opt("mode",
                   {{"shortest", true, "least total length"},
@@ -678,6 +699,32 @@ std::optional<Diagnostic> validate(const Statement& s, Checked& out) {
                 }
                 if (count > 32)
                     return diag("RANGE", "validate", "at most 32 facets", f->second.span, "32 aspects or fewer");
+            }
+        }
+        if (o.op == Op::Rerank) {
+            const auto c = out.options.find("candidates");
+            if (c == out.options.end())
+                return diag("REQUIRED", "validate", "RERANK needs candidates=, the upstream ranked list", o.span,
+                            "candidates=\"passage:<64 hex>,...\"");
+            std::set<std::string> seen;
+            std::size_t start = 0;
+            const std::string& t = c->second.text;
+            while (true) {
+                const auto comma = t.find(',', start);
+                std::string piece = t.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+                const auto a = piece.find_first_not_of(" \t");
+                const auto b = piece.find_last_not_of(" \t");
+                piece = a == std::string::npos ? std::string() : piece.substr(a, b - a + 1);
+                if (!piece.starts_with("passage:") || !passage_key(piece))
+                    return diag("TYPE", "validate", "candidate '" + piece + "' is not a passage key", c->second.span,
+                                "\"passage:<64 hex>,passage:<64 hex>\", best first");
+                if (!seen.insert(piece).second)
+                    return diag("TYPE", "validate", "candidate " + piece + " is repeated", c->second.span,
+                                "each passage once");
+                if (seen.size() > 1000)
+                    return diag("RANGE", "validate", "at most 1000 candidates", c->second.span, "1000 or fewer");
+                if (comma == std::string::npos) break;
+                start = comma + 1;
             }
         }
         if (o.op == Op::Predict) {

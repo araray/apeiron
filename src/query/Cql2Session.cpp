@@ -548,6 +548,7 @@ struct Session::Impl {
     };
     std::expected<void, Failure> exec_explore(Exec& x);
     std::expected<void, Failure> exec_packet(Exec& x);
+    std::expected<void, Failure> exec_rerank(Exec& x);
     /// RET-02 provisional ceilings.
     static constexpr std::size_t kExploreSeeds = 8;
     static constexpr std::size_t kExplorePerSeedStep = 16;
@@ -1309,6 +1310,265 @@ std::expected<void, Failure> Session::Impl::exec_packet(Exec& x) {
     x.out.variant = "packet";
     x.text << "  " << segment_tokens << " of " << evidence << " evidence tokens (" << systems::packet_tokenizer_id(tok)
            << "), " << sel.omissions.size() << " omitted, " << sel.missing.size() << " facet(s) missing\n";
+    return {};
+}
+
+std::expected<void, Failure> Session::Impl::exec_rerank(Exec& x) {
+    // INT-01: an upstream system's ranked list, reranked by fusing its order
+    // with this engine's channels. A receipt binds the upstream revision and
+    // order to this generation; on drift (a candidate this scope does not
+    // hold, or whose text changed) the upstream order is returned unchanged.
+    if (auto r = pin_view(x, false); !r) return r;
+    auto& ctx = s.executor_context();
+    const uint64_t k = uint_opt(x, "k", 10);
+    const uint64_t expand = uint_opt(x, "expand", 0);
+    const double weight = option(x, "weight") ? option(x, "weight")->number : 1.0;
+    const std::string mode = text_opt(x, "mode", "hybrid");
+    const std::optional<std::string> upstream =
+        option(x, "upstream") ? std::optional<std::string>(text_opt(x, "upstream")) : std::nullopt;
+    std::vector<std::string> ids;
+    {
+        std::stringstream in(text_opt(x, "candidates"));
+        for (std::string piece; std::getline(in, piece, ',');) {
+            const auto a = piece.find_first_not_of(" \t");
+            const auto b = piece.find_last_not_of(" \t");
+            ids.push_back(piece.substr(a, b - a + 1));
+        }
+    }
+    const core::Graph& g = *x.g;
+    const auto tie_less = [this](uint32_t a, uint32_t b) { return node_key(a) < node_key(b); };
+
+    // The receipt: what was asked, against which generation.
+    core::FramedDigest rd("aprn/rerank-receipt/1");
+    rd.bytes(upstream.value_or(""));
+    rd.u64(upstream ? 1 : 0);
+    rd.u64(ids.size());
+    for (const auto& id : ids) rd.bytes(id);
+    rd.bytes(corpus_key);
+    rd.bytes(head_of(x.branch));
+    rd.bytes(x.branch);
+    const std::string receipt = "receipt:" + core::to_hex(rd.finish());
+
+    std::vector<uint32_t> nodes;  // resolved, in upstream order
+    std::vector<std::string> missing, stale;
+    const bool check_sources = text_opt(x, "sources", "check") == "check";
+    std::map<std::string, std::string> source_checked;  // source stream → check
+    for (const auto& id : ids) {
+        if (x.control.check() != core::StopReason::None) return std::unexpected(stop_failure(x.control.check(), "RERANK"));
+        auto n = resolve_text(id, true, std::nullopt);
+        if (!n || *n >= g.num_nodes() || x.masked.count(*n)) {
+            missing.push_back(id);
+            continue;
+        }
+        const EntityId e = base->node_entity(*n);
+        const std::string text(s.get_text(*n));
+        const auto cite = systems::cite(lineage, e, text);
+        std::string check = "unchecked";
+        if (check_sources && cite.status == systems::Citation::Status::Verified && cite.source &&
+            !cite.source->label.empty()) {
+            const std::string skey = cite.source->sha256 + "\n" + cite.source->label;
+            auto it = source_checked.find(skey);
+            if (it == source_checked.end())
+                it = source_checked.emplace(skey, systems::cite(lineage, e, text, true).source_check).first;
+            check = it->second;
+        }
+        if (cite.status == systems::Citation::Status::Stale || check == "changed" || check == "missing") {
+            stale.push_back(id);
+            continue;
+        }
+        nodes.push_back(*n);
+    }
+    const bool bypass = !missing.empty() || !stale.empty();
+    std::string reason;
+    if (bypass) {
+        reason = std::to_string(missing.size()) + " candidate(s) not in this scope, " + std::to_string(stale.size()) +
+                 " changed since the upstream ranked them";
+        x.status = "DEGRADED";
+        x.warnings.push_back("BYPASS: " + reason + "; the upstream order is returned unchanged");
+        x.trail.push_back("receipt: drift since the upstream ranked, adapter bypassed (" + reason + ")");
+    }
+
+    // Channels over the candidates.
+    std::string dense_unavailable;
+    std::vector<float> q;
+    if (!bypass && mode != "lexical") {
+        if (!ctx.embed_text || ctx.embed_dim == 0) {
+            dense_unavailable = ctx.embed_unavailable.empty() ? std::string("no query encoder is configured (pass --embed-cmd)")
+                                                              : "encoder_unavailable: " + ctx.embed_unavailable;
+        } else {
+            q.assign(ctx.embed_dim, 0.0f);
+            if (!ctx.embed_text(x.o->text, q)) dense_unavailable = "the encoder failed on the query text";
+        }
+        if (!dense_unavailable.empty() && mode == "dense")
+            return std::unexpected(fail("UNAVAILABLE", dense_unavailable, x.o->text_span));
+        if (!dense_unavailable.empty()) {
+            x.status = "DEGRADED";
+            x.warnings.push_back("DEGRADED: the dense channel is unavailable (" + dense_unavailable +
+                                 "); fused with the lexical channel alone");
+        }
+    }
+    const bool dense_on = !bypass && mode != "lexical" && dense_unavailable.empty();
+    const bool lexical_on = !bypass && mode != "dense";
+    const auto metric = s.hnsw().metric();
+    std::unordered_map<uint32_t, double> distance, bm25;
+    const auto eligible = [&x, &g](uint32_t n) { return n < g.num_nodes() && x.masked.count(n) == 0; };
+    if (lexical_on)
+        for (const auto& h : lexical_index().search(x.o->text, eligible, nullptr)) bm25.emplace(h.doc, h.score);
+    const auto measure = [&](uint32_t n) {
+        if (!dense_on || distance.count(n)) return;
+        if (const float* v = s.get_node_vector(n))
+            distance.emplace(n, static_cast<double>(core::simd::distance(q.data(), v, q.size(), metric)));
+    };
+    const auto channel_order = [&](const std::vector<uint32_t>& pool, bool dense) {
+        std::vector<uint32_t> out;
+        for (const uint32_t n : pool)
+            if (dense ? distance.count(n) > 0 : bm25.count(n) > 0) out.push_back(n);
+        std::sort(out.begin(), out.end(), [&](uint32_t a, uint32_t b) {
+            if (dense) return distance.at(a) != distance.at(b) ? distance.at(a) < distance.at(b) : tie_less(a, b);
+            return bm25.at(a) != bm25.at(b) ? bm25.at(a) > bm25.at(b) : tie_less(a, b);
+        });
+        return out;
+    };
+    for (const uint32_t n : nodes) measure(n);
+
+    struct Row {
+        uint32_t node;
+        std::string id;
+        std::string origin;
+        std::optional<uint32_t> upstream_rank;
+        std::optional<double> score;
+        std::array<std::optional<uint32_t>, 3> ranks;  // upstream, dense, lexical
+        std::vector<std::string> witnesses;
+    };
+    std::vector<Row> rows;
+    if (bypass) {
+        for (std::size_t i = 0; i < ids.size() && rows.size() < k; ++i)
+            rows.push_back({UINT32_MAX, ids[i], "upstream", static_cast<uint32_t>(i + 1), std::nullopt,
+                            {static_cast<uint32_t>(i + 1), std::nullopt, std::nullopt}, {}});
+    } else {
+        std::vector<systems::FusionChannel> ch;
+        ch.push_back({"upstream", weight, nodes});
+        if (dense_on) ch.push_back({"dense", 1.0, channel_order(nodes, true)});
+        if (lexical_on) ch.push_back({"lexical", 1.0, channel_order(nodes, false)});
+        std::map<uint32_t, uint32_t> up_rank;
+        for (uint32_t i = 0; i < nodes.size(); ++i) up_rank.emplace(nodes[i], i + 1);
+        for (const auto& h : systems::reciprocal_rank_fusion(ch, tie_less)) {
+            if (rows.size() == k) break;
+            Row r{h.doc, node_key(h.doc), "upstream", up_rank.at(h.doc), h.score, {}, {}};
+            for (std::size_t c = 0; c < ch.size(); ++c) {
+                const std::size_t slot = ch[c].name == "upstream" ? 0 : ch[c].name == "dense" ? 1 : 2;
+                if (h.ranks[c]) r.ranks[slot] = static_cast<uint32_t>(*h.ranks[c]);
+            }
+            rows.push_back(std::move(r));
+        }
+        std::string recipe = "fusion: weighted reciprocal rank fusion, F = sum w/(60 + rank), channels upstream (weight " +
+                             util::json_number(weight) + ")";
+        for (std::size_t c = 1; c < ch.size(); ++c) recipe += ", " + ch[c].name + " (weight 1)";
+        x.trail.push_back(recipe + " over the " + std::to_string(nodes.size()) + " upstream candidates");
+
+        // Expansion: a separate budget of passages reached from the kept rows.
+        if (expand > 0 && !rows.empty()) {
+            std::vector<uint32_t> seeds;
+            for (const auto& r : rows) seeds.push_back(r.node);
+            const std::set<uint32_t> listed(nodes.begin(), nodes.end());
+            const auto ex = systems::expand_links(
+                g, seeds, 1, kExplorePerSeedStep, expand,
+                [&](uint32_t n) { return eligible(n) && !listed.count(n); }, tie_less,
+                [&x] { return x.control.check() != core::StopReason::None; });
+            if (ex.stopped) return std::unexpected(stop_failure(x.control.check(), "RERANK"));
+            std::vector<uint32_t> added;
+            for (const uint32_t n : ex.added) {
+                measure(n);
+                if ((dense_on && distance.count(n)) || (lexical_on && bm25.count(n))) added.push_back(n);
+            }
+            std::vector<systems::FusionChannel> ech;
+            if (dense_on) ech.push_back({"dense", 1.0, channel_order(added, true)});
+            if (lexical_on) ech.push_back({"lexical", 1.0, channel_order(added, false)});
+            for (const auto& h : systems::reciprocal_rank_fusion(ech, tie_less)) {
+                Row r{h.doc, node_key(h.doc), "expansion", std::nullopt, h.score, {}, {}};
+                for (std::size_t c = 0; c < ech.size(); ++c) {
+                    const std::size_t slot = ech[c].name == "dense" ? 1 : 2;
+                    if (h.ranks[c]) r.ranks[slot] = static_cast<uint32_t>(*h.ranks[c]);
+                }
+                for (const auto& st : systems::route_steps(g, ex.path_to(h.doc)))
+                    r.witnesses.push_back(edge_key(st.source, st.target, st.type, st.symmetric));
+                rows.push_back(std::move(r));
+            }
+            x.trail.push_back("expansion: one hop over the branch graph's visible links from the " +
+                              std::to_string(seeds.size()) + " kept rows, at most " + std::to_string(expand) +
+                              " additions (its own budget), " + std::to_string(ex.added.size()) + " reached, " +
+                              std::to_string(added.size()) + " with direct relevance kept after the reranked rows");
+        }
+    }
+
+    JsonWriter w;
+    w.begin_object();
+    w.key("kind"); w.value("reranked");
+    w.key("receipt");
+    w.begin_object();
+    w.key("id"); w.value(receipt);
+    w.key("upstream");
+    if (upstream) w.value(*upstream); else w.null_value();
+    w.key("candidates");
+    w.begin_array();
+    for (const auto& id : ids) w.value(id);
+    w.end_array();
+    w.key("snapshot"); w.value("snapshot:" + head_of(x.branch));
+    w.key("resolved"); w.value(static_cast<uint64_t>(nodes.size()));
+    w.key("missing");
+    w.begin_array();
+    for (const auto& id : missing) w.value(id);
+    w.end_array();
+    w.key("stale");
+    w.begin_array();
+    for (const auto& id : stale) w.value(id);
+    w.end_array();
+    w.end_object();
+    w.key("bypass"); w.value(bypass);
+    w.key("reason");
+    if (bypass) w.value(reason); else w.null_value();
+    w.key("rows");
+    w.begin_array();
+    uint32_t rank = 0;
+    for (const auto& r : rows) {
+        ++rank;
+        w.begin_object();
+        w.key("passage_id"); w.value(r.id);
+        w.key("rank"); w.value(rank);
+        w.key("origin"); w.value(r.origin);
+        w.key("upstream_rank");
+        if (r.upstream_rank) w.value(*r.upstream_rank); else w.null_value();
+        w.key("score");
+        if (r.score) w.value(*r.score); else w.null_value();
+        w.key("score_kind"); w.value(r.score ? "rrf" : "upstream");
+        w.key("channel_ranks");
+        w.begin_object();
+        const char* names[] = {"upstream", "dense", "lexical"};
+        for (std::size_t c = 0; c < 3; ++c) {
+            w.key(names[c]);
+            if (r.ranks[c]) w.value(*r.ranks[c]); else w.null_value();
+        }
+        w.end_object();
+        w.key("citations");
+        if (r.node == UINT32_MAX) {
+            w.begin_array();
+            w.end_array();
+        } else {
+            write_hit_citations(w, r.node);
+        }
+        w.key("witnesses");
+        w.begin_array();
+        for (const auto& e : r.witnesses) w.value(e);
+        w.end_array();
+        w.end_object();
+        x.text << "  " << rank << ". " << r.id.substr(0, 24) << "  " << r.origin
+               << (r.upstream_rank ? "  upstream " + std::to_string(*r.upstream_rank) : std::string()) << "\n";
+    }
+    w.end_array();
+    w.key("candidate_count"); w.value(static_cast<uint64_t>(ids.size()));
+    w.end_object();
+    x.result = w.take();
+    x.out.variant = "reranked";
     return {};
 }
 
@@ -2539,6 +2799,7 @@ std::expected<void, Failure> Session::Impl::run_query(Exec& x) {
     case Op::Select: return exec_select(x);
     case Op::Explore: return exec_explore(x);
     case Op::Packet: return exec_packet(x);
+    case Op::Rerank: return exec_rerank(x);
     }
     return std::unexpected(fail("UNSUPPORTED", std::string(op_name(x.o->op)) + " is not implemented", x.o->span, "plan"));
 }

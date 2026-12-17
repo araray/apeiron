@@ -237,6 +237,32 @@ def semantics(record):
         assert r["larger_budget"] is None or r["larger_budget"] > b["evidence"]
         over = any(m["reason"] == "over_budget" for m in r["missing"])
         assert not over or r["larger_budget"] is not None
+    elif kind == "reranked":
+        rc = r["receipt"]
+        assert len(set(rc["candidates"])) == len(rc["candidates"])
+        assert r["candidate_count"] == len(rc["candidates"])
+        assert rc["resolved"] + len(rc["missing"]) + len(rc["stale"]) == len(rc["candidates"])
+        assert set(rc["missing"]) | set(rc["stale"]) <= set(rc["candidates"])
+        assert r["bypass"] == bool(rc["missing"] or rc["stale"]) == (r["reason"] is not None)
+        rows = r["rows"]
+        assert [x["rank"] for x in rows] == list(range(1, len(rows) + 1))
+        keys = [x["passage_id"] for x in rows]
+        assert len(set(keys)) == len(keys)
+        seen_expansion = False
+        for x in rows:
+            assert (x["origin"] == "upstream") == (x["upstream_rank"] is not None)
+            assert x["channel_ranks"]["upstream"] == x["upstream_rank"]
+            assert (x["score"] is None) == (x["score_kind"] == "upstream")
+            if x["origin"] == "upstream":
+                assert not seen_expansion, "an upstream row after the expansion"
+                assert rc["candidates"][x["upstream_rank"] - 1] == x["passage_id"]
+                assert not x["witnesses"]
+            else:
+                seen_expansion = True
+                assert x["passage_id"] not in rc["candidates"] and x["witnesses"]
+        if r["bypass"]:
+            assert keys == rc["candidates"][: len(keys)], "a bypass returns the upstream order unchanged"
+            assert all(x["score"] is None and x["origin"] == "upstream" for x in rows)
     elif kind == "error":
         assert (r["begin"] is None) == (r["end"] is None)
         assert r["begin"] is None or r["begin"] <= r["end"]
