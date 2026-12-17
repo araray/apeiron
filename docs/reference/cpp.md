@@ -224,7 +224,7 @@ if (auto done = journal->commit(arena); !done) report(done.error());
 - `keys`: field names repeated in every node and edge record;
 - `header`.
 
-Nothing is written or reduced; the export stays lossless. Profile a snapshot this way before trimming any of its detail.
+Nothing is written or reduced; the export stays lossless. Profile a snapshot this way before trimming any of its detail. `GraphSnapshot::adopt_layout(reference)` keeps an earlier snapshot's coordinates for the nodes the two share. Any other node goes to its placed neighbours' centroid. It returns how many nodes it kept. `from_session` applies it when `Results::layout_reference` is set, and EXPORT SNAPSHOT `layout_from` sets it.
 
 ```cpp
 const auto p = snapshot.byte_profile();

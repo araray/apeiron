@@ -321,7 +321,23 @@ When the requested result cannot be exported, the statement fails and writes not
 - The graph changed since it ran: status `stale`, with a hint to run it again.
 - The barcode is not complete (`truncated`, `h1_refused` or `stopped`): status `unavailable`.
 
-An empty or partial array would otherwise read as a computed result. Alongside the optional blocks, the file always carries the session's recent event history — a bounded window — so the viewer's replay timeline is populated from load.
+An empty or partial array would otherwise read as a computed result.
+
+`layout_from="earlier.aprn-snap"` keeps an earlier snapshot's coordinates, so two exports compared side by side line up:
+
+- Every node the two share takes its earlier position exactly.
+- A new node is placed at the centroid of its already placed neighbours, in ascending id.
+- A node with none keeps its fresh position.
+
+The message reports how many nodes kept their coordinates. The earlier file may be MessagePack or JSON (a `.json` path). `layout_from` needs `layout=true`. An unreadable file is refused with status `unavailable`, and nothing is written.
+
+```sql
+EXPORT SNAPSHOT INTO "before.aprn-snap"
+-- … link, insert or branch …
+EXPORT SNAPSHOT INTO "after.aprn-snap" layout_from="before.aprn-snap"
+```
+
+Alongside the optional blocks, the file always carries the session's recent event history — a bounded window — so the viewer's replay timeline is populated from load.
 
 The statement reads the session and writes only its target file, so it needs no `--write`. It does need an arena session behind the executor's snapshot hook: without one — the C ABI surface, graph-only contexts — it fails with `Snapshot export unavailable in this context: EXPORT SNAPSHOT requires a live arena session`. With a hook bound, the hook's own message reports the outcome, so a path that cannot open fails honestly.
 
