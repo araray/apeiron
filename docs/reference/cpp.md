@@ -212,6 +212,25 @@ if (!my_write(arena)) { (void)journal->rollback(arena); return; }
 if (auto done = journal->commit(arena); !done) report(done.error());
 ```
 
+`GraphSnapshot::byte_profile()` reports where the bytes of a snapshot's MessagePack image go, as counted by the writer while it packs. The parts sum exactly to `total`, the image size:
+
+- `geometry`: node positions;
+- `embeddings`;
+- `text`: labels, snippets and the arena path;
+- `history`: the event log, stream id and history range;
+- `node_fields`: ids, communities, scores and degrees;
+- `edges`;
+- `analysis`: barcodes, sheaf diagnostics and the Mapper skeleton;
+- `keys`: field names repeated in every node and edge record;
+- `header`.
+
+Nothing is written or reduced; the export stays lossless. Profile a snapshot this way before trimming any of its detail.
+
+```cpp
+const auto p = snapshot.byte_profile();
+std::cout << p.keys << " of " << p.total << " bytes are field names\n";
+```
+
 ## Curation
 
 The free functions in [systems/Curation.hpp](../../include/apeiron/systems/Curation.hpp) curate an open, writable session. Each mutator returns `CurationResult`, a `std::expected<std::string, std::string>` holding a human-readable summary or an error. The read helpers return plain values: `get_tags` and `get_notes` a `std::vector<std::string>`, `read_meta` a `std::optional<std::string>`. A read-only session refuses every mutation with an error.

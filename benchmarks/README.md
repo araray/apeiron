@@ -93,7 +93,15 @@ format stores every node as a msgpack map with 9 string keys (~68 B of
 key bytes per node before any content), so a 10K-node snapshot with ring
 edges lands around 2 MB — the file-size miss is format overhead, not I/O
 cost; a compact array-based encoding is the lever if the target must be
-met.
+met. The row also reports `GraphSnapshot::byte_profile()`, the writer's
+own count of where the bytes go, as KB per part:
+
+- `keys-KB`: field names repeated in every node and edge record;
+- `text-KB`: labels, snippets and the arena path;
+- `geometry-KB`, `embeddings-KB`, `history-KB` and `edges-KB`;
+- `other-KB`: ids, communities, scores, degrees, analysis results and the header.
+
+At 10K nodes the keys are about two thirds of the image.
 
 **ipc** — framed EdgeDelta throughput over an in-process
 UnixSocketServer ↔ IpcClient loopback (target > 10,000 messages/s): the
@@ -217,5 +225,6 @@ every run regenerates; trust that file when the two differ.
   IS met with a ~3.9× margin. The standalone ForceLayoutBH engine is
   merged but not yet benchmarked (see the layout note above).
 - **Not met, format property**: snapshot file size (1698 KB vs < 1 MB) —
-  msgpack map-key overhead per node (see the snapshot note above), not I/O
+  msgpack map-key overhead per record (1113 KB of field names by the byte
+  profile; text 301 KB, edge values 146 KB), not I/O
   cost; write/read timings are comfortably inside their targets.
