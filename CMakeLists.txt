@@ -704,6 +704,7 @@ if(BUILD_TESTING)
         tests/test_filter.cpp
         tests/test_bundle.cpp
         tests/test_workers.cpp
+        tests/test_metrics.cpp
         tests/test_write_journal.cpp
         tests/test_ingest_checkpoints.cpp
         tests/test_lexical.cpp

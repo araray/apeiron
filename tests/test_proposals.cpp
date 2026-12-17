@@ -5,6 +5,7 @@
 // ============================================================================
 
 #include "apeiron/Apeiron.hpp"
+#include "apeiron/core/Metrics.hpp"
 #include "apeiron/query/Cql2Session.hpp"
 #include "apeiron/query/Executor.hpp"
 #include "apeiron/systems/Assertions.hpp"
@@ -1107,4 +1108,32 @@ TEST_F(ProposalTest, RankMakesAnAcceptanceARankingFeatureAndAssertShowsItInRelat
     }
     std::tie(rc, out) = apeiron::test::run_aprn(rel);
     if (rc != -1) EXPECT_NE(out.find("\"reviewed_assertions\":[]"), std::string::npos) << out;  // rank does not assert
+}
+
+// Operational signal aprn_proposal_decisions_total: one count per decision
+// call, by outcome.
+TEST_F(ProposalTest, EveryDecisionIsCountedByItsOutcome) {
+    auto s = open();
+    auto rep = propose(*s, ch3());
+    ASSERT_TRUE(rep.has_value());
+    const std::string id = about(*rep->set, ent_[0], ent_[1])->id;
+    core::metrics_reset();
+    auto start = to(ProposalState::InReview);
+    start.op_id = "op-a";
+    ASSERT_TRUE(review(*s, id, start).has_value());
+    ASSERT_TRUE(review(*s, id, start).has_value());  // a retry of the same operation
+    auto stale = to(ProposalState::Accepted, "a reading");
+    stale.expected_revision = 0;
+    EXPECT_FALSE(review(*s, id, stale).has_value());
+    EXPECT_FALSE(review(*s, id, to(ProposalState::Accepted)).has_value());  // no reason
+    ASSERT_TRUE(review(*s, id, to(ProposalState::Accepted, "a reading")).has_value());
+    const auto n = [](const char* reason) {
+        return core::metric_counter("aprn_proposal_decisions_total", {{"reason", reason}});
+    };
+    EXPECT_EQ(n("in_review"), 1u);
+    EXPECT_EQ(n("duplicate"), 1u);
+    EXPECT_EQ(n("stale"), 1u);
+    EXPECT_EQ(n("refused"), 1u);
+    EXPECT_EQ(n("accepted"), 1u);
+    core::metrics_reset();
 }
