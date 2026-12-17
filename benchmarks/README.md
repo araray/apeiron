@@ -27,7 +27,7 @@ aprn_bench [--threads N] [--hnsw-1m] [--filter NAME] [--quick] [--out PATH]
 |---|---|
 | `--threads N` | Worker threads for the threaded CH scan. Default: auto = `min(16, hardware_concurrency)`. The `APRN_BENCH_THREADS` environment variable is honored when the flag is absent. |
 | `--hnsw-1m` | Also run the optional 1M-vector HNSW scenario (see "The 1M scenario" below). |
-| `--filter NAME` | Run only scenarios whose name contains `NAME` (`hnsw`, `ingest`, `ch`, `render`, `layout`, `louvain`, `snapshot`, `ipc`). |
+| `--filter NAME` | Run only scenarios whose name contains `NAME` (`hnsw`, `ingest`, `ch`, `render`, `frame`, `layout`, `louvain`, `snapshot`, `ipc`). |
 | `--quick` | Reduced sizes for a fast smoke pass. The quick CH scenario chooses its own worker count. Consult the row’s `threads` metric even when the report header shows a requested count. |
 | `--out PATH` | Report output path (default `benchmarks/BENCHMARKS.md`). |
 
@@ -59,6 +59,13 @@ candidates evaluated, proposals emitted, wall time, speedup, and a
 (240×160 dots) of a 10K-node force layout, 300 frames after a warmup frame
 that computes the layout. Reports ms/frame and fps, and checks the 60 FPS
 target.
+
+**frame** — input-to-paint over the complete path (spec UX-02), which **render** leaves out: each input is timed from the input to the frame's last byte written to a descriptor (`/dev/null`, standing in for the terminal), on the same 10K-node graph and 120×40-cell canvas. Three rows:
+- `navigate` — 200 inputs that move the selection; no layout work.
+- `edit` — 5 inputs that each add one relation and publish the graph to the view, which relaxes the layout from the shown positions (`TuiApp::update_graph`).
+- `relayout` — the same 5 edits laid out from scratch (`set_graph`), for comparison.
+
+Each row reports p50, p95 and maximum milliseconds per input and the mean per stage: input or layout, raster (draw and UTF-8 encode) and write. `navigate` checks p95 against the 60 FPS frame budget. Publishing is a pointer swap; the layout stage holds the rest of an edit's cost.
 
 **layout** — force-directed layout ms/iteration on the §9.3 rows: exact
 O(N²) repulsion at 1K nodes (target < 10 ms/iter) and the Barnes-Hut
