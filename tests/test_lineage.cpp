@@ -38,6 +38,7 @@
 #include <random>
 #include <set>
 #include <span>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -1007,4 +1008,131 @@ TEST(LineageRederive, MarkdownAndHtmlStreamsAreReExtractedAndCompared)
         EXPECT_EQ(check(), "missing");
         EXPECT_EQ(systems::cite(index, 0, "x", false).source_check, "unchecked");
     }
+}
+
+// ---- Row sources under --check-source (ID-02; "Still open" item) -----------
+
+namespace {
+
+/// Ingest `file` (a row format) into a fresh arena; per entity, the cited
+/// record key and its check, as "key=check".
+struct RowArena {
+    TempFile arena{".aprn"};
+    std::vector<EntityId> ids;
+
+    void ingest(const std::filesystem::path& file, systems::InputFormat fmt) {
+        auto docs = systems::read_structured_documents(file, fmt);
+        ASSERT_TRUE(docs.has_value()) << docs.error();
+        core::ArenaOptions opts;
+        opts.path = arena.path();
+        opts.size_mb = 8;
+        opts.entity_capacity = 1024;
+        core::HyperArena a(opts);
+        systems::IngestConfig cfg;
+        cfg.hnsw.dim = kDim;
+        systems::IngestPipeline pipeline(a, std::make_unique<systems::StubEmbeddingProvider>(kDim, 1), cfg);
+        auto r = pipeline.ingest_structured(*docs);
+        ASSERT_TRUE(r.has_value()) << r.error();
+        ids = pipeline.run_entity_ids();
+    }
+
+    std::vector<std::string> checks() const {
+        const auto index = systems::LineageIndex::load(arena.path());
+        std::vector<std::string> out;
+        for (const auto id : ids) {
+            const auto c = systems::cite(index, id, "", true);
+            out.push_back((c.source ? c.source->record : std::string("?")) + "=" + c.source_check);
+        }
+        return out;
+    }
+};
+
+}  // namespace
+
+TEST(RowSourceCheck, JsonlRowsAreKeyedByLineAndCheckedOneByOne)
+{
+    TempFile f(".jsonl");
+    std::ofstream(f.path()) << R"({"text":"the river gauge read high at dawn","year":2020})" "\n"
+                               "\n"
+                               R"({"text":"salt marsh survey notes from the north shore","year":2021})" "\n"
+                               R"({"text":"glacier melt measured at the lower station","year":2022})" "\n";
+    RowArena ra;
+    ra.ingest(f.path(), systems::InputFormat::JSONL);
+    ASSERT_EQ(ra.ids.size(), 3u);
+    EXPECT_EQ(ra.checks(), (std::vector<std::string>{"line 1=matches", "line 3=matches", "line 4=matches"}));
+    {
+        // Blank lines are not records.
+        auto recs = systems::source_records(f.path(), systems::InputFormat::JSONL);
+        ASSERT_TRUE(recs.has_value());
+        std::vector<std::string> keys;
+        for (const auto& r : *recs) keys.push_back(r.key);
+        EXPECT_EQ(keys, (std::vector<std::string>{"line 1", "line 3", "line 4"}));
+    }
+
+    // Only the edited record changes, also when only a field changes.
+    std::ofstream(f.path()) << R"({"text":"the river gauge read high at dawn","year":2020})" "\n"
+                               "\n"
+                               R"({"text":"salt marsh survey notes from the north shore","year":2026})" "\n"
+                               R"({"text":"glacier melt measured at the lower station","year":2022})" "\n";
+    EXPECT_EQ(ra.checks(), (std::vector<std::string>{"line 1=matches", "line 3=changed", "line 4=matches"}));
+
+    // A record that is gone is changed; the whole file gone is missing.
+    std::ofstream(f.path()) << R"({"text":"the river gauge read high at dawn","year":2020})" "\n";
+    EXPECT_EQ(ra.checks(), (std::vector<std::string>{"line 1=matches", "line 3=changed", "line 4=changed"}));
+    std::filesystem::remove(f.path());
+    EXPECT_EQ(ra.checks(), (std::vector<std::string>{"line 1=missing", "line 3=missing", "line 4=missing"}));
+}
+
+TEST(RowSourceCheck, CsvRowsIncludeTheHeaderSoARenamedColumnChangesEveryRow)
+{
+    TempFile f(".csv");
+    const auto write = [&](const std::string& header, const std::string& second) {
+        std::ofstream(f.path()) << header << "\n"
+                                << "the river gauge read high at dawn,north\n"
+                                << second << "\n";
+    };
+    write("text,site", "glacier melt measured at the lower station,south");
+    RowArena ra;
+    ra.ingest(f.path(), systems::InputFormat::CSV);
+    ASSERT_EQ(ra.ids.size(), 2u);
+    EXPECT_EQ(ra.checks(), (std::vector<std::string>{"line 2=matches", "line 3=matches"}));
+    write("text,site", "glacier melt measured at the lower station,east");
+    EXPECT_EQ(ra.checks(), (std::vector<std::string>{"line 2=matches", "line 3=changed"}));
+    write("text,place", "glacier melt measured at the lower station,south");
+    EXPECT_EQ(ra.checks(), (std::vector<std::string>{"line 2=changed", "line 3=changed"}));
+}
+
+TEST(RowSourceCheck, JsonElementsCompareCanonicallySoLayoutDoesNotCount)
+{
+    TempFile f(".json");
+    std::ofstream(f.path()) << R"([{"text":"the river gauge read high at dawn","year":2020},)"
+                               R"({"text":"glacier melt measured at the lower station","year":2022}])";
+    RowArena ra;
+    ra.ingest(f.path(), systems::InputFormat::JSON);
+    ASSERT_EQ(ra.ids.size(), 2u);
+    EXPECT_EQ(ra.checks(), (std::vector<std::string>{"element 0=matches", "element 1=matches"}));
+    std::ofstream(f.path()) << "[\n  { \"text\": \"the river gauge read high at dawn\", \"year\": 2020 },\n"
+                               "  { \"text\": \"glacier melt measured at the lower station\", \"year\": 1999 }\n]\n";
+    EXPECT_EQ(ra.checks(), (std::vector<std::string>{"element 0=matches", "element 1=changed"}));
+}
+
+TEST(RowSourceCheck, LedgersWithoutRecordKeysStayUnchecked)
+{
+    TempFile f(".jsonl");
+    std::ofstream(f.path()) << R"({"text":"the river gauge read high at dawn"})" "\n";
+    RowArena ra;
+    ra.ingest(f.path(), systems::InputFormat::JSONL);
+    // Strip the record fields, as a ledger written before them.
+    const auto ledger = systems::lineage_path(ra.arena.path());
+    std::ifstream in(ledger);
+    std::string all((std::istreambuf_iterator<char>(in)), {}), out;
+    in.close();
+    std::istringstream lines(all);
+    for (std::string line; std::getline(lines, line);) {
+        const auto at = line.find(",\"record\":");
+        if (at != std::string::npos) line = line.substr(0, at) + "}";
+        out += line + "\n";
+    }
+    std::ofstream(ledger, std::ios::trunc) << out;
+    EXPECT_EQ(ra.checks(), (std::vector<std::string>{"=unchecked"}));
 }
