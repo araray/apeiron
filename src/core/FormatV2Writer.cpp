@@ -158,6 +158,7 @@ std::expected<std::vector<std::byte>, std::string> encode(const WriteSnapshot& s
                            {"vectors", {{"section", vec.id}, {"rows", rows}}},
                            {"row_map", {{"section", map.id}}}};
         if (!p.normalization.empty()) pv["normalization"] = p.normalization;
+        if (!p.model.empty()) pv["model"] = p.model;
         manifest["profiles"].push_back(pv);
         profile_sections.push_back(std::move(vec));
         profile_sections.push_back(std::move(map));

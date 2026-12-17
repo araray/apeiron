@@ -331,6 +331,7 @@ add_library(apeiron_core_obj OBJECT
     src/core/ProjectionCache.cpp
     src/core/FormatV2.cpp
     src/core/FormatV2Writer.cpp
+    src/core/FormatV2Snapshot.cpp
     src/core/AtomicFile.cpp
     src/ConfigKeys.cpp
     src/BuildInfo.cpp
@@ -375,6 +376,7 @@ add_library(apeiron_core_obj OBJECT
     src/systems/Branches.cpp
     src/systems/Compact.cpp
     src/systems/ExportV2.cpp
+    src/systems/Migrate.cpp
     # T2-06: schema discovery
     src/systems/SchemaDiscoverer.cpp
     # T2-11: curation commands

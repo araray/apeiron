@@ -22,7 +22,9 @@
 //     source stream (label, format, digest, bytes, revision, record key),
 //     the byte range, chunk and run, and the row's metadata.
 //   - Vectors. One profile with the source's dimension and metric; its id
-//     is the recorded representation profile's when the ledger has one.
+//     is the recorded representation profile's when the ledger has one,
+//     and its model the recorded model, or "legacy_unknown" (spec Part 05
+//     "Migration without guessing": kept for raw-vector inspection).
 //
 // What format 2 has no section for yet is omitted explicitly and counted
 // in the report and the manifest's "omitted" member: curated and derived
@@ -61,6 +63,7 @@ inline constexpr std::string_view kEvidenceSchema = "aprn.evidence/1";
 struct ExportV2Options {
     bool check_source = false;  ///< Compare rows with their source streams
     bool recover = false;       ///< Take the source's text for recoverable rows (implies check_source)
+    bool dry_run = false;       ///< Build and verify the image, publish nothing
 };
 
 struct ExportV2Report {
@@ -73,6 +76,7 @@ struct ExportV2Report {
     std::string profile_id;
     uint32_t dimension = 0;
     std::string metric;
+    std::string model;               ///< Recorded model, or "legacy_unknown"
     core::Sha256::Digest manifest_sha{};
     // Source truth (with check_source).
     uint64_t source_matches = 0;

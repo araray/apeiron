@@ -183,6 +183,7 @@ struct WriteProfile {
     std::string metric;                ///< "cosine", "l2" or "ip"
     std::string role = "passage";
     std::string normalization;         ///< Recorded as given; empty = omitted
+    std::string model;                 ///< Model evidence; empty = omitted ("legacy_unknown" when unknown)
     std::vector<float> vectors;        ///< rows x dimension, row-major
     std::vector<uint64_t> row_map;     ///< Per input passage: vector row or kAbsent
 };
@@ -209,5 +210,71 @@ struct WriteReport {
 /// Encode and publish at `path` (atomic; an existing file is never replaced).
 [[nodiscard]] std::expected<WriteReport, std::string> write_sealed(const std::filesystem::path& path,
                                                                    const WriteSnapshot& snapshot);
+
+// ---- Read interface -------------------------------------------------------------------
+//
+// An opened snapshot needs nothing beside the file (spec: "an exported v2
+// snapshot must reopen without workspace sidecars"). Opening verifies at
+// the given level and refuses a file that does not verify; a newer minor
+// opens read-only (every snapshot is read-only here). Rows are passage
+// rows in file order (digest order).
+
+class Snapshot {
+public:
+    struct Row {
+        Sha256::Digest digest{};
+        Sha256::Digest revision{};
+        std::optional<std::string_view> text;  ///< nullopt = absent text
+        uint64_t source = kAbsent;             ///< Source-record ordinal
+    };
+    struct Profile {
+        std::string id;
+        uint32_t dimension = 0;
+        std::string metric;
+        std::string role;
+        std::string normalization;
+        std::string model;
+        uint64_t vectors = 0;  ///< Vector rows
+    };
+    struct Neighbor {
+        uint64_t row = 0;      ///< Passage row
+        double distance = 0;   ///< cosine: 1 - cos; l2: squared; ip: -dot
+    };
+
+    [[nodiscard]] static std::expected<Snapshot, std::string> open(const std::filesystem::path& path,
+                                                                    Level level = Level::Lazy);
+
+    [[nodiscard]] const Verification& verification() const noexcept { return verification_; }
+    [[nodiscard]] std::string_view manifest_json() const noexcept;
+    [[nodiscard]] uint64_t rows() const noexcept { return rows_; }
+    [[nodiscard]] Row row(uint64_t r) const;
+    [[nodiscard]] uint64_t source_records() const noexcept { return source_lines_.size(); }
+    [[nodiscard]] std::string_view source_record(uint64_t ordinal) const;
+    [[nodiscard]] const std::vector<Profile>& profiles() const noexcept { return profiles_; }
+    /// The vector of passage row `r` in `profile`; empty when it has none.
+    [[nodiscard]] std::vector<float> vector(std::size_t profile, uint64_t r) const;
+    /// Exact nearest passage rows by the profile's metric, ascending
+    /// distance, ties by row; rows without a vector are skipped.
+    [[nodiscard]] std::vector<Neighbor> exact_top_k(std::size_t profile, std::span<const float> query,
+                                                    std::size_t k) const;
+
+private:
+    struct ProfileSections {
+        uint64_t vectors_offset = 0;
+        uint64_t row_map_offset = 0;
+    };
+    std::vector<std::byte> image_;
+    Verification verification_;
+    uint64_t manifest_offset_ = 0, manifest_bytes_ = 0;
+    uint64_t passages_offset_ = 0, rows_ = 0;
+    uint64_t text_offset_ = 0;
+    std::vector<std::pair<uint64_t, uint64_t>> source_lines_;  ///< (offset, length)
+    std::vector<Profile> profiles_;
+    std::vector<ProfileSections> sections_;
+};
+
+/// The distance exact_top_k uses, for `metric` "cosine", "l2" or "ip"
+/// (doubles throughout, so both sides of a comparison agree bit for bit).
+[[nodiscard]] double exact_distance(std::string_view metric, std::span<const float> a, std::span<const float> b);
 
 } // namespace apeiron::core::v2

@@ -166,7 +166,10 @@ std::expected<ExportV2Report, std::string> export_v2(const std::filesystem::path
     if (recorded && recorded->profile) {
         profile.id = recorded->profile->id;
         profile.normalization = recorded->profile->normalization;
+        profile.model = recorded->profile->model;
     }
+    if (profile.model.empty()) profile.model = "legacy_unknown";
+    report.model = profile.model;
     if (profile.id.empty()) profile.id = "aprn1-" + std::to_string(dim) + "-" + report.metric;
     report.profile_id = profile.id;
     profile.vectors.reserve(static_cast<std::size_t>(live.size()) * dim);
@@ -312,6 +315,15 @@ std::expected<ExportV2Report, std::string> export_v2(const std::filesystem::path
     }
     snap.extra_json = extra.dump();
 
+    if (options.dry_run) {
+        auto image = core::v2::encode(snap);
+        if (!image) return std::unexpected(image.error());
+        const auto v = core::v2::verify(*image, core::v2::Level::Lazy);
+        report.bytes = image->size();
+        report.sections = v.entries.size();
+        report.manifest_sha = v.header.manifest_sha;
+        return report;
+    }
     auto written = core::v2::write_sealed(destination, snap);
     if (!written) return std::unexpected(written.error());
     report.bytes = written->bytes;

@@ -15,6 +15,7 @@
 #include "apeiron/query/Cql2Session.hpp"
 #include "apeiron/core/FormatV2.hpp"
 #include "apeiron/systems/ExportV2.hpp"
+#include "apeiron/systems/Migrate.hpp"
 #include "apeiron/core/GraphQuality.hpp"
 #include "apeiron/systems/Compact.hpp"
 #include "apeiron/systems/GraphComparison.hpp"
@@ -131,6 +132,8 @@ void print_usage() {
       << "  aprn doctor [path] [--json]           Build, host, configuration and arena report\n"
       << "  aprn compact <src> <dst> [--json]     Copy live rows densely into a new arena (closes gaps)\n"
       << "  aprn verify <file> [--full] [--json]  Verify a format 2 snapshot (header, directory, sections)\n"
+      << "  aprn migrate <old> --out <new> [--dry-run] [--check-source] [--recover] [--json]\n"
+      << "                                        Format 1 arena to format 2, compared row by row\n"
       << "  aprn graph-quality <path> [-k N] [--samples N] [--seed S] [--json]\n"
       << "                     [--graph-k N] [--top N] [--compare-max N]\n"
       << "                                         Graph structure and sampled row quality\n"
@@ -1188,6 +1191,78 @@ int cmd_verify(int argc, char *argv[]) {
     }
   }
   return v.ok ? 0 : 2;
+}
+
+/// `aprn migrate OLD --out NEW [--dry-run] [--check-source] [--recover]
+/// [--json]` (spec Part 05 "Migration without guessing"). Exit 0 when the
+/// migration (or the dry run) is clean, 2 when the comparison found a
+/// difference (the new file is removed), 1 on usage or a failed export.
+int cmd_migrate(int argc, char *argv[]) {
+  std::string old_path, new_path;
+  apeiron::systems::MigrateOptions o;
+  bool json_out = false, bad = false;
+  for (int i = 2; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if ((arg == "--out" || arg == "-o") && i + 1 < argc) new_path = argv[++i];
+    else if (arg == "--dry-run") o.dry_run = true;
+    else if (arg == "--check-source") o.check_source = true;
+    else if (arg == "--recover") o.recover = true;
+    else if (arg == "--json") json_out = true;
+    else if (arg == "--config" && i + 1 < argc) ++i;
+    else if (!arg.empty() && arg[0] != '-' && old_path.empty()) old_path = arg;
+    else bad = true;
+  }
+  if (bad || old_path.empty() || new_path.empty()) {
+    std::cerr << "Usage: aprn migrate OLD --out NEW [--dry-run] [--check-source] [--recover] [--json]\n";
+    return 1;
+  }
+  if (!std::filesystem::exists(old_path)) {
+    std::cerr << "Error: arena not found: " << old_path << "\n";
+    return 1;
+  }
+  auto r = apeiron::systems::migrate_v2(old_path, new_path, o);
+  if (!r) {
+    std::cerr << "Error: " << r.error() << "\n";
+    return 1;
+  }
+  if (json_out) {
+    std::cout << apeiron::systems::migrate_json(*r, old_path, new_path, o.dry_run) << "\n";
+    return r->ok() ? 0 : 2;
+  }
+  const auto &x = r->exported;
+  std::cout << (o.dry_run ? "Dry run: " : "") << old_path << " -> " << new_path << "\n"
+            << "  Rows:      " << r->live_rows << " live, " << r->index_nodes << " index nodes; "
+            << r->rows_with_text << " with text, " << r->rows_without_text << " without\n"
+            << "  Intervals: " << r->intervals_checked << " recorded, " << r->intervals_mismatched
+            << " not matching their text\n"
+            << "  Identity:  " << x.lineage_identity << " from verified lineage, " << x.text_identity
+            << " from text alone\n"
+            << "  Profile:   " << x.profile_id << " (" << x.dimension << ", " << x.metric << "), model "
+            << x.model << "\n";
+  if (o.check_source || o.recover) {
+    std::cout << "  Source:    " << x.source_matches << " match, " << x.source_differs << " differ, "
+              << x.source_changed << " changed, " << x.source_missing << " missing, "
+              << x.source_unchecked << " unchecked; " << x.recovered << " recovered\n";
+  }
+  std::cout << "  Unavailable in format 2:";
+  if (r->unavailable.empty()) std::cout << " none";
+  for (std::size_t i = 0; i < r->unavailable.size(); ++i)
+    std::cout << (i ? ", " : " ") << r->unavailable[i];
+  std::cout << "\n";
+  if (o.dry_run) {
+    std::cout << "  Image:     " << x.bytes << " bytes, verified in memory; nothing written\n";
+    return 0;
+  }
+  std::cout << "  Compared:  " << r->rows_compared << " rows (" << r->text_mismatches << " text, "
+            << r->vector_mismatches << " vector differences), " << r->topk_queries << " exact top-k ("
+            << r->topk_mismatches << " differ)\n";
+  if (!r->ok()) {
+    std::cout << "FAILED; " << new_path << " removed, " << old_path << " unchanged\n";
+    for (const auto &p : r->problems) std::cout << "  " << p << "\n";
+    return 2;
+  }
+  std::cout << "Migrated; " << old_path << " unchanged\n";
+  return 0;
 }
 
 /// `aprn compact SRC DST [--json]` (spec ING-04 "Repair gaps", T16):
@@ -6485,6 +6560,9 @@ int main(int argc, char *argv[]) {  if (argc < 2) {
   }
   if (cmd == "verify") {
     return cmd_verify(argc, argv);
+  }
+  if (cmd == "migrate") {
+    return cmd_migrate(argc, argv);
   }
   if (cmd == "compact") {
     return cmd_compact(argc, argv, global_config_path);
