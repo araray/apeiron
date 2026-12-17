@@ -11,7 +11,10 @@
 
 #include <confy/Value.hpp>
 
+#include <algorithm>
 #include <deque>
+#include <map>
+#include <set>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -284,4 +287,144 @@ TEST_F(RerankArena, RequestChecks) {
     const auto env = run(q, "RERANK \"salt\" candidates=\" " + keys_[0] + " , " + keys_[1] + "\" mode=lexical");
     EXPECT_EQ(env["status"], "OK") << env.dump();
     EXPECT_EQ(row_keys(env).size(), 2u);
+}
+
+TEST_F(RerankArena, SearchRerankApprovedReordersTheSameRows) {
+    for (const std::string mode : {"lexical", "hybrid", "dense"}) {
+        const std::string q = "salt water ice ocean rivers fresh";
+        query::cql2::Session s1(*s_);
+        const auto plain = run(s1, "SEARCH " + util::json_quote(q) + " mode=" + mode + " k=6");
+        const auto reranked = run(s1, "SEARCH " + util::json_quote(q) + " mode=" + mode + " k=6 rerank=approved");
+        ASSERT_EQ(reranked["status"], "OK") << reranked.dump();
+        auto a = row_keys(plain), b = row_keys(reranked);
+        ASSERT_FALSE(a.empty());
+        // Recompute: the channel order fused with the order by relation count.
+        std::map<std::string, std::size_t> support;
+        std::size_t witnessed = 0;
+        for (const auto& r : reranked["result"]["rows"]) {
+            support[r["passage_id"].get<std::string>()] = r["witnesses"].size();
+            witnessed += r["witnesses"].size();
+            EXPECT_EQ(r["score_kind"].get<std::string>().rfind("approved_rerank(", 0), 0u);
+            for (const auto& w : r["witnesses"]) EXPECT_EQ(w.get<std::string>().rfind("edge:", 0), 0u);
+        }
+        EXPECT_GT(witnessed, 0u) << mode << ": the kNN links are observed relations";
+        std::vector<std::size_t> by_links;
+        for (std::size_t i = 0; i < a.size(); ++i)
+            if (support[a[i]] > 0) by_links.push_back(i);
+        std::stable_sort(by_links.begin(), by_links.end(),
+                         [&](std::size_t x, std::size_t y) { return support[a[x]] > support[a[y]]; });
+        std::map<std::string, double> score;
+        for (std::size_t i = 0; i < a.size(); ++i) score[a[i]] = 1.0 / (60.0 + static_cast<double>(i + 1));
+        for (std::size_t r = 0; r < by_links.size(); ++r) score[a[by_links[r]]] += 1.0 / (60.0 + static_cast<double>(r + 1));
+        std::vector<std::string> want = a;
+        std::sort(want.begin(), want.end(), [&](const std::string& x, const std::string& y) {
+            return score[x] != score[y] ? score[x] > score[y] : x < y;
+        });
+        EXPECT_EQ(b, want) << mode;
+        auto sa = a, sb = b;
+        std::sort(sa.begin(), sa.end());
+        std::sort(sb.begin(), sb.end());
+        EXPECT_EQ(sa, sb) << "fixed candidates: the same rows";
+        EXPECT_DOUBLE_EQ(reranked["result"]["rows"][0]["score"].get<double>(), score[b[0]]);
+    }
+    // Rows without a relation to one another keep the channel order and only its term.
+    bool found = false;
+    for (std::size_t i = 0; i < keys_.size() && !found; ++i)
+        for (std::size_t j = i + 1; j < keys_.size() && !found; ++j) {
+            query::cql2::Session p(*s_);
+            const std::string text = util::json_quote(std::string(kTexts[i]) + " " + kTexts[j]);
+            const auto r = run(p, "SEARCH " + text + " mode=lexical k=2 rerank=approved");
+            const auto& rows = r["result"]["rows"];
+            if (rows.size() != 2 || !rows[0]["witnesses"].empty() || !rows[1]["witnesses"].empty()) continue;
+            found = true;
+            EXPECT_EQ(row_keys(r), row_keys(run(p, "SEARCH " + text + " mode=lexical k=2")));
+            EXPECT_DOUBLE_EQ(rows[0]["score"].get<double>(), 1.0 / 61.0);
+            EXPECT_DOUBLE_EQ(rows[1]["score"].get<double>(), 1.0 / 62.0);
+        }
+    EXPECT_TRUE(found) << "some two passages are not linked";
+    // A relation to a masked passage, or to a row outside the k, is not support.
+    query::cql2::Session q(*s_);
+    const auto one = run(q, "SEARCH \"salt\" mode=lexical k=1 rerank=approved");
+    EXPECT_TRUE(one["result"]["rows"][0]["witnesses"].empty()) << one.dump();
+    EXPECT_EQ(row_keys(one), row_keys(run(q, "SEARCH \"salt\" mode=lexical k=1")));
+}
+
+TEST_F(RerankArena, PacketCandidatesFixThePool) {
+    const std::vector<std::string> pool = {keys_[2], keys_[5]};
+    query::cql2::Session q(*s_);
+    auto env = run(q, "PACKET \"salt water freezes\" budget=5000 mode=lexical candidates=\"" + list(pool) + "\"");
+    ASSERT_EQ(env["result"]["kind"], "packet") << env.dump();
+    std::set<std::string> seen;
+    for (const auto& i : env["result"]["items"]) seen.insert(i["passage_id"].get<std::string>());
+    for (const auto& o : env["result"]["omissions"]) seen.insert(o["passage_id"].get<std::string>());
+    for (const auto& k : seen) EXPECT_NE(std::find(pool.begin(), pool.end(), k), pool.end()) << k;
+    EXPECT_EQ(seen.count(keys_[0]), 0u) << "the best passage overall is outside the pool";
+    EXPECT_TRUE(seen.count(keys_[2])) << env.dump();
+    // Without the pool, the best passage is packed.
+    env = run(q, "PACKET \"salt water freezes\" budget=5000 mode=lexical");
+    EXPECT_NE(env["result"].dump().find(keys_[0]), std::string::npos);
+    // A pool member masked on the branch is dropped, never packed.
+    env = run(q, "FORK f FROM base; USE f; EXCLUDE PASSAGE \"" + keys_[2] + "\"; PACKET \"salt water freezes\" "
+                 "budget=5000 mode=lexical candidates=\"" + list(pool) + "\"");
+    EXPECT_EQ(env["result"].dump().find(keys_[2]), std::string::npos) << env.dump();
+    // The trail shows the drop (EXPLAIN, still on branch f).
+    env = run(q, "EXPLAIN PACKET \"salt\" budget=5000 mode=lexical candidates=\"" + list(pool) + "\"");
+    EXPECT_NE(env.dump().find("candidate pool: 1 fixed passages, 1 not visible on this branch dropped"), std::string::npos)
+        << env.dump();
+    // Dense ranks the pool member by member.
+    env = run(q, "USE base; PACKET \"volcanic vents\" budget=5000 mode=dense candidates=\"" + list(pool) + "\"");
+    EXPECT_EQ(env["status"], "OK") << env.dump();
+    EXPECT_FALSE(env["result"]["items"].empty());
+    for (const auto& i : env["result"]["items"])
+        EXPECT_NE(std::find(pool.begin(), pool.end(), i["passage_id"].get<std::string>()), pool.end()) << env.dump();
+    for (const auto& o : env["result"]["omissions"])
+        EXPECT_NE(std::find(pool.begin(), pool.end(), o["passage_id"].get<std::string>()), pool.end()) << env.dump();
+    // Checks: an unknown key is not found; a row key, a repeat, are refused.
+    EXPECT_EQ(run(q, "PACKET \"q\" budget=10 candidates=\"passage:" + std::string(64, 'e') + "\"")["result"]["code"], "UNKNOWN_NODE");
+    EXPECT_EQ(run(q, "PACKET \"q\" budget=10 candidates=\"row:" + std::string(64, 'e') + "\"")["result"]["code"], "TYPE");
+    EXPECT_EQ(run(q, "PACKET \"q\" budget=10 candidates=\"" + keys_[0] + "," + keys_[0] + "\"")["result"]["code"], "TYPE");
+}
+
+TEST(RerankPool, APoolLargerThanTheWindowIsRankedWhole) {
+    TempFile arena_file;
+    std::deque<TempFile> docs;
+    {
+        core::ArenaOptions opts;
+        opts.path = arena_file.path();
+        opts.size_mb = 8;
+        opts.entity_capacity = 256;
+        core::HyperArena arena(opts);
+        systems::IngestConfig cfg;
+        cfg.chunk.chunk_size = 256;
+        cfg.chunk.chunk_overlap = 0;
+        cfg.chunk.min_chunk_len = 8;
+        cfg.build_graph = true;
+        cfg.graph_k = 3;
+        cfg.hnsw.dim = kDim;
+        systems::IngestPipeline pipeline(arena, std::make_unique<systems::StubEmbeddingProvider>(kDim, 42), cfg);
+        for (int i = 0; i < 26; ++i) {
+            docs.emplace_back(".txt");
+            std::ofstream(docs.back().path()) << "Salt note number " << i << " about tide pool " << (i * 7919) << ".";
+            ASSERT_TRUE(pipeline.ingest_file(docs.back().path()).has_value());
+        }
+        ASSERT_TRUE(core::EdgeStore::save_graph(arena, pipeline.graph()).ok);
+        arena.flush();
+    }
+    {
+        ArenaSession::Options o;
+        o.read_only = true;
+        auto s = ArenaSession::open(arena_file.string(), o);
+        ASSERT_TRUE(s.has_value());
+        query::cql2::Session q(*s);
+        const auto all = Json::parse(q.run("SEARCH \"salt\" mode=lexical k=26", false).outcomes.back().json);
+        std::string pool;
+        for (const auto& r : all["result"]["rows"]) pool += (pool.empty() ? "" : ",") + r["passage_id"].get<std::string>();
+        ASSERT_EQ(all["result"]["rows"].size(), 26u);
+        const auto env = Json::parse(
+            q.run("PACKET \"salt\" mode=lexical budget=100000 depth=1 candidates=\"" + pool + "\"", false).outcomes.back().json);
+        EXPECT_EQ(env["result"]["candidate_count"], 26) << "past the default window of 20";
+    }
+    std::error_code ec;
+    for (const auto& p : {systems::lineage_path(arena_file.path()), systems::provenance_log_path(arena_file.path())})
+        std::filesystem::remove(p, ec);
 }
