@@ -14,6 +14,7 @@
 #include "apeiron/query/Cql2.hpp"
 #include "apeiron/mcp/McpServer.hpp"
 #include "apeiron/query/Cql2Session.hpp"
+#include "apeiron/query/Shadow.hpp"
 #include "apeiron/core/AtomicFile.hpp"
 #include "apeiron/core/Collection.hpp"
 #include "apeiron/core/FormatV2.hpp"
@@ -44,6 +45,8 @@
 #include <confy/Config.hpp>
 
 #include <array>
+#include <iomanip>
+#include <set>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -169,6 +172,8 @@ void print_usage() {
          "(persistent session)\n"
       << "  aprn mcp    -f arena.aprn [flags]     Read-only MCP server on "
          "stdio (host-bound scope)\n"
+      << "  aprn shadow -f arena.aprn --tasks F --out F  Recorded tasks "
+         "through arms C-H\n"
       << "  aprn ask   <path> <question...>       Ask in natural language: "
          "spawns the\n"
       << "                                        Python agent (apeiron.agent; "
@@ -5656,6 +5661,145 @@ int cmd_mcp(int argc, char *argv[], const std::string &config_path) {
   return server.serve(std::cin, std::cout);
 }
 
+/// `aprn shadow` (spec v1.1 Part 18 S4, Part 20 "Retrieval and agent
+/// ablations"): recorded tasks run through arms C–H in shadow. The arena is
+/// opened read-only and every arm runs on a session and branches of its own;
+/// the records go to a separate file, which must not exist yet.
+int cmd_shadow(int argc, char *argv[], const std::string &config_path) {
+  std::string arena_path, embed_cmd, embed_model, graph_name, tasks_path, out_path;
+  apeiron::query::shadow::Options o;
+  const auto usage = [] {
+    std::cerr << "Usage: aprn shadow -f ARENA --tasks TASKS.jsonl --out RECORDS.jsonl\n"
+                 "                   [--arms C.lex,C,D,E,F,G,H] [-k N] [--hops N] [--additions N]\n"
+                 "                   [--budget N] [--reserve N] [--embed-cmd CMD] [--emodel NAME] [--graph NAME]\n";
+    return 2;
+  };
+  try {
+    for (int i = 2; i < argc; ++i) {
+      const std::string arg = argv[i];
+      const auto value = [&]() -> std::string {
+        if (i + 1 >= argc) throw std::invalid_argument(arg + " needs a value");
+        return argv[++i];
+      };
+      const auto count = [&](uint64_t lo, uint64_t hi) -> uint64_t {
+        const std::string v = value();
+        std::size_t pos = 0;
+        if (v.empty() || v[0] == '-' || v[0] == '+') throw std::invalid_argument(arg + " takes a whole number");
+        const unsigned long long n = std::stoull(v, &pos);
+        if (pos != v.size() || n < lo || n > hi)
+          throw std::invalid_argument(arg + " takes a whole number in " + std::to_string(lo) + ".." + std::to_string(hi));
+        return n;
+      };
+      if (arg == "-f" || arg == "--file") arena_path = value();
+      else if (arg == "--tasks") tasks_path = value();
+      else if (arg == "--out") out_path = value();
+      else if (arg == "--embed-cmd") embed_cmd = value();
+      else if (arg == "--emodel") embed_model = value();
+      else if (arg == "--graph") graph_name = value();
+      else if (arg == "-k") o.k = count(1, 10000);
+      else if (arg == "--hops") o.hops = count(0, 8);
+      else if (arg == "--additions") o.additions = count(0, 100000);
+      else if (arg == "--budget") o.budget = count(1, 10000000);
+      else if (arg == "--reserve") o.reserve = count(0, 10000000);
+      else if (arg == "--arms") {
+        std::stringstream in(value());
+        for (std::string a; std::getline(in, a, ',');) {
+          if (std::find(std::begin(apeiron::query::shadow::kArms), std::end(apeiron::query::shadow::kArms), a) ==
+              std::end(apeiron::query::shadow::kArms))
+            throw std::invalid_argument("unknown arm '" + a + "' (C.lex, C, D, E, F, G, H)");
+          o.arms.push_back(a);
+        }
+      } else if (arg == "--config") ++i;
+      else throw std::invalid_argument("unknown option " + arg);
+    }
+  } catch (const std::exception &e) {
+    std::cerr << "Error: " << e.what() << "\n";
+    return usage();
+  }
+  if (arena_path.empty() || tasks_path.empty() || out_path.empty()) return usage();
+  if (o.reserve >= o.budget) {
+    std::cerr << "Error: --reserve must be below --budget\n";
+    return 2;
+  }
+  if (std::filesystem::exists(out_path)) {
+    std::cerr << "Error: " << out_path << " exists; shadow records go to a new file\n";
+    return 2;
+  }
+  std::vector<apeiron::query::shadow::Task> tasks;
+  {
+    std::ifstream in(tasks_path);
+    if (!in) {
+      std::cerr << "Error: cannot read " << tasks_path << "\n";
+      return 2;
+    }
+    std::set<std::string> ids;
+    std::size_t line_no = 0;
+    for (std::string line; std::getline(in, line);) {
+      ++line_no;
+      if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
+      auto t = apeiron::query::shadow::parse_task(line);
+      if (!t) {
+        std::cerr << "Error: " << tasks_path << ":" << line_no << ": " << t.error() << "\n";
+        return 2;
+      }
+      if (!ids.insert(t->id).second) {
+        std::cerr << "Error: " << tasks_path << ":" << line_no << ": task id " << t->id << " is repeated\n";
+        return 2;
+      }
+      tasks.push_back(std::move(*t));
+    }
+    if (tasks.empty()) {
+      std::cerr << "Error: " << tasks_path << " holds no task\n";
+      return 2;
+    }
+  }
+  const auto cfg = load_config(config_path);
+  std::string why;
+  std::optional<apeiron::ArenaSession> session;
+  try {
+    session = apeiron::ArenaSession::open(
+        arena_path, with_graph(session_options_from(cfg, embed_cmd, /*writable=*/false, embed_model), graph_name), why);
+  } catch (const std::exception &e) {
+    why = e.what();
+  }
+  if (!session) {
+    std::cerr << "Error: cannot use arena " << arena_path << ": " << (why.empty() ? "it could not be opened" : why) << "\n";
+    return 3;
+  }
+  std::ofstream out(out_path, std::ios::out | std::ios::trunc);
+  if (!out) {
+    std::cerr << "Error: cannot write " << out_path << "\n";
+    return 2;
+  }
+  const auto sum = apeiron::query::shadow::run(*session, tasks, o, out);
+  out.close();
+  // A table of the means per arm.
+  const auto s = confy::Value::parse(sum.json);
+  std::cout << "Shadow run: " << sum.tasks << " task(s), " << sum.records << " record(s), " << sum.failed
+            << " failed; records in " << out_path << "\n";
+  const char *metrics[] = {"ndcg_at_k", "mrr", "evidence_recall", "all_facets", "contradiction_covered", "tokens", "wall_ms"};
+  std::cout << "arm    ";
+  for (const char *m : metrics) std::cout << std::setw(12) << (std::string(m).substr(0, 11));
+  std::cout << "\n";
+  for (const char *arm : apeiron::query::shadow::kArms) {
+    if (!s["arms"].contains(arm)) continue;
+    std::cout << std::left << std::setw(7) << arm << std::right;
+    for (const char *m : metrics) {
+      const auto &a = s["arms"][arm];
+      if (a.contains(m) && !a[m]["mean"].is_null()) {
+        std::ostringstream v;
+        v << std::fixed << std::setprecision(3) << a[m]["mean"].get<double>();
+        std::cout << std::setw(12) << v.str();
+      } else {
+        std::cout << std::setw(12) << "-";
+      }
+    }
+    std::cout << "\n";
+  }
+  std::cout << "Answer accuracy, supported-claim precision and abstention are unjudged: fill the records' judgments.\n";
+  return sum.failed ? 1 : 0;
+}
+
 int cmd_shell(int argc, char *argv[], const std::string &config_path) {
   // Parse -f <arena> / --embed-cmd <cmd> / --write; --config is handled
   // globally in main().
@@ -7048,6 +7192,9 @@ int main(int argc, char *argv[]) {  if (argc < 2) {
   }
   if (cmd == "mcp") {
     return cmd_mcp(argc, argv, global_config_path);
+  }
+  if (cmd == "shadow") {
+    return cmd_shadow(argc, argv, global_config_path);
   }
   // T2-10: natural-language ask through the Python agent
   if (cmd == "ask") {
