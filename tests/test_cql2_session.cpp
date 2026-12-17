@@ -1124,3 +1124,63 @@ TEST_F(Cql2Ring, ExploreLexicalDropsAdditionsWithoutDirectRelevanceAndHybridDegr
     EXPECT_TRUE(has(last(h).json, "\"score_kind\":\"rrf\"")) << last(h).json;
     expect_contract(jsons(h));
 }
+
+// ---- COMPARE measures=ranks (Part 16 comparison contract) ------------------------
+
+TEST_F(Cql2Ring, CompareRanksReplaysTheQueryOnBothBranchesAndJoinsByPassage) {
+    Session q(*s_, options());
+    auto r = ok(q, "SEARCH \"station marker 2\" k=5 mode=lexical AS s", false);
+    const std::string top = field(last(r).json, "passage_id");
+    r = ok(q, "FORK b FROM base; USE b; EXCLUDE PASSAGE \"" + top +
+                  "\"; COMPARE b WITH base measures=\"ranks\" reference=s; FORK c FROM base; "
+                  "COMPARE c WITH base measures=\"edges,ranks\" reference=s");
+    const std::string j = r.outcomes[3].json;
+    // The masked passage: absent on b (left), first on base (right).
+    EXPECT_TRUE(has(j, "{\"passage_id\":\"" + top + "\",\"left_rank\":null,\"right_rank\":1,\"left_score\":null,"))
+        << j;
+    EXPECT_TRUE(has(j, "\"both\":4,\"moved\":4,")) << j;  // each shared hit moved up one
+    EXPECT_TRUE(has(j, "\"left_only\":1,\"right_only\":1}")) << j;
+    EXPECT_TRUE(has(j, "\"query\":\"SEARCH \\\"station marker 2\\\" k=5 mode=lexical\"")) << j;
+    EXPECT_TRUE(has(j, "\"score_kind\":\"bm25\"")) << j;
+    EXPECT_TRUE(has(j, "\"conditional\":false")) << j;
+    // Rows: left ranks first, in order, then the right-only passage.
+    std::string order;
+    for (auto at = j.find("\"left_rank\":"); at != std::string::npos; at = j.find("\"left_rank\":", at + 1))
+        order += j.substr(at + 12, j.find(',', at) - at - 12) + " ";
+    EXPECT_EQ(order, "1 2 3 4 5 null ") << j;
+    // An unchanged branch: every hit on both sides at the same rank.
+    const std::string same = r.outcomes[5].json;
+    EXPECT_TRUE(has(same, "\"both\":5,\"moved\":0,\"left_only\":0,\"right_only\":0")) << same;
+    EXPECT_FALSE(has(same, "\"edges\":null")) << same;
+    EXPECT_TRUE(has(r.outcomes[3].text, "s hits: 4 on both")) << r.outcomes[3].text;
+    expect_contract(jsons(r));
+}
+
+TEST_F(Cql2Ring, CompareRanksNeedsAHitsReferenceOnItsOwn) {
+    Session q(*s_, options());
+    ok(q, "SEARCH \"station\" k=3 mode=lexical AS s; PATHFIND 0 TO 10 AS p; FORK b FROM base");
+    EXPECT_EQ(last(q.run("COMPARE b WITH base measures=\"ranks\"", false)).code, "REQUIRED");
+    EXPECT_EQ(last(q.run("COMPARE b WITH base measures=\"ranks\" reference=p", false)).code, "TYPE");
+    EXPECT_EQ(last(q.run("COMPARE b WITH base measures=\"paths\" reference=s", false)).code, "TYPE");
+    EXPECT_EQ(last(q.run("COMPARE b WITH base measures=\"ranks,paths\" reference=s", false)).code, "WRONG_MODE");
+}
+
+TEST_F(Cql2Ring, ADegradedReplayMakesTheRankComparisonConditional) {
+    ArenaSession::Options o;
+    o.read_only = true;
+    o.graph_k = 3;
+    o.embed_cmd = "false";
+    auto plain = ArenaSession::open(arena_file_.string(), o);
+    ASSERT_TRUE(plain.has_value());
+    Session p(*plain, options());
+    const auto r = p.run("SEARCH \"reading 20\" k=3 mode=hybrid AS h; FORK c FROM base; "
+                         "COMPARE c WITH base measures=\"ranks\" reference=h", true);
+    ASSERT_EQ(r.outcomes.size(), 3u) << last(r).json;
+    const std::string j = last(r).json;
+    EXPECT_EQ(last(r).status, "OK") << j;
+    EXPECT_TRUE(has(j, "\"left_status\":\"DEGRADED\",\"right_status\":\"DEGRADED\"")) << j;
+    EXPECT_TRUE(has(j, "\"conditional\":true,\"conditional_reason\":\"a side of the rank comparison is DEGRADED\""))
+        << j;
+    EXPECT_TRUE(has(j, "c: DEGRADED: the dense channel is unavailable")) << j;
+    expect_contract(jsons(r));
+}
