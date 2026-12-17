@@ -258,14 +258,31 @@ bool ExternalEmbeddingProvider::embed_oneshot(std::string_view text,
         if (c == '\n' || c == '\r') c = ' ';
     }
 
-    // Build command: echo text | command
-    // Use a temporary file to avoid shell injection from text content
-    auto tmp_path = std::filesystem::temp_directory_path() /
-                    ("aprn_embed_" + std::to_string(count_) + ".txt");
+    // The text reaches the command through a temporary file, never the
+    // shell. mkstemp gives a fresh name created exclusively (mode 0600):
+    // a fixed or counter-based name collided between concurrent aprn
+    // processes (one run removed or overwrote the other's input) and could
+    // be pre-created by another user.
+    std::string tmpl = (std::filesystem::temp_directory_path() / "aprn_embed_XXXXXX").string();
+    const int tmp_fd = ::mkstemp(tmpl.data());
+    if (tmp_fd < 0) return false;
+    const std::filesystem::path tmp_path(tmpl);
     {
-        std::ofstream tmp(tmp_path);
-        if (!tmp) return false;
-        tmp << sanitized << "\n";
+        sanitized += '\n';
+        const char* p = sanitized.data();
+        std::size_t left = sanitized.size();
+        while (left > 0) {
+            const ssize_t w = ::write(tmp_fd, p, left);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) {
+                ::close(tmp_fd);
+                std::filesystem::remove(tmp_path);
+                return false;
+            }
+            p += w;
+            left -= static_cast<std::size_t>(w);
+        }
+        ::close(tmp_fd);
     }
 
     std::string full_cmd = command_ + " < " +

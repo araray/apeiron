@@ -35,6 +35,8 @@
 #include <atomic>
 #include <numeric>
 #include <string>
+#include <sstream>
+#include <thread>
 #include <vector>
 
 using namespace apeiron;
@@ -1635,4 +1637,33 @@ TEST(IngestStop, IndexShortfallIsRefusedBeforeAnyWrite)
     // The index now exists: its own free entries are the room.
     EXPECT_EQ(HNSWIndex::node_room(arena, cfg.hnsw), room - 40);
     std::filesystem::remove(systems::lineage_path(f.path()));
+}
+
+// Shell-mode encoders in two processes (here: two providers on two threads,
+// each starting its own count at 0) once shared /tmp/aprn_embed_<count>.txt:
+// one run removed or overwrote the other's input between write and read.
+TEST(ExternalEmbeddingOneShot, ConcurrentProvidersNeverShareAnInputFile) {
+    constexpr uint32_t dim = 4;
+    const auto run = [](std::string text, std::atomic<int>& wrong) {
+        // The command sleeps before reading, so a shared file would be
+        // replaced by the other thread in the meantime.
+        systems::ExternalEmbeddingProvider enc("sleep 0.02; cat", dim);
+        std::vector<float> v(dim);
+        for (int i = 0; i < 15; ++i) {
+            if (!enc.embed(text, v)) {
+                ++wrong;
+                continue;
+            }
+            std::ostringstream got;
+            got << v[0] << " " << v[1] << " " << v[2] << " " << v[3];
+            if (got.str() != text) ++wrong;
+        }
+    };
+    std::atomic<int> wrong_a{0}, wrong_b{0};
+    std::thread a(run, std::string("1 2 3 4"), std::ref(wrong_a));
+    std::thread b(run, std::string("5 6 7 8"), std::ref(wrong_b));
+    a.join();
+    b.join();
+    EXPECT_EQ(wrong_a.load(), 0);
+    EXPECT_EQ(wrong_b.load(), 0);
 }
