@@ -1117,3 +1117,65 @@ TEST(GraphSnapshot, FromBytesRejectsGarbage) {
     const auto trailing = Snapshot::from_msgpack_bytes(wire);
     ASSERT_FALSE(trailing.has_value());
 }
+
+// ---- Byte profile (spec: profile before reducing snapshot detail) ----------
+
+namespace {
+uint64_t sum_parts(const apeiron::core::SnapshotByteProfile& p) {
+    return p.geometry + p.embeddings + p.text + p.history + p.node_fields + p.edges + p.analysis + p.keys +
+           p.header;
+}
+apeiron::core::GraphSnapshot profiled(uint32_t n, uint32_t dim, std::size_t log_bytes) {
+    apeiron::core::GraphSnapshot s;
+    s.embed_dim = dim;
+    for (uint32_t i = 0; i < n; ++i) {
+        apeiron::core::GraphSnapshot::Node nd{};
+        nd.id = i;
+        nd.pos_x = 0.3f + static_cast<float>(i);  // fractional: packed as float32
+        nd.pos_y = 0.7f;
+        nd.label = "node " + std::to_string(i);
+        nd.snippet = "abc";
+        nd.embedding.assign(dim, 0.25f);
+        s.nodes.push_back(nd);
+        if (i > 0) s.edges.push_back({i - 1, i, 1.0f, 1.0f, 1.0f, 0});
+    }
+    s.persistence_bars.push_back({0, 0.0f, 1.0f});
+    s.event_log_image.assign(log_bytes, std::byte{7});
+    return s;
+}
+}  // namespace
+
+TEST(GraphSnapshot, TheByteProfileAccountsForEveryByteOfTheImage) {
+    for (const auto& s : {profiled(0, 0, 0), profiled(1, 0, 0), profiled(50, 8, 300), profiled(300, 4, 70000)}) {
+        std::vector<std::byte> image;
+        s.write_msgpack_bytes(image);
+        const auto p = s.byte_profile();
+        EXPECT_EQ(p.total, image.size());
+        EXPECT_EQ(sum_parts(p), p.total);
+    }
+    const auto s = profiled(50, 8, 300);
+    const auto p = s.byte_profile();
+    // Two float32 positions per node: 5 bytes each (msgpack-c packs a
+    // whole-number float as an integer, so the test uses fractional ones).
+    EXPECT_EQ(p.geometry, 50u * 10u);
+    // An 8-float embedding: a fixarray header and 8 float32s.
+    EXPECT_EQ(p.embeddings, 50u * (1u + 8u * 5u));
+    // Field names: 68 bytes per node record, 46 per edge record.
+    EXPECT_EQ(p.keys, 50u * 68u + 49u * 46u);
+    // Labels and snippets as fixstr, plus the empty arena path.
+    uint64_t text = 1;
+    for (const auto& nd : s.nodes) text += 1 + nd.label.size() + 1 + nd.snippet.size();
+    EXPECT_EQ(p.text, text);
+    // The event log rides as a bin 16 blob (300 bytes) beside the stream id.
+    EXPECT_GE(p.history, 3u + 300u);
+    EXPECT_LT(p.history, 3u + 300u + 40u);
+    EXPECT_GT(p.analysis, 0u);
+    EXPECT_GT(p.edges, 0u);
+    // Adding bytes to one part moves only that part.
+    auto more = s;
+    more.nodes[0].snippet += std::string(10, 'x');
+    const auto q = more.byte_profile();
+    EXPECT_EQ(q.text, p.text + 10);
+    EXPECT_EQ(q.geometry, p.geometry);
+    EXPECT_EQ(q.total, p.total + 10);
+}
