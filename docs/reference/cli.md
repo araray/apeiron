@@ -125,6 +125,12 @@ Check the file version, entity and component counts, allocated region sizes, blo
 
 Two further sections summarize the persisted layout. `Component registry` lists every registered component column by name, element size and element count (`empty` when nothing is registered). `Edge store` reports the persisted [edge store](../design/storage.md#edge-store) record count and its byte usage, or `none` for arenas written before the store existed.
 
+`Profile` shows the representation profile of the last ingest run, taken from the [lineage companion](../guides/ingestion.md#trace-passages-to-their-sources):
+- the producer, the declared model, the dimension, the metric, the normalization and the profile id;
+- `fixture: yes` when the deterministic stub encoder produced the vectors, so their rankings carry no meaning.
+
+Runs recorded before profiles existed show only the producer and the dimension. Without the companion, `Profile` reads `unknown`.
+
 ## cite
 
 ```text

@@ -96,7 +96,7 @@ Change one variable at a time. Start with the search width: `aprn recall PATH --
 | Unexpected 30 nodes | Demo fallback | Confirm the path, `info` output and nonempty index. |
 | `No text chunks produced` | No matching fields or empty extraction | Inspect the JSONL key or CSV header. Run `pdftotext -layout input.pdf -` for PDF. |
 | `Embedding failed at chunk` | Wrong row count, width, exit status or protocol | Run the encoder alone. Check for stray stdout and verify the frame length. The run's vector blobs are rewound, so the message ends with "the arena is unchanged". |
-| Results look random | Stub, hash fallback, mismatched model or preprocessing | Verify the encoder on both sides with a known sentence. |
+| Results look random | Stub, hash fallback, mismatched model or preprocessing | Look for a `FIXTURE` badge on the results and `fixture: yes` under `Profile` in `aprn info`. If neither appears, verify the encoder on both sides with a known sentence. Recovery: restore the encoder the profile names, or rebuild under a new profile at a fresh path. |
 | `No embedding provider available` | C ABI context without a text callback | Use a query vector or configure a CLI or C++ session. |
 | `No Mapper result` | A new executor was created | Run both statements in the same `shell`, TUI or C++ executor. |
 | Community labels vanish | The session was opened without `--write` | Rerun `COMMUNITY` on a copy under `cql`, `shell` or `tui --write` (or [writable C++](../reference/cpp.md#save-community-labels)) and check for `persisted to TopologyComponent`. |
