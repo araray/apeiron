@@ -141,7 +141,7 @@ def test_errors_are_typed_with_byte_ranges(session):
     err = run.results[0].error
     assert (err.code, err.begin, err.end) == ("RANGE", 17, 19)
     with pytest.raises(c2.Cql2CapabilityError):
-        session.execute("SEARCH \"x\" mode=lexical")
+        session.execute("EXPLORE \"x\"")
     # A runtime error stops the script; the statements before it stay done.
     run = session.run("FORK a FROM base; USE a; UNDO; FORK z FROM base", script=True)
     assert run.exit_code == 6 and len(run) == 3 and not run.complete
@@ -216,3 +216,29 @@ def test_partial_results_are_typed_and_accepted_on_request(notes):
         assert q.execute("COMMUNITY").exit_code == 0
         with pytest.raises(ap.ApeironError, match="unknown limit"):
             q.set_limit("max_widgets", 1)
+
+
+def test_lexical_and_hybrid_search_and_an_unaccepted_degradation(notes, aprn_cli_module, monkeypatch):
+    monkeypatch.chdir(REPO)
+    with c2.Cql2Session(notes, operation_prefix="py", embed_cmd=ENCODER) as q:
+        run = q.execute('SEARCH "ice ocean" k=3 mode=lexical; SEARCH "ice ocean" k=3 mode=hybrid', script=True)
+        lex, hyb = run.results
+        assert lex.data["rows"][0]["score_kind"] == "bm25" and lex.data["rows"][0]["distance"] is None
+        assert hyb.status == "OK" and hyb.data["rows"][0]["score_kind"] == "rrf"
+        assert not run.degraded
+    # Without an encoder, hybrid falls back to the lexical channel: DEGRADED.
+    with c2.Cql2Session(notes, operation_prefix="py") as q:
+        run = q.run('SEARCH "ice ocean" k=3 mode=hybrid')
+        assert run.degraded and run.exit_code == 8
+        assert run.results[0].status == "DEGRADED"
+        with pytest.raises(c2.Cql2DegradedError) as e:
+            q.execute('SEARCH "ice ocean" k=3 mode=hybrid')
+        assert e.value.exit_code == 8 and e.value.run.degraded
+        assert q.execute('SEARCH "ice ocean" k=3 mode=hybrid', allow_degraded=True).degraded
+    # The CLI exits 8 the same way, and 0 with --allow-degraded.
+    for extra, code in (([], 8), (["--allow-degraded"], 0)):
+        cli = subprocess.run(
+            [str(aprn_cli_module), "cql", "-f", str(notes), "--dialect", "2", *extra,
+             'SEARCH "ice ocean" k=3 mode=hybrid'],
+            cwd=REPO, capture_output=True, text=True, timeout=60)
+        assert cli.returncode == code, cli.stderr

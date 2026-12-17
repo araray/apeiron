@@ -392,7 +392,7 @@ TEST(Cql2, SelectFieldsAndFunctionsArePerTable) {
 }
 
 TEST(Cql2, UnimplementedCapabilitiesAreRefusedBeforeDispatch) {
-    for (const char* q : {"SEARCH \"a\" mode=lexical", "SEARCH \"a\" mode=hybrid", "EXPLORE \"a\"",
+    for (const char* q : {"EXPLORE \"a\"",
                           "SEARCH \"a\" filter=recent", "HOMOLOGY space=flag", "HOMOLOGY mode=prefix",
                           "COMMUNITY resolution=1.5", "CONSISTENCY mode=coordinates",
                           "NEAREST 1 rerank=approved"}) {

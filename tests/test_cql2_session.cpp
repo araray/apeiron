@@ -907,3 +907,107 @@ TEST_F(Cql2Ring, CLimitsApplyToLaterSubmissionsAndPartialIsExitFive) {
     aprn_cql2_close(q);
     aprn_session_close(s);
 }
+
+// ---- Lexical and hybrid SEARCH (spec Part 07; deliverable 19) ---------------
+
+TEST_F(Cql2Ring, LexicalSearchRanksByBm25WithoutTheEncoder) {
+    Session q(*s_, options());
+    // "20" occurs in one passage only (reading 1*13+7).
+    const auto r = ok(q, "SEARCH \"reading 20\" k=3 mode=lexical");
+    const std::string j = last(r).json;
+    EXPECT_EQ(last(r).kind, "hits");
+    EXPECT_TRUE(has(j, "\"score_kind\":\"bm25\"")) << j;
+    EXPECT_TRUE(has(j, "\"distance\":null,\"metric\":null")) << j;
+    EXPECT_EQ(count(j, "\"rank\":"), 3u);
+    expect_contract(jsons(r));
+    // The top passage is row 1, the only one holding "20".
+    const auto e = ok(q, "EXPLAIN SEARCH \"reading 20\" k=1 mode=lexical", false);
+    EXPECT_TRUE(has(last(e).json, "analyzer aprn.lex/1, BM25 k1=1.2 b=0.75")) << last(e).json;
+    EXPECT_TRUE(has(last(e).json, "statistics over the 20 passages")) << last(e).json;
+    EXPECT_TRUE(has(last(e).text, "1. row 1 ")) << last(e).text;
+    // A session without an encoder still runs it.
+    ArenaSession::Options o;
+    o.read_only = true;
+    o.graph_k = 3;
+    o.embed_cmd = "false";
+    auto plain = ArenaSession::open(arena_file_.string(), o);
+    ASSERT_TRUE(plain.has_value());
+    Session p(*plain, options());
+    const auto pr = p.run("SEARCH \"reading 20\" k=1 mode=lexical", false);
+    EXPECT_EQ(last(pr).status, "OK") << last(pr).json;
+    EXPECT_TRUE(has(last(pr).text, "1. row 1 ")) << last(pr).text;
+}
+
+TEST_F(Cql2Ring, MaskedRowsLeaveTheLexicalStatisticsToo) {
+    Session q(*s_, options());
+    const auto r = ok(q, "SEARCH \"reading 20\" k=1 mode=lexical");
+    const std::string top = field(last(r).json, "passage_id");
+    const auto m = ok(q, "FORK m FROM base; USE m; EXCLUDE PASSAGE \"" + top +
+                             "\"; EXPLAIN SEARCH \"reading 20\" k=3 mode=lexical");
+    const std::string j = last(m).json;
+    EXPECT_FALSE(has(j, top)) << j;
+    EXPECT_TRUE(has(j, "statistics over the 19 passages")) << j;
+}
+
+TEST_F(Cql2Ring, HybridFusesBothChannelsAndExplainsEachRank) {
+    Session q(*s_, options());
+    const auto r = ok(q, "SEARCH \"station marker 2\" k=5 mode=hybrid; SEARCH \"station marker 2\" k=5 mode=hybrid ef=64");
+    for (const auto& o : r.outcomes) {
+        EXPECT_EQ(o.status, "OK");
+        EXPECT_TRUE(has(o.json, "\"score_kind\":\"rrf\"")) << o.json;
+        EXPECT_EQ(count(o.json, "\"rank\":"), 5u);
+        // Every passage holds "station", so both channels list all 20 and
+        // each hit carries its dense distance.
+        EXPECT_EQ(count(o.json, "\"metric\":\"cosine\""), 5u) << o.json;
+    }
+    expect_contract(jsons(r));
+    const auto e = ok(q, "EXPLAIN SEARCH \"station marker 2\" k=2 mode=hybrid", false);
+    const std::string j = last(e).json;
+    EXPECT_TRUE(has(j, "fusion: weighted reciprocal rank fusion")) << j;
+    EXPECT_TRUE(has(j, "channels dense (weight 1) lexical (weight 1)")) << j;
+    EXPECT_EQ(count(j, ": fused "), 2u) << j;
+    EXPECT_TRUE(has(j, "; dense rank ")) << j;
+    EXPECT_TRUE(has(j, "; lexical rank ")) << j;
+    expect_contract(jsons(e));
+}
+
+TEST_F(Cql2Ring, HybridWithoutAnEncoderIsDegradedToTheLexicalChannel) {
+    ArenaSession::Options o;
+    o.read_only = true;
+    o.graph_k = 3;
+    o.embed_cmd = "false";
+    auto plain = ArenaSession::open(arena_file_.string(), o);
+    ASSERT_TRUE(plain.has_value());
+    Session p(*plain, options());
+    auto r = p.run("SEARCH \"reading 20\" k=3 mode=hybrid", false);
+    const auto& out = last(r);
+    EXPECT_EQ(out.status, "DEGRADED") << out.json;
+    EXPECT_EQ(out.exit_code, 8);
+    EXPECT_TRUE(has(out.json, "DEGRADED: the dense channel is unavailable")) << out.json;
+    EXPECT_TRUE(has(out.json, "\"score_kind\":\"rrf\"")) << out.json;
+    EXPECT_TRUE(has(out.json, "\"distance\":null,\"metric\":null")) << out.json;
+    EXPECT_TRUE(has(out.text, "1. row 1 ")) << out.text;
+    expect_contract(jsons(r));
+    // Dense and exact still need the encoder.
+    r = p.run("SEARCH \"reading 20\" k=3", false);
+    EXPECT_EQ(last(r).code, "UNAVAILABLE");
+    EXPECT_EQ(last(r).exit_code, 4);
+}
+
+TEST_F(Cql2Ring, TheCAbiReportsAnUnacceptedDegradationAsEight) {
+    aprn_session_t* s = aprn_session_open_ex(arena_file_.string().c_str(), 1, 3, "false", nullptr);
+    ASSERT_NE(s, nullptr);
+    aprn_cql2_t* q = nullptr;
+    ASSERT_EQ(aprn_cql2_open(s, APRN_ABI_MAJOR, nullptr, "t", &q), APRN_OK);
+    char* out = nullptr;
+    const std::string text = "SEARCH \"reading 20\" k=2 mode=hybrid";
+    EXPECT_EQ(aprn_cql2_run(q, text.data(), text.size(), 0, &out), 8);
+    ASSERT_NE(out, nullptr);
+    EXPECT_TRUE(has(out, "\"status\":\"DEGRADED\""));
+    aprn_free_string(out);
+    const std::string lexical = "SEARCH \"reading 20\" k=2 mode=lexical";
+    EXPECT_EQ(aprn_cql2_run(q, lexical.data(), lexical.size(), 0, &out), 0);
+    aprn_free_string(out);
+    aprn_cql2_close(q);
+    aprn_session_close(s);
+}
