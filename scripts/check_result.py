@@ -126,12 +126,22 @@ def semantics(record):
             assert r["active"] == r["branch"] or r["action"] == "fork"
     elif kind == "comparison":
         for m in r["measures"]:
-            assert m in ("edges", "paths", "source_coverage", "ranks", "communities")
+            assert m in ("edges", "paths", "source_coverage", "ranks", "communities", "topology")
         assert (r["edges"] is not None) == ("edges" in r["measures"])
         assert (r["paths"] is not None) == ("paths" in r["measures"])
         assert (r["source_coverage"] is not None) == ("source_coverage" in r["measures"])
         assert (r["ranks"] is not None) == ("ranks" in r["measures"])
         assert (r["communities"] is not None) == ("communities" in r["measures"])
+        assert (r["topology"] is not None) == ("topology" in r["measures"])
+        if r["topology"] is not None:
+            t = r["topology"]
+            assert t["rows"] <= t["shared"] <= min(t["left_eligible"], t["right_eligible"])
+            dims = [d["dimension"] for d in t["dimensions"]]
+            assert dims == list(range(len(dims)))
+            for d in t["dimensions"]:
+                assert d["left_unbounded"] <= d["left_bars"] and d["right_unbounded"] <= d["right_bars"]
+                assert (d["bottleneck"] is None) == (d["left_unbounded"] != d["right_unbounded"])
+            assert t["changed"] == any(d["bottleneck"] is None or d["bottleneck"] > 0 for d in t["dimensions"])
         if r["communities"] is not None:
             c = r["communities"]
             assert c["moved"] <= c["shared"] <= min(c["left"]["covered"], c["right"]["covered"])

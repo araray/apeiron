@@ -1545,6 +1545,7 @@
         "paths",
         "source_coverage",
         "ranks",
+        "topology",
         "communities",
         "conditional",
         "conditional_reason"
@@ -1807,6 +1808,133 @@
                 "right_only": {
                   "type": "integer",
                   "minimum": 0
+                }
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "topology": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "reference",
+                "query",
+                "space",
+                "sample",
+                "left_eligible",
+                "right_eligible",
+                "shared",
+                "rows",
+                "common_radius",
+                "dimensions",
+                "changed"
+              ],
+              "properties": {
+                "reference": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "query": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "space": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "sample": {
+                  "$ref": "#/$defs/key"
+                },
+                "left_eligible": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "right_eligible": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "shared": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "rows": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "common_radius": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "dimensions": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "dimension",
+                      "left_bars",
+                      "right_bars",
+                      "left_unbounded",
+                      "right_unbounded",
+                      "bottleneck"
+                    ],
+                    "properties": {
+                      "dimension": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 1
+                      },
+                      "left_bars": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "right_bars": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "left_unbounded": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "right_unbounded": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "bottleneck": {
+                        "anyOf": [
+                          {
+                            "type": "number",
+                            "minimum": 0
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    }
+                  }
+                },
+                "changed": {
+                  "type": "boolean"
                 }
               }
             },

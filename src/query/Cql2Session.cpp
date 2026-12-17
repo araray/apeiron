@@ -12,6 +12,7 @@
 #include "apeiron/core/Superblock.hpp"
 #include "apeiron/query/Executor.hpp"
 #include "apeiron/systems/CommunityAlign.hpp"
+#include "apeiron/systems/DiagramDistance.hpp"
 #include "apeiron/systems/Explore.hpp"
 #include "apeiron/systems/GraphSpaces.hpp"
 #include "apeiron/systems/Lexical.hpp"
@@ -163,7 +164,7 @@ struct Stored {
     std::optional<std::pair<uint32_t, uint32_t>> endpoints;  ///< path: requested rows
     std::vector<uint32_t> labels;                            ///< communities, per node
     std::shared_ptr<const systems::MapperResult> mapper;
-    std::shared_ptr<const Checked> query;  ///< hits: the statement, for COMPARE measures=ranks
+    std::shared_ptr<const Checked> query;  ///< hits, homology: the statement, for COMPARE replays
 };
 
 // ---- Three-valued SELECT logic ---------------------------------------------------------
@@ -445,7 +446,26 @@ struct Session::Impl {
         std::string result;            ///< The result object
         std::ostringstream text;
         std::vector<Ranked>* capture = nullptr;  ///< Receives the hit rows (COMPARE replays)
+        /// HOMOLOGY under COMPARE: the rows to draw from (the shared
+        /// domain of both branches) and what the barcode was.
+        const std::vector<uint32_t>* domain = nullptr;
+        struct Barcode {
+            std::array<std::vector<systems::Bar>, 2> bars;  ///< By dimension
+            std::string sample;
+            std::optional<double> completed_radius;
+            bool cutoff_complete = true;
+            uint64_t rows = 0;
+        }* barcode = nullptr;
     };
+    /// Rows a HOMOLOGY space can use on a branch view (TDA-01): rows with a
+    /// stored vector for `vectors`, every visible row for graph spaces.
+    std::vector<uint32_t> homology_eligible(const core::Graph& g, const std::set<uint32_t>& masked,
+                                            const std::string& space) const {
+        std::vector<uint32_t> out;
+        for (uint32_t n = 0; n < g.num_nodes(); ++n)
+            if (!masked.count(n) && (space != "vectors" || s.get_node_vector(n))) out.push_back(n);
+        return out;
+    }
 
     const Resolved* option(const Exec& x, const std::string& name) const {
         const auto it = x.c.options.find(name);
@@ -1228,9 +1248,7 @@ std::expected<void, Failure> Session::Impl::exec_homology(Exec& x) {
     const core::Graph& g = *x.g;
     // TDA-01: the vector space covers rows with a stored vector; a graph
     // space covers every row the branch can see.
-    std::vector<uint32_t> eligible;
-    for (uint32_t n = 0; n < g.num_nodes(); ++n)
-        if (!x.masked.count(n) && (!vectors || s.get_node_vector(n))) eligible.push_back(n);
+    std::vector<uint32_t> eligible = x.domain ? *x.domain : homology_eligible(g, x.masked, space);
     if (vectors && (dim == 0 || eligible.empty()))
         return std::unexpected(fail("UNAVAILABLE", "no stored vectors to compute a persistence barcode on"));
     if (eligible.empty()) return std::unexpected(fail("UNAVAILABLE", "the branch has no visible rows"));
@@ -1267,6 +1285,7 @@ std::expected<void, Failure> Session::Impl::exec_homology(Exec& x) {
     // part of the recipe.
     core::FramedDigest sd("aprn/sample-set/1");
     for (const auto& k : sample_keys) sd.bytes(k);
+    const std::string sample_hex = core::to_hex(sd.finish());
     std::vector<float> vecs(vectors ? rows.size() * dim : 0);
     if (vectors)
         for (std::size_t i = 0; i < rows.size(); ++i) {
@@ -1328,7 +1347,7 @@ std::expected<void, Failure> Session::Impl::exec_homology(Exec& x) {
     w.begin_object();
     w.key("kind"); w.value("homology");
     w.key("space"); w.value(space);
-    w.key("sample"); w.value("sample:" + core::to_hex(sd.finish()));
+    w.key("sample"); w.value("sample:" + sample_hex);
     w.key("completed_radius");
     if (std::isfinite(report.completed_radius)) w.value(static_cast<double>(report.completed_radius));
     else w.null_value();
@@ -1349,6 +1368,16 @@ std::expected<void, Failure> Session::Impl::exec_homology(Exec& x) {
         w.value(!infinite ? "finite" : (cutoff_complete && !bounded ? "essential" : "right_censored"));
         w.end_object();
         (iv.dimension == 0 ? b0 : b1) += 1;
+        if (x.barcode)
+            x.barcode->bars[iv.dimension].push_back(
+                {static_cast<double>(std::max(0.0f, iv.birth)),
+                 infinite ? std::nullopt : std::optional<double>(static_cast<double>(iv.death))});
+    }
+    if (x.barcode) {
+        x.barcode->sample = "sample:" + sample_hex;
+        if (std::isfinite(report.completed_radius)) x.barcode->completed_radius = report.completed_radius;
+        x.barcode->cutoff_complete = cutoff_complete && report.status != systems::HomologyStatus::H1Refused;
+        x.barcode->rows = rows.size();
     }
     w.end_array();
     w.end_object();
@@ -2142,7 +2171,7 @@ std::expected<void, Failure> Session::Impl::run_branch_op(Exec& x) {
                 rank_side[i].status = y.status;
                 for (auto& wmsg : y.warnings) x.warnings.push_back(sides[i] + ": " + wmsg);
             }
-        } else if (const auto* r = option(x, "reference"); r && r->explicit_value) {
+        } else if (const auto* r = option(x, "reference"); r && r->explicit_value && (co.paths || co.coverage)) {
             const auto it = named.find(r->text);
             if (it == named.end() || !it->second->endpoints)
                 return std::unexpected(fail("UNDEFINED_NAME", "no path result named " + r->text, r->span));
@@ -2332,6 +2361,115 @@ std::expected<void, Failure> Session::Impl::run_branch_op(Exec& x) {
         } else {
             w.null_value();
         }
+        // topology (Part 16): the same space, sample and completed cutoff.
+        // The barcode statement (the reference, or the HOMOLOGY defaults)
+        // is replayed on both branches over their shared domain, so both
+        // sides sample the same rows; bars are compared through the
+        // radius both sides completed.
+        w.key("topology");
+        std::optional<bool> topology_changed;
+        if (std::find(measures.begin(), measures.end(), "topology") != measures.end()) {
+            std::shared_ptr<const Checked> hq;
+            std::string href;
+            if (const auto* rr = option(x, "reference"); rr && rr->explicit_value) {
+                const auto it = named.find(rr->text);
+                if (it == named.end() || !it->second->query || it->second->kind != "homology")
+                    return std::unexpected(fail("UNDEFINED_NAME", "no homology result named " + rr->text, rr->span));
+                hq = it->second->query;
+                href = rr->text;
+            } else {
+                auto checked = query::cql2::check("HOMOLOGY", false, Environment{}, opt.limits);
+                if (checked.error || checked.statements.empty())
+                    return std::unexpected(fail("NUMERICAL", "internal failure: the default HOMOLOGY does not check"));
+                hq = std::make_shared<const Checked>(std::move(checked.statements.front()));
+            }
+            const auto& hopts = hq->options;
+            const std::string hspace = hopts.count("space") ? hopts.at("space").text : std::string("vectors");
+            const std::array<std::string, 2> sides{st.name, st.other};
+            std::array<std::vector<uint32_t>, 2> elig;
+            for (std::size_t i = 0; i < 2; ++i) {
+                auto v = exp->view(sides[i], false);
+                if (!v) return std::unexpected(branch_failure(v.error()));
+                std::set<uint32_t> masked;
+                if (auto mk = exp->masked(sides[i]))
+                    for (const auto e : *mk)
+                        if (const auto it = node_of.find(e); it != node_of.end()) masked.insert(it->second);
+                elig[i] = homology_eligible(**v, masked, hspace);
+            }
+            std::vector<uint32_t> shared;
+            std::set_intersection(elig[0].begin(), elig[0].end(), elig[1].begin(), elig[1].end(),
+                                  std::back_inserter(shared));
+            std::array<Exec::Barcode, 2> bc;
+            std::array<std::string, 2> hstatus;
+            for (std::size_t i = 0; i < 2; ++i) {
+                Exec y(*hq);
+                y.o = &*hq->statement.operation;
+                y.branch = sides[i];
+                y.control = x.control;
+                y.domain = &shared;
+                y.barcode = &bc[i];
+                if (auto hr = run_query(y); !hr) {
+                    Failure f = hr.error();
+                    f.message = "the barcode on " + sides[i] + " over the shared domain: " + f.message;
+                    return std::unexpected(f);
+                }
+                hstatus[i] = y.status;
+                for (auto& wmsg : y.warnings) x.warnings.push_back(sides[i] + ": " + wmsg);
+            }
+            // The common completed radius: bars are compared through it.
+            std::optional<double> common;
+            for (const auto& b : bc)
+                if (!b.cutoff_complete && b.completed_radius)
+                    common = common ? std::min(*common, *b.completed_radius) : *b.completed_radius;
+            const auto cut = [&](const std::vector<systems::Bar>& bars) {
+                return common ? systems::truncate_bars(bars, *common) : bars;
+            };
+            for (std::size_t i = 0; i < 2; ++i)
+                if (hstatus[i] != "OK" && !conditional) {
+                    conditional = true;
+                    conditional_reason = "the barcode on " + sides[i] + " is " + hstatus[i] +
+                                         (common ? "; compared through radius " + util::json_number(*common) : "");
+                }
+            const uint64_t max_dim = hopts.count("max_dim") ? hopts.at("max_dim").uint : 1;
+            Statement replayed = hq->statement;
+            replayed.alias.clear();
+            w.begin_object();
+            w.key("reference");
+            if (href.empty()) w.null_value(); else w.value(href);
+            w.key("query"); w.value(normalize(replayed));
+            w.key("space"); w.value(hspace);
+            w.key("sample"); w.value(bc[0].sample);
+            w.key("left_eligible"); w.value(static_cast<uint64_t>(elig[0].size()));
+            w.key("right_eligible"); w.value(static_cast<uint64_t>(elig[1].size()));
+            w.key("shared"); w.value(static_cast<uint64_t>(shared.size()));
+            w.key("rows"); w.value(bc[0].rows);
+            w.key("common_radius");
+            if (common) w.value(*common); else w.null_value();
+            w.key("dimensions");
+            w.begin_array();
+            bool changed = false;
+            for (std::size_t d = 0; d <= max_dim; ++d) {
+                const auto l = cut(bc[0].bars[d]), r = cut(bc[1].bars[d]);
+                const auto dd = systems::bottleneck_distance(l, r, x.control);
+                if (dd.stopped != core::StopReason::None) return std::unexpected(stop_failure(dd.stopped, "COMPARE"));
+                if (!dd.bottleneck || *dd.bottleneck > 0.0) changed = true;
+                w.begin_object();
+                w.key("dimension"); w.value(static_cast<uint64_t>(d));
+                w.key("left_bars"); w.value(static_cast<uint64_t>(dd.finite_left + dd.essential_left));
+                w.key("right_bars"); w.value(static_cast<uint64_t>(dd.finite_right + dd.essential_right));
+                w.key("left_unbounded"); w.value(static_cast<uint64_t>(dd.essential_left));
+                w.key("right_unbounded"); w.value(static_cast<uint64_t>(dd.essential_right));
+                w.key("bottleneck");
+                if (dd.bottleneck) w.value(*dd.bottleneck); else w.null_value();
+                w.end_object();
+            }
+            w.end_array();
+            w.key("changed"); w.value(changed);
+            w.end_object();
+            topology_changed = changed;
+        } else {
+            w.null_value();
+        }
         // communities (Part 16): Louvain on each branch with the COMMUNITY
         // defaults, paired independently of the numeric labels.
         std::optional<systems::CommunityAlignment> aligned;
@@ -2422,6 +2560,7 @@ std::expected<void, Failure> Session::Impl::run_branch_op(Exec& x) {
         x.text << "  " << r->right << " against " << r->left << ": " << r->added.size() << " relations added, "
                << r->removed.size() << " removed";
         if (co.paths && ref) x.text << "; route " << (r->path_changed ? "changed" : "unchanged");
+        if (topology_changed) x.text << "; barcode " << (*topology_changed ? "changed" : "unchanged");
         if (aligned)
             x.text << "; communities: " << aligned->moved << " of " << aligned->shared << " shared passages moved"
                    << (aligned->adjusted_rand ? ", adjusted Rand " + util::json_number(*aligned->adjusted_rand) : "");
@@ -2584,7 +2723,8 @@ Outcome Session::Impl::execute(const Checked& c, std::size_t index) {
         stored->branch = x.branch;
         stored->head = head_of(x.branch);
         stored->envelope = out.json;
-        if (st.kind == Kind::Query && c.result_kind == "hits") stored->query = std::make_shared<const Checked>(c);
+        if (st.kind == Kind::Query && (c.result_kind == "hits" || c.result_kind == "homology"))
+            stored->query = std::make_shared<const Checked>(c);
         if (st.kind == Kind::Query) latest[{x.branch, c.result_kind}] = stored;
         if (!st.alias.empty()) named.emplace(st.alias, std::move(stored));
     }

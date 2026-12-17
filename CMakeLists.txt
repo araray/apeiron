@@ -361,6 +361,7 @@ add_library(apeiron_core_obj OBJECT
     src/systems/Explore.cpp
     src/systems/CommunityAlign.cpp
     src/systems/GraphSpaces.cpp
+    src/systems/DiagramDistance.cpp
     src/systems/Grapheme.cpp
     src/systems/Assertions.cpp
     src/systems/LinkScores.cpp
