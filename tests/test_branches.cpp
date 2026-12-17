@@ -305,6 +305,31 @@ TEST_F(RingBranches, AcceptedProposalsCanBeAppliedInABranch) {
     EXPECT_EQ(a->accepted, (std::vector<std::string>{p->id}));
 }
 
+TEST_F(RingBranches, APPLYAcceptedAppliesOnlyNavigationGrants) {
+    auto s = open();
+    auto rep = propose(*s, ch3());
+    const Proposal* p = nullptr;
+    for (const auto& q : rep->set->proposals)
+        if ((q.a.entity == ent_[0] && q.b.entity == ent_[10])) p = &q;
+    ASSERT_NE(p, nullptr);
+    ProposalStore::Transition t;
+    t.actor = "reviewer";
+    t.to = ProposalState::InReview;
+    ASSERT_TRUE(review(*s, p->id, t).has_value());
+    t.to = ProposalState::Accepted;
+    t.rationale = "rank them together";
+    t.grants = kGrantRank;  // ID-03: a ranking feature, not an association to show or apply
+    ASSERT_TRUE(review(*s, p->id, t).has_value());
+    Experiment x(*s);
+    ASSERT_TRUE(x.fork("reviewed", "base").has_value());
+    ASSERT_TRUE(x.use("reviewed").has_value());
+    auto store = load_proposals(*s);
+    ApplyOptions o;
+    o.max = 10;
+    auto a = x.apply_accepted(*store, o);
+    if (a.has_value()) EXPECT_TRUE(a->accepted.empty());
+}
+
 // ---- Undo, redo, fork ---------------------------------------------------------------------
 
 TEST_F(RingBranches, UndoAndRedoMoveTheHeadAndADivergentEditEndsRedo) {

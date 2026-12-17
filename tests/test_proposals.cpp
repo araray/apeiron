@@ -5,6 +5,7 @@
 // ============================================================================
 
 #include "apeiron/Apeiron.hpp"
+#include "apeiron/query/Cql2Session.hpp"
 #include "apeiron/query/Executor.hpp"
 #include "apeiron/systems/Assertions.hpp"
 #include "apeiron/systems/Compact.hpp"
@@ -21,6 +22,8 @@
 #include <filesystem>
 #include <fstream>
 #include <optional>
+#include <regex>
+#include <set>
 #include <sstream>
 #include <string>
 
@@ -891,4 +894,217 @@ TEST_F(ProposalTest, ReattributedProvenanceOverTheSameGraphIsANewSet) {
     EXPECT_EQ(p->roots.size(), 2u);
     EXPECT_NE(p->roots, about(*before->set, ent_[0], ent_[1])->roots);
     EXPECT_EQ(p->unknown_witnesses, 0u);
+}
+
+// ---- ID-03: an acceptance grants navigate, rank and assert separately -----------
+
+TEST(ProposalGrants, NamesParseAndPrintInOneOrder) {
+    EXPECT_EQ(grant_names(kGrantAll), "navigate,rank,assert");
+    EXPECT_EQ(grant_names(kGrantAssert | kGrantNavigate), "navigate,assert");
+    EXPECT_EQ(grant_names(0), "");
+    EXPECT_EQ(parse_grants("rank"), std::optional<uint8_t>(kGrantRank));
+    EXPECT_EQ(parse_grants("assert,navigate,assert"), std::optional<uint8_t>(kGrantAssert | kGrantNavigate));
+    for (const char* bad : {"", "rank,", ",rank", "fly", "Rank", "navigate rank"})
+        EXPECT_FALSE(parse_grants(bad).has_value()) << bad;
+}
+
+namespace {
+
+/// Accept the diamond proposal (0,1) with these grants and evidence.
+std::expected<Decision, std::string> accept_with(ArenaSession& s, const std::string& id, uint8_t grants,
+                                                 std::vector<std::string> evidence = {}) {
+    ProposalStore::Transition t;
+    t.to = ProposalState::Accepted;
+    t.actor = "reviewer";
+    t.rationale = "worth reading together";
+    t.grants = grants;
+    t.evidence = std::move(evidence);
+    return review(s, id, t);
+}
+
+}  // namespace
+
+TEST_F(ProposalTest, EachGrantAuthorizesOnlyItsOwnUse) {
+    auto s = open(false);
+    auto rep = propose(*s, ch3());
+    ASSERT_TRUE(rep.has_value());
+    const std::string id = about(*rep->set, ent_[0], ent_[1])->id;
+    // Grants belong to an acceptance only.
+    auto early = to(ProposalState::InReview);
+    early.grants = kGrantRank;
+    EXPECT_FALSE(review(*s, id, early).has_value());
+    ASSERT_TRUE(review(*s, id, to(ProposalState::InReview)).has_value());
+    // Asserting needs the reviewer's own evidence: the paths are not enough.
+    const auto bare = accept_with(*s, id, kGrantAssert);
+    ASSERT_FALSE(bare.has_value());
+    EXPECT_NE(bare.error().find("cannot establish that one entails the other"), std::string::npos);
+
+    const auto rank = accept_with(*s, id, kGrantRank);
+    ASSERT_TRUE(rank.has_value()) << rank.error();
+    EXPECT_EQ(rank->grants, kGrantRank);
+    {
+        auto store = load_proposals(*s);
+        ASSERT_TRUE(store.has_value());
+        EXPECT_EQ(store->grants(*store->find(id), utc_now()), kGrantRank);  // read back from the ledger
+    }
+    // Rank alone: not shown as an association, not applied by APPLY accepted.
+    auto d = accepted_overlay(*s, 64);
+    ASSERT_TRUE(d.has_value());
+    EXPECT_TRUE(d->empty());
+
+    // Suspended: no grant in force.
+    ASSERT_TRUE(review(*s, id, to(ProposalState::Suspended, "check again")).has_value());
+    {
+        auto store = load_proposals(*s);
+        EXPECT_EQ(store->grants(*store->find(id), utc_now()), 0);
+    }
+    ASSERT_TRUE(review(*s, id, to(ProposalState::InReview)).has_value());
+    const auto nav = accept_with(*s, id, kGrantNavigate | kGrantAssert, {"the 1990 survey names both sites"});
+    ASSERT_TRUE(nav.has_value()) << nav.error();
+    d = accepted_overlay(*s, 64);
+    ASSERT_TRUE(d.has_value());
+    ASSERT_EQ(d->size(), 1u);
+    EXPECT_EQ((*d)[0].candidate.id, id);
+}
+
+TEST_F(ProposalTest, AnAcceptanceRecordedBeforeGrantsIsANavigationAssociation) {
+    std::string id;
+    {
+        auto s = open(false);
+        id = accept_diamond(*s);  // default: navigate
+        auto store = load_proposals(*s);
+        EXPECT_EQ(store->grants(*store->find(id), utc_now()), kGrantNavigate);
+    }
+    const auto file = ProposalStore::path_for(arena_file_.path());
+    std::string body;
+    {
+        std::ifstream in(file);
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        body = ss.str();
+    }
+    const std::string field = ",\"grants\":[\"navigate\"]";
+    ASSERT_NE(body.find(field), std::string::npos);
+    const auto write = [&](const std::string& b) { std::ofstream(file, std::ios::trunc) << b; };
+    // The same line without the field (an older ledger) reads as navigate.
+    std::string legacy = body;
+    legacy.erase(legacy.find(field), field.size());
+    write(legacy);
+    {
+        auto s = open();
+        auto store = load_proposals(*s);
+        ASSERT_TRUE(store.has_value()) << store.error();
+        EXPECT_EQ(store->grants(*store->find(id), utc_now()), kGrantNavigate);
+    }
+    // An unknown or empty grant makes the store unusable rather than guessed.
+    for (const std::string bad : {",\"grants\":[\"fly\"]", ",\"grants\":[]"}) {
+        std::string b = body;
+        b.replace(b.find(field), field.size(), bad);
+        write(b);
+        auto s = open();
+        EXPECT_FALSE(load_proposals(*s).has_value()) << bad;
+    }
+    write(body);
+}
+
+TEST_F(ProposalTest, RankMakesAnAcceptanceARankingFeatureAndAssertShowsItInRelations) {
+    std::string id;
+    const auto support = [&]() {
+        auto s = open();
+        query::cql2::Session q(*s);
+        const auto r = q.run("NEAREST 0 k=20 rerank=approved", false);
+        EXPECT_EQ(r.outcomes.back().status, "OK") << r.outcomes.back().json;
+        const std::string& j = r.outcomes.back().json;
+        std::size_t n = 0;
+        for (auto at = j.find("\"witnesses\":[\"edge:"); at != std::string::npos; at = j.find("\"witnesses\":[\"edge:", at + 1))
+            ++n;
+        return n;
+    };
+    const auto witnesses = [&]() {
+        auto s = open();
+        query::cql2::Session q(*s);
+        const std::string j = q.run("NEAREST 0 k=20 rerank=approved", false).outcomes.back().json;
+        std::set<std::string> out;
+        const std::regex key("\"(edge:[0-9a-f]{64})\"");
+        for (auto it = std::sregex_iterator(j.begin(), j.end(), key); it != std::sregex_iterator(); ++it)
+            out.insert((*it)[1].str());
+        return out;
+    };
+    const auto before = witnesses();
+    const std::size_t observed = support();  // rows 2 and 3 are observed neighbors of 0
+    EXPECT_EQ(observed, 2u);
+    {
+        auto s = open(false);
+        auto rep = propose(*s, ch3());
+        ASSERT_TRUE(rep.has_value());
+        id = about(*rep->set, ent_[0], ent_[1])->id;
+        ASSERT_TRUE(review(*s, id, to(ProposalState::InReview)).has_value());
+        ASSERT_TRUE(accept_with(*s, id, kGrantNavigate | kGrantAssert, {"the survey names both"}).has_value());
+    }
+    EXPECT_EQ(support(), observed);  // navigate and assert do not rank
+    const std::string rel = "relations \"" + arena_file_.string() + "\" " + std::to_string(ent_[1]) + " " +
+                            std::to_string(ent_[0]) + " --json";
+    auto [rc, out] = apeiron::test::run_aprn(rel);
+    if (rc != -1) {
+        EXPECT_EQ(rc, 0);
+        EXPECT_NE(out.find("\"reviewed_assertions\":[{\"proposal\":\"" + id + "\",\"grants\":\"navigate,assert\""),
+                  std::string::npos)
+            << out;
+        EXPECT_NE(out.find("the survey names both"), std::string::npos);
+    }
+    {
+        auto s = open(false);
+        ASSERT_TRUE(review(*s, id, to(ProposalState::Suspended, "again")).has_value());
+        ASSERT_TRUE(review(*s, id, to(ProposalState::InReview)).has_value());
+        ASSERT_TRUE(accept_with(*s, id, kGrantRank).has_value());
+    }
+    EXPECT_EQ(support(), observed + 1);  // row 1 now has the accepted relation as support
+    std::set<std::string> granted;
+    for (const auto& k : witnesses())
+        if (!before.count(k)) granted.insert(k);
+    ASSERT_EQ(granted.size(), 1u);  // the accepted relation's key
+    // A rank grant follows the rows that were accepted: once row 1 is
+    // deleted and its id recycled for a new row, the grant no longer applies.
+    // Deleting suspends the acceptance; restoring the ledger from before the
+    // delete leaves only the endpoint check to refuse the stale grant.
+    const auto ledger = ProposalStore::path_for(arena_file_.path());
+    std::string accepted_ledger;
+    {
+        std::ifstream in(ledger);
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        accepted_ledger = ss.str();
+    }
+    {
+        auto s = open(false);
+        ASSERT_TRUE(delete_entity(*s, ent_[1]).has_value());
+        // Opposite to row 0, so the new row is not one of its neighbors.
+        std::vector<float> v(kDim, 0.0f);
+        if (const float* r0 = s->get_vector(ent_[0]))
+            for (uint32_t i = 0; i < kDim; ++i) v[i] = -r0[i];
+        auto id = s->insert_node("a new row in the old slot", v, true, "", false);
+        ASSERT_TRUE(id.has_value()) << id.error();
+        if (*id != ent_[1]) GTEST_SKIP() << "the id was not recycled";
+    }
+    std::ofstream(ledger, std::ios::trunc) << accepted_ledger;
+    {
+        auto s = open();
+        auto st = load_proposals(*s);
+        ASSERT_TRUE(st.has_value());
+        ASSERT_EQ(st->grants(*st->find(id), utc_now()), kGrantRank);  // the ledger still grants it
+        // ... but the endpoint is a new row, so the pair is no ranking feature.
+        EXPECT_TRUE(rank_granted_pairs(*st, session_incarnations(*s), utc_now()).empty());
+        const auto same = [](EntityId) -> std::optional<uint32_t> { return 0u; };  // as recorded
+        EXPECT_EQ(rank_granted_pairs(*st, same, utc_now()).size(), 1u);
+    }
+    // The new row may be a neighbor of row 0 in its own right, but every
+    // witness is now a relation of the graph: the stale grant supports nothing.
+    {
+        auto s = open();
+        query::cql2::Session q(*s);
+        const std::string edges = q.run("SELECT * FROM edges LIMIT 1000", false).outcomes.back().json;
+        for (const auto& k : witnesses()) EXPECT_NE(edges.find(k), std::string::npos) << k;
+    }
+    std::tie(rc, out) = apeiron::test::run_aprn(rel);
+    if (rc != -1) EXPECT_NE(out.find("\"reviewed_assertions\":[]"), std::string::npos) << out;  // rank does not assert
 }

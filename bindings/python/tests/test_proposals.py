@@ -34,12 +34,20 @@ def test_propose_review_and_check(ingested_path):
     assert r["state"] == "in_review" and r["revision"] == 1
     with pytest.raises(RuntimeError, match="stale revision"):
         session.review(p["id"], "accepted", reason="x", expect_rev=0)
-    session.review(p["id"], "accepted", reason="useful bridge", expect_rev=1,
-                   evidence=["notebook p.3"])
+    # Grants (ID-03) belong to an acceptance; assert needs the reviewer's evidence.
+    with pytest.raises(ValueError, match="grants take"):
+        session.review(p["id"], "accepted", reason="x", grants=["fly"])
+    with pytest.raises(RuntimeError, match="entails"):
+        session.review(p["id"], "accepted", reason="x", grants=["assert"])
+    r = session.review(p["id"], "accepted", reason="useful bridge", expect_rev=1,
+                       evidence=["notebook p.3"], grants=["rank", "assert"])
+    assert r["grants"] == "rank,assert"
 
     accepted = session.proposals(state="accepted")
     assert [x["id"] for x in accepted] == [p["id"]]
     assert accepted[0]["history"][1]["evidence"] == ["notebook p.3"]
+    assert accepted[0]["grants"] == "rank,assert"
+    assert accepted[0]["history"][1]["grants"] == "rank,assert"
     assert session.check_proposals() == []
     with pytest.raises(ValueError):
         session.proposals(state="maybe")
