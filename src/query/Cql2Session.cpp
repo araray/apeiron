@@ -11,6 +11,7 @@
 #include "apeiron/core/SimdVec.hpp"
 #include "apeiron/core/Superblock.hpp"
 #include "apeiron/query/Executor.hpp"
+#include "apeiron/systems/Explore.hpp"
 #include "apeiron/systems/Lexical.hpp"
 #include "apeiron/systems/Branches.hpp"
 #include "apeiron/systems/Curation.hpp"
@@ -489,7 +490,13 @@ struct Session::Impl {
         double score = 0.0;
         std::string score_kind;
         std::optional<double> distance;
+        std::vector<std::string> witnesses;  ///< Edge keys (EXPLORE expansion)
+        std::string via;                     ///< Text note: how expansion reached it
     };
+    std::expected<void, Failure> exec_explore(Exec& x);
+    /// RET-02 provisional ceilings.
+    static constexpr std::size_t kExploreSeeds = 8;
+    static constexpr std::size_t kExplorePerSeedStep = 16;
     std::vector<Ranked> dense_rows(Exec& x, const std::vector<core::SearchResult>& found, std::size_t limit,
                                    std::optional<uint32_t> self, uint64_t* considered);
     std::expected<void, Failure> write_hits(Exec& x, const std::vector<Ranked>& rows, uint64_t candidate_count);
@@ -603,6 +610,7 @@ std::expected<void, Failure> Session::Impl::write_hits(Exec& x, const std::vecto
         w.key("citations"); write_hit_citations(w, n);
         w.key("witnesses");
         w.begin_array();
+        for (const auto& k : row.witnesses) w.value(k);
         w.end_array();
         w.end_object();
         std::string snippet = s.get_text(n);
@@ -610,7 +618,7 @@ std::expected<void, Failure> Session::Impl::write_hits(Exec& x, const std::vecto
         x.text << "  " << rank << ". row " << n << "  " << node_key(n).substr(0, 24) << "  ";
         if (row.score_kind == "bm25" || row.score_kind == "rrf") x.text << row.score_kind << "=" << util::json_number(row.score);
         else x.text << "d=" << util::json_number(*row.distance);
-        x.text << "  " << snippet << "\n";
+        x.text << "  " << snippet << (row.via.empty() ? "" : "  (" + row.via + ")") << "\n";
     }
     w.end_array();
     w.key("candidate_count"); w.value(std::max<uint64_t>(candidate_count, rank));
@@ -754,6 +762,196 @@ std::expected<void, Failure> Session::Impl::exec_search(Exec& x) {
         x.trail.push_back(line);
     }
     return write_hits(x, rows, fused.size());
+}
+
+std::expected<void, Failure> Session::Impl::exec_explore(Exec& x) {
+    // RET-02: retrieve seeds, widen the union through the branch graph's
+    // visible links within fixed ceilings, then rank every candidate by its
+    // direct relevance to the query. A passage only the expansion found
+    // carries the edges that reached it as witnesses.
+    if (auto r = pin_view(x, false); !r) return r;
+    auto& ctx = s.executor_context();
+    const uint64_t k = uint_opt(x, "k", 10);
+    const uint64_t hops = uint_opt(x, "hops", 2);
+    const uint64_t additions = uint_opt(x, "additions", 128);
+    const std::string mode = text_opt(x, "mode", "hybrid");
+    const core::Graph& g = *x.g;
+
+    std::string dense_unavailable;
+    std::vector<float> q;
+    if (mode != "lexical") {
+        if (!ctx.embed_text || ctx.embed_dim == 0) {
+            dense_unavailable = ctx.embed_unavailable.empty()
+                                    ? std::string("no query encoder is configured (pass --embed-cmd)")
+                                    : "encoder_unavailable: " + ctx.embed_unavailable;
+        } else {
+            q.assign(ctx.embed_dim, 0.0f);
+            if (!ctx.embed_text(x.o->text, q)) dense_unavailable = "the encoder failed on the query text";
+        }
+        if (!dense_unavailable.empty() && mode == "dense")
+            return std::unexpected(fail("UNAVAILABLE", dense_unavailable, x.o->text_span));
+        if (!dense_unavailable.empty()) {
+            x.status = "DEGRADED";
+            x.warnings.push_back("DEGRADED: the dense channel is unavailable (" + dense_unavailable +
+                                 "); seeds and ranking use the lexical channel alone");
+        }
+    }
+    const bool dense_on = mode != "lexical" && dense_unavailable.empty();
+    const bool lexical_on = mode != "dense";
+    const auto tie_less = [this](uint32_t a, uint32_t b) { return node_key(a) < node_key(b); };
+    const auto eligible = [&x, &g](uint32_t n) { return n < g.num_nodes() && x.masked.count(n) == 0; };
+
+    // Direct relevance of any passage, per channel.
+    const auto metric = s.hnsw().metric();
+    const auto direct_distance = [&](uint32_t n) -> std::optional<double> {
+        const float* v = s.get_node_vector(n);
+        if (!v) return std::nullopt;
+        return static_cast<double>(core::simd::distance(q.data(), v, q.size(), metric));
+    };
+    std::unordered_map<uint32_t, double> bm25;
+    if (lexical_on) {
+        systems::LexicalStats st;
+        for (const auto& h : lexical_index().search(x.o->text, eligible, &st)) bm25.emplace(h.doc, h.score);
+        x.trail.push_back("lexical channel: analyzer " + std::string(systems::kLexicalAnalyzer) + ", BM25 k1=" +
+                          util::json_number(systems::kBm25K1) + " b=" + util::json_number(systems::kBm25B) +
+                          ", statistics over the " + std::to_string(st.visible) + " passages this branch can see, " +
+                          std::to_string(st.matched) + " matched");
+    }
+
+    // 1. Seeds: the mode's own top passages.
+    std::vector<uint32_t> seeds;
+    {
+        std::vector<std::pair<uint32_t, double>> pool;  // node, sort key (lower first)
+        if (dense_on) {
+            const auto found = s.hnsw().search(q.data(), kExploreSeeds + x.masked.size(), std::max<std::size_t>(64, kExploreSeeds));
+            for (const auto& r : dense_rows(x, found, kExploreSeeds, std::nullopt, nullptr)) {
+                if (mode == "dense") pool.emplace_back(r.node, *r.distance);
+                else pool.emplace_back(r.node, 0.0);
+            }
+        }
+        if (mode == "dense") {
+            for (const auto& [n, key] : pool) seeds.push_back(n);
+        } else {
+            std::vector<systems::FusionChannel> ch;
+            if (dense_on) {
+                systems::FusionChannel c{"dense", 1.0, {}};
+                for (const auto& [n, key] : pool) c.ranked.push_back(n);
+                ch.push_back(std::move(c));
+            }
+            systems::FusionChannel lc{"lexical", 1.0, {}};
+            std::vector<std::pair<uint32_t, double>> lex(bm25.begin(), bm25.end());
+            std::sort(lex.begin(), lex.end(), [&](const auto& a, const auto& b) {
+                return a.second != b.second ? a.second > b.second : tie_less(a.first, b.first);
+            });
+            for (std::size_t i = 0; i < lex.size() && i < kExploreSeeds; ++i) lc.ranked.push_back(lex[i].first);
+            if (mode == "hybrid") ch.push_back(std::move(lc));
+            else ch = {std::move(lc)};
+            for (const auto& h : systems::reciprocal_rank_fusion(ch, tie_less)) {
+                if (seeds.size() == kExploreSeeds) break;
+                seeds.push_back(h.doc);
+            }
+        }
+    }
+    x.trail.push_back("seeds: " + std::to_string(seeds.size()) + " passages from " + mode + " retrieval (at most " +
+                      std::to_string(kExploreSeeds) + ")");
+
+    // 2. Expansion: breadth-first from every seed, strongest visible links
+    //    first, at most 16 eligible neighbours per seed per step, at most
+    //    `additions` new passages in all.
+    const auto ex = systems::expand_links(g, seeds, hops, kExplorePerSeedStep, additions, eligible, tie_less,
+                                          [&x] { return x.control.check() != core::StopReason::None; });
+    if (ex.stopped) return std::unexpected(stop_failure(x.control.check(), "EXPLORE"));
+    std::set<uint32_t> in_union(seeds.begin(), seeds.end());
+    in_union.insert(ex.added.begin(), ex.added.end());
+    const auto& origin = ex.origin;
+    const uint64_t visited = ex.visited;
+    const bool capped = ex.capped;
+    const std::size_t added = in_union.size() - seeds.size();
+    x.trail.push_back("expansion: " + std::to_string(hops) + " hops over the branch graph's visible links, at most " +
+                      std::to_string(kExplorePerSeedStep) + " eligible neighbours per seed per step, " +
+                      std::to_string(visited) + " links followed, " + std::to_string(added) + " passages added (at most " +
+                      std::to_string(additions) + ")" + (capped ? ", stopped at the cap" : ""));
+
+    // 3. The candidate set is the seeds and the expansion; every member is
+    //    ranked by its direct relevance to the query.
+    const std::set<uint32_t>& candidates = in_union;
+    std::unordered_map<uint32_t, double> distance;
+    std::vector<uint32_t> dense_rank, lexical_rank;
+    if (dense_on) {
+        for (const uint32_t n : candidates)
+            if (const auto d = direct_distance(n)) distance.emplace(n, *d);
+        for (const auto& [n, d] : distance) dense_rank.push_back(n);
+        std::sort(dense_rank.begin(), dense_rank.end(), [&](uint32_t a, uint32_t b) {
+            return distance.at(a) != distance.at(b) ? distance.at(a) < distance.at(b) : tie_less(a, b);
+        });
+    }
+    if (lexical_on) {
+        for (const uint32_t n : candidates)
+            if (bm25.count(n)) lexical_rank.push_back(n);
+        std::sort(lexical_rank.begin(), lexical_rank.end(), [&](uint32_t a, uint32_t b) {
+            return bm25.at(a) != bm25.at(b) ? bm25.at(a) > bm25.at(b) : tie_less(a, b);
+        });
+    }
+    std::size_t irrelevant = 0;
+    for (const auto& [n, o] : origin) {
+        const bool direct = (dense_on && distance.count(n)) || (lexical_on && bm25.count(n));
+        if (!direct) ++irrelevant;
+    }
+    x.trail.push_back("candidates: " + std::to_string(candidates.size()) + " (" + std::to_string(seeds.size()) +
+                      " seeds, " + std::to_string(added) + " from expansion), each checked directly against the query" +
+                      (irrelevant ? "; " + std::to_string(irrelevant) +
+                                        " expansion passages have no direct relevance in the active channels and are dropped"
+                                  : std::string()));
+
+    const auto witness = [&](uint32_t n) {
+        const auto path = ex.path_to(n);
+        std::vector<std::string> keys;
+        for (const auto& st : systems::route_steps(g, path)) keys.push_back(edge_key(st.source, st.target, st.type, st.symmetric));
+        return std::make_pair(keys, path);
+    };
+    std::vector<Ranked> rows;
+    const auto add_row = [&](uint32_t n, double score, std::string kind) {
+        Ranked row{n, score, std::move(kind), std::nullopt, {}, {}};
+        if (const auto it = distance.find(n); it != distance.end()) row.distance = it->second;
+        if (origin.count(n)) {
+            auto [keys, path] = witness(n);
+            row.witnesses = std::move(keys);
+            row.via = "via row " + std::to_string(path.front()) + ", " + std::to_string(path.size() - 1) + " hop" +
+                      (path.size() == 2 ? "" : "s");
+        }
+        rows.push_back(std::move(row));
+    };
+    std::size_t ranked_count = 0;
+    if (mode == "dense") {
+        ranked_count = dense_rank.size();
+        for (const uint32_t n : dense_rank) {
+            if (rows.size() == k) break;
+            const double d = distance.at(n);
+            double score = -d;
+            std::string kind = "negated_distance";
+            if (metric == core::simd::Metric::Cosine) { score = 1.0 - d; kind = "cosine_similarity"; }
+            else if (metric == core::simd::Metric::IP) { kind = "inner_product"; }
+            add_row(n, score, kind);
+        }
+    } else if (mode == "lexical") {
+        ranked_count = lexical_rank.size();
+        for (const uint32_t n : lexical_rank) {
+            if (rows.size() == k) break;
+            add_row(n, bm25.at(n), "bm25");
+        }
+    } else {
+        std::vector<systems::FusionChannel> ch;
+        if (dense_on) ch.push_back({"dense", 1.0, dense_rank});
+        ch.push_back({"lexical", 1.0, lexical_rank});
+        const auto fused = systems::reciprocal_rank_fusion(ch, tie_less);
+        ranked_count = fused.size();
+        for (const auto& h : fused) {
+            if (rows.size() == k) break;
+            add_row(h.doc, h.score, "rrf");
+        }
+        x.trail.push_back("fusion: weighted reciprocal rank fusion of the direct rankings, F = sum w/(60 + rank)");
+    }
+    return write_hits(x, rows, ranked_count);
 }
 
 std::expected<void, Failure> Session::Impl::exec_nearest(Exec& x) {
@@ -1679,7 +1877,7 @@ std::expected<void, Failure> Session::Impl::run_query(Exec& x) {
     case Op::Stats: return exec_stats(x);
     case Op::Help: return exec_help(x);
     case Op::Select: return exec_select(x);
-    case Op::Explore: break;
+    case Op::Explore: return exec_explore(x);
     }
     return std::unexpected(fail("UNSUPPORTED", std::string(op_name(x.o->op)) + " is not implemented", x.o->span, "plan"));
 }

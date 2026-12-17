@@ -114,11 +114,15 @@ std::vector<StatementSpec> build_registry() {
                       {uint_opt("k", 1, kMaxK, "10", "hits to return"),
                        uint_opt("hops", 0, 8, "2", "graph expansion depth"),
                        uint_opt("additions", 0, 100000, "128", "most passages the expansion adds"),
-                       enum_opt("mode", {{"dense", true, ""}, {"lexical", false, ""}, {"hybrid", false, ""}},
-                                "hybrid", "seed retrieval mode")},
-                      "Retrieve, then expand through the graph with witnesses.");
-        s.supported = false;
-        s.note = "EXPLORE (retrieval with graph expansion) is not implemented yet";
+                       enum_opt("mode",
+                                {{"dense", true, "seeds and ranking by the dense channel"},
+                                 {"lexical", true, "seeds and ranking by BM25"},
+                                 {"hybrid", true, "seeds and ranking by reciprocal rank fusion of both"}},
+                                "hybrid", "seed retrieval and ranking mode")},
+                      "Retrieve up to 8 seeds, expand through the branch graph's visible links (at most 16 "
+                      "neighbours per seed per step), and rank every candidate by its direct relevance to the "
+                      "query; passages only the expansion found carry the edges that reached them as witnesses.");
+        (void)s;
     }
     add("PATHFIND", "PATHFIND node TO node options [AS name]", "path", "compute",
         {enum_opt("mode",

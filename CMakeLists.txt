@@ -358,6 +358,7 @@ add_library(apeiron_core_obj OBJECT
     src/systems/Ingest.cpp
     src/systems/Lineage.cpp
     src/systems/Lexical.cpp
+    src/systems/Explore.cpp
     src/systems/Grapheme.cpp
     src/systems/Assertions.cpp
     src/systems/LinkScores.cpp
