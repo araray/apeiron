@@ -527,6 +527,7 @@ std::vector<ScenarioReport> run_render(const RenderParams& p) {
         ui::ForceLayoutParams layout;
         layout.barnes_hut_theta = 0.5f;  // O(N log N): exact is O(N^2)/iter
         app.set_layout_params(layout);
+        app.set_visible_node_ceiling(0);  // every node drawn: rasterization at full size
         app.set_graph(graph);
 
         // Warmup frame: computes the force layout once; afterwards the

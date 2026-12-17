@@ -14,6 +14,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <functional>
+#include <map>
+#include <set>
 #include <cstdint>
 
 namespace apeiron::ui {
@@ -118,6 +120,126 @@ void draw_map(BrailleCanvas &canvas, const core::Graph &graph,
       }
     }
   }
+}
+
+// ---- Visible-node ceiling (UX-02) ----------------------------------------------
+
+namespace {
+constexpr uint32_t kGridCell = 16;  // pixels per side of a grid group
+}
+
+uint32_t map_group_of(uint32_t node, const std::vector<uint32_t> &communities,
+                      const std::vector<std::pair<uint32_t, uint32_t>> &pixels,
+                      uint32_t canvas_width) {
+  if (!communities.empty())
+    return node < communities.size() ? communities[node] : UINT32_MAX;
+  const uint32_t cols = std::max(1u, (canvas_width + kGridCell - 1) / kGridCell);
+  return (pixels[node].second / kGridCell) * cols + pixels[node].first / kGridCell;
+}
+
+MapSummary draw_map(BrailleCanvas &canvas, const core::Graph &graph,
+                    const std::vector<std::pair<uint32_t, uint32_t>> &pixels,
+                    uint32_t selected, const std::vector<uint32_t> &communities,
+                    const std::vector<float> &sheaf_scores, float sheaf_threshold,
+                    const std::vector<PulseEdge> &pulses, const MapOptions &options) {
+  MapSummary out;
+  const uint32_t n = std::min<uint32_t>(graph.num_nodes(), static_cast<uint32_t>(pixels.size()));
+  if (options.max_visible_nodes == 0 || n <= options.max_visible_nodes) {
+    draw_map(canvas, graph, pixels, selected, communities, sheaf_scores, sheaf_threshold, pulses);
+    out.nodes_drawn = n;
+    return out;
+  }
+  out.summarized = true;
+  out.by_community = !communities.empty();
+  // Groups and their centroids.
+  std::vector<uint32_t> group(n);
+  std::map<uint32_t, std::size_t> index;
+  std::vector<uint64_t> sx, sy;
+  for (uint32_t i = 0; i < n; ++i) {
+    group[i] = map_group_of(i, communities, pixels, canvas.width());
+    auto [it, fresh] = index.emplace(group[i], out.groups.size());
+    if (fresh) {
+      out.groups.push_back({group[i], 0, 0, 0, false});
+      sx.push_back(0);
+      sy.push_back(0);
+    }
+    ++out.groups[it->second].members;
+    sx[it->second] += pixels[i].first;
+    sy[it->second] += pixels[i].second;
+  }
+  for (std::size_t g = 0; g < out.groups.size(); ++g) {
+    out.groups[g].x = static_cast<uint32_t>(sx[g] / out.groups[g].members);
+    out.groups[g].y = static_cast<uint32_t>(sy[g] / out.groups[g].members);
+  }
+  // The groups come out in ascending id, so the order does not depend on
+  // node order.
+  std::vector<MapGroup> sorted = out.groups;
+  std::sort(sorted.begin(), sorted.end(), [](const MapGroup &a, const MapGroup &b) { return a.id < b.id; });
+  std::map<uint32_t, std::size_t> at;
+  for (std::size_t g = 0; g < sorted.size(); ++g) at[sorted[g].id] = g;
+  std::vector<bool> open(sorted.size(), false);
+  for (const uint32_t e : options.expanded)
+    if (const auto it = at.find(e); it != at.end()) open[it->second] = sorted[it->second].expanded = true;
+  out.groups = std::move(sorted);
+
+  // Who is drawn one by one: the selected node and its neighbours first,
+  // then the members of expanded groups.
+  std::vector<bool> shown(n, false);
+  if (selected < n) out.selected_group = group[selected];
+  if (selected < n) {
+    shown[selected] = true;
+    for (const auto &e : graph.neighbors(selected))
+      if (e.target < n) shown[e.target] = true;
+  }
+  for (uint32_t i = 0; i < n; ++i)
+    if (open[at[group[i]]]) shown[i] = true;
+
+  // One line per pair of linked groups (neither expanded).
+  std::set<std::pair<std::size_t, std::size_t>> links;
+  for (uint32_t u = 0; u < n; ++u)
+    for (const auto &e : graph.neighbors(u)) {
+      if (e.target >= n) continue;
+      const std::size_t a = at[group[u]], b = at[group[e.target]];
+      if (a != b && !open[a] && !open[b]) links.insert({std::min(a, b), std::max(a, b)});
+    }
+  for (const auto &[a, b] : links)
+    canvas.draw_line(static_cast<int32_t>(out.groups[a].x), static_cast<int32_t>(out.groups[a].y),
+                     static_cast<int32_t>(out.groups[b].x), static_cast<int32_t>(out.groups[b].y),
+                     colors::kGray);
+  for (std::size_t g = 0; g < out.groups.size(); ++g) {
+    if (open[g]) continue;
+    uint32_t r = 1;
+    for (uint32_t m = out.groups[g].members; m > 1 && r < 6; m >>= 2) ++r;
+    const Color c = out.by_community ? community_color(out.groups[g].id) : colors::kCyan;
+    canvas.draw_circle(static_cast<int32_t>(out.groups[g].x), static_cast<int32_t>(out.groups[g].y),
+                       static_cast<int32_t>(r), c);
+  }
+  // Relations among the nodes drawn one by one, then the nodes on top.
+  for (uint32_t u = 0; u < n; ++u) {
+    if (!shown[u]) continue;
+    for (const auto &e : graph.neighbors(u)) {
+      if (e.target <= u || e.target >= n || !shown[e.target]) continue;
+      canvas.draw_line(static_cast<int32_t>(pixels[u].first), static_cast<int32_t>(pixels[u].second),
+                       static_cast<int32_t>(pixels[e.target].first), static_cast<int32_t>(pixels[e.target].second),
+                       u == selected || e.target == selected ? colors::kWhite : colors::kGray,
+                       edge_pattern(e.type));
+    }
+  }
+  for (const auto &p : pulses) {
+    if (p.u >= n || p.v >= n || !shown[p.u] || !shown[p.v]) continue;
+    canvas.draw_line(static_cast<int32_t>(pixels[p.u].first), static_cast<int32_t>(pixels[p.u].second),
+                     static_cast<int32_t>(pixels[p.v].first), static_cast<int32_t>(pixels[p.v].second),
+                     colors::kWhite);
+  }
+  for (uint32_t i = 0; i < n; ++i) {
+    if (!shown[i]) continue;
+    ++out.nodes_drawn;
+    const auto [px, py] = pixels[i];
+    if (i == selected) canvas.fill_circle(static_cast<int32_t>(px), static_cast<int32_t>(py), 3, colors::kYellow);
+    else canvas.fill_circle(static_cast<int32_t>(px), static_cast<int32_t>(py), 1,
+                            node_color(i, communities, sheaf_scores, sheaf_threshold));
+  }
+  return out;
 }
 
 BrailleCanvas::LinePattern edge_pattern(core::EdgeType type) noexcept {

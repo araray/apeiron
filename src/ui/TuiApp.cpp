@@ -236,6 +236,9 @@ struct TuiApp::Impl {
   uint64_t last_automata_ms = 0;
   std::function<void()> automata_stepper;
   std::vector<PulseEdge> pulses;
+  // UX-02: the visible-node ceiling and the groups expanded on demand.
+  MapOptions map_options{4000, {}};
+  mutable MapSummary map_summary;
 
   // --- Exit / focus requests (T2-17) ---
   bool exit_requested = false;
@@ -298,8 +301,8 @@ void TuiApp::Impl::render_to_canvas(uint32_t w_px, uint32_t h_px) const {
 
   // Map layout positions to pixel coordinates
   auto pixels = layout.to_pixels(w_px, h_px, 4.0f);
-  draw_map(canvas, *graph, pixels, selected, communities, sheaf_scores,
-         sheaf_threshold, pulses);
+  map_summary = draw_map(canvas, *graph, pixels, selected, communities, sheaf_scores,
+                         sheaf_threshold, pulses, map_options);
 }
 
 // ---- Node info resolution --------------------------------------------------
@@ -376,6 +379,23 @@ void TuiApp::update_graph(const core::Graph &graph) {
                       (params.initial_temp > 0.0f ? params.initial_temp : start) / 10.0f);
   impl_->layout_dirty = false;
 }
+
+void TuiApp::set_visible_node_ceiling(uint32_t nodes) {
+  impl_->map_options.max_visible_nodes = nodes;
+}
+
+bool TuiApp::toggle_selected_group() {
+  // The group as the last frame drew it (grid groups depend on its size).
+  if (!impl_->map_summary.summarized || impl_->map_summary.selected_group == UINT32_MAX)
+    return false;
+  const uint32_t g = impl_->map_summary.selected_group;
+  auto &open = impl_->map_options.expanded;
+  if (const auto it = std::find(open.begin(), open.end(), g); it != open.end()) open.erase(it);
+  else open.push_back(g);
+  return true;
+}
+
+const MapSummary &TuiApp::map_summary() const noexcept { return impl_->map_summary; }
 
 void TuiApp::set_communities(std::vector<uint32_t> communities) {
   impl_->communities = std::move(communities);
@@ -1133,6 +1153,10 @@ void TuiApp::run() {
       cycle_pane();
       return true;
     }
+    if (event == Event::Character('g') && !input_focused) {
+      toggle_selected_group();
+      return true;
+    }
 
     // 'q' to quit (not while the command input is focused, so that typing
     // 'q' into the input reaches it)
@@ -1195,10 +1219,16 @@ void TuiApp::run() {
                                static_cast<uint32_t>(c.height()));
       auto pixels = impl_->layout.to_pixels(map_canvas.width(),
                                             map_canvas.height(), 4.0f);
-      draw_map(map_canvas, *impl_->graph, pixels, impl_->selected,
-               impl_->communities, impl_->sheaf_scores,
-               impl_->sheaf_threshold, impl_->pulses);
+      impl_->map_summary =
+          draw_map(map_canvas, *impl_->graph, pixels, impl_->selected,
+                   impl_->communities, impl_->sheaf_scores,
+                   impl_->sheaf_threshold, impl_->pulses, impl_->map_options);
       blit_to_ftxui(map_canvas, c);
+      // A summarized map labels each folded group with its member count.
+      for (const auto &g : impl_->map_summary.groups)
+        if (!g.expanded)
+          c.DrawText(static_cast<int>(g.x) + 4, static_cast<int>(g.y),
+                     std::to_string(g.members));
     });
 
     // --- Lens slot (built-in lens pane or a registered custom pane) ---
@@ -1268,7 +1298,7 @@ void TuiApp::run() {
     return vbox(hbox(lens_pane, map_element | flex | border, inspector_pane) |
                     flex,
                 command_pane,
-                text(" q:quit  ←→:select  e:edit  p:pane  Enter:command ") |
+                text(" q:quit  ←→:select  e:edit  p:pane  g:group  Enter:command ") |
                     dim | center);
   });
 

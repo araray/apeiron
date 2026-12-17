@@ -317,6 +317,19 @@ public:
 
     // -- Live refresh (T2-17) ---------------------------------------------------
 
+    /// Visible-node ceiling of the map (spec UX-02; 0 = none, default
+    /// 4,000): above it the map shows groups with member counts, the
+    /// selected node's neighbourhood one by one, and the groups expanded
+    /// on demand ('g' expands or folds the selected node's group).
+    void set_visible_node_ceiling(uint32_t nodes);
+
+    /// Expand or fold the group holding the selected node. Returns false
+    /// when there is no selection or the map is not summarized.
+    bool toggle_selected_group();
+
+    /// What the last frame drew (groups with member counts when summarized).
+    [[nodiscard]] const MapSummary& map_summary() const noexcept;
+
     /// Render cap for the live-refresh thread: one redraw-driving event
     /// posted per this many milliseconds (clamped to at least 1).
     void set_refresh_rate_ms(uint32_t ms);

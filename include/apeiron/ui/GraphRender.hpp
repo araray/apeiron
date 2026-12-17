@@ -49,6 +49,51 @@ void draw_map(BrailleCanvas &canvas, const core::Graph &graph,
               const std::vector<float> &sheaf_scores, float sheaf_threshold,
               const std::vector<PulseEdge> &pulses = {});
 
+// ---- Visible-node ceiling (spec UX-02) ---------------------------------------
+
+/// How draw_map treats a graph above a visible-node ceiling.
+struct MapOptions {
+    /// Most nodes drawn one by one; 0 draws every node. Above it, nodes are
+    /// summarized as groups (their community, or a 16×16-pixel cell when
+    /// there are no communities) drawn at their centroid with a size that
+    /// grows with the member count, and one line per pair of linked groups.
+    uint32_t max_visible_nodes = 0;
+    /// Groups drawn member by member all the same (expanded on demand).
+    std::vector<uint32_t> expanded;
+};
+
+/// One group of a summarized map.
+struct MapGroup {
+    uint32_t id = 0;        ///< Community id, or grid cell index
+    uint32_t members = 0;
+    uint32_t x = 0, y = 0;  ///< Centroid in pixels
+    bool expanded = false;
+};
+
+/// What a draw showed.
+struct MapSummary {
+    bool summarized = false;          ///< The ceiling was exceeded
+    bool by_community = false;        ///< Groups are communities (else grid cells)
+    uint32_t nodes_drawn = 0;         ///< Nodes drawn one by one
+    std::vector<MapGroup> groups;     ///< Ascending id; empty unless summarized
+    uint32_t selected_group = UINT32_MAX;  ///< The selected node's group, when summarized
+};
+
+/// The group a node belongs to under `options` (its community, else its
+/// grid cell at `pixels`).
+[[nodiscard]] uint32_t map_group_of(uint32_t node, const std::vector<uint32_t> &communities,
+                                    const std::vector<std::pair<uint32_t, uint32_t>> &pixels,
+                                    uint32_t canvas_width);
+
+/// draw_map with a visible-node ceiling. The selected node and its
+/// neighbours are always drawn one by one, first in priority and on top
+/// of the summary, as are the members of expanded groups.
+MapSummary draw_map(BrailleCanvas &canvas, const core::Graph &graph,
+                    const std::vector<std::pair<uint32_t, uint32_t>> &pixels,
+                    uint32_t selected, const std::vector<uint32_t> &communities,
+                    const std::vector<float> &sheaf_scores, float sheaf_threshold,
+                    const std::vector<PulseEdge> &pulses, const MapOptions &options);
+
 // ---- Standalone rendering (no FTXUI) ----------------------------------------
 
 /// Render a graph to a Braille canvas string without launching the TUI.
