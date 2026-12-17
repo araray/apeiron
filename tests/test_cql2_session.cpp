@@ -1471,3 +1471,73 @@ TEST_F(Cql2Ring, CBindMapServesCoordinatesConsistency) {
     aprn_cql2_close(q);
     aprn_session_close(s);
 }
+
+// ---- NEAREST rerank=approved (RET-02, ablation arm D) -----------------------
+
+namespace {
+struct HitRow {
+    std::string id;
+    double score = 0;
+    std::string distance;
+    bool witnessed = false;
+};
+std::vector<HitRow> hit_list(const std::string& json) {
+    std::vector<HitRow> out;
+    const std::string tag = "{\"passage_id\":\"";
+    for (auto at = json.find(tag); at != std::string::npos; at = json.find(tag, at + 1)) {
+        HitRow r;
+        const auto b = at + tag.size();
+        r.id = json.substr(b, json.find('"', b) - b);
+        const auto d = json.find("\"distance\":", b) + 11;
+        r.distance = json.substr(d, json.find(',', d) - d);
+        r.score = std::stod(json.substr(json.find("\"score\":", b) + 8));
+        r.witnessed = json.compare(json.find("\"witnesses\":", b) + 12, 2, "[\"") == 0;
+        out.push_back(r);
+    }
+    return out;
+}
+}  // namespace
+
+TEST_F(Cql2Ring, NearestRerankApprovedReordersTheSameRowsByApprovedRelations) {
+    // An unapplied prediction 3–10 in the base: it counts for nothing.
+    s_->graph().add_edge(3, 10, 1.0f, 1.0f, core::EdgeType::Hallucinated);
+    // A one-way observed relation 12 → 3 still links them.
+    s_->graph().add_directed_edge(12, 3, 1.0f, 1.0f, core::EdgeType::Manual);
+    Session q(*s_, options());
+    const auto r = ok(q, "NEAREST 3 k=19; NEAREST 3 k=19 rerank=approved");
+    const auto plain = hit_list(r.outcomes[0].json);
+    const auto re = hit_list(r.outcomes[1].json);
+    ASSERT_EQ(plain.size(), 19u);
+    ASSERT_EQ(re.size(), 19u);
+    std::map<std::string, const HitRow*> before;
+    for (const auto& h : plain) before[h.id] = &h;
+    std::size_t linked = 0;
+    for (std::size_t i = 0; i < re.size(); ++i) {
+        ASSERT_TRUE(before.count(re[i].id)) << re[i].id;  // the same candidates
+        const auto& p = *before[re[i].id];
+        EXPECT_EQ(re[i].distance, p.distance);  // measured distance kept
+        EXPECT_NEAR(re[i].score, p.score + (re[i].witnessed ? 0.075 : 0.0), 1e-12);
+        if (i) EXPECT_GE(re[i - 1].score, re[i].score);
+        linked += re[i].witnessed;
+    }
+    EXPECT_EQ(linked, 5u);  // ring steps ±1 and ±5: rows 2, 4, 8 and 18; 12 one way; not 10
+    EXPECT_TRUE(has(r.outcomes[1].json, "\"score_kind\":\"approved_rerank(")) << r.outcomes[1].json;
+    expect_contract(jsons(r));
+    // Applying a prediction on a branch approves it there, and only there.
+    const auto applied = ok(q, "PREDICT max=5 AS p; FORK b FROM base; USE b; APPLY p max=1; "
+                               "SELECT * FROM edges WHERE disposition = \"overlay\"");
+    const std::string& edges = last(applied).json;
+    const auto at = edges.find("[\"edge:");
+    ASSERT_NE(at, std::string::npos) << edges;
+    const auto src_at = edges.find("\",", at + 2) + 2;  // the row number after the edge key
+    const std::string src = edges.substr(src_at, edges.find(',', src_at) - src_at);
+    const auto witnessed = [&](const std::string& script) {
+        std::size_t n = 0;
+        for (const auto& h : hit_list(last(ok(q, script)).json)) n += h.witnessed;
+        return n;
+    };
+    const std::string nearest = "NEAREST " + src + " k=19 rerank=approved";
+    const auto on_branch = witnessed(nearest);
+    const auto on_base = witnessed("USE base; " + nearest);
+    EXPECT_EQ(on_branch, on_base + 1) << src;
+}
