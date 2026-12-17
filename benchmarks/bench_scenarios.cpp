@@ -901,6 +901,20 @@ std::vector<ScenarioReport> run_snapshot(const SnapshotParams& p) {
                                                             : "NOT met"});
         row.metrics.push_back({"30ms-read-target",
                                read_s * 1000.0 < 30.0 ? "met" : "NOT met"});
+        // Where the bytes go (the writer's own accounting), as KB per part.
+        const auto prof = snap.byte_profile();
+        const auto kb = [](uint64_t b) {
+            char v[32];
+            std::snprintf(v, sizeof(v), "%.1f", static_cast<double>(b) / 1024.0);
+            return std::string(v);
+        };
+        row.metrics.push_back({"keys-KB", kb(prof.keys)});
+        row.metrics.push_back({"text-KB", kb(prof.text)});
+        row.metrics.push_back({"geometry-KB", kb(prof.geometry)});
+        row.metrics.push_back({"embeddings-KB", kb(prof.embeddings)});
+        row.metrics.push_back({"history-KB", kb(prof.history)});
+        row.metrics.push_back({"edges-KB", kb(prof.edges)});
+        row.metrics.push_back({"other-KB", kb(prof.node_fields + prof.analysis + prof.header)});
     } catch (const std::exception& e) {
         row.ok = false;
         row.error = e.what();

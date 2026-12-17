@@ -1219,69 +1219,99 @@ void GraphSnapshot::apply_force_layout() {
 // MessagePack (primary format, .aprn-snap)
 // ===========================================================================
 
-void GraphSnapshot::write_msgpack_bytes(std::vector<std::byte>& out) const {
-    msgpack::sbuffer buf;
-    msgpack::packer<msgpack::sbuffer> pk(buf);
+namespace {
 
-    pk.pack_map(12u + (history_known ? 1u : 0u) + (assertions_known ? 1u : 0u) +
-                (persistence_source.known ? 1u : 0u) + (mapper_source.known ? 1u : 0u));
+// Attributes the bytes written since the last call to one part of a
+// SnapshotByteProfile (no-op bookkeeping without a profile). The writer
+// calls it as it goes, so the profile is the writer's own accounting.
+struct ByteMarks {
+    const msgpack::sbuffer& buf;
+    SnapshotByteProfile* profile;
+    std::size_t last = 0;
+    void to(uint64_t SnapshotByteProfile::*part) {
+        if (profile) profile->*part += buf.size() - last;
+        last = buf.size();
+    }
+};
+
+void pack_snapshot(const GraphSnapshot& snap, msgpack::sbuffer& buf, SnapshotByteProfile* profile) {
+    using P = SnapshotByteProfile;
+    msgpack::packer<msgpack::sbuffer> pk(buf);
+    ByteMarks m{buf, profile};
+    // A map key: what came before it is flushed to the part it belongs to,
+    // the key itself counts as key overhead.
+    const auto key = [&](uint64_t P::*before, const char* k) {
+        m.to(before);
+        pk.pack(k);
+        m.to(&P::keys);
+    };
+
+    pk.pack_map(12u + (snap.history_known ? 1u : 0u) + (snap.assertions_known ? 1u : 0u) +
+                (snap.persistence_source.known ? 1u : 0u) + (snap.mapper_source.known ? 1u : 0u));
     pk.pack("version");
-    pk.pack(version);
+    pk.pack(snap.version);
     pk.pack("arena_path");
-    pk.pack(arena_path);
+    m.to(&P::header);
+    pk.pack(snap.arena_path);
+    m.to(&P::text);
     pk.pack("embed_dim");
-    pk.pack(embed_dim);
+    pk.pack(snap.embed_dim);
     pk.pack("timestamp");
-    pk.pack(timestamp);
+    pk.pack(snap.timestamp);
 
     pk.pack("nodes");
-    pk.pack_array(static_cast<uint32_t>(nodes.size()));
-    for (const Node& node : nodes) {
+    pk.pack_array(static_cast<uint32_t>(snap.nodes.size()));
+    m.to(&P::header);
+    for (const GraphSnapshot::Node& node : snap.nodes) {
         pk.pack_map(9);
-        pk.pack("id");
+        m.to(&P::node_fields);
+        key(&P::node_fields, "id");
         pk.pack(node.id);
-        pk.pack("community");
+        key(&P::node_fields, "community");
         pk.pack(node.community);
-        pk.pack("sheaf_score");
+        key(&P::node_fields, "sheaf_score");
         pk.pack(node.sheaf_score);
-        pk.pack("pos_x");
+        key(&P::node_fields, "pos_x");
         pk.pack(node.pos_x);
-        pk.pack("pos_y");
+        key(&P::geometry, "pos_y");
         pk.pack(node.pos_y);
-        pk.pack("degree");
+        key(&P::geometry, "degree");
         pk.pack(node.degree);
-        pk.pack("label");
+        key(&P::node_fields, "label");
         pk.pack(node.label);
-        pk.pack("snippet");
+        key(&P::text, "snippet");
         pk.pack(node.snippet);
-        pk.pack("embedding");
+        key(&P::text, "embedding");
         pk.pack_array(static_cast<uint32_t>(node.embedding.size()));
         for (const float v : node.embedding) {
             pk.pack(v);
         }
+        m.to(&P::embeddings);
     }
 
     pk.pack("edges");
-    pk.pack_array(static_cast<uint32_t>(edges.size()));
-    for (const Edge& edge : edges) {
+    pk.pack_array(static_cast<uint32_t>(snap.edges.size()));
+    m.to(&P::header);
+    for (const GraphSnapshot::Edge& edge : snap.edges) {
         pk.pack_map(6);
-        pk.pack("source");
+        m.to(&P::edges);
+        key(&P::edges, "source");
         pk.pack(edge.source);
-        pk.pack("target");
+        key(&P::edges, "target");
         pk.pack(edge.target);
-        pk.pack("weight");
+        key(&P::edges, "weight");
         pk.pack(edge.weight);
-        pk.pack("conductivity");
+        key(&P::edges, "conductivity");
         pk.pack(edge.conductivity);
-        pk.pack("length");
+        key(&P::edges, "length");
         pk.pack(edge.length);
-        pk.pack("type");
+        key(&P::edges, "type");
         pk.pack(edge.type);
+        m.to(&P::edges);
     }
-
     pk.pack("persistence_bars");
-    pk.pack_array(static_cast<uint32_t>(persistence_bars.size()));
-    for (const PersistenceBar& bar : persistence_bars) {
+    pk.pack_array(static_cast<uint32_t>(snap.persistence_bars.size()));
+    for (const GraphSnapshot::PersistenceBar& bar : snap.persistence_bars) {
         pk.pack_map(3);
         pk.pack("dimension");
         pk.pack(bar.dimension);
@@ -1292,8 +1322,8 @@ void GraphSnapshot::write_msgpack_bytes(std::vector<std::byte>& out) const {
     }
 
     pk.pack("worst_sheaf_edges");
-    pk.pack_array(static_cast<uint32_t>(worst_sheaf_edges.size()));
-    for (const SheafEdge& sheaf : worst_sheaf_edges) {
+    pk.pack_array(static_cast<uint32_t>(snap.worst_sheaf_edges.size()));
+    for (const GraphSnapshot::SheafEdge& sheaf : snap.worst_sheaf_edges) {
         pk.pack_map(3);
         pk.pack("source");
         pk.pack(sheaf.source);
@@ -1304,8 +1334,8 @@ void GraphSnapshot::write_msgpack_bytes(std::vector<std::byte>& out) const {
     }
 
     pk.pack("mapper_nodes");
-    pk.pack_array(static_cast<uint32_t>(mapper_nodes.size()));
-    for (const MapperNode& node : mapper_nodes) {
+    pk.pack_array(static_cast<uint32_t>(snap.mapper_nodes.size()));
+    for (const GraphSnapshot::MapperNode& node : snap.mapper_nodes) {
         pk.pack_map(4);
         pk.pack("id");
         pk.pack(node.id);
@@ -1321,8 +1351,8 @@ void GraphSnapshot::write_msgpack_bytes(std::vector<std::byte>& out) const {
     }
 
     pk.pack("mapper_edges");
-    pk.pack_array(static_cast<uint32_t>(mapper_edges.size()));
-    for (const Edge& edge : mapper_edges) {
+    pk.pack_array(static_cast<uint32_t>(snap.mapper_edges.size()));
+    for (const GraphSnapshot::Edge& edge : snap.mapper_edges) {
         pk.pack_map(6);
         pk.pack("source");
         pk.pack(edge.source);
@@ -1338,56 +1368,74 @@ void GraphSnapshot::write_msgpack_bytes(std::vector<std::byte>& out) const {
         pk.pack(edge.type);
     }
 
+    m.to(&P::analysis);
+
     // Wave 13 (§5.5): the event history rides as a BIN blob — the same
     // image EventLog::write_recent_to produced (an empty image packs as
     // an empty blob, mirroring the other empty sections).
     pk.pack("event_log");
-    pk.pack_bin(static_cast<uint32_t>(event_log_image.size()));
+    pk.pack_bin(static_cast<uint32_t>(snap.event_log_image.size()));
     pk.pack_bin_body(
-        reinterpret_cast<const char*>(event_log_image.data()),
-        static_cast<uint32_t>(event_log_image.size()));
+        reinterpret_cast<const char*>(snap.event_log_image.data()),
+        static_cast<uint32_t>(snap.event_log_image.size()));
 
     pk.pack("stream_id");
-    pk.pack(stream_id);
-    if (history_known) {
+    pk.pack(snap.stream_id);
+    if (snap.history_known) {
         pk.pack("history");
         pk.pack_map(3);
         pk.pack("first");
-        pk.pack(history_first_seq);
+        pk.pack(snap.history_first_seq);
         pk.pack("last");
-        pk.pack(history_last_seq);
+        pk.pack(snap.history_last_seq);
         pk.pack("truncated");
-        pk.pack(static_cast<uint32_t>(history_truncated ? 1 : 0));
+        pk.pack(static_cast<uint32_t>(snap.history_truncated ? 1 : 0));
     }
-    if (assertions_known) {
+    m.to(&P::history);
+    if (snap.assertions_known) {
         pk.pack("assertions");
         pk.pack_map(2);
         pk.pack("active");
-        pk.pack(assertions_active);
+        pk.pack(snap.assertions_active);
         pk.pack("collapsed");
-        pk.pack(assertions_collapsed);
+        pk.pack(snap.assertions_collapsed);
     }
-    if (persistence_source.known) {
+    if (snap.persistence_source.known) {
         pk.pack("persistence");
         pk.pack_map(3);
         pk.pack("statement");
-        pk.pack(persistence_source.statement);
+        pk.pack(snap.persistence_source.statement);
         pk.pack("rows");
-        pk.pack(persistence_source.rows);
+        pk.pack(snap.persistence_source.rows);
         pk.pack("radius");
-        if (persistence_radius >= 0.0f) pk.pack(persistence_radius); else pk.pack_nil();
+        if (snap.persistence_radius >= 0.0f) pk.pack(snap.persistence_radius); else pk.pack_nil();
     }
-    if (mapper_source.known) {
+    if (snap.mapper_source.known) {
         pk.pack("mapper");
         pk.pack_map(2);
         pk.pack("statement");
-        pk.pack(mapper_source.statement);
+        pk.pack(snap.mapper_source.statement);
         pk.pack("rows");
-        pk.pack(mapper_source.rows);
+        pk.pack(snap.mapper_source.rows);
     }
+    m.to(&P::header);
+    if (profile) profile->total = buf.size();
+}
 
+}  // namespace
+
+void GraphSnapshot::write_msgpack_bytes(std::vector<std::byte>& out) const {
+    msgpack::sbuffer buf;
+    pack_snapshot(*this, buf, nullptr);
     const auto* raw = reinterpret_cast<const std::byte*>(buf.data());
     out.insert(out.end(), raw, raw + buf.size());
+}
+
+SnapshotByteProfile GraphSnapshot::byte_profile() const {
+    SnapshotByteProfile profile;
+    msgpack::sbuffer buf;
+    pack_snapshot(*this, buf, &profile);
+    return profile;
 }
 
 void GraphSnapshot::write_msgpack(const std::filesystem::path& path) const {

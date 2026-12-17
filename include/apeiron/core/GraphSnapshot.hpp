@@ -41,6 +41,24 @@ namespace core {
 
 /// Serializable snapshot of graph state for visualization.
 /// Designed for efficient serialization with MessagePack.
+/// Where the bytes of a MessagePack snapshot image go (spec: "Profile
+/// geometry, embeddings, text and history bytes before reducing snapshot
+/// detail"). Counted by the writer itself as it packs, so the parts sum to
+/// `total`, the image size, exactly. Map keys inside node and edge records
+/// count as `keys`; every other key counts with the part it introduces.
+struct SnapshotByteProfile {
+    uint64_t total = 0;
+    uint64_t geometry = 0;     ///< Node positions (pos_x, pos_y)
+    uint64_t embeddings = 0;   ///< Node embedding arrays
+    uint64_t text = 0;         ///< Labels, snippets and the arena path
+    uint64_t history = 0;      ///< Event log image, stream id and history range
+    uint64_t node_fields = 0;  ///< Ids, communities, sheaf scores, degrees, record headers
+    uint64_t edges = 0;        ///< Edge records (values and headers)
+    uint64_t analysis = 0;     ///< Barcodes, sheaf diagnostics, Mapper skeleton
+    uint64_t keys = 0;         ///< Field names repeated in every node and edge record
+    uint64_t header = 0;       ///< Version, sizes, section names, provenance
+};
+
 struct GraphSnapshot {
     // --- Header ---
     uint32_t version          = 1;        ///< Snapshot format version
@@ -210,6 +228,11 @@ struct GraphSnapshot {
     // from the front of a buffer — trailing bytes beyond the image are
     // rejected, mirroring the file reader's trailing-bytes rule.
     void write_msgpack_bytes(std::vector<std::byte>& out) const;
+
+    /// The byte profile of this snapshot's MessagePack image (the image is
+    /// packed and discarded; nothing is written). The export stays lossless:
+    /// the profile reports, it reduces nothing.
+    [[nodiscard]] SnapshotByteProfile byte_profile() const;
     [[nodiscard]] static std::expected<GraphSnapshot, std::string>
         from_msgpack_bytes(std::span<const std::byte> buffer);
 
