@@ -247,6 +247,21 @@ if (r.error) std::cerr << c2::diagnostic_json(*r.error);
 else std::cout << r.statements[0].options.at("method").text;  // "ch3_l2_v1", the default
 ```
 
+`cql2::registry_json(topic)` returns one statement's spec or one table's fields, or an empty string for an unknown topic; `HELP` prints it.
+
+[query/Cql2Session.hpp](../../include/apeiron/query/Cql2Session.hpp) runs dialect 2. A `cql2::Session` wraps an open `ArenaSession` and keeps a `systems::Experiment` (the base and its branches), the named results and the latest result per branch and kind across `run` calls. `run(text, script_mode)` checks the whole submission against `environment()`, then executes statement by statement until the first error, and returns a `RunReport`: one `Outcome` per statement that ran (or one for the check failure), with `status` (`OK`, `PARTIAL`, `ERROR`), the result `kind`, the error `code`, its `exit_code`, the `aprn.result/2.0` envelope in `json`, a one-line `text` summary and, for an error with a span, the `Diagnostic`. `SessionOptions` sets the limits, the directory `SAVE` may write into, the APPLY budget, a clock and an operation-id prefix (both fixed in tests for reproducible envelopes), a stop token and a per-statement deadline. `result_json(name)` returns a named result's envelope; `exit_code_for(code)` maps an error code to the UX-01 exit class. The session never writes to the arena: `PREDICT` uses `systems::score_proposal_set` and `ProposalStore::prepare_set`, which score and identify a proposal set without recording it.
+
+```cpp
+namespace c2 = apeiron::query::cql2;
+c2::SessionOptions so;
+so.save_root = "out";
+c2::Session q(*session, so);
+auto run = q.run("PREDICT max=10 AS bridges; FORK rain FROM base; USE rain; APPLY bridges; "
+                 "PATHFIND 0 TO 7; SAVE rain AS \"rain.json\"", true);
+for (const auto& o : run.outcomes) std::cout << o.json << "\n";
+if (!run.complete) return run.outcomes.back().exit_code;
+```
+
 ### Branches and experiments
 
 [systems/Branches.hpp](../../include/apeiron/systems/Branches.hpp) runs what-if experiments over a session's committed evidence without writing the arena (spec Part 14). An `Experiment` pins the baseline and starts with the read-only branch `base`:

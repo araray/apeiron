@@ -399,12 +399,13 @@ Sets exactly one field of one entity: `SET METADATA` replaces the metadata JSON 
 
 ## Dialect 2
 
-Dialect 2 ([spec Part 15](../include/apeiron/query/Cql2.hpp)) is a smaller, strict language for investigations: named immutable results, branches over a pinned baseline, and scripts. It sits beside dialect 1 and is selected explicitly with `--dialect 2`; a statement is never retried in the other dialect. This build **checks** dialect 2 but does not yet run it: `aprn cql --dialect 2 --check` parses, validates and plans a statement or a script and prints its normal form, and running it without `--check` is refused with `UNSUPPORTED` (exit 4).
+Dialect 2 ([spec Part 15](../include/apeiron/query/Cql2.hpp)) is a smaller, strict language for investigations: named immutable results, branches over a pinned baseline, and scripts. It sits beside dialect 1 and is selected explicitly with `--dialect 2`; a statement is never retried in the other dialect. A submission is checked whole (parse, validate, plan) before anything runs, then executed statement by statement against an arena; each statement prints one result envelope.
 
 ```sh
-aprn cql --dialect 2 --check 'PATHFIND 0 TO 7 mode=alternatives alternatives=4 AS routes'
-aprn cql --dialect 2 --check --script fieldnotes.cql
-aprn cql --dialect 2 --registry          # statements, options, defaults, domains, tables
+aprn cql -f notes.aprn --dialect 2 'PATHFIND 0 TO 7 mode=alternatives alternatives=4'
+aprn run -f notes.aprn --dialect 2 --format jsonl --script fieldnotes.cql
+aprn cql --dialect 2 --check --script fieldnotes.cql   # check and plan only, no arena needed
+aprn cql --dialect 2 --registry                        # statements, options, defaults, domains, tables
 ```
 
 ```ebnf
@@ -434,7 +435,7 @@ node       = uint | string ;
 value      = number | string | name | "TRUE" | "FALSE" | "NULL" ;
 ```
 
-**Lexical rules.** Keywords are case-insensitive ASCII; names (branches, results, enum values such as `mode=dense`) are case-sensitive. Strings are double-quoted JSON strings and must decode to valid UTF-8; there are no single quotes, comments or interpolation. Numbers have no leading zeros. Semicolons separate statements only in a script (`--script FILE`): a single submission with a semicolon outside a string is a syntax error, and `SEARCH "a;b"` keeps its semicolon as text. `TRUE`, `FALSE`, `NULL` and `AS` cannot be names or option values. A quoted node is a durable passage ID (`"passage:<64 hex>"`); a number is a row of the pinned node table.
+**Lexical rules.** Keywords are case-insensitive ASCII; names (branches, results, enum values such as `mode=dense`) are case-sensitive. Strings are double-quoted JSON strings and must decode to valid UTF-8; there are no single quotes, comments or interpolation. Numbers have no leading zeros. Semicolons separate statements only in a script (`--script FILE`): a single submission with a semicolon outside a string is a syntax error, and `SEARCH "a;b"` keeps its semicolon as text. `TRUE`, `FALSE`, `NULL` and `AS` cannot be names or option values. A quoted node is a durable key: a passage ID (`"passage:<64 hex>"`, or the bare hex) or, for a row whose lineage is not verified, the `"row:<64 hex>"` key results give it; a number is a row of the pinned node table.
 
 **Options are closed and typed.** Each statement accepts only its registry options. An unknown name, a duplicate (after case folding), a wrong type, a value outside its domain, a negative count (refused before any unsigned conversion: `PREDICT max=-1`), a non-finite number and an option that does not apply in the chosen mode (`PATHFIND 0 TO 1 iterations=5` without `mode=flow`) are errors, never ignored. Omitted options take the registry defaults, which `--check --json` prints with `"explicit": false`. `PREDICT max=0` is valid and asks for nothing.
 
@@ -455,11 +456,36 @@ value      = number | string | name | "TRUE" | "FALSE" | "NULL" ;
 | `EXCLUDE EDGE\|PASSAGE\|FAMILY "target"` | `mode` (mask, recompute; recompute is for a passage or a family), `max_work` (recompute only) |
 | `COMPARE a WITH b` | `measures` (`"edges"`; paths and source_coverage need `reference` = a named path result; ranks, communities and topology not yet) |
 
-`SELECT` tables expose `nodes(id, passage_id, degree, community)`, `edges(edge_id, src, dst, layer, relation, affinity, length, disposition)`, `clusters(id, size, cell)`, `proposals(id, src, dst, score, eligible)` and `evidence(id, kind, family, status)`. Numbers compare with all six operators, strings and booleans with `=` and `!=`. A comparison with `NULL` is unknown and never selects a row; use `missing("field")`. `connected_to(node)` and `isolated()` need `FROM nodes`. Unknown fields and functions are errors.
+`SELECT` tables expose `nodes(id, passage_id, degree, community)`, `edges(edge_id, src, dst, layer, relation, affinity, length, disposition)`, `clusters(id, size, cell)` (the Mapper interval), `proposals(id, src, dst, score, eligible)` and `evidence(id, kind, family, status)`. Numbers compare with all six operators, strings and booleans with `=` and `!=`. A comparison with `NULL` is unknown and never selects a row; use `missing("field")`. `connected_to(node)` and `isolated()` need `FROM nodes`. Unknown fields and functions are errors.
 
 **Planning a script.** The whole script is checked before its first statement would run: a result name (`AS name`) is immutable and cannot be reused, `APPLY` needs a named proposal result defined earlier, `COMPARE reference=` a named path result, `FORK`, `USE` and `DISCARD` track the branches the script creates, and `APPLY`, `EXCLUDE`, `UNDO` and `REDO` on `base` are `IMMUTABLE_BASELINE` errors. Result names and branch names are separate namespaces; `base` is reserved. `SAVE name AS "path"` needs a destination granted with `--output-dir DIR`; the path must stay inside it, must not exist, and is never overwritten. Capabilities this engine does not implement are refused here, before any work.
 
-**Errors.** A failure is one diagnostic: `code`, `stage` (lex, parse, validate or plan), `message`, the byte range `begin`–`end` (authoritative), `line` and `column` (1-based, counting code points), `expected`, `hint` and the 0-based `statement` of a script. Codes: `SYNTAX`, `ENCODING`, `DUPLICATE_OPTION`, `UNKNOWN_OPTION`, `TYPE`, `RANGE`, `WRONG_MODE`, `REQUIRED`, `UNKNOWN_FIELD`, `UNKNOWN_FUNCTION`, `UNDEFINED_NAME`, `NAME_IN_USE`, `RESERVED_NAME`, `AMBIGUOUS`, `IMMUTABLE_BASELINE`, `DESTINATION_EXISTS`, `UNSUPPORTED`, `CAPABILITY` and `LIMIT`. The text form prints the line with a caret under the span. Exit status: 2 for syntax and validation errors, 4 for unsupported capabilities, 5 for limits, 6 for conflicts with existing state. The `[query]` limits `max_statement_bytes` (per statement), `max_tokens`, `max_ast_depth` and `max_rows` (largest `LIMIT`) apply; 0 disables one.
+**Errors.** A failure is one diagnostic: `code`, `stage` (lex, parse, validate or plan), `message`, the byte range `begin`–`end` (authoritative), `line` and `column` (1-based, counting code points), `expected`, `hint` and the 0-based `statement` of a script. Codes: `SYNTAX`, `ENCODING`, `DUPLICATE_OPTION`, `UNKNOWN_OPTION`, `TYPE`, `RANGE`, `WRONG_MODE`, `REQUIRED`, `UNKNOWN_FIELD`, `UNKNOWN_FUNCTION`, `UNDEFINED_NAME`, `NAME_IN_USE`, `RESERVED_NAME`, `AMBIGUOUS`, `IMMUTABLE_BASELINE`, `DESTINATION_EXISTS`, `UNSUPPORTED`, `CAPABILITY` and `LIMIT`. The text form prints the line with a caret under the span. Exit status: 2 for syntax and validation errors, 4 for unsupported capabilities, 5 for limits, 6 for conflicts with existing state. The `[query]` limits `max_statement_bytes` (per statement), `max_tokens`, `max_ast_depth`, `max_rows` (largest `LIMIT`) and `max_results` (named results a session keeps) apply; 0 disables one.
+
+### Running dialect 2
+
+**The session.** `aprn cql -f ARENA --dialect 2` runs one statement, `aprn run -f ARENA --dialect 2 --script FILE` a script, against a read-only session of the arena. The session holds the experiment (the immutable `base` and the branches forked from it), the named results and, per branch and kind, the latest result. Nothing it does writes to the arena: branches live in the session, `PREDICT` scores without recording a proposal set, and only `SAVE` writes, and only a new file under `--output-dir`. A runtime error stops a script at that statement; the statements before it keep their effects. A check error runs nothing.
+
+**The envelope.** Every statement prints one `aprn.result/2.0` record — `{"schema","operation_id","status","context","warnings","result"}` — with status `OK`, `PARTIAL` or `ERROR`. `context` pins what the result was computed from: `corpus`, `snapshot` (the branch head), `projection`, `scope` (branch and view), `recipe` (the normalized statement and its options) and `at`; it is `null` when the submission failed its check. Node references in results are durable keys (`passage:…`, or `row:…` without verified lineage); edges are `edge:…` keys, the same in a path, a comparison and `SELECT * FROM edges`. The schema is [contracts/result.schema.json](../contracts/result.schema.json): the spec's five variants (`hits`, `path`, `proposals`, `homology`, `error`) and the variants for the other statements — `routes` (alternatives), `communities`, `mapper`, `consistency`, `stats`, `help`, `table` (SELECT), `explain` (the plan, the trail and the inner result), `branch` (FORK, USE, DISCARD, APPLY, EXCLUDE, UNDO, REDO), `comparison` and `saved`. [scripts/check_result.py](../scripts/check_result.py) checks records against the schema and its semantic rules:
+
+```sh
+aprn run -f notes.aprn --dialect 2 --format jsonl --script fieldnotes.cql > out.jsonl
+python3 scripts/check_result.py out.jsonl
+```
+
+**What each statement does.**
+
+- `SEARCH` encodes the text with the session's encoder (`--embed-cmd`; without one, `UNAVAILABLE`, exit 4) and ranks by cosine; `mode=exact` scans every row. `NEAREST` ranks a row's neighbours, itself excluded. Rows masked on the active branch never appear.
+- `PATHFIND` returns `path` (or `routes` for `mode=alternatives`) on the active branch's graph, or the base's with `view=baseline`. No route is `OK` with an empty path, a `null` cost and the warning `NO_PATH`.
+- `PREDICT` scores candidate links and returns a report, never recorded. On a branch with operations it still scores the base evidence and says so (`SCORED_ON_BASELINE`).
+- `HOMOLOGY` draws its `sample` by seed among the eligible rows (more than there are is `RANGE`). A bounded `threshold` marks bars alive at the cutoff `right_censored`; a computation cut short is `PARTIAL`.
+- `SELECT` reads the tables above with three-valued `WHERE`. `community` comes from the latest `COMMUNITY` on this branch at its current head, `proposals` from the latest `PREDICT`. A latest result from an older head is ignored with the warning `STALE_IMPLICIT_RESULT`; with none, the warning is `NO_CURRENT_RESULT`.
+- `APPLY name` adds up to `max` eligible proposals of the named result to the branch overlay; `EXCLUDE` masks a passage (a row or a key), an edge (`"A-B"` by rows, or an `edge:` key) or a family (its `family:` key from `SELECT * FROM evidence`). An operation that changes nothing is `changed: false` and leaves nothing to `UNDO`.
+- `COMPARE a WITH b` describes `a` against `b`: `added` edges are in `a` and not in `b`.
+- `EXPLAIN` runs the read and wraps its result with the plan and the trail of decisions.
+- `SAVE name AS "file"` writes the named result's envelope, or a branch's experiment, to a new file (`O_EXCL`, fsync) and reports its `sha256:` digest and size.
+
+A list longer than `query.max_rows` is cut to that many: the record is `PARTIAL` with the warning `ROWS_CUT: N of M`. Exit status of a run: the first error's class (2 syntax, validation or an unknown node; 3 a file; 4 a capability; 5 a limit; 6 a conflict with state, such as `NOTHING_TO_UNDO`, `NAME_IN_USE` or `STALE`; 7 numerical; 130 interrupted), else 5 when a result is `PARTIAL` unless `--allow-partial` accepts it, else 0.
 
 ## Natural-language questions
 

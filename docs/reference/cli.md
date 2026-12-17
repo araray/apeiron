@@ -214,13 +214,25 @@ With `--json`, the result is one compact machine-readable object instead of the 
 ### Dialect 2
 
 ```text
+aprn cql -f ARENA --dialect 2 [--format text|json|jsonl] [--allow-partial] [--output-dir DIR]
+         [--embed-cmd CMD] [--emodel NAME] (STATEMENT | --script FILE)
+aprn run -f ARENA --dialect 2 [--format jsonl|json|text] [options as above] --script FILE
 aprn cql --dialect 2 --check [--json | --format json|text] [--output-dir DIR] (STATEMENT | --script FILE)
 aprn cql --dialect 2 --registry
 ```
 
-`--dialect 1` selects the language above explicitly; `--dialect 2` selects [CQL 2](../CQL_USAGE.md#dialect-2), and any other value exits 2. This build checks dialect 2 without running it. `--check` parses, validates and plans one statement, or with `--script FILE` a whole script, and prints the dialect, the effect set (read, compute, branch, session, file) and each statement's normal form on stdout. With `--json` it prints `{"dialect":2,"ok":true,"effects":[…],"statements":[{"statement","result","effect","options":{name:{"type","value","explicit"}}}]}`, every default included. A failure prints `{"dialect":2,"ok":false,"error":{"code","stage","message","begin","end","line","column","expected","hint","statement"}}` with `--json`, and otherwise the diagnostic with a caret on stderr. The exit status is 2 for syntax and validation errors, 3 for a missing file, 4 for an unsupported capability, 5 for a limit and 6 for a conflict. `--output-dir DIR` grants the directory `SAVE` may write into. Without `--check`, a valid dialect 2 statement is refused with `UNSUPPORTED` (exit 4). `--registry` prints every statement, option, default, domain, table and function as JSON.
+`--dialect 1` selects the language above explicitly; `--dialect 2` selects [CQL 2](../CQL_USAGE.md#dialect-2), and any other value exits 2. A dialect 2 statement is never retried as dialect 1.
 
-With `--introspect`, the first output line is the session's introspection object: `{"backend":"cli","dialect":"cql-v1","read_only":…,"graph_source":…,"graph_source_detail":…,"generation":…,"nodes":…,"edges":…,"edge_types":[…],"embedder":…,"capabilities":[…]}`. The statement is optional and its result follows. The C, Python and agent sessions report the same object with their own `backend`. See [C sessions](c.md#sessions).
+**Running.** Without `--check`, the submission runs against the arena `-f` names, opened read-only (exit 3 if it cannot be opened; there is no demo graph in dialect 2, so a missing `-f` exits 2). The whole submission is checked first; then each statement runs in order in one session that holds the branches and the named results, and stops at the first error. `aprn run` is the script form (`--script` required, `--dialect 2` required, JSON Lines by default). With `--format json` or `jsonl` stdout carries only the [result envelopes](../CQL_USAGE.md#running-dialect-2), one `aprn.result/2.0` object per line; with `text` (the default of `aprn cql`) each result prints as a short summary, errors print on stderr with a caret under the span, and a script ends with `N of M statement(s) completed` on stderr. `--embed-cmd` and `--emodel` give `SEARCH` its encoder, as for `aprn query`. `--output-dir DIR` grants the directory `SAVE` may create files in. Ctrl-C stops the running statement (`INTERRUPTED`, exit 130). `query.deadline_ms` bounds each statement.
+
+Exit status: the first error decides — 2 syntax, validation or an unknown node; 3 a file; 4 a capability the build or session lacks (`UNSUPPORTED`, `CAPABILITY`, `UNAVAILABLE`); 5 a limit; 6 a conflict with state (`IMMUTABLE_BASELINE`, `NAME_IN_USE`, `DESTINATION_EXISTS`, `NOTHING_TO_UNDO`, `STALE`, …); 7 numerical; 130 interrupted. With no error, a `PARTIAL` result exits 5 unless `--allow-partial` accepts it.
+
+```sh
+aprn run -f notes.aprn --dialect 2 --embed-cmd "python3 docs/examples/terms.py" --script fieldnotes.cql > out.jsonl
+python3 scripts/check_result.py out.jsonl      # schema and semantic checks of every record
+```
+
+**Checking only.** `--check` parses, validates and plans one statement, or with `--script FILE` a whole script, without an arena, and prints the dialect, the effect set (read, compute, branch, session, file) and each statement's normal form on stdout. With `--json` it prints `{"dialect":2,"ok":true,"effects":[…],"statements":[{"statement","result","effect","options":{name:{"type","value","explicit"}}}]}`, every default included. A failure prints `{"dialect":2,"ok":false,"error":{"code","stage","message","begin","end","line","column","expected","hint","statement"}}` with `--json`, and otherwise the diagnostic with a caret on stderr; the exit codes are those above. `--registry` prints every statement, option, default, domain, table and function as JSON.
 
 ## export
 
