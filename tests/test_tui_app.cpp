@@ -30,6 +30,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
+
 #include <array>
 #include <cstdint>
 #include <cstdlib>
@@ -119,6 +121,46 @@ TEST(TuiApp, SetGraph_ResetsSelection) {
     auto g2 = make_triangle();
     app.set_graph(g2);
     EXPECT_EQ(app.selected_node(), UINT32_MAX);
+}
+
+TEST(TuiApp, UpdateGraph_KeepsTheSelectionAndThePicture) {
+    // UX-02: an edited graph relaxes from the shown layout instead of
+    // starting over, so the picture stays where the reader was looking.
+    TuiApp app;
+    auto g = make_path(40);
+    app.set_graph(g);
+    app.select_node(12);
+    const auto before = app.node_positions();
+    auto edited = make_path(41);
+    edited.add_edge(40, 12);
+    edited.add_edge(3, 30);
+    app.update_graph(edited);
+    EXPECT_EQ(app.selected_node(), 12u);
+    ASSERT_EQ(app.node_positions().size(), 41u);
+    const auto mean_move = [&](const std::vector<NodePos>& after) {
+        double s = 0.0;
+        for (uint32_t i = 0; i < 40; ++i)
+            s += std::hypot(after[i].x - before[i].x, after[i].y - before[i].y);
+        return s / 40.0;
+    };
+    const double warm = mean_move(app.node_positions());
+    // The relax is a fifth of the default 100 iterations from a tenth of the
+    // default starting temperature √(200² + 200²)/10, and a step moves a node
+    // at most the temperature: 20 steps from 2.83.
+    const double bound = 20.0 * std::sqrt(200.0 * 200.0 * 2.0) / 100.0;
+    for (uint32_t i = 0; i < 40; ++i)
+        EXPECT_LE(std::hypot(app.node_positions()[i].x - before[i].x, app.node_positions()[i].y - before[i].y),
+                  bound + 1e-3) << i;
+    TuiApp cold;
+    cold.set_graph(edited);
+    EXPECT_LT(warm, mean_move(cold.node_positions()) / 2.0);
+    EXPECT_FALSE(app.render_frame(40, 12).empty());
+    // A selection the edited graph no longer has is cleared.
+    app.select_node(40);
+    auto smaller = make_path(20);
+    app.update_graph(smaller);
+    EXPECT_EQ(app.selected_node(), UINT32_MAX);
+    EXPECT_EQ(app.node_positions().size(), 20u);
 }
 
 // ============================================================================

@@ -131,6 +131,40 @@ TEST(BenchHarnessSmoke, RenderTinyRun) {
     EXPECT_GE(std::stoul(*frames), 1u);
     EXPECT_GT(std::stod(*fps), 0.0);
 }
+// UX-02: input-to-paint over the complete path, navigation and edits apart.
+TEST(BenchHarnessSmoke, FrameTinyRun_NavigateAndEditRows) {
+    bench::FrameParams p;
+    p.nodes = 100;
+    p.edges = 400;
+    p.chars_w = 40;
+    p.chars_h = 12;
+    p.navigations = 20;
+    p.edits = 2;
+    p.time_budget_s = 20;
+    auto rows = bench::run_frames(p);
+    ASSERT_EQ(rows.size(), 3u);
+    for (const auto& r : rows) {
+        ASSERT_TRUE(r.ok) << r.error;
+        EXPECT_EQ(r.scenario, "frame");
+        const double p50 = std::stod(*r.find("p50-ms")), p95 = std::stod(*r.find("p95-ms")),
+                     mx = std::stod(*r.find("max-ms"));
+        EXPECT_LE(p50, p95);
+        EXPECT_LE(p95, mx);
+        EXPECT_GT(mx, 0.0);
+        ASSERT_NE(r.find("raster-ms"), nullptr);
+        ASSERT_NE(r.find("write-ms"), nullptr);
+    }
+    EXPECT_EQ(rows[0].label.rfind("navigate", 0), 0u);
+    EXPECT_EQ(*rows[0].find("inputs"), "20");
+    ASSERT_NE(rows[0].find("60fps-target"), nullptr);
+    EXPECT_EQ(rows[1].label.rfind("edit", 0), 0u);
+    EXPECT_EQ(rows[2].label.rfind("relayout", 0), 0u);
+    for (std::size_t i : {1u, 2u}) {
+        EXPECT_EQ(*rows[i].find("inputs"), "2");
+        // An edit lays the graph out: its layout time is part of the path.
+        EXPECT_GT(std::stod(*rows[i].find("layout-ms")), 0.0);
+    }
+}
 #else
 TEST(BenchHarnessSmoke, RenderSkippedWithoutTui) {
     auto rows = bench::run_render(bench::RenderParams{});

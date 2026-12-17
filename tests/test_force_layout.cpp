@@ -689,3 +689,52 @@ TEST(ForceLayout, Pin_HoldsUnderBarnesHut) {
     EXPECT_FLOAT_EQ(layout.positions()[5].y, 30.0f);
     EXPECT_EQ(layout.pinned(), std::set<uint32_t>{5u});
 }
+
+// ---- Warm start (UX-02) -------------------------------------------------------
+
+TEST(ForceLayout, RelaxKeepsPositionsAndPlacesNewNodesBesideTheirNeighbours) {
+    Graph g = make_path(30);
+    ForceLayout layout;
+    layout.compute(g);
+    const auto before = layout.positions();
+    // Zero steps: the kept nodes stay exactly, a new node joined to 3 and 7
+    // starts at their centroid, one joined to nothing is placed in bounds.
+    Graph h(32);
+    for (uint32_t i = 0; i + 1 < 30; ++i) h.add_edge(i, i + 1);
+    h.add_edge(30, 3);
+    h.add_edge(30, 7);
+    layout.relax(h, 0, 1.0f);
+    ASSERT_EQ(layout.positions().size(), 32u);
+    for (uint32_t i = 0; i < 30; ++i) {
+        EXPECT_FLOAT_EQ(layout.positions()[i].x, before[i].x) << i;
+        EXPECT_FLOAT_EQ(layout.positions()[i].y, before[i].y) << i;
+    }
+    EXPECT_FLOAT_EQ(layout.positions()[30].x, (before[3].x + before[7].x) / 2.0f);
+    EXPECT_FLOAT_EQ(layout.positions()[30].y, (before[3].y + before[7].y) / 2.0f);
+    const auto& lone = layout.positions()[31];
+    EXPECT_GE(lone.x, 0.0f);
+    EXPECT_LE(lone.x, layout.params().width);
+    // k steps from temperature T move no node more than k·T.
+    const auto start = layout.positions();
+    layout.relax(h, 5, 2.0f);
+    for (uint32_t i = 0; i < 32; ++i)
+        EXPECT_LE(dist(layout.positions()[i], start[i]), 5 * 2.0f + 1e-3f) << i;
+    // A full layout from scratch moves nodes much further than that.
+    ForceLayout cold;
+    cold.compute(h);
+    float far = 0.0f;
+    for (uint32_t i = 0; i < 30; ++i) far = std::max(far, dist(cold.positions()[i], before[i]));
+    EXPECT_GT(far, 10.0f);
+}
+
+TEST(ForceLayout, RelaxWithoutPositionsIsAFullLayout) {
+    Graph g = make_path(20);
+    ForceLayout warm, full;
+    warm.relax(g, 3, 1.0f);
+    full.compute(g);
+    ASSERT_EQ(warm.positions().size(), full.positions().size());
+    for (uint32_t i = 0; i < 20; ++i) {
+        EXPECT_FLOAT_EQ(warm.positions()[i].x, full.positions()[i].x);
+        EXPECT_FLOAT_EQ(warm.positions()[i].y, full.positions()[i].y);
+    }
+}
