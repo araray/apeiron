@@ -20,6 +20,8 @@
 
 #include <memory>
 #include <random>
+#include <set>
+#include <unordered_map>
 #include <vector>
 
 using namespace apeiron;
@@ -185,4 +187,80 @@ TEST_F(GraphQualityTest, StrataPopulationsReasonsAndReproducibility)
     EXPECT_FALSE(r.family_resampling.empty());
     // The same seed gives the same report.
     EXPECT_EQ(graph_quality_json(r), graph_quality_json(graph_quality(g, *index_, 4, 7, 42)));
+}
+
+// The rest of the spec's list: component sizes, duplicates, the proposal
+// share, the reciprocal neighbor rate and source-family diversity, with
+// family-level resampling (GRA-03).
+TEST_F(GraphQualityTest, DuplicatesProposalsReciprocityAndFamilies)
+{
+    build(6);
+    Graph g(6);
+    ASSERT_TRUE(g.add_edge(0, 1, 1.0f, 0.0f, EdgeType::HNSW));  // a duplicate pair
+    ASSERT_TRUE(g.add_edge(1, 2, 1.0f, 0.5f, EdgeType::HNSW));
+    ASSERT_TRUE(g.add_directed_edge(3, 4, 1.0f, 2.0f, EdgeType::Hallucinated));
+    ASSERT_TRUE(g.add_edge(4, 5, 1.0f, 1.0f, EdgeType::Hallucinated));
+    // A one-sided declared arc at zero distance: its target is a duplicate
+    // too, and a declared relation is not a proposal.
+    ASSERT_TRUE(g.add_directed_edge(5, 3, 1.0f, 0.0f, EdgeType::Original));
+    auto r = graph_quality(g, *index_, 2, 10, 1);
+    EXPECT_EQ(r.logical_edges, 5u);
+    EXPECT_EQ(r.zero_length_edges, 2u);
+    EXPECT_DOUBLE_EQ(r.duplicate_fraction, 4.0 / 6.0);  // 0, 1, 3 and 5
+    ASSERT_TRUE(r.proposal_share.has_value());
+    EXPECT_DOUBLE_EQ(*r.proposal_share, 2.0 / 5.0);
+    ASSERT_TRUE(r.component_size.has_value());
+    EXPECT_DOUBLE_EQ(r.component_size->min, 3.0);
+    EXPECT_DOUBLE_EQ(r.component_size->max, 3.0);
+    EXPECT_FALSE(r.families.has_value());
+    EXPECT_EQ(r.family_resampling.rfind("unavailable", 0), 0u);
+    for (const auto& s : r.strata) EXPECT_NE(s.name, "family");
+    const std::string json = graph_quality_json(r);
+    EXPECT_NE(json.find("\"proposal_share\":0.4"), std::string::npos) << json;
+    EXPECT_NE(json.find("\"families\":null"), std::string::npos) << json;
+
+    // Families: 0-2 share "a", 3 is "b", 4 is "c", 5 is unknown.
+    const std::unordered_map<EntityId, std::string> fam{{0, "a"}, {1, "a"}, {2, "a"}, {3, "b"}, {4, "c"}};
+    r = graph_quality(g, *index_, 2, 10, 1, &fam);
+    ASSERT_TRUE(r.families.has_value());
+    EXPECT_EQ(r.families->known, 5u);
+    EXPECT_EQ(r.families->unknown, 1u);
+    EXPECT_EQ(r.families->families, 3u);
+    EXPECT_DOUBLE_EQ(r.families->diversity, 3.0 / 5.0);
+    // Two components of 3: the first found, {0,1,2}, is the largest.
+    EXPECT_EQ(r.families->largest_component_families, 1u);
+    EXPECT_EQ(stratum(r, "family").population, 3u);  // rows 0, 3 and 4
+    EXPECT_EQ(stratum(r, "family").rows, 3u);
+    EXPECT_EQ(r.family_resampling.rfind("family stratum", 0), 0u);
+    EXPECT_NE(graph_quality_json(r).find("\"families\":{\"known\":5,\"unknown\":1,\"families\":3"),
+              std::string::npos);
+    // A family is represented by its lowest row.
+    const std::unordered_map<EntityId, std::string> one{{1, "a"}, {2, "a"}, {4, "a"}};
+    r = graph_quality(g, *index_, 2, 10, 1, &one);
+    ASSERT_EQ(stratum(r, "family").rows, 1u);
+    EXPECT_EQ(stratum(r, "family").worst_node, 1u);
+}
+
+TEST_F(GraphQualityTest, TheReciprocalRateMatchesExactNeighborLists)
+{
+    build(120);
+    constexpr std::size_t k = 4;
+    Graph g = exact_graph(k);
+    const auto r = graph_quality(g, *index_, k, 1000, 1);  // every row sampled
+    std::vector<std::set<EntityId>> lists(120);
+    for (EntityId e = 0; e < 120; ++e)
+        for (const auto& x : index_->exact_search(vectors_[e].data(), k + 1))
+            if (x.entity_id != e && lists[e].size() < k) lists[e].insert(x.entity_id);
+    uint64_t mutual = 0, pairs = 0;
+    for (EntityId u = 0; u < 120; ++u)
+        for (const EntityId v : lists[u]) {
+            ++pairs;
+            mutual += lists[v].count(u);
+        }
+    EXPECT_EQ(r.reciprocal_pairs, pairs);
+    ASSERT_TRUE(r.reciprocal_rate.has_value());
+    EXPECT_DOUBLE_EQ(*r.reciprocal_rate, static_cast<double>(mutual) / static_cast<double>(pairs));
+    EXPECT_LT(*r.reciprocal_rate, 1.0);  // kNN is not symmetric on random points
+    // Nothing sampled: no rate.
+    EXPECT_FALSE(graph_quality(g, *index_, k, 0, 1).reciprocal_rate.has_value());
 }

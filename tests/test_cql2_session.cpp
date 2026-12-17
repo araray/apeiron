@@ -757,6 +757,15 @@ TEST(Cql2Cli, TheFieldNotesScriptRunsAsJsonLines) {
     const auto info = apeiron::test::run_aprn("info " + arena);
     EXPECT_TRUE(has(info.second, "    producer:        ExternalEmbeddingProvider\n")) << info.second;
     EXPECT_TRUE(has(info.second, "    fixture:         no\n")) << info.second;
+    // graph-quality: notes 0 and 1 have identical vectors (a duplicate
+    // pair); every row has a family from the lineage, and the family
+    // stratum resamples one row per family.
+    const auto gq = apeiron::test::run_aprn("graph-quality " + arena + " --json");
+    ASSERT_EQ(gq.first, 0) << gq.second;
+    EXPECT_TRUE(has(gq.second, "\"duplicate_fraction\":0.1666")) << gq.second;
+    EXPECT_TRUE(has(gq.second, "\"zero_length_edges\":1,")) << gq.second;
+    EXPECT_TRUE(has(gq.second, "\"families\":{\"known\":12,\"unknown\":0,\"families\":12")) << gq.second;
+    EXPECT_TRUE(has(gq.second, "{\"name\":\"family\",\"population\":12,")) << gq.second;
     // A stub query encoder over these real vectors: NEAREST ranks the
     // stored vectors and carries no badge.
     std::tie(code, out) = apeiron::test::run_aprn("cql -f " + arena + " 'NEAREST 0 k=2'");
