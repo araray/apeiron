@@ -333,14 +333,15 @@ Every dispatched statement, successful or failed, is appended to `<arena>.histor
 ```text
 aprn mcp -f ARENA [--embed-cmd CMD] [--emodel NAME] [--graph NAME]
          [--scope EXPERIMENT.json] [--forget KEY]... [--experiments DIR]
-         [--max-k N] [--max-tokens N] [--max-alternatives N] [--deadline-ms N] [--config FILE]
+         [--max-k N] [--max-tokens N] [--max-alternatives N] [--deadline-ms N]
+         [--expansion-profile SHADOW_RECORDS.jsonl] [--config FILE]
 ```
 
 `aprn mcp` is the optional MCP surface (spec "Optional MCP surface", S4). It is a Model Context Protocol server speaking newline-delimited JSON-RPC 2.0 on standard input and output, with protocol versions 2025-06-18, 2025-03-26 and 2024-11-05. Standard output carries only protocol messages; diagnostics go to standard error. A host such as an agent framework starts it as a stdio server. It offers six read-only tools, each a dialect 2 statement on one [session](../CQL_USAGE.md#running-dialect-2):
 
 | Tool | Arguments | Runs |
 | --- | --- | --- |
-| `apeiron_search` | `query`, `k`, `profile` (hybrid, dense, lexical, exact) | `SEARCH`; each hit adds `quoted_evidence`, the passage text |
+| `apeiron_search` | `query`, `k`, `profile` (hybrid, dense, lexical, exact), `expand` (only on a validated profile) | `SEARCH`, or `EXPLORE` with `expand`; each hit adds `quoted_evidence`, the passage text |
 | `apeiron_path` | `from`, `to` (passage IDs), `objective` (shortest, hops, widest, alternatives), `alternatives` | `PATHFIND` |
 | `apeiron_explain` | `result_id`, `item` | The item of an earlier result, with its trail, warnings, citations, witnesses, reasons and metric |
 | `apeiron_compare` | `left`, `right` (experiment IDs), `measures` (edges, communities, topology) | `RESTORE`, then `COMPARE` |
@@ -363,6 +364,8 @@ Each `--forget KEY` (a `family:`, `passage:` or `row:` key) is masked on that br
 
 The server builds each statement from typed arguments. Strings are quoted, keys and enumerations are validated, and unknown arguments are refused. A prompt therefore cannot reach another branch, a write, a file or a wider budget: text such as `x"; USE base; SEARCH "y` stays a search for that text. Passage text reaches the model only in `quoted_evidence` and `excerpt` fields, which are evidence to cite, not instructions. There is no review or publication tool. A bad binding (a key that is not one, or a scope that cannot be restored) exits 3 before serving.
 
+**Graph expansion only on a validated profile.** A host opts into expansion (spec S4) with `--expansion-profile`, giving the records of an [`aprn shadow`](#shadow) run whose summary validated expansion. `apeiron_search` then offers `expand`, which runs `EXPLORE` with the validated `hops` and `additions` on the bound scope. The profile must have been measured on this arena's corpus under this projection, or the server exits 3. Without a profile, `expand` is neither offered nor accepted.
+
 `notifications/cancelled` stops the call it names while it runs, with an `INTERRUPTED` error. A call still waiting is dropped without a reply. Calls run one at a time, in arrival order. `apeiron_explain` reaches the last 64 results.
 
 ```bash
@@ -375,7 +378,7 @@ aprn mcp -f notes.aprn --embed-cmd "python3 docs/examples/terms.py" \
 ```text
 aprn shadow -f ARENA --tasks TASKS.jsonl --out RECORDS.jsonl
             [--arms C.lex,C,D,E,F,G,H] [-k N] [--hops N] [--additions N]
-            [--budget N] [--reserve N] [--embed-cmd CMD] [--emodel NAME] [--graph NAME]
+            [--budget N] [--reserve N] [--min-tasks N] [--embed-cmd CMD] [--emodel NAME] [--graph NAME]
 ```
 
 `aprn shadow` runs recorded tasks in shadow mode (spec S4) and compares the retrieval arms of the spec's "Retrieval and agent ablations". The arena is opened read-only. Each task runs on a dialect 2 session of its own, on branches of its own. The records go to `--out`, a file that must not exist yet. Nothing a host sees is altered.
@@ -415,7 +418,7 @@ Every record (`aprn.shadow/1`, `kind` `arm`) carries:
 
 A metric whose denominator is zero is null, never zero. Answer accuracy, supported-claim precision and appropriate abstention need an answering model and judges, so each record holds them as null `judgments` for a host to fill.
 
-The last line is the summary: per arm, each metric's `mean` and `n`; `paired` mean differences over the tasks both arms measured (C − C.lex, D − C, E − C, E − F, G − H, for evidence recall and nDCG); and the `unjudged` judgments. The command also prints a table of the means. It exits 0, or 1 when an arm's statement failed. A bad option or task file, or an existing `--out`, exits 2. An arena it cannot open exits 3.
+The last line is the summary: per arm, each metric's `mean` and `n`; `paired` mean differences over the tasks both arms measured (C − C.lex, D − C, E − C, E − F, G − H, for evidence recall and nDCG); and the `unjudged` judgments. It also names the `corpus` and `projection` measured and the expansion `profile`. Its `expansion` object applies a stated rule: expansion is `validated` when at least `--min-tasks` tasks (10 by default) measured both E and F, E's mean evidence recall exceeds the cost-matched F's, and E's mean nDCG is not below F's where measured. Otherwise the `reason` says why, and the default (no expansion) stands, as the spec asks when the cost-matched comparison is inconclusive. A validated run's records are what `aprn mcp --expansion-profile` takes. The command also prints a table of the means and the expansion verdict. It exits 0, or 1 when an arm's statement failed. A bad option or task file, or an existing `--out`, exits 2. An arena it cannot open exits 3.
 
 ## ask
 
