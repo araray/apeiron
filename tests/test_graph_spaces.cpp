@@ -58,3 +58,36 @@ TEST(FlagMatrix, OnlyRelationsJoinAndBadLengthsAreRefused) {
     inf.add_edge(0, 1, 1.0f, std::numeric_limits<float>::infinity());
     EXPECT_FALSE(systems::graph_distance_matrix(inf, {0, 1}, kNone).has_value());
 }
+
+TEST(MaxminLandmarks, FarthestFirstAndCoverage) {
+    const std::vector<double> x{0, 1, 2, 10};
+    const auto from = [&](std::size_t i) {
+        std::vector<double> d;
+        for (const double v : x) d.push_back(std::abs(v - x[i]));
+        return d;
+    };
+    double cover = -1;
+    EXPECT_EQ(systems::maxmin_landmarks(4, 3, 0, from, &cover), (std::vector<std::size_t>{0, 3, 2}));
+    EXPECT_DOUBLE_EQ(cover, 1.0);
+    EXPECT_EQ(systems::maxmin_landmarks(4, 1, 1, from, &cover), (std::vector<std::size_t>{1}));
+    EXPECT_DOUBLE_EQ(cover, 9.0);
+    // Equal distances: the lower index wins.
+    const std::vector<double> y{0, -5, 5};
+    const auto from_y = [&](std::size_t i) {
+        std::vector<double> d;
+        for (const double v : y) d.push_back(std::abs(v - y[i]));
+        return d;
+    };
+    EXPECT_EQ(systems::maxmin_landmarks(3, 2, 0, from_y), (std::vector<std::size_t>{0, 1}));
+    // Duplicates: no landmark is chosen twice.
+    const auto twin = [](std::size_t) { return std::vector<double>{0, 0}; };
+    EXPECT_EQ(systems::maxmin_landmarks(2, 2, 0, twin, &cover).size(), 1u);
+    // An unreachable candidate: infinite coverage until it is chosen.
+    const auto apart = [](std::size_t i) {
+        return i == 0 ? std::vector<double>{0, INFINITY} : std::vector<double>{INFINITY, 0};
+    };
+    EXPECT_EQ(systems::maxmin_landmarks(2, 2, 0, apart, &cover), (std::vector<std::size_t>{0, 1}));
+    EXPECT_DOUBLE_EQ(cover, 0.0);
+    systems::maxmin_landmarks(2, 1, 0, apart, &cover);
+    EXPECT_TRUE(std::isinf(cover));
+}

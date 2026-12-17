@@ -905,6 +905,15 @@ TEST_F(Cql2Ring, CLimitsApplyToLaterSubmissionsAndPartialIsExitFive) {
     EXPECT_EQ(aprn_cql2_set_limit(q, "max_widgets", 3), APRN_E_INVALID_INPUT);
     EXPECT_EQ(aprn_cql2_set_limit(q, nullptr, 3), APRN_E_INVALID_INPUT);
     EXPECT_EQ(aprn_cql2_set_limit(q, "deadline_ms", 5000), APRN_OK);
+    // The homology caps: exact is refused past them (LIMIT, exit 5).
+    ASSERT_EQ(aprn_cql2_set_limit(q, "homology_max_edges", 50), APRN_OK);
+    const std::string h = "HOMOLOGY max_dim=0";
+    EXPECT_EQ(aprn_cql2_run(q, h.data(), h.size(), 0, &out), 5);
+    EXPECT_TRUE(has(take(out), "above the edge cap of 50"));
+    ASSERT_EQ(aprn_cql2_set_limit(q, "homology_max_edges", 0), APRN_OK);  // none
+    EXPECT_EQ(aprn_cql2_run(q, h.data(), h.size(), 0, &out), 0);
+    take(out);
+    EXPECT_EQ(aprn_cql2_set_limit(q, "homology_max_triangles", uint64_t{1} << 33), APRN_E_INVALID_INPUT);
     aprn_cql2_close(q);
     aprn_session_close(s);
 }
@@ -1315,5 +1324,60 @@ TEST_F(Cql2Ring, CompareTopologyDefaultsAndReferenceKinds) {
     EXPECT_EQ(last(q.run("COMPARE c WITH base measures=\"topology,ranks\" reference=s", false)).code, "WRONG_MODE");
     r = ok(q, "COMPARE c WITH base measures=\"topology\" reference=h", false);
     EXPECT_TRUE(has(last(r).json, "\"dimension\":1,")) << last(r).json;
+    expect_contract(jsons(r));
+}
+
+// ---- HOMOLOGY execution modes (Part 10: exact, prefix, landmarks) ----------------
+
+TEST_F(Cql2Ring, ExactRefusesWhatACapWouldCutAndPrefixKeepsWholeGrades) {
+    auto o = options();
+    o.limits.homology_max_edges = 50;  // 190 pairs among 20 vectors
+    Session q(*s_, o);
+    auto r = q.run("HOMOLOGY max_dim=0", false);
+    EXPECT_EQ(last(r).code, "LIMIT") << last(r).json;
+    EXPECT_TRUE(has(last(r).json, "190 candidate pairs")) << last(r).json;
+    EXPECT_TRUE(has(last(r).json, "use mode=prefix")) << last(r).json;
+    r = q.run("HOMOLOGY max_dim=0 mode=prefix", false);
+    const std::string j = last(r).json;
+    EXPECT_EQ(last(r).status, "PARTIAL") << j;
+    EXPECT_TRUE(has(j, "\"cutoff_complete\":false")) << j;
+    EXPECT_TRUE(has(j, "\"end_kind\":\"right_censored\"")) << j;
+    EXPECT_FALSE(has(j, "\"end_kind\":\"essential\"")) << j;
+    expect_contract(jsons(r));
+}
+
+TEST_F(Cql2Ring, ATriangleCapIsLimitInExactAndAnH1PrefixInPrefix) {
+    auto o = options();
+    o.limits.homology_max_triangles = 10;
+    Session q(*s_, o);
+    auto r = q.run("HOMOLOGY", false);
+    EXPECT_EQ(last(r).code, "LIMIT") << last(r).json;
+    EXPECT_TRUE(has(last(r).json, "max_dim=0 computes dimension 0 alone")) << last(r).json;
+    ok(q, "HOMOLOGY max_dim=0", false);  // dimension 0 needs no triangle
+    r = q.run("HOMOLOGY mode=prefix", false);
+    const std::string j = last(r).json;
+    EXPECT_EQ(last(r).status, "PARTIAL") << j;
+    EXPECT_TRUE(has(j, "PREFIX: exact through radius")) << j;
+    EXPECT_TRUE(has(j, "\"cutoff_complete\":false")) << j;
+    EXPECT_FALSE(has(j, "\"end_kind\":\"essential\"")) << j;
+    expect_contract(jsons(r));
+}
+
+TEST_F(Cql2Ring, LandmarksAreAnExplicitSelectionWithItsCoverage) {
+    Session q(*s_, options());
+    auto r = ok(q, "EXPLAIN HOMOLOGY mode=landmarks sample=5 max_dim=0; HOMOLOGY sample=5 max_dim=0", true);
+    const std::string j = r.outcomes[0].json;
+    EXPECT_TRUE(has(j, "landmarks: 5 of 20 eligible rows by max-min selection")) << j;
+    EXPECT_TRUE(has(j, "coverage: every eligible row lies within ")) << j;
+    EXPECT_EQ(count(j, "{\"dimension\":0,"), 5u) << j;
+    // Not the seeded random sample of the same size.
+    EXPECT_NE(field(j, "sample"), field(r.outcomes[1].json, "sample"));
+    EXPECT_EQ(last(q.run("HOMOLOGY mode=landmarks", false)).code, "REQUIRED");
+    EXPECT_EQ(last(q.run("HOMOLOGY space=flag mode=landmarks sample=3", false)).code, "WRONG_MODE");
+    // Graph distance with row 0 cut off: max-min takes the unreachable row
+    // second, so the two landmarks are two components.
+    r = ok(q, "FORK b FROM base; USE b; EXCLUDE PASSAGE \"1\"; EXCLUDE PASSAGE \"19\"; EXCLUDE PASSAGE \"5\"; "
+              "EXCLUDE PASSAGE \"15\"; HOMOLOGY space=graph_distance mode=landmarks sample=2 max_dim=0");
+    EXPECT_EQ(count(last(r).json, "\"death\":null"), 2u) << last(r).json;
     expect_contract(jsons(r));
 }
