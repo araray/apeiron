@@ -790,6 +790,10 @@ CheckResult check(std::string_view text, bool script_mode, const Environment& en
             if (env.branches.count(n)) return std::nullopt;
             return diag("UNDEFINED_NAME", "plan", "no branch named " + n, sp, "a branch");
         };
+        if (!env.experiments && needs_experiments(kind_name(s.kind)))
+            return fail(diag("CAPABILITY", "plan",
+                             std::string(kind_name(s.kind)) + ": this session inspects only; experiments are not enabled",
+                             s.span, {}, "open the session with transient experiments"));
         switch (s.kind) {
             case Kind::Fork:
                 if (s.name == "base")
@@ -980,6 +984,12 @@ static void write_table(util::JsonWriter& w, const std::vector<FieldSpec>& field
         w.end_object();
     }
     w.end_array();
+}
+
+bool needs_experiments(std::string_view k) noexcept {
+    for (const std::string_view e : {"FORK", "APPLY", "EXCLUDE", "UNDO", "REDO", "RESTORE"})
+        if (k == e) return true;
+    return false;
 }
 
 std::string registry_json() {

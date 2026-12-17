@@ -387,6 +387,7 @@ add_library(apeiron_core_obj OBJECT
 
     # Phase 6: Cross-Language Bindings (C API)
     src/bindings/apeiron_c.cpp
+    src/bindings/apeiron_v2.cpp
 
     # Phase 3: Experience (UI) — TuiApp.cpp lives in the optional
     # apeiron_tui layer (APEIRON_BUILD_TUI, viz spec §2.3)

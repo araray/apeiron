@@ -85,7 +85,16 @@ struct SessionOptions {
     /// maps=NAME (STR-03): stalk coordinates compared at each endpoint and
     /// their weights.
     std::map<std::string, systems::RestrictionSpec, std::less<>> restriction_maps;
+    /// Branch statements allowed (FORK, APPLY, EXCLUDE, UNDO, REDO,
+    /// RESTORE); false: they are CAPABILITY errors at plan.
+    bool experiments = true;
 };
+
+/// Set the limit `name` (max_rows, max_results, max_statement_bytes,
+/// max_tokens, max_ast_depth, max_statements, homology_max_edges,
+/// homology_max_triangles; 0 means none) in `limits`. Returns why it
+/// cannot: an unknown name or a value out of range.
+[[nodiscard]] std::optional<std::string> apply_named_limit(Limits& limits, std::string_view name, uint64_t value);
 
 /// One executed (or refused) statement.
 struct Outcome {

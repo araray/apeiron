@@ -941,29 +941,10 @@ int aprn_cql2_set_limit(aprn_cql2_t* cql2, const char* name, uint64_t value) {
         return APRN_OK;
     }
     auto l = cql2->cql->limits();
-    // 0 means none, as in the [query] configuration.
-    const auto narrow = [&](uint32_t& field) {
-        if (value > UINT32_MAX) {
-            set_error(std::string(n) + " = " + std::to_string(value) + " exceeds " + std::to_string(UINT32_MAX));
-            return false;
-        }
-        field = value == 0 ? UINT32_MAX : static_cast<uint32_t>(value);
-        return true;
-    };
-    bool ok = true;
-    if (n == "max_rows") l.max_rows = value == 0 ? UINT64_MAX : value;
-    else if (n == "max_results") l.max_results = value == 0 ? UINT64_MAX : value;
-    else if (n == "max_statement_bytes") ok = narrow(l.max_statement_bytes);
-    else if (n == "max_tokens") ok = narrow(l.max_tokens);
-    else if (n == "max_ast_depth") ok = narrow(l.max_ast_depth);
-    else if (n == "max_statements") ok = narrow(l.max_statements);
-    else if (n == "homology_max_edges") ok = narrow(l.homology_max_edges);
-    else if (n == "homology_max_triangles") ok = narrow(l.homology_max_triangles);
-    else {
-        set_error("unknown limit " + std::string(n));
+    if (const auto why = apeiron::query::cql2::apply_named_limit(l, n, value)) {
+        set_error(*why);
         return APRN_E_INVALID_INPUT;
     }
-    if (!ok) return APRN_E_INVALID_INPUT;
     cql2->cql->set_limits(l);
     return APRN_OK;
 }

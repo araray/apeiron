@@ -182,14 +182,35 @@ Tri tri_not(Tri t) {
 
 }  // namespace
 
+std::optional<std::string> apply_named_limit(Limits& l, std::string_view n, uint64_t value) {
+    // 0 means none, as in the [query] configuration.
+    std::optional<std::string> why;
+    const auto narrow = [&](uint32_t& field) {
+        if (value > UINT32_MAX)
+            why = std::string(n) + " = " + std::to_string(value) + " exceeds " + std::to_string(UINT32_MAX);
+        else
+            field = value == 0 ? UINT32_MAX : static_cast<uint32_t>(value);
+    };
+    if (n == "max_rows") l.max_rows = value == 0 ? UINT64_MAX : value;
+    else if (n == "max_results") l.max_results = value == 0 ? UINT64_MAX : value;
+    else if (n == "max_statement_bytes") narrow(l.max_statement_bytes);
+    else if (n == "max_tokens") narrow(l.max_tokens);
+    else if (n == "max_ast_depth") narrow(l.max_ast_depth);
+    else if (n == "max_statements") narrow(l.max_statements);
+    else if (n == "homology_max_edges") narrow(l.homology_max_edges);
+    else if (n == "homology_max_triangles") narrow(l.homology_max_triangles);
+    else why = "unknown limit " + std::string(n);
+    return why;
+}
+
 int exit_code_for(std::string_view code) noexcept {
-    static constexpr std::string_view k3[] = {"IO"};
+    static constexpr std::string_view k3[] = {"IO", "NOT_FOUND"};
     static constexpr std::string_view k4[] = {"UNSUPPORTED", "CAPABILITY", "UNAVAILABLE"};
     static constexpr std::string_view k5[] = {"LIMIT"};
     static constexpr std::string_view k6[] = {"IMMUTABLE_BASELINE", "NAME_IN_USE", "DESTINATION_EXISTS", "STALE",
                                               "STALE_PARENT", "PARENT_MISMATCH", "INCOMPLETE_SET", "OP_CONFLICT",
                                               "NOTHING_TO_UNDO", "NOTHING_TO_REDO", "BRANCH_EXISTS",
-                                              "UNKNOWN_BRANCH"};
+                                              "UNKNOWN_BRANCH", "REPLAY_UNAVAILABLE", "RECORD_MISMATCH"};
     static constexpr std::string_view k7[] = {"NUMERICAL"};
     const auto in = [code](const auto& set) { return std::find(std::begin(set), std::end(set), code) != std::end(set); };
     if (in(k3)) return 3;
@@ -3053,6 +3074,7 @@ Environment Session::environment() const {
     for (const auto& b : impl_->exp->branches()) env.branches.insert(b.name);
     for (const auto& [name, st] : impl_->named) env.results[name] = st->kind;
     env.save_root = impl_->opt.save_root;
+    env.experiments = impl_->opt.experiments;
     return env;
 }
 

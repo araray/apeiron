@@ -280,7 +280,12 @@ struct Environment {
     std::set<std::string> branches = {"base"};
     std::map<std::string, std::string> results;  ///< Live named results → kind
     std::optional<std::filesystem::path> save_root;  ///< Granted destination; none: SAVE refused
+    bool experiments = true;  ///< Branch statements allowed; false: inspect only (CAPABILITY)
 };
+
+/// Statements that create or edit a branch: refused when the environment
+/// does not allow experiments (the C ABI's inspect mode).
+[[nodiscard]] bool needs_experiments(std::string_view keyword) noexcept;
 
 struct CheckResult {
     std::vector<Checked> statements;
