@@ -393,17 +393,19 @@ TEST(Cql2, SelectFieldsAndFunctionsArePerTable) {
 
 TEST(Cql2, UnimplementedCapabilitiesAreRefusedBeforeDispatch) {
     for (const char* q : {"SEARCH \"a\" filter=recent",
-                          "CONSISTENCY mode=coordinates",
                           "NEAREST 1 rerank=approved"}) {
         const auto d = fails(q);
         EXPECT_EQ(d.code, "UNSUPPORTED") << q;
         EXPECT_EQ(d.stage, "plan") << q;
         EXPECT_FALSE(d.message.empty());
     }
-    EXPECT_EQ(fails("CONSISTENCY maps=m").code, "WRONG_MODE");
     // Nothing in a script runs when a later statement is unsupported.
-    const auto d = fails("STATS; CONSISTENCY mode=coordinates", true);
+    const auto d = fails("STATS; NEAREST 1 rerank=approved", true);
     EXPECT_EQ(d.statement, 1u);
+    // Coordinates consistency needs a map, and a map needs that mode.
+    EXPECT_EQ(fails("CONSISTENCY mode=coordinates").code, "REQUIRED");
+    EXPECT_EQ(fails("CONSISTENCY maps=m").code, "WRONG_MODE");
+    ok("CONSISTENCY mode=coordinates maps=\"units\"");
 }
 
 // ---- Planning -------------------------------------------------------------------------------

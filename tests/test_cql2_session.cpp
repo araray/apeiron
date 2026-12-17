@@ -1395,3 +1395,79 @@ TEST_F(Cql2Ring, CommunityResolutionIsAppliedAndReported) {
     EXPECT_EQ(last(q.run("COMMUNITY resolution=0", false)).code, "RANGE");
     expect_contract(jsons(r));
 }
+
+// ---- CONSISTENCY mode=coordinates (STR-03) ----------------------------------
+
+TEST_F(Cql2Ring, ConsistencyCoordinatesUsesABoundMapAndReportsIt) {
+    // The ring: 20 rows, 40 relations, one component, so β₁ = 21.
+    auto o = options();
+    systems::RestrictionSpec two;
+    two.source_indices = {0, 1};
+    systems::RestrictionSpec swap = two;
+    swap.target_indices = {1, 0};
+    systems::RestrictionSpec dropped = two;
+    dropped.weights = {1.0f, 0.0f};
+    systems::RestrictionSpec wide;
+    wide.source_indices = {kDim};
+    o.restriction_maps = {{"two", two}, {"swap", swap}, {"dropped", dropped}, {"wide", wide}};
+    Session q(*s_, o);
+    const auto r = ok(q, "CONSISTENCY; CONSISTENCY mode=coordinates maps=two; "
+                         "CONSISTENCY mode=coordinates maps=swap; CONSISTENCY mode=coordinates maps=dropped");
+    const auto& id = r.outcomes[0].json;
+    EXPECT_TRUE(has(id, "\"h1_dimension\":168,")) << id;  // d·β₁ = 8·21
+    EXPECT_TRUE(has(id, "\"coordinates\":null")) << id;
+    const auto& pair = r.outcomes[1].json;
+    EXPECT_TRUE(has(pair, "\"mode\":\"coordinates\"")) << pair;
+    EXPECT_TRUE(has(pair, "\"active_rows\":80,")) << pair;
+    EXPECT_TRUE(has(pair, "\"h1_dimension\":42,")) << pair;  // k·β₁
+    EXPECT_TRUE(has(pair, "\"coordinates\":{\"map\":\"two\",\"source\":[0,1],\"target\":[0,1],\"weights\":[1,1]}"))
+        << pair;
+    const auto max_of = [](const std::string& j) {
+        const auto at = j.find("\"max\":", j.find("\"residual\":"));
+        return std::stod(j.substr(at + 6));
+    };
+    EXPECT_LE(max_of(pair), max_of(id) + 1e-6);  // a projection cannot grow a difference
+    EXPECT_GT(max_of(pair), 0.0);
+    // Swapped coordinates link (u,0)–(v,1) and (u,1)–(v,0): the double
+    // cover of the ring. The ring's steps (1 and 5 on 20 rows) are odd, so
+    // it is bipartite and the cover splits in two: rank δ₀ = 40 − 2 and
+    // H¹ = 80 − 38, as for the straight map.
+    EXPECT_TRUE(has(r.outcomes[2].json, "\"h1_dimension\":42,")) << r.outcomes[2].json;
+    EXPECT_TRUE(has(r.outcomes[2].json, "\"target\":[1,0]")) << r.outcomes[2].json;
+    // A zero weight drops its comparison from C¹ and from H¹.
+    const auto& drop = r.outcomes[3].json;
+    EXPECT_TRUE(has(drop, "\"active_rows\":40,")) << drop;
+    EXPECT_TRUE(has(drop, "\"h1_dimension\":21,")) << drop;
+    EXPECT_TRUE(has(drop, "\"weights\":[1,0]")) << drop;
+    expect_contract(jsons(r));
+    // Refusals: an unbound name, a map that does not fit the stalks, no map.
+    EXPECT_EQ(last(q.run("CONSISTENCY mode=coordinates maps=nope", false)).code, "UNDEFINED_NAME");
+    const auto refused = q.run("CONSISTENCY mode=coordinates maps=wide", false);
+    const auto& bad = last(refused);
+    EXPECT_EQ(bad.code, "INVALID_INPUT");
+    EXPECT_TRUE(has(bad.json, "stalks of dimension 8")) << bad.json;
+    EXPECT_EQ(last(q.run("CONSISTENCY mode=coordinates", false)).code, "REQUIRED");
+    EXPECT_EQ(last(q.run("CONSISTENCY maps=two", false)).code, "WRONG_MODE");
+}
+
+TEST_F(Cql2Ring, CBindMapServesCoordinatesConsistency) {
+    aprn_session_t* s = aprn_session_open(arena_file_.string().c_str(), 1, 3);
+    aprn_cql2_t* q = nullptr;
+    ASSERT_EQ(aprn_cql2_open(s, APRN_ABI_MAJOR, nullptr, nullptr, &q), APRN_OK);
+    const uint32_t src[] = {2, 3, 4};
+    const uint32_t tgt[] = {2, 3, 5};
+    const float w[] = {1.0f, 0.5f, 2.0f};
+    ASSERT_EQ(aprn_cql2_bind_map(q, "m", src, 3, tgt, w), APRN_OK);
+    char* out = nullptr;
+    const std::string text = "CONSISTENCY mode=coordinates maps=m";
+    EXPECT_EQ(aprn_cql2_run(q, text.data(), text.size(), 0, &out), 0);
+    const std::string got = take(out);
+    EXPECT_TRUE(has(got, "\"source\":[2,3,4],\"target\":[2,3,5],\"weights\":[1,0.5,2]")) << got;
+    EXPECT_TRUE(has(got, "\"active_rows\":120,")) << got;
+    EXPECT_EQ(aprn_cql2_bind_map(q, "", src, 3, nullptr, nullptr), APRN_E_INVALID_INPUT);
+    EXPECT_EQ(aprn_cql2_bind_map(q, "m", src, 0, nullptr, nullptr), APRN_E_INVALID_INPUT);
+    EXPECT_EQ(aprn_cql2_bind_map(q, "m", nullptr, 3, nullptr, nullptr), APRN_E_INVALID_INPUT);
+    EXPECT_EQ(aprn_cql2_bind_map(nullptr, "m", src, 3, nullptr, nullptr), APRN_E_INVALID_INPUT);
+    aprn_cql2_close(q);
+    aprn_session_close(s);
+}

@@ -144,3 +144,17 @@ fn a_partial_result_exits_five() {
     assert!(run.records[0].contains("\"status\":\"PARTIAL\""));
     assert!(q.set_limit("max_widgets", 1).is_err());
 }
+
+#[test]
+fn a_bound_map_serves_coordinates_consistency() {
+    let tmp = TempDir::new("cql2-map");
+    let path = arena(&tmp);
+    let session = Session::open(&path, true, 0).expect("session");
+    let q = Cql2Session::open(&session, None, None).expect("cql2");
+    q.bind_map("pair", &[0, 1], None, Some(&[1.0, 0.5])).expect("bind");
+    let run = q.run("CONSISTENCY mode=coordinates maps=pair", false).expect("run");
+    assert_eq!(run.exit_code, 0, "{:?}", run.records);
+    assert!(run.records[0].contains("\"coordinates\":{\"map\":\"pair\",\"source\":[0,1],\"target\":[0,1],\"weights\":[1,0.5]}"));
+    assert!(q.bind_map("short", &[0, 1], Some(&[0]), None).is_err());
+    assert!(q.bind_map("empty", &[], None, None).is_err());
+}

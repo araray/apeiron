@@ -242,3 +242,19 @@ def test_lexical_and_hybrid_search_and_an_unaccepted_degradation(notes, aprn_cli
              'SEARCH "ice ocean" k=3 mode=hybrid'],
             cwd=REPO, capture_output=True, text=True, timeout=60)
         assert cli.returncode == code, cli.stderr
+
+
+def test_a_bound_restriction_map_serves_coordinates_consistency(notes):
+    with c2.Cql2Session(notes) as q:
+        q.bind_map("pair", [0, 1])
+        q.bind_map("half", [0, 1], weights=[1, 0])
+        first, second = q.execute(
+            "CONSISTENCY mode=coordinates maps=pair; CONSISTENCY mode=coordinates maps=half", script=True).results
+        assert dict(first.data["coordinates"]) == {"map": "pair", "source": (0, 1), "target": (0, 1), "weights": (1, 1)}
+        assert first.data["active_rows"] == 2 * second.data["active_rows"]
+        assert first.data["h1_dimension"] == 2 * second.data["h1_dimension"]
+        with pytest.raises(c2.Cql2Error) as e:
+            q.execute("CONSISTENCY mode=coordinates maps=absent")
+        assert e.value.code == "UNDEFINED_NAME"
+        with pytest.raises(ValueError):
+            q.bind_map("bad", [0, 1], target=[0])
