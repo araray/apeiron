@@ -1836,6 +1836,7 @@ int cmd_export(int argc, char *argv[], const std::string &config_path) {
   std::string arena_path;
   std::string out_path = "-"; // stdout unless -o says otherwise
   std::string format_str = "csv";
+  apeiron::systems::ExportV2Options v2_options;
 
   for (int i = 2; i < argc; ++i) {
     std::string arg = argv[i];
@@ -1843,12 +1844,16 @@ int cmd_export(int argc, char *argv[], const std::string &config_path) {
       out_path = argv[++i];
     } else if (arg == "--format" && i + 1 < argc) {
       format_str = argv[++i];
+    } else if (arg == "--check-source") {
+      v2_options.check_source = true;
+    } else if (arg == "--recover") {
+      v2_options.recover = true;
     } else if (arg == "--config") {
       ++i; // Handled globally in main()
     } else if (!arg.empty() && arg[0] == '-') {
       std::cerr << "Error: unknown option: " << arg << "\n";
       std::cerr << "Error: usage: aprn export <path> [-o OUT] "
-                   "[--format csv|json|v2]\n";
+                   "[--format csv|json|v2 [--check-source] [--recover]]\n";
       return 1;
     } else if (arena_path.empty()) {
       arena_path = arg;
@@ -1859,10 +1864,14 @@ int cmd_export(int argc, char *argv[], const std::string &config_path) {
   }
   if (arena_path.empty()) {
     std::cerr << "Error: usage: aprn export <path> [-o OUT] "
-                 "[--format csv|json|v2]\n";
+                 "[--format csv|json|v2 [--check-source] [--recover]]\n";
     return 1;
   }
 
+  if ((v2_options.check_source || v2_options.recover) && format_str != "v2" && format_str != "V2") {
+    std::cerr << "Error: --check-source and --recover apply to --format v2\n";
+    return 1;
+  }
   if (format_str == "v2" || format_str == "V2") {
     // A format 2 sealed snapshot (spec S3 single-file export): written whole
     // to a new file, never to standard output and never over a file.
@@ -1874,7 +1883,7 @@ int cmd_export(int argc, char *argv[], const std::string &config_path) {
       std::cerr << "Error: arena not found: " << arena_path << "\n";
       return 1;
     }
-    auto r = apeiron::systems::export_v2(arena_path, out_path);
+    auto r = apeiron::systems::export_v2(arena_path, out_path, v2_options);
     if (!r) {
       std::cerr << "Error: " << r.error() << "\n";
       return 1;
@@ -1885,6 +1894,13 @@ int cmd_export(int argc, char *argv[], const std::string &config_path) {
               << r->text_identity << " from text alone\n"
               << "  Profile:  " << r->profile_id << " (" << r->dimension << ", " << r->metric << ")\n";
     if (r->absent_text > 0) std::cout << "  Without text: " << r->absent_text << " rows\n";
+    if (v2_options.check_source || v2_options.recover) {
+      std::cout << "  Source truth: " << r->source_matches << " match, " << r->source_differs
+                << " differ, " << r->source_changed << " changed, " << r->source_missing
+                << " missing, " << r->source_unchecked << " unchecked";
+      if (v2_options.recover) std::cout << "; " << r->recovered << " recovered from the source";
+      std::cout << "\n";
+    }
     std::cout << "  Omitted (no format 2 section yet): " << r->curated_relations
               << " curated and " << r->derived_relations << " derived relations, "
               << r->tagged_rows << " tagged rows, " << r->notes << " notes, " << r->assertions

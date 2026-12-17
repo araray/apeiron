@@ -27,6 +27,22 @@
 // What format 2 has no section for yet is omitted explicitly and counted
 // in the report and the manifest's "omitted" member: curated and derived
 // relations, tags, notes, assertions and proposal sets.
+//
+// Source truth (S3: "add v1 import and compare recovered rows against
+// source truth"; compatibility: "recover from original ordered source").
+// With check_source, every row that has a recorded source stream is
+// compared with that stream as the ingest's reader derives it today: the
+// stream whose digest is the recorded one, sliced at the recorded byte
+// range. Each row's evidence records the outcome and the report counts it:
+//   matches    the slice is the row's text
+//   differs    the stream is found but the slice is not the row's text
+//   changed    the source no longer yields the recorded stream
+//   missing    the source file is gone
+//   unchecked  no file to read (in-memory input) or no reader here
+// With recover, a `differs` row whose slice has the recorded text digest —
+// the ledger and the source agree, the arena does not — is exported with
+// the source's text under its lineage identity, and its evidence keeps the
+// arena text's digest. Nothing else is ever substituted.
 // ============================================================================
 
 #pragma once
@@ -42,6 +58,11 @@ namespace apeiron::systems {
 
 inline constexpr std::string_view kEvidenceSchema = "aprn.evidence/1";
 
+struct ExportV2Options {
+    bool check_source = false;  ///< Compare rows with their source streams
+    bool recover = false;       ///< Take the source's text for recoverable rows (implies check_source)
+};
+
 struct ExportV2Report {
     uint64_t rows = 0;
     uint64_t lineage_identity = 0;   ///< Rows keyed by verified lineage
@@ -53,6 +74,13 @@ struct ExportV2Report {
     uint32_t dimension = 0;
     std::string metric;
     core::Sha256::Digest manifest_sha{};
+    // Source truth (with check_source).
+    uint64_t source_matches = 0;
+    uint64_t source_differs = 0;     ///< Including recovered rows
+    uint64_t source_changed = 0;
+    uint64_t source_missing = 0;
+    uint64_t source_unchecked = 0;
+    uint64_t recovered = 0;          ///< Rows exported with the source's text
     // Explicit omissions (no format 2 section yet).
     uint64_t curated_relations = 0;  ///< Manual and Original pairs
     uint64_t derived_relations = 0;  ///< Pairs a rebuild re-derives
@@ -67,6 +95,7 @@ struct ExportV2Report {
 /// or has no live rows, a live row has no vector, or the image does not
 /// verify.
 [[nodiscard]] std::expected<ExportV2Report, std::string>
-export_v2(const std::filesystem::path& source, const std::filesystem::path& destination);
+export_v2(const std::filesystem::path& source, const std::filesystem::path& destination,
+          const ExportV2Options& options = {});
 
 } // namespace apeiron::systems

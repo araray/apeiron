@@ -10,13 +10,18 @@
 #include "apeiron/core/FormatV2.hpp"
 #include "apeiron/core/Graph.hpp"
 #include "apeiron/systems/Curation.hpp"
+#include "apeiron/systems/Ingest.hpp"
 #include "apeiron/systems/Lineage.hpp"
 #include "apeiron/systems/Proposals.hpp"
 
 #include <confy/Value.hpp>
 
+#include <fstream>
+#include <iterator>
+#include <map>
 #include <set>
 #include <tuple>
+#include <unordered_map>
 
 namespace apeiron::systems {
 
@@ -48,6 +53,81 @@ const char* metric_name(core::simd::Metric m) {
     return "l2";
 }
 
+/// The source streams as the ingest's readers derive them today, read once
+/// per file and found by digest.
+class SourceTruth {
+public:
+    struct Lookup {
+        std::string outcome;            ///< "found", "changed", "missing" or "unchecked"
+        const std::string* stream = nullptr;
+    };
+
+    Lookup find(const LineageSource& src) {
+        if (src.label.empty()) return {"unchecked"};  // in-memory ("inline") input
+        const std::string key = src.format + "\n" + src.label;
+        auto it = files_.find(key);
+        if (it == files_.end()) it = files_.emplace(key, load(src)).first;
+        const File& f = it->second;
+        if (f.state != "read") return {f.state};
+        const auto s = f.streams.find(src.sha256);
+        if (s == f.streams.end()) return {"changed"};
+        return {"found", &s->second};
+    }
+
+private:
+    struct File {
+        std::string state;  ///< "read", "missing" or "unchecked"
+        std::unordered_map<std::string, std::string> streams;  ///< digest hex -> stream
+    };
+
+    static void add(File& f, std::string s) {
+        auto hex = core::to_hex(core::Sha256::of(s));
+        f.streams.emplace(std::move(hex), std::move(s));
+    }
+
+    static File load(const LineageSource& src) {
+        File f;
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(src.label, ec)) {
+            f.state = "missing";
+            return f;
+        }
+        static const std::map<std::string, InputFormat, std::less<>> kFormats = {
+            {"plain", InputFormat::PlainText}, {"csv", InputFormat::CSV},       {"jsonl", InputFormat::JSONL},
+            {"markdown", InputFormat::Markdown}, {"html", InputFormat::HTML}, {"json", InputFormat::JSON},
+            {"pdf", InputFormat::PDF}};
+        const auto fmt = kFormats.find(src.format);
+        if (fmt == kFormats.end()) {
+            f.state = "unchecked";
+            return f;
+        }
+        if (fmt->second == InputFormat::PlainText) {
+            // A plain-text file is its own stream.
+            std::ifstream in(src.label, std::ios::binary);
+            add(f, std::string((std::istreambuf_iterator<char>(in)), {}));
+            f.state = "read";
+            return f;
+        }
+        bool read = false;
+        if (auto docs = read_documents(src.label, fmt->second)) {
+            read = true;
+            for (auto& d : *docs) add(f, std::move(d));
+        }
+        if (fmt->second == InputFormat::CSV || fmt->second == InputFormat::JSONL ||
+            fmt->second == InputFormat::JSON) {
+            std::vector<IngestRejection> rejected;  // partial: the readable rows still count
+            if (auto docs = read_structured_documents(src.label, fmt->second, {}, &rejected)) {
+                read = true;
+                for (auto& d : *docs) add(f, std::move(d.text));
+            }
+        }
+        f.state = read ? "read" : "unchecked";  // e.g. a PDF without pdftotext
+        return f;
+    }
+
+    std::unordered_map<std::string, File> files_;
+};
+
 bool curated(core::EdgeType t) noexcept {
     return t == core::EdgeType::Manual || t == core::EdgeType::Original;
 }
@@ -55,7 +135,10 @@ bool curated(core::EdgeType t) noexcept {
 } // namespace
 
 std::expected<ExportV2Report, std::string> export_v2(const std::filesystem::path& source,
-                                                     const std::filesystem::path& destination) {
+                                                     const std::filesystem::path& destination,
+                                                     const ExportV2Options& options) {
+    const bool check = options.check_source || options.recover;
+    SourceTruth truth;
     std::error_code ec;
     if (std::filesystem::exists(destination, ec))
         return std::unexpected(destination.string() + " already exists");
@@ -90,18 +173,56 @@ std::expected<ExportV2Report, std::string> export_v2(const std::filesystem::path
 
     for (uint32_t node = 0; node < live.size(); ++node) {
         const EntityId eid = live[node];
-        const std::string text = src->get_text(node);
+        const std::string arena_text = src->get_text(node);
         const float* v = src->get_vector(eid);
         if (!v) return std::unexpected("entity " + std::to_string(eid) + " has no stored vector");
         profile.vectors.insert(profile.vectors.end(), v, v + dim);
         profile.row_map.push_back(node);
 
-        const std::string text_hex = core::to_hex(core::Sha256::of(text));
-        const auto cite_result = cite(lineage, eid, text);
+        const auto cite_result = cite(lineage, eid, arena_text);
         core::v2::WritePassage p;
         confy::Value ev = {{"entity", eid}, {"lineage", citation_status_name(cite_result.status)}};
+
+        // Source truth: the recorded stream, re-derived, at the recorded range.
+        std::string text = arena_text;
+        bool recovered = false;
+        if (check) {
+            std::string outcome = "unchecked";
+            if (cite_result.passage && cite_result.source) {
+                const auto& lp = *cite_result.passage;
+                const auto found = truth.find(*cite_result.source);
+                outcome = found.outcome;
+                if (found.stream) {
+                    const std::string& stream = *found.stream;
+                    if (lp.begin > lp.end || lp.end > stream.size()) {
+                        outcome = "changed";
+                    } else {
+                        const std::string slice = stream.substr(lp.begin, lp.end - lp.begin);
+                        outcome = slice == arena_text ? "matches" : "differs";
+                        if (outcome == "differs" && options.recover &&
+                            core::to_hex(core::Sha256::of(slice)) == lp.text_sha256) {
+                            ev["arena_text_sha256"] = core::to_hex(core::Sha256::of(arena_text));
+                            text = slice;
+                            recovered = true;
+                        }
+                    }
+                }
+            }
+            ev["source_check"] = outcome;
+            if (outcome == "matches") ++report.source_matches;
+            else if (outcome == "differs") ++report.source_differs;
+            else if (outcome == "changed") ++report.source_changed;
+            else if (outcome == "missing") ++report.source_missing;
+            else ++report.source_unchecked;
+            if (recovered) {
+                ++report.recovered;
+                ev["recovered"] = true;
+            }
+        }
+        const std::string text_hex = core::to_hex(core::Sha256::of(text));
+
         std::optional<core::Sha256::Digest> key, revision;
-        if (cite_result.status == Citation::Status::Verified && cite_result.passage) {
+        if ((cite_result.status == Citation::Status::Verified || recovered) && cite_result.passage) {
             key = from_hex(cite_result.passage->passage);
             if (cite_result.source)
                 revision = from_hex(cite_result.source->revision.empty() ? cite_result.source->sha256
@@ -181,6 +302,14 @@ std::expected<ExportV2Report, std::string> export_v2(const std::filesystem::path
                      {"assertions", report.assertions},
                      {"proposal_sets", report.proposal_sets}}},
     };
+    if (check) {
+        extra["build"]["source_check"] = {{"matches", report.source_matches},
+                                          {"differs", report.source_differs},
+                                          {"changed", report.source_changed},
+                                          {"missing", report.source_missing},
+                                          {"unchecked", report.source_unchecked},
+                                          {"recovered", report.recovered}};
+    }
     snap.extra_json = extra.dump();
 
     auto written = core::v2::write_sealed(destination, snap);
