@@ -57,6 +57,7 @@ max_statement_bytes = 65536   # Statement text size (CQL-02); 0 = none
 max_tokens = 100000           # Lexical tokens per statement (CQL-02); 0 = none
 max_ast_depth = 64            # Parenthesized WHERE nesting (CQL-02); 0 = the 1024 ceiling
 max_plan_work = 4000000000    # Estimated work a SELECT/MATCH/LAYOUT may plan (CQL-02); 0 = none
+max_results = 1000             # Named results a dialect 2 session retains (CQL-02); 0 = none
 
 [ingest]
 chunk_size = 512              # Target chunk size in bytes

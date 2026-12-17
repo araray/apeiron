@@ -164,7 +164,8 @@ struct Limits {
     uint32_t max_tokens          = 100000; ///< Per submission
     uint32_t max_ast_depth       = 64;     ///< Expression nesting
     uint32_t max_statements      = 10000;  ///< Per script
-    uint64_t max_rows            = 10000;  ///< Largest SELECT LIMIT
+    uint64_t max_rows            = 10000;  ///< Largest SELECT LIMIT; most rows a result lists
+    uint64_t max_results         = 1000;   ///< Named results a session retains
 };
 
 struct ParseResult {
@@ -244,6 +245,9 @@ struct FieldSpec {
 /// The registry as JSON (statements, options, defaults, domains, tables,
 /// functions): what HELP, completion and schema generation read.
 [[nodiscard]] std::string registry_json();
+/// One entry of the registry: a statement (by keyword, any case) or a
+/// table (by name). Empty when there is none.
+[[nodiscard]] std::string registry_json(std::string_view topic);
 
 // ---- Validation and planning ----------------------------------------------------
 

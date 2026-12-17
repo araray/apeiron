@@ -12,6 +12,7 @@
 #include "apeiron/ConfigKeys.hpp"
 #include "apeiron/util/Json.hpp"
 #include "apeiron/query/Cql2.hpp"
+#include "apeiron/query/Cql2Session.hpp"
 #include "apeiron/core/GraphQuality.hpp"
 #include "apeiron/systems/Compact.hpp"
 #include "apeiron/systems/GraphComparison.hpp"
@@ -88,7 +89,7 @@ confy::Config load_config(const std::string& config_path = {}) {
       {"community", {{"algorithm", "louvain"}, {"max_iterations", 20}, {"convergence_theta", 1e-7}, {"seed", 0}}},
       {"tui", {{"braille_enabled", true}, {"color_mode", "truecolor"}, {"refresh_rate_ms", 16},
                {"command_history_lines", 4}}},
-      {"query", {{"snippet_max_len", 120}, {"homology_sample_cap", 500}, {"graph_rerank_weight", 0.15}, {"graph_rerank_predicted_bonus", 0.0}, {"deadline_ms", 0}, {"max_rows", 10000}, {"max_statement_bytes", 65536}, {"max_tokens", 100000}, {"max_ast_depth", 64}, {"max_plan_work", 4000000000LL}}},
+      {"query", {{"snippet_max_len", 120}, {"homology_sample_cap", 500}, {"graph_rerank_weight", 0.15}, {"graph_rerank_predicted_bonus", 0.0}, {"deadline_ms", 0}, {"max_rows", 10000}, {"max_statement_bytes", 65536}, {"max_tokens", 100000}, {"max_ast_depth", 64}, {"max_plan_work", 4000000000LL}, {"max_results", 1000}}},
       {"ingest", {{"chunk_size", 512}, {"chunk_overlap", 64}, {"min_chunk_len", 32},
                   {"embedding_provider", "stub"}, {"embedding_file", ""},
                   {"embedding_dim", 128}, {"graph_k", 10}, {"threads", 1}}},
@@ -3592,12 +3593,7 @@ void wire_snapshot_export(apeiron::query::ExecutorContext &ctx,
 /// Exit status of a dialect-2 diagnostic (spec UX-01): 2 syntax or
 /// configuration, 4 unavailable capability, 5 limit, 6 stale or conflict.
 int cql2_exit(const apeiron::query::cql2::Diagnostic &d) {
-  if (d.code == "UNSUPPORTED" || d.code == "CAPABILITY") return 4;
-  if (d.code == "LIMIT") return 5;
-  if (d.code == "IMMUTABLE_BASELINE" || d.code == "NAME_IN_USE" ||
-      d.code == "DESTINATION_EXISTS")
-    return 6;
-  return 2;
+  return apeiron::query::cql2::exit_code_for(d.code);
 }
 
 /// A diagnostic for people: location, the line with a caret, expectation
@@ -3637,11 +3633,13 @@ std::string cql2_render(const apeiron::query::cql2::Diagnostic &d,
 /// `aprn cql --dialect 2 ...` (spec Part 15): check a statement or a
 /// script, or print the registry. Execution of dialect 2 is refused with a
 /// capability error until the session that runs it exists.
-int cmd_cql2(int argc, char *argv[], const std::string &config_path) {
+int cmd_cql2(int argc, char *argv[], const std::string &config_path, bool run_cmd = false) {
   namespace c2 = apeiron::query::cql2;
-  std::string query, script_path, arena_path;
+  std::string query, script_path, arena_path, embed_cmd, embed_model;
   std::optional<std::filesystem::path> output_dir;
-  bool json_out = false, check_only = false, registry = false;
+  bool json_out = false, check_only = false, registry = false, allow_partial = false;
+  // aprn run: a script, JSON Lines by default (spec UX-01).
+  std::string format = run_cmd ? "jsonl" : "text";
   for (int i = 2; i < argc; ++i) {
     std::string arg = argv[i];
     if (arg == "--dialect" || arg == "--config") {
@@ -3652,13 +3650,21 @@ int cmd_cql2(int argc, char *argv[], const std::string &config_path) {
       registry = true;
     } else if (arg == "--json") {
       json_out = true;
+      format = run_cmd ? "jsonl" : "json";
     } else if (arg == "--format" && i + 1 < argc) {
       const std::string f = argv[++i];
-      if (f != "json" && f != "text") {
-        std::cerr << "Error: --format is json or text\n";
+      if (f != "json" && f != "jsonl" && f != "text") {
+        std::cerr << "Error: --format is json, jsonl or text\n";
         return 2;
       }
-      json_out = f == "json";
+      format = f;
+      json_out = f != "text";
+    } else if (arg == "--allow-partial") {
+      allow_partial = true;
+    } else if (arg == "--embed-cmd" && i + 1 < argc) {
+      embed_cmd = argv[++i];
+    } else if (arg == "--emodel" && i + 1 < argc) {
+      embed_model = argv[++i];
     } else if (arg == "--script" && i + 1 < argc) {
       script_path = argv[++i];
     } else if (arg == "--output-dir" && i + 1 < argc) {
@@ -3673,6 +3679,7 @@ int cmd_cql2(int argc, char *argv[], const std::string &config_path) {
       query += arg;
     }
   }
+  json_out = json_out || format != "text";
   if (registry) {
     std::cout << c2::registry_json() << "\n";
     return 0;
@@ -3680,6 +3687,10 @@ int cmd_cql2(int argc, char *argv[], const std::string &config_path) {
   if (!arena_path.empty() && !std::filesystem::exists(arena_path)) {
     std::cerr << "Error: arena not found: " << arena_path << "\n";
     return 3;
+  }
+  if (run_cmd && script_path.empty()) {
+    std::cerr << "Error: aprn run needs --script FILE\n";
+    return 2;
   }
   const bool script_mode = !script_path.empty();
   if (script_mode && !query.empty()) {
@@ -3710,6 +3721,66 @@ int cmd_cql2(int argc, char *argv[], const std::string &config_path) {
   limits.max_tokens = static_cast<uint32_t>(limit("query.max_tokens", 100000, UINT32_MAX));
   limits.max_ast_depth = static_cast<uint32_t>(limit("query.max_ast_depth", 64, UINT32_MAX));
   limits.max_rows = limit("query.max_rows", 10000, UINT64_MAX);
+  limits.max_results = limit("query.max_results", 1000, UINT64_MAX);
+  if (!check_only) {
+    // Execute (spec CQL-01): the session checks the whole submission
+    // again against its live state, then runs it statement by statement.
+    if (arena_path.empty()) {
+      std::cerr << "Error: dialect 2 runs against an arena: -f FILE (there is no demo "
+                   "fallback); --check needs none\n";
+      return 2;
+    }
+    std::string why;
+    std::optional<apeiron::ArenaSession> session;
+    try {
+      session = apeiron::ArenaSession::open(
+          arena_path, session_options_from(cfg, embed_cmd, /*writable=*/false, embed_model), why);
+    } catch (const std::exception &e) {
+      why = e.what();
+    }
+    if (!session) {
+      std::cerr << "Error: cannot use arena " << arena_path << ": "
+                << (why.empty() ? "it could not be opened" : why) << "\n";
+      return 3;
+    }
+    apeiron::core::InterruptScope interrupt;
+    c2::SessionOptions so;
+    so.limits = limits;
+    so.save_root = output_dir;
+    so.stop = interrupt.token();
+    so.deadline_ms = static_cast<uint64_t>(std::max<int64_t>(0, cfg.get<int64_t>("query.deadline_ms", 0)));
+    c2::Session cql(*session, so);
+    const auto report = cql.run(query, script_mode);
+    int code = 0;
+    std::size_t partial = 0;
+    for (const auto &o : report.outcomes) {
+      if (json_out) {
+        std::cout << o.json << "\n";
+      } else if (o.status == "ERROR") {
+        if (script_mode) std::cerr << "statement " << o.statement + 1 << ": ";
+        std::cerr << (o.diagnostic ? cql2_render(*o.diagnostic, query) : o.text) << "\n";
+      } else {
+        std::cout << o.text << "\n";
+      }
+      if (o.status == "PARTIAL") ++partial;
+      if (o.status == "ERROR") code = interrupt.interrupted() ? 130 : o.exit_code;
+    }
+    std::cout.flush();
+    if (format == "json" && script_mode)
+      std::cerr << "note: --format json prints one record per line for a script (JSON Lines)\n";
+    if (report.statements == 0 && !report.complete)
+      std::cerr << "nothing ran: the submission failed its check\n";
+    else if (script_mode || !report.complete)
+      std::cerr << report.outcomes.size() - (report.complete ? 0 : 1) << " of "
+                << report.statements << " statement(s) completed"
+                << (report.complete ? "" : "; stopped at the first error, earlier statements stay done")
+                << "\n";
+    if (code == 0 && partial > 0 && !allow_partial) {
+      std::cerr << partial << " partial result(s); --allow-partial accepts them\n";
+      code = 5;
+    }
+    return code;
+  }
   c2::Environment env;
   env.save_root = output_dir;
   const auto result = c2::check(query, script_mode, env, limits);
@@ -3725,21 +3796,6 @@ int cmd_cql2(int argc, char *argv[], const std::string &config_path) {
       std::cerr << cql2_render(*result.error, query) << "\n";
     }
     return cql2_exit(*result.error);
-  }
-  if (!check_only) {
-    const std::string why =
-        "executing dialect 2 is not available in this build; --check validates "
-        "statements and scripts";
-    if (json_out) {
-      c2::Diagnostic d;
-      d.code = "UNSUPPORTED";
-      d.stage = "plan";
-      d.message = why;
-      std::cout << "{\"dialect\":2,\"ok\":false,\"error\":" << c2::diagnostic_json(d) << "}\n";
-    } else {
-      std::cerr << "error[UNSUPPORTED] plan: " << why << "\n";
-    }
-    return 4;
   }
   if (json_out) {
     apeiron::util::JsonWriter w;
@@ -6122,6 +6178,17 @@ int main(int argc, char *argv[]) {  if (argc < 2) {
   }
   if (cmd == "tui") {
     return cmd_tui(argc, argv, global_config_path);
+  }
+  if (cmd == "run") {
+    // A versioned script (spec UX-01): dialect 2 only, selected explicitly.
+    bool dialect2 = false;
+    for (int i = 2; i + 1 < argc; ++i)
+      if (std::string(argv[i]) == "--dialect") dialect2 = std::string(argv[i + 1]) == "2";
+    if (!dialect2) {
+      std::cerr << "Error: aprn run executes versioned scripts: pass --dialect 2\n";
+      return 2;
+    }
+    return cmd_cql2(argc, argv, global_config_path, /*run_cmd=*/true);
   }
   if (cmd == "cql") {
     return cmd_cql(argc, argv, global_config_path);

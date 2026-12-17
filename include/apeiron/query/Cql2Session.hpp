@@ -1,0 +1,133 @@
+// include/apeiron/query/Cql2Session.hpp
+// ============================================================================
+// Apeiron — executing CQL dialect 2 (spec v1.1 Part 15 CQL-01, Part 16
+// API-01, Part 14 EXP-01; S2 deliverable 17)
+// ============================================================================
+//
+// A Session runs checked dialect 2 statements against one ArenaSession. It
+// holds the experiment (the pinned baseline and its branches, see
+// systems::Experiment), the immutable named results, and the latest
+// successful result of each kind per branch. Nothing it does writes the
+// arena: branch operations change views, PREDICT returns a proposal report
+// and records nothing, and SAVE writes only a new file under the granted
+// destination.
+//
+// run() parses and checks the whole submission before the first statement
+// executes (CQL-01: syntax, options, declarations, capabilities, names and
+// destinations), then runs the statements in order and stops at the first
+// error. Earlier statements stay done: there is no implicit transaction.
+//
+// Every statement yields one aprn.result/2.0 envelope (contracts/
+// result.schema.json in this repository: the five worked variants of the
+// design kit, and a variant for each other report):
+//
+//   {"schema":"aprn.result/2.0","operation_id":...,"status":"OK"|"DEGRADED"|
+//    "PARTIAL"|"ERROR","context":{corpus,snapshot,projection,scope,recipe,
+//    at}|null,"warnings":[...],"result":{"kind":...}}
+//
+// Identifiers are `prefix:64 hex`. A row with lineage is `passage:` its
+// ID-01 passage key; a row without verified lineage is `row:` a digest of
+// the arena and its entity@incarnation. Relations are `edge:` a digest of
+// their endpoints' keys, type and direction. The context names the corpus
+// (the arena identity), the snapshot (the branch head), the projection (the
+// committed evidence), the scope (branch and view) and the recipe (the
+// normalized statement and its resolved options).
+//
+// Statuses: PARTIAL for a defined prefix (a truncated or H1-refused barcode,
+// inexact alternatives, a partial proposal scan, lists cut at max_rows);
+// ERROR for no usable answer, with the error variant. A route search that
+// finds no route is OK with the NO_PATH warning.
+//
+// ============================================================================
+
+#pragma once
+
+#include "apeiron/query/Cql2.hpp"
+
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <stop_token>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace apeiron {
+class ArenaSession;
+namespace systems {
+class Experiment;
+}
+}  // namespace apeiron
+
+namespace apeiron::query::cql2 {
+
+inline constexpr std::string_view kResultSchema = "aprn.result/2.0";
+
+struct SessionOptions {
+    Limits limits{};
+    /// Granted SAVE destination; none: SAVE is refused at plan.
+    std::optional<std::filesystem::path> save_root;
+    /// B_abs of the EVO-02 overlay budget for APPLY.
+    uint64_t apply_budget = 64;
+    /// Evaluation time, ISO-8601 UTC; default: the clock.
+    std::function<std::string()> clock;
+    /// Operation ids are `<prefix>.<n>`; default: a digest of the arena
+    /// identity and the session's start.
+    std::string operation_prefix;
+    /// Stop token and per-statement deadline (ARC-03).
+    std::stop_token stop{};
+    uint64_t deadline_ms = 0;
+};
+
+/// One executed (or refused) statement.
+struct Outcome {
+    std::string status;          ///< OK, DEGRADED, PARTIAL or ERROR
+    std::string kind;            ///< The result variant
+    std::string code;            ///< ERROR: the error code
+    int exit_code = 0;           ///< UX-01 (PARTIAL: 5; see exit_code_for)
+    std::string json;            ///< The envelope, one line
+    std::string text;            ///< A human rendering
+    std::string operation_id;
+    std::size_t statement = 0;   ///< Index in the submission
+    std::optional<Diagnostic> diagnostic;  ///< Check-stage errors, with line and column
+};
+
+struct RunReport {
+    std::vector<Outcome> outcomes;  ///< In order; the last is the error, if any
+    bool complete = true;           ///< Every statement ran and none failed
+    std::size_t statements = 0;     ///< In the submission
+};
+
+/// Process exit code for an error code (spec UX-01): 2 syntax or input,
+/// 3 file, 4 capability, 5 limit, 6 stale or conflicting state, 7
+/// numerical, 130 interrupted.
+[[nodiscard]] int exit_code_for(std::string_view code) noexcept;
+
+class Session {
+public:
+    explicit Session(ArenaSession& session, SessionOptions options = {});
+    ~Session();
+    Session(const Session&) = delete;
+    Session& operator=(const Session&) = delete;
+
+    /// Check the whole submission, then run it statement by statement.
+    RunReport run(std::string_view text, bool script_mode);
+
+    /// What the checker needs to know about this session: the active
+    /// branch, the branches, the live named results and the destination.
+    [[nodiscard]] Environment environment() const;
+
+    [[nodiscard]] const systems::Experiment& experiment() const;
+
+    /// The envelope of a named result (empty when there is none).
+    [[nodiscard]] std::string result_json(std::string_view name) const;
+
+    struct Impl;
+
+private:
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace apeiron::query::cql2

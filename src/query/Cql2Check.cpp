@@ -247,7 +247,7 @@ const std::map<std::string, std::vector<FieldSpec>>& tables() {
         {"edges", {{"edge_id", "key"}, {"src", "uint"}, {"dst", "uint"}, {"layer", "string"},
                    {"relation", "string"}, {"affinity", "number"}, {"length", "number"},
                    {"disposition", "string"}}},
-        {"clusters", {{"id", "uint"}, {"size", "uint"}, {"cell", "string", true}}},
+        {"clusters", {{"id", "uint"}, {"size", "uint"}, {"cell", "uint"}}},
         {"proposals", {{"id", "string"}, {"src", "uint"}, {"dst", "uint"}, {"score", "number"},
                        {"eligible", "bool"}}},
         {"evidence", {{"id", "uint"}, {"kind", "string"}, {"family", "string", true},
@@ -288,9 +288,12 @@ std::string bounds(const OptionSpec& o) {
     return lo + num(o.min) + ", " + num(o.max) + hi;
 }
 
+/// A durable node key: a passage ID (`passage:` and 64 hex, or the bare
+/// hex), or the `row:` key results give a row without verified lineage.
 bool passage_key(const std::string& s) {
     std::string_view v = s;
     if (v.starts_with("passage:")) v.remove_prefix(8);
+    else if (v.starts_with("row:")) v.remove_prefix(4);
     return v.size() == 64 &&
            std::all_of(v.begin(), v.end(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
 }
@@ -366,7 +369,7 @@ std::optional<Diagnostic> resolve(const OptionSpec& o, const Value& v, Resolved&
         case OptType::Node:
             if (v.kind == Value::Kind::String) {
                 if (!passage_key(v.text))
-                    return diag("TYPE", "validate", who + ": a quoted node is a passage ID", v.span,
+                    return diag("TYPE", "validate", who + ": a quoted node is a passage or row key", v.span,
                                 "\"passage:<64 hex>\"");
                 out.text = v.text;
                 out.node_quoted = true;
@@ -628,7 +631,7 @@ std::optional<Diagnostic> validate(const Statement& s, Checked& out) {
         for (const auto* n : {o.from ? &*o.from : nullptr, o.to ? &*o.to : nullptr}) {
             if (!n) continue;
             if (n->quoted && !passage_key(n->text))
-                return diag("TYPE", "validate", "a quoted node is a passage ID", n->span, "\"passage:<64 hex>\"");
+                return diag("TYPE", "validate", "a quoted node is a passage or row key", n->span, "\"passage:<64 hex>\" or \"row:<64 hex>\"");
             if (!n->quoted && (n->text.size() > 10 || std::strtoull(n->text.c_str(), nullptr, 10) > UINT32_MAX))
                 return diag("RANGE", "validate", "row " + n->text + " is out of range", n->span,
                             "a row of the node table");
@@ -747,6 +750,11 @@ CheckResult check(std::string_view text, bool script_mode, const Environment& en
                     return fail(diag("NAME_IN_USE", "plan", "a result named " + s.alias + " exists; results are immutable",
                                      s.alias_span, {}, "choose another name"));
                 env.results[s.alias] = c.result_kind;
+                if (limits.max_results != 0 && env.results.size() > limits.max_results)
+                    return fail(diag("LIMIT", "plan",
+                                     "a session retains at most " + std::to_string(limits.max_results) +
+                                         " named results",
+                                     s.alias_span, {}, "reuse fewer names, or raise query.max_results"));
             }
         }
         const auto base_write = [&]() -> std::optional<Diagnostic> {
@@ -865,6 +873,67 @@ std::string diagnostic_json(const Diagnostic& d) {
     return w.take();
 }
 
+static void write_spec(util::JsonWriter& w, const StatementSpec& s) {
+    w.begin_object();
+    w.key("keyword"); w.value(s.keyword);
+    w.key("syntax"); w.value(s.syntax);
+    w.key("result"); w.value(s.result_kind);
+    w.key("effect"); w.value(s.effect);
+    w.key("supported"); w.value(s.supported);
+    if (!s.note.empty()) { w.key("note"); w.value(s.note); }
+    w.key("doc"); w.value(s.doc);
+    w.key("options");
+    w.begin_array();
+    for (const auto& o : s.options) {
+        w.begin_object();
+        w.key("name"); w.value(o.name);
+        w.key("type"); w.value(opt_type_name(o.type));
+        w.key("supported"); w.value(o.supported);
+        if (!o.note.empty()) { w.key("note"); w.value(o.note); }
+        if (!o.default_value.empty()) { w.key("default"); w.value(o.default_value); }
+        if (o.type == OptType::UInt || o.type == OptType::Number) { w.key("domain"); w.value(bounds(o)); }
+        if (!o.values.empty()) {
+            w.key("values");
+            w.begin_array();
+            for (const auto& v : o.values) {
+                w.begin_object();
+                w.key("name"); w.value(v.name);
+                w.key("supported"); w.value(v.supported);
+                if (!v.note.empty()) { w.key("note"); w.value(v.note); }
+                w.end_object();
+            }
+            w.end_array();
+        }
+        if (!o.result_kind.empty()) { w.key("result"); w.value(o.result_kind); }
+        if (!o.when_option.empty()) {
+            w.key("when");
+            w.begin_object();
+            w.key("option"); w.value(o.when_option);
+            w.key("values");
+            w.begin_array();
+            for (const auto& v : o.when_values) w.value(v);
+            w.end_array();
+            w.end_object();
+        }
+        w.key("doc"); w.value(o.doc);
+        w.end_object();
+    }
+    w.end_array();
+    w.end_object();
+}
+
+static void write_table(util::JsonWriter& w, const std::vector<FieldSpec>& fields) {
+    w.begin_array();
+    for (const auto& f : fields) {
+        w.begin_object();
+        w.key("name"); w.value(f.name);
+        w.key("type"); w.value(f.type);
+        w.key("nullable"); w.value(f.nullable);
+        w.end_object();
+    }
+    w.end_array();
+}
+
 std::string registry_json() {
     util::JsonWriter w;
     w.begin_object();
@@ -872,67 +941,14 @@ std::string registry_json() {
     w.key("statements");
     w.begin_array();
     for (const auto& s : registry()) {
-        w.begin_object();
-        w.key("keyword"); w.value(s.keyword);
-        w.key("syntax"); w.value(s.syntax);
-        w.key("result"); w.value(s.result_kind);
-        w.key("effect"); w.value(s.effect);
-        w.key("supported"); w.value(s.supported);
-        if (!s.note.empty()) { w.key("note"); w.value(s.note); }
-        w.key("doc"); w.value(s.doc);
-        w.key("options");
-        w.begin_array();
-        for (const auto& o : s.options) {
-            w.begin_object();
-            w.key("name"); w.value(o.name);
-            w.key("type"); w.value(opt_type_name(o.type));
-            w.key("supported"); w.value(o.supported);
-            if (!o.note.empty()) { w.key("note"); w.value(o.note); }
-            if (!o.default_value.empty()) { w.key("default"); w.value(o.default_value); }
-            if (o.type == OptType::UInt || o.type == OptType::Number) { w.key("domain"); w.value(bounds(o)); }
-            if (!o.values.empty()) {
-                w.key("values");
-                w.begin_array();
-                for (const auto& v : o.values) {
-                    w.begin_object();
-                    w.key("name"); w.value(v.name);
-                    w.key("supported"); w.value(v.supported);
-                    if (!v.note.empty()) { w.key("note"); w.value(v.note); }
-                    w.end_object();
-                }
-                w.end_array();
-            }
-            if (!o.result_kind.empty()) { w.key("result"); w.value(o.result_kind); }
-            if (!o.when_option.empty()) {
-                w.key("when");
-                w.begin_object();
-                w.key("option"); w.value(o.when_option);
-                w.key("values");
-                w.begin_array();
-                for (const auto& v : o.when_values) w.value(v);
-                w.end_array();
-                w.end_object();
-            }
-            w.key("doc"); w.value(o.doc);
-            w.end_object();
-        }
-        w.end_array();
-        w.end_object();
+        write_spec(w, s);
     }
     w.end_array();
     w.key("tables");
     w.begin_object();
     for (const auto& [t, fields] : tables()) {
         w.key(t);
-        w.begin_array();
-        for (const auto& f : fields) {
-            w.begin_object();
-            w.key("name"); w.value(f.name);
-            w.key("type"); w.value(f.type);
-            w.key("nullable"); w.value(f.nullable);
-            w.end_object();
-        }
-        w.end_array();
+        write_table(w, fields);
     }
     w.end_object();
     w.key("functions");
@@ -941,6 +957,26 @@ std::string registry_json() {
     w.end_array();
     w.end_object();
     return w.take();
+}
+
+std::string registry_json(std::string_view topic) {
+    std::string up(topic), low(topic);
+    for (auto& c : up) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    for (auto& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    util::JsonWriter w;
+    if (const auto* s = find_spec(up)) {
+        write_spec(w, *s);
+        return w.take();
+    }
+    if (const auto* f = table_fields(low)) {
+        w.begin_object();
+        w.key("table"); w.value(low);
+        w.key("fields");
+        write_table(w, *f);
+        w.end_object();
+        return w.take();
+    }
+    return {};
 }
 
 }  // namespace apeiron::query::cql2

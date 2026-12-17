@@ -188,6 +188,10 @@ public:
     /// Store a set; returns its id. An identical set already stored is not
     /// written again (`*existed` set true). Held-back and prior links are
     /// resolved here from the decisions so far.
+    /// What record_set does before writing: hold back pairs with a standing
+    /// decision on the same lineage, link the prior, rank, digest and name
+    /// the set and its proposals. Writes nothing.
+    void prepare_set(ProposalSet& set) const;
     [[nodiscard]] std::expected<std::string, std::string> record_set(ProposalSet set,
                                                                      bool* existed = nullptr);
 
@@ -283,6 +287,11 @@ struct ProposeReport {
     const ProposalSet* set = nullptr;   ///< Points into `store`
     ProposalStore store;
 };
+
+/// Score the committed evidence (B) into an unnamed proposal set: what
+/// propose() records, before ProposalStore::prepare_set. Writes nothing.
+[[nodiscard]] std::expected<ProposalSet, std::string> score_proposal_set(const ArenaSession& s,
+                                                                         const ProposeOptions& opt);
 
 /// Score the committed evidence (B) and record the proposal set. Reads
 /// nothing a session predicted and writes no relation.

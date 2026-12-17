@@ -1,0 +1,2049 @@
+// src/query/Cql2Session.cpp
+// ============================================================================
+// Executing CQL dialect 2 (see include/apeiron/query/Cql2Session.hpp).
+// ============================================================================
+
+#include "apeiron/query/Cql2Session.hpp"
+
+#include "apeiron/ArenaSession.hpp"
+#include "apeiron/core/Digest.hpp"
+#include "apeiron/core/OpControl.hpp"
+#include "apeiron/core/SimdVec.hpp"
+#include "apeiron/core/Superblock.hpp"
+#include "apeiron/query/Executor.hpp"
+#include "apeiron/systems/Branches.hpp"
+#include "apeiron/systems/Curation.hpp"
+#include "apeiron/systems/Families.hpp"
+#include "apeiron/systems/LinkScores.hpp"
+#include "apeiron/systems/Lineage.hpp"
+#include "apeiron/systems/Louvain.hpp"
+#include "apeiron/systems/Mapper.hpp"
+#include "apeiron/systems/PersistentHomology.hpp"
+#include "apeiron/systems/PhysarumSolver.hpp"
+#include "apeiron/systems/Proposals.hpp"
+#include "apeiron/systems/Routes.hpp"
+#include "apeiron/systems/SheafConsistency.hpp"
+#include "apeiron/util/Json.hpp"
+
+#include <algorithm>
+#include <charconv>
+#include <cmath>
+#include <expected>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <fstream>
+#include <map>
+#include <set>
+#include <sstream>
+#include <unistd.h>
+#include <unordered_map>
+#include <unordered_set>
+#include <variant>
+
+namespace apeiron::query::cql2 {
+
+namespace {
+
+using util::JsonWriter;
+
+// ---- Errors ------------------------------------------------------------------------
+
+struct Failure {
+    std::string code;
+    std::string stage = "execute";
+    std::string message;
+    std::optional<Span> span;
+};
+
+Failure fail(std::string code, std::string message, std::optional<Span> span = std::nullopt,
+             std::string stage = "execute") {
+    return Failure{.code = std::move(code), .stage = std::move(stage), .message = std::move(message),
+                   .span = span};
+}
+
+std::string upper(std::string s) {
+    for (auto& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::string lower(std::string s) {
+    for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+Failure branch_failure(const systems::BranchError& e, std::optional<Span> span = std::nullopt) {
+    return fail(upper(e.code), e.message, span);
+}
+
+Failure stop_failure(core::StopReason r, std::string_view what) {
+    if (r == core::StopReason::Deadline)
+        return fail("LIMIT", std::string(what) + ": past its deadline; nothing reported");
+    return fail("INTERRUPTED", std::string(what) + ": cancelled; nothing reported");
+}
+
+bool is_hex64(std::string_view s) {
+    return s.size() == 64 && std::all_of(s.begin(), s.end(), [](char c) {
+               return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+           });
+}
+
+std::string sha256_hex(std::string_view bytes) { return core::to_hex(core::Sha256::of(bytes)); }
+
+const char* metric_name(core::simd::Metric m) {
+    switch (m) {
+    case core::simd::Metric::L2: return "squared_l2";
+    case core::simd::Metric::Cosine: return "cosine";
+    case core::simd::Metric::IP: return "negative_inner_product";
+    }
+    return "unknown";
+}
+
+std::string relation_name(core::EdgeType t) { return lower(util::edge_type_name(static_cast<uint8_t>(t))); }
+
+const char* layer_name(core::EdgeType t) {
+    switch (t) {
+    case core::EdgeType::Original: return "source";
+    case core::EdgeType::HNSW: return "geometric";
+    case core::EdgeType::Hallucinated: return "inferred";
+    case core::EdgeType::Physarum: return "flow";
+    case core::EdgeType::Manual: return "curated";
+    }
+    return "unknown";
+}
+
+/// The reverse arc carries the same relation type.
+bool symmetric_arc(const core::Graph& g, uint32_t u, const core::HalfEdge& e) {
+    for (const auto& r : g.neighbors(e.target))
+        if (r.target == u && r.type == e.type) return true;
+    for (const auto& r : g.suppressed(e.target, u))
+        if (r.type == e.type) return true;
+    return false;
+}
+
+bool has_arc(const core::Graph& g, uint32_t u, uint32_t v, core::EdgeType t) {
+    if (u >= g.num_nodes()) return false;
+    for (const auto& e : g.neighbors(u))
+        if (e.target == v && e.type == t) return true;
+    for (const auto& e : g.suppressed(u, v))
+        if (e.type == t) return true;
+    return false;
+}
+
+/// A row reference "A-B" by row numbers.
+std::optional<std::pair<uint32_t, uint32_t>> row_pair(std::string_view s) {
+    const auto dash = s.find('-');
+    if (dash == std::string_view::npos) return std::nullopt;
+    uint32_t a = 0, b = 0;
+    const auto pa = std::from_chars(s.data(), s.data() + dash, a);
+    const auto pb = std::from_chars(s.data() + dash + 1, s.data() + s.size(), b);
+    if (pa.ec != std::errc{} || pa.ptr != s.data() + dash || pb.ec != std::errc{} ||
+        pb.ptr != s.data() + s.size() || dash == 0 || dash + 1 == s.size())
+        return std::nullopt;
+    return std::pair{a, b};
+}
+
+// ---- Stored results ------------------------------------------------------------------
+
+struct Stored {
+    std::string name;            ///< Empty: unnamed (latest only)
+    std::string kind;            ///< Registry result kind (path for routes too)
+    std::string variant;         ///< The result variant written
+    std::string branch;
+    std::string head;
+    std::string envelope;
+    std::shared_ptr<const systems::ProposalSet> set;
+    std::optional<std::pair<uint32_t, uint32_t>> endpoints;  ///< path: requested rows
+    std::vector<uint32_t> labels;                            ///< communities, per node
+    std::shared_ptr<const systems::MapperResult> mapper;
+};
+
+// ---- Three-valued SELECT logic ---------------------------------------------------------
+
+enum class Tri : uint8_t { False, True, Unknown };
+
+using Cell = std::variant<std::monostate, double, std::string, bool>;
+
+Tri tri_not(Tri t) {
+    if (t == Tri::Unknown) return t;
+    return t == Tri::True ? Tri::False : Tri::True;
+}
+
+}  // namespace
+
+int exit_code_for(std::string_view code) noexcept {
+    static constexpr std::string_view k3[] = {"IO"};
+    static constexpr std::string_view k4[] = {"UNSUPPORTED", "CAPABILITY", "UNAVAILABLE"};
+    static constexpr std::string_view k5[] = {"LIMIT"};
+    static constexpr std::string_view k6[] = {"IMMUTABLE_BASELINE", "NAME_IN_USE", "DESTINATION_EXISTS", "STALE",
+                                              "STALE_PARENT", "PARENT_MISMATCH", "INCOMPLETE_SET", "OP_CONFLICT",
+                                              "NOTHING_TO_UNDO", "NOTHING_TO_REDO", "BRANCH_EXISTS",
+                                              "UNKNOWN_BRANCH"};
+    static constexpr std::string_view k7[] = {"NUMERICAL"};
+    const auto in = [code](const auto& set) { return std::find(std::begin(set), std::end(set), code) != std::end(set); };
+    if (in(k3)) return 3;
+    if (in(k4)) return 4;
+    if (in(k5)) return 5;
+    if (in(k6)) return 6;
+    if (in(k7)) return 7;
+    if (code == "INTERRUPTED") return 130;
+    return 2;
+}
+
+// ============================================================================
+// Session::Impl
+// ============================================================================
+
+struct Session::Impl {
+    ArenaSession& s;
+    SessionOptions opt;
+    std::unique_ptr<systems::Experiment> exp;
+    std::shared_ptr<const core::Graph> base;   ///< The baseline's graph (node numbering)
+    std::string arena_hex;
+    std::string corpus_key;
+    std::string projection_key;
+    uint64_t generation = 0;
+    systems::LineageIndex lineage;
+    systems::EvidenceFamilies families;
+    systems::IncarnationFn inc;
+    std::unordered_map<EntityId, uint32_t> node_of;
+    std::vector<std::string> node_keys;          ///< Lazily filled
+    std::vector<int8_t> node_cited;              ///< -1 unknown, 0 not verified, 1 verified
+    std::unordered_map<std::string, uint32_t> key_node;
+    bool all_keys = false;
+    std::map<std::string, std::string, std::less<>> family_keys;  ///< family name → key
+    std::map<std::string, std::shared_ptr<const Stored>, std::less<>> named;
+    std::map<std::pair<std::string, std::string>, std::shared_ptr<const Stored>> latest;
+    uint64_t operations = 0;
+    std::string prefix;
+
+    Impl(ArenaSession& session, SessionOptions o) : s(session), opt(std::move(o)) {
+        if (!opt.clock) opt.clock = [] { return systems::utc_now(); };
+        exp = std::make_unique<systems::Experiment>(s);
+        auto v = exp->view(systems::kBaseBranch, true);
+        base = v ? *v : nullptr;
+        arena_hex = core::arena_id_hex(s.arena().superblock());
+        corpus_key = "corpus:" + hex_of("aprn/corpus/1", {arena_hex.empty() ? s.arena_path() : arena_hex});
+        projection_key = "projection:" + systems::projection_digest(s);
+        generation = s.arena().superblock().sb_epoch;
+        lineage = systems::LineageIndex::load(s.arena_path());
+        families = systems::evidence_families(s);
+        inc = systems::session_incarnations(s);
+        const uint32_t n = base ? base->num_nodes() : 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            const EntityId e = base->node_entity(i);
+            if (e != kInvalidEntity) node_of.emplace(e, i);
+        }
+        node_keys.assign(n, {});
+        node_cited.assign(n, -1);
+        prefix = opt.operation_prefix.empty()
+                     ? hex_of("aprn/session/1", {arena_hex, opt.clock(), std::to_string(::getpid())}).substr(0, 12)
+                     : opt.operation_prefix;
+    }
+
+    static std::string hex_of(std::string_view tag, std::initializer_list<std::string_view> parts) {
+        core::FramedDigest d(tag);
+        for (const auto p : parts) d.bytes(p);
+        return core::to_hex(d.finish());
+    }
+
+    // ---- Identities --------------------------------------------------------------
+
+    std::string node_key(uint32_t n) {
+        if (n >= node_keys.size()) return "row:" + hex_of("aprn/row/1", {arena_hex, "node", std::to_string(n)});
+        if (!node_keys[n].empty()) return node_keys[n];
+        const EntityId e = base->node_entity(n);
+        std::string key;
+        if (const auto* p = lineage.find(e)) {
+            const auto c = systems::cite(lineage, e, s.get_text(n));
+            node_cited[n] = c.status == systems::Citation::Status::Verified ? 1 : 0;
+            if (node_cited[n] == 1 && is_hex64(p->passage)) key = "passage:" + p->passage;
+        } else {
+            node_cited[n] = 0;
+        }
+        if (key.empty()) {
+            const auto i = inc ? inc(e) : std::nullopt;
+            key = "row:" + hex_of("aprn/row/1", {arena_hex, std::to_string(e), std::to_string(i.value_or(0))});
+        }
+        node_keys[n] = key;
+        key_node.emplace(key, n);
+        return key;
+    }
+
+    std::string citation_status(uint32_t n) {
+        (void)node_key(n);
+        const EntityId e = base->node_entity(n);
+        const auto c = systems::cite(lineage, e, s.get_text(n));
+        return systems::citation_status_name(c.status);
+    }
+
+    std::string edge_key(uint32_t u, uint32_t v, core::EdgeType t, bool symmetric) {
+        std::string a = node_key(u), b = node_key(v);
+        if (symmetric && b < a) std::swap(a, b);
+        return "edge:" + hex_of("aprn/edge/1", {a, b, relation_name(t), symmetric ? "both" : "forward"});
+    }
+
+    std::string family_key(const std::string& name) {
+        auto it = family_keys.find(name);
+        if (it != family_keys.end()) return it->second;
+        return family_keys.emplace(name, "family:" + hex_of("aprn/family-key/1", {name})).first->second;
+    }
+
+    std::optional<std::string> family_of(uint32_t n) {
+        const auto f = families.of(base->node_entity(n));
+        if (!f) return std::nullopt;
+        return family_key(*f);
+    }
+
+    /// A node reference: a row number, a passage or row key (with or
+    /// without its prefix), or a protected reference E@I.
+    std::expected<uint32_t, Failure> resolve(const NodeRef& r) {
+        return resolve_text(r.text, r.quoted, r.span);
+    }
+
+    std::expected<uint32_t, Failure> resolve_text(const std::string& text, bool quoted, std::optional<Span> span) {
+        const uint32_t n = base ? base->num_nodes() : 0;
+        if (!quoted) {
+            uint64_t row = 0;
+            const auto p = std::from_chars(text.data(), text.data() + text.size(), row);
+            if (p.ec != std::errc{} || p.ptr != text.data() + text.size() || row >= n)
+                return std::unexpected(fail("UNKNOWN_NODE", "row " + text + " is not in this snapshot (rows 0.." +
+                                                                std::to_string(n == 0 ? 0 : n - 1) + ")",
+                                            span));
+            return static_cast<uint32_t>(row);
+        }
+        if (const auto at = text.find('@'); at != std::string::npos) {
+            uint64_t e = 0, i = 0;
+            const auto pe = std::from_chars(text.data(), text.data() + at, e);
+            const auto pi = std::from_chars(text.data() + at + 1, text.data() + text.size(), i);
+            if (pe.ec == std::errc{} && pe.ptr == text.data() + at && pi.ec == std::errc{} &&
+                pi.ptr == text.data() + text.size()) {
+                const auto it = node_of.find(static_cast<EntityId>(e));
+                const auto cur = inc ? inc(static_cast<EntityId>(e)) : std::nullopt;
+                if (it == node_of.end() || !cur)
+                    return std::unexpected(fail("UNKNOWN_NODE", "no live row " + text, span));
+                if (*cur != i)
+                    return std::unexpected(fail("STALE", text + " is stale: the row is at incarnation " +
+                                                             std::to_string(*cur), span));
+                return it->second;
+            }
+        }
+        std::string key = text;
+        if (is_hex64(key)) key = "passage:" + key;
+        if (!all_keys) {
+            for (uint32_t i = 0; i < n; ++i) (void)node_key(i);
+            all_keys = true;
+        }
+        const auto it = key_node.find(key);
+        if (it == key_node.end())
+            return std::unexpected(fail("UNKNOWN_NODE", "no row of this snapshot has the key " + text, span));
+        return it->second;
+    }
+
+    // ---- Context and envelopes -------------------------------------------------------
+
+    std::string head_of(const std::string& branch) {
+        const auto h = exp->head(branch);
+        return h ? *h : exp->baseline_head();
+    }
+
+    std::string context_json(const std::string& branch, const std::string& view, const std::string& recipe,
+                             const std::string& at) {
+        JsonWriter w;
+        w.begin_object();
+        w.key("corpus"); w.value(corpus_key);
+        w.key("snapshot"); w.value("snapshot:" + head_of(branch));
+        w.key("projection"); w.value(projection_key);
+        w.key("scope"); w.value("scope:" + hex_of("aprn/scope/1", {branch, view}));
+        w.key("recipe"); w.value("recipe:" + recipe);
+        w.key("at"); w.value(at);
+        w.end_object();
+        return w.take();
+    }
+
+    static std::string envelope(const std::string& op, const std::string& status, const std::string& context,
+                                const std::vector<std::string>& warnings, const std::string& result) {
+        JsonWriter w;
+        w.begin_object();
+        w.key("schema"); w.value(kResultSchema);
+        w.key("operation_id"); w.value(op);
+        w.key("status"); w.value(status);
+        w.key("context");
+        if (context.empty()) w.null_value();
+        else w.raw(context);
+        w.key("warnings");
+        w.begin_array();
+        for (const auto& x : warnings) w.value(x);
+        w.end_array();
+        w.key("result"); w.raw(result);
+        w.end_object();
+        return w.take();
+    }
+
+    static std::string error_json(const Failure& f) {
+        JsonWriter w;
+        w.begin_object();
+        w.key("kind"); w.value("error");
+        w.key("code"); w.value(f.code);
+        w.key("stage"); w.value(f.stage);
+        w.key("message"); w.value(f.message.empty() ? f.code : f.message);
+        w.key("begin");
+        if (f.span) w.value(f.span->begin);
+        else w.null_value();
+        w.key("end");
+        if (f.span) w.value(f.span->end);
+        else w.null_value();
+        w.end_object();
+        return w.take();
+    }
+
+    static std::string recipe_of(const Checked& c) {
+        core::FramedDigest d("aprn/recipe/1");
+        d.bytes(normalize(c.statement));
+        for (const auto& [name, r] : c.options) {
+            d.bytes(name);
+            switch (r.type) {
+            case OptType::UInt: d.u64(r.uint); break;
+            case OptType::Number: d.bytes(util::json_number(r.number)); break;
+            case OptType::Bool: d.u64(r.boolean ? 1 : 0); break;
+            case OptType::List:
+                for (const auto& x : r.list) d.bytes(x);
+                break;
+            default: d.bytes(r.text); break;
+            }
+        }
+        return core::to_hex(d.finish());
+    }
+
+    std::string next_op() { return prefix + "." + std::to_string(++operations); }
+
+    // ---- Execution --------------------------------------------------------------------
+
+    struct Exec {
+        explicit Exec(const Checked& checked) : c(checked) {}
+        const Checked& c;
+        const Operation* o = nullptr;  ///< Query and Explain
+        std::string branch;
+        std::string view = "current";
+        std::shared_ptr<const core::Graph> g;
+        std::set<uint32_t> masked;
+        std::vector<std::string> warnings;
+        std::vector<std::string> trail;
+        std::string status = "OK";
+        core::OpControl control;
+        Stored out;
+        std::string result;            ///< The result object
+        std::ostringstream text;
+    };
+
+    const Resolved* option(const Exec& x, const std::string& name) const {
+        const auto it = x.c.options.find(name);
+        return it == x.c.options.end() ? nullptr : &it->second;
+    }
+    uint64_t uint_opt(const Exec& x, const std::string& name, uint64_t def) const {
+        const auto* r = option(x, name);
+        return r ? r->uint : def;
+    }
+    std::string text_opt(const Exec& x, const std::string& name, std::string def = {}) const {
+        const auto* r = option(x, name);
+        return r ? r->text : def;
+    }
+    bool explicit_opt(const Exec& x, const std::string& name) const {
+        const auto* r = option(x, name);
+        return r && r->explicit_value;
+    }
+
+    void partial(Exec& x, std::string warning) {
+        x.status = "PARTIAL";
+        x.warnings.push_back(std::move(warning));
+    }
+
+    std::expected<void, Failure> pin_view(Exec& x, bool baseline) {
+        x.view = baseline ? "baseline" : "current";
+        auto v = exp->view(x.branch, baseline);
+        if (!v) return std::unexpected(branch_failure(v.error()));
+        x.g = *v;
+        if (!baseline) {
+            auto m = exp->masked(x.branch);
+            if (m)
+                for (const auto e : *m)
+                    if (const auto it = node_of.find(e); it != node_of.end()) x.masked.insert(it->second);
+        }
+        x.trail.push_back("view: branch " + x.branch + (baseline ? " (its pinned baseline)" : "") + " at head " +
+                          head_of(x.branch).substr(0, 16) + ", " + std::to_string(x.g->num_nodes()) + " rows, " +
+                          std::to_string(x.masked.size()) + " masked");
+        return {};
+    }
+
+    // Declared below.
+    std::expected<void, Failure> run_query(Exec& x);
+    std::expected<void, Failure> run_branch_op(Exec& x);
+
+    std::expected<void, Failure> exec_search(Exec& x);
+    std::expected<void, Failure> exec_nearest(Exec& x);
+    std::expected<void, Failure> exec_pathfind(Exec& x);
+    std::expected<void, Failure> exec_predict(Exec& x);
+    std::expected<void, Failure> exec_homology(Exec& x);
+    std::expected<void, Failure> exec_community(Exec& x);
+    std::expected<void, Failure> exec_mapper(Exec& x);
+    std::expected<void, Failure> exec_consistency(Exec& x);
+    std::expected<void, Failure> exec_stats(Exec& x);
+    std::expected<void, Failure> exec_help(Exec& x);
+    std::expected<void, Failure> exec_select(Exec& x);
+
+    std::expected<void, Failure> hits(Exec& x, const std::vector<core::SearchResult>& found, std::size_t k,
+                                      std::optional<uint32_t> self);
+    void write_hit_citations(JsonWriter& w, uint32_t n);
+    void write_route(JsonWriter& w, const core::Graph& g, const std::vector<uint32_t>& nodes, double cost,
+                     bool with_kind, const std::string& mode, std::optional<bool> converged);
+
+    std::shared_ptr<const Stored> latest_of(const std::string& branch, const std::string& kind) const {
+        const auto it = latest.find({branch, kind});
+        return it == latest.end() ? nullptr : it->second;
+    }
+
+    Outcome execute(const Checked& c, std::size_t index);
+};
+
+// ============================================================================
+// Reads
+// ============================================================================
+
+void Session::Impl::write_hit_citations(JsonWriter& w, uint32_t n) {
+    w.begin_array();
+    const EntityId e = base->node_entity(n);
+    const auto c = systems::cite(lineage, e, s.get_text(n));
+    if (c.status == systems::Citation::Status::Verified && c.passage && c.source && is_hex64(c.source->sha256) &&
+        is_hex64(c.source->revision) && c.passage->begin < c.passage->end) {
+        w.begin_object();
+        w.key("source"); w.value("source:" + c.source->sha256);
+        w.key("revision"); w.value("revision:" + c.source->revision);
+        w.key("stream"); w.value(c.source->format.empty() ? std::string("plain") : c.source->format);
+        w.key("begin"); w.value(c.passage->begin);
+        w.key("end"); w.value(c.passage->end);
+        w.end_object();
+    }
+    w.end_array();
+}
+
+std::expected<void, Failure> Session::Impl::hits(Exec& x, const std::vector<core::SearchResult>& found,
+                                                 std::size_t k, std::optional<uint32_t> self) {
+    const auto metric = s.hnsw().metric();
+    JsonWriter w;
+    w.begin_object();
+    w.key("kind"); w.value("hits");
+    w.key("rows");
+    w.begin_array();
+    uint32_t rank = 0;
+    std::set<uint32_t> seen;
+    uint64_t considered = 0;
+    for (const auto& r : found) {
+        const auto it = node_of.find(r.entity_id);
+        if (it == node_of.end()) continue;
+        const uint32_t n = it->second;
+        if (self && n == *self) continue;
+        ++considered;
+        if (x.masked.count(n) || !seen.insert(n).second) continue;
+        if (rank == k) continue;
+        ++rank;
+        const double d = r.distance;
+        double score = -d;
+        std::string kind = "negated_distance";
+        if (metric == core::simd::Metric::Cosine) {
+            score = 1.0 - d;
+            kind = "cosine_similarity";
+        } else if (metric == core::simd::Metric::IP) {
+            score = -d;
+            kind = "inner_product";
+        }
+        w.begin_object();
+        w.key("passage_id"); w.value(node_key(n));
+        w.key("rank"); w.value(rank);
+        w.key("distance"); w.value(d);
+        w.key("metric"); w.value(metric_name(metric));
+        w.key("score"); w.value(score);
+        w.key("score_kind"); w.value(kind);
+        w.key("citations"); write_hit_citations(w, n);
+        w.key("witnesses");
+        w.begin_array();
+        w.end_array();
+        w.end_object();
+        std::string snippet = s.get_text(n);
+        if (snippet.size() > 80) snippet = snippet.substr(0, 77) + "...";
+        x.text << "  " << rank << ". row " << n << "  " << node_key(n).substr(0, 24) << "  d=" << util::json_number(d)
+               << "  " << snippet << "\n";
+    }
+    w.end_array();
+    w.key("candidate_count"); w.value(std::max<uint64_t>(considered, rank));
+    w.end_object();
+    x.result = w.take();
+    x.out.variant = "hits";
+    if (x.masked.size() > 0) x.trail.push_back("masked rows of the branch are left out of the ranking");
+    return {};
+}
+
+std::expected<void, Failure> Session::Impl::exec_search(Exec& x) {
+    if (auto r = pin_view(x, false); !r) return r;
+    auto& ctx = s.executor_context();
+    if (!ctx.embed_text || ctx.embed_dim == 0) {
+        const std::string why = ctx.embed_unavailable.empty()
+                                    ? std::string("no query encoder is configured (pass --embed-cmd)")
+                                    : "encoder_unavailable: " + ctx.embed_unavailable;
+        return std::unexpected(fail("UNAVAILABLE", why, x.o->text_span));
+    }
+    std::vector<float> q(ctx.embed_dim);
+    if (!ctx.embed_text(x.o->text, q)) return std::unexpected(fail("UNAVAILABLE", "the encoder failed on the query text", x.o->text_span));
+    const uint64_t k = uint_opt(x, "k", 10);
+    const std::string mode = text_opt(x, "mode", "dense");
+    const std::size_t fetch = static_cast<std::size_t>(k) + x.masked.size();
+    std::vector<core::SearchResult> found;
+    if (mode == "exact") {
+        found = s.hnsw().exact_search(q.data(), fetch);
+        x.trail.push_back("exact scan of every stored vector (" + std::string(metric_name(s.hnsw().metric())) + ")");
+    } else {
+        const std::size_t ef = explicit_opt(x, "ef") ? static_cast<std::size_t>(uint_opt(x, "ef", 0)) : 0;
+        found = s.hnsw().search(q.data(), fetch, ef);
+        x.trail.push_back("dense index search, beam " + std::to_string(ef ? ef : s.hnsw().ef_search()));
+    }
+    return hits(x, found, static_cast<std::size_t>(k), std::nullopt);
+}
+
+std::expected<void, Failure> Session::Impl::exec_nearest(Exec& x) {
+    if (auto r = pin_view(x, false); !r) return r;
+    auto n = resolve(*x.o->from);
+    if (!n) return std::unexpected(n.error());
+    const float* v = s.get_node_vector(*n);
+    if (!v) return std::unexpected(fail("UNAVAILABLE", "row " + std::to_string(*n) + " has no stored vector", x.o->from->span));
+    const uint64_t k = uint_opt(x, "k", 5);
+    const std::size_t ef = explicit_opt(x, "ef") ? static_cast<std::size_t>(uint_opt(x, "ef", 0)) : 0;
+    const auto found = s.hnsw().search(v, static_cast<std::size_t>(k) + 1 + x.masked.size(), ef);
+    x.trail.push_back("dense index search from row " + std::to_string(*n) + ", the row itself excluded");
+    return hits(x, found, static_cast<std::size_t>(k), *n);
+}
+
+void Session::Impl::write_route(JsonWriter& w, const core::Graph& g, const std::vector<uint32_t>& nodes, double cost,
+                                bool with_kind, const std::string& mode, std::optional<bool> converged) {
+    w.begin_object();
+    if (with_kind) {
+        w.key("kind"); w.value("path");
+        w.key("mode"); w.value(mode);
+    }
+    w.key("nodes");
+    w.begin_array();
+    for (const auto n : nodes) w.value(node_key(n));
+    w.end_array();
+    w.key("edges");
+    w.begin_array();
+    for (const auto& st : systems::route_steps(g, nodes)) w.value(edge_key(st.source, st.target, st.type, st.symmetric));
+    w.end_array();
+    w.key("cost");
+    if (nodes.empty()) w.null_value();
+    else w.value(nodes.size() == 1 ? 0.0 : std::max(0.0, cost));
+    w.key("hops"); w.value(static_cast<uint64_t>(nodes.empty() ? 0 : nodes.size() - 1));
+    if (with_kind) {
+        w.key("converged");
+        if (converged) w.value(*converged);
+        else w.null_value();
+    }
+    w.end_object();
+}
+
+std::expected<void, Failure> Session::Impl::exec_pathfind(Exec& x) {
+    const bool baseline = text_opt(x, "view", "current") == "baseline";
+    if (auto r = pin_view(x, baseline); !r) return r;
+    auto a = resolve(*x.o->from);
+    if (!a) return std::unexpected(a.error());
+    auto b = resolve(*x.o->to);
+    if (!b) return std::unexpected(b.error());
+    x.out.endpoints = std::pair{*a, *b};
+    const std::string mode = text_opt(x, "mode", "shortest");
+    const core::Graph& g = *x.g;
+    auto describe = [&](const std::vector<uint32_t>& nodes, double cost) {
+        x.text << "  ";
+        for (std::size_t i = 0; i < nodes.size(); ++i) x.text << (i ? " -> " : "") << nodes[i];
+        x.text << "  cost " << util::json_number(cost) << ", " << (nodes.empty() ? 0 : nodes.size() - 1) << " hops\n";
+    };
+    if (mode == "flow") {
+        systems::PhysarumConfig cfg = s.executor_context().physarum;
+        cfg.iterations = static_cast<uint32_t>(uint_opt(x, "iterations", 200));
+        cfg.control = x.control;
+        systems::PhysarumSolver solver(cfg);
+        auto r = solver.solve(g, *a, *b, nullptr);
+        x.trail.push_back("objective: flow (bounded Physarum field, query-local), " +
+                          std::to_string(r.iterations_done) + " updates of at most " + std::to_string(cfg.iterations));
+        switch (r.status) {
+        case systems::PathStatus::Found:
+        case systems::PathStatus::Identical: {
+            JsonWriter w;
+            write_route(w, g, r.primary_path, r.path_length, true, mode, r.converged || r.status == systems::PathStatus::Identical);
+            x.result = w.take();
+            describe(r.primary_path, r.path_length);
+            break;
+        }
+        case systems::PathStatus::NoPath: {
+            JsonWriter w;
+            write_route(w, g, {}, 0, true, mode, std::nullopt);
+            x.result = w.take();
+            x.warnings.push_back("NO_PATH");
+            x.text << "  no route\n";
+            break;
+        }
+        case systems::PathStatus::NotConverged:
+            return std::unexpected(fail("LIMIT", "the flow field did not converge in " + std::to_string(cfg.iterations) +
+                                                     " updates; raise iterations="));
+        case systems::PathStatus::Stopped: return std::unexpected(stop_failure(x.control.check(), "PATHFIND"));
+        case systems::PathStatus::InvalidInput: return std::unexpected(fail("INVALID_INPUT", r.detail));
+        default: return std::unexpected(fail("NUMERICAL", std::string(systems::path_status_name(r.status)) + ": " + r.detail));
+        }
+        x.out.variant = "path";
+        return {};
+    }
+    systems::RouteConfig cfg;
+    if (mode == "hops") cfg.mode = systems::RouteMode::Hops;
+    else if (mode == "widest") cfg.mode = systems::RouteMode::Widest;
+    else if (mode == "alternatives") cfg.mode = systems::RouteMode::Alternatives;
+    else cfg.mode = systems::RouteMode::Shortest;
+    cfg.k = static_cast<uint32_t>(uint_opt(x, "alternatives", 3));
+    cfg.control = x.control;
+    const auto r = systems::find_routes(g, *a, *b, cfg);
+    x.trail.push_back("objective: " + mode + " (" + systems::route_cost_name(cfg.cost) + "), " +
+                      std::to_string(r.settled) + " nodes settled");
+    switch (r.status) {
+    case systems::PathStatus::Found:
+    case systems::PathStatus::Identical:
+    case systems::PathStatus::NoPath: break;
+    case systems::PathStatus::Stopped: return std::unexpected(stop_failure(r.stop_reason, "PATHFIND"));
+    case systems::PathStatus::Limit: return std::unexpected(fail("LIMIT", "the route search reached its work limit: " + r.detail));
+    case systems::PathStatus::InvalidInput: return std::unexpected(fail("INVALID_INPUT", r.detail));
+    default: return std::unexpected(fail("NUMERICAL", std::string(systems::path_status_name(r.status)) + ": " + r.detail));
+    }
+    for (const auto& rt : r.routes)
+        if (rt.inferred > 0) x.trail.push_back("the route uses " + std::to_string(rt.inferred) + " inferred overlay step(s)");
+    JsonWriter w;
+    if (cfg.mode == systems::RouteMode::Alternatives) {
+        w.begin_object();
+        w.key("kind"); w.value("routes");
+        w.key("mode"); w.value(mode);
+        w.key("exact"); w.value(r.exact);
+        w.key("routes");
+        w.begin_array();
+        for (const auto& rt : r.routes) {
+            write_route(w, g, rt.nodes, rt.cost, false, mode, std::nullopt);
+            describe(rt.nodes, rt.cost);
+        }
+        w.end_array();
+        w.end_object();
+        x.out.variant = "routes";
+        if (r.routes.empty()) x.warnings.push_back("NO_PATH");
+        if (!r.exact) partial(x, "NOT_EXACT: the routes are not the certified top " + std::to_string(cfg.k));
+    } else {
+        const auto* rt = r.routes.empty() ? nullptr : &r.routes.front();
+        if (!rt) {
+            write_route(w, g, {}, 0, true, mode, std::nullopt);
+            x.warnings.push_back("NO_PATH");
+            x.text << "  no route\n";
+        } else {
+            write_route(w, g, rt->nodes, rt->cost, true, mode, std::nullopt);
+            describe(rt->nodes, rt->cost);
+        }
+        x.out.variant = "path";
+    }
+    x.result = w.take();
+    return {};
+}
+
+std::expected<void, Failure> Session::Impl::exec_predict(Exec& x) {
+    if (auto r = pin_view(x, false); !r) return r;
+    const auto method = systems::parse_link_method(text_opt(x, "method", "ch3_l2_v1"));
+    systems::ProposeOptions po;
+    po.score.method = method ? *method : systems::LinkMethod::Ch3L2;
+    po.score.max = static_cast<uint32_t>(uint_opt(x, "max", 100));
+    po.score.threshold = option(x, "threshold") ? option(x, "threshold")->number : 0.0;
+    po.score.control = x.control;
+    po.actor = "cql2";
+    const std::string universe = text_opt(x, "universe", "global");
+    if (universe == "local") {
+        po.score.universe = systems::LinkUniverse::Local;
+        const auto* r = option(x, "seed_node");
+        auto n = resolve_text(r->text, r->node_quoted, r->span);
+        if (!n) return std::unexpected(n.error());
+        po.score.seeds = {*n};
+    } else if (universe == "rerank") {
+        po.score.universe = systems::LinkUniverse::Rerank;
+        const auto it = named.find(text_opt(x, "pairs"));
+        if (it == named.end() || !it->second->set)
+            return std::unexpected(fail("UNDEFINED_NAME", "no proposal result named " + text_opt(x, "pairs")));
+        for (const auto& p : it->second->set->proposals) {
+            const auto na = node_of.find(p.a.entity), nb = node_of.find(p.b.entity);
+            if (na != node_of.end() && nb != node_of.end()) po.score.pairs.emplace_back(na->second, nb->second);
+        }
+    }
+    if (exp->branches().size() > 0) {
+        for (const auto& b : exp->branches())
+            if (b.name == x.branch && b.operations > 0)
+                x.warnings.push_back("SCORED_ON_BASELINE: proposals are scored on the committed evidence; the " +
+                                     std::to_string(b.operations) + " operation(s) of branch " + x.branch +
+                                     " do not change them");
+    }
+    systems::ProposalSet set;
+    if (po.score.max == 0) {
+        // A valid zero-work request: an empty set, no scan, no events.
+        set.method = systems::link_method_id(po.score.method);
+        set.universe = systems::link_universe_name(po.score.universe);
+        set.max = 0;
+        set.threshold = po.score.threshold;
+        set.status = "complete";
+        set.projection = systems::projection_digest(s);
+        set.generation = generation;
+        x.trail.push_back("max=0: nothing scored");
+    } else {
+        auto scored = systems::score_proposal_set(s, po);
+        if (!scored) {
+            if (scored.error().starts_with("stopped")) return std::unexpected(stop_failure(x.control.check(), "PREDICT"));
+            return std::unexpected(fail("INVALID_INPUT", scored.error()));
+        }
+        set = std::move(*scored);
+        x.trail.push_back("scored " + std::to_string(set.candidates) + " candidate pairs on the committed evidence (" +
+                          set.method + ", universe " + set.universe + ")");
+    }
+    if (auto store = systems::load_proposals(s)) store->prepare_set(set);
+    else {
+        systems::ProposalStore empty;
+        empty.prepare_set(set);
+        x.warnings.push_back("PROPOSAL_STORE_UNREADABLE: earlier decisions could not be consulted: " + store.error());
+    }
+    if (!set.held_back.empty())
+        x.trail.push_back(std::to_string(set.held_back.size()) + " pair(s) held back by a standing decision");
+    if (set.status == "partial") partial(x, "PARTIAL_SCAN: the candidate scan stopped before the universe was exhausted");
+    JsonWriter w;
+    w.begin_object();
+    w.key("kind"); w.value("proposals");
+    w.key("rows");
+    w.begin_array();
+    for (const auto& p : set.proposals) {
+        const auto na = node_of.find(p.a.entity), nb = node_of.find(p.b.entity);
+        if (na == node_of.end() || nb == node_of.end()) continue;
+        std::set<std::string> wit;
+        for (const auto& path : p.witnesses)
+            for (std::size_t i = 1; i + 1 < path.size(); ++i)
+                if (const auto it = node_of.find(path[i].entity); it != node_of.end()) wit.insert(node_key(it->second));
+        std::set<std::string> roots;
+        for (const auto& r : p.roots) roots.insert(family_key(r));
+        w.begin_object();
+        w.key("edge_id"); w.value(edge_key(na->second, nb->second, core::EdgeType::Hallucinated, true));
+        w.key("src"); w.value(node_key(na->second));
+        w.key("dst"); w.value(node_key(nb->second));
+        w.key("method"); w.value(set.method);
+        w.key("score"); w.value(std::max(0.0, p.score));
+        w.key("probability"); w.null_value();
+        w.key("calibration"); w.null_value();
+        w.key("roots");
+        w.begin_array();
+        for (const auto& r : roots) w.value(r);
+        w.end_array();
+        w.key("witnesses");
+        w.begin_array();
+        for (const auto& k : wit) w.value(k);
+        w.end_array();
+        w.key("eligible"); w.value(p.eligible());
+        w.key("reasons");
+        w.begin_array();
+        if (!p.eligible()) w.value("NO_INDEPENDENT_ROOT");
+        if (p.unknown_witnesses > 0) w.value("UNKNOWN_WITNESS_PROVENANCE");
+        if (!p.prior.empty()) w.value("FOLLOWS_PRIOR_DECISION");
+        w.end_array();
+        w.end_object();
+        x.text << "  " << p.id << "  " << na->second << " - " << nb->second << "  score " << util::json_number(p.score)
+               << (p.eligible() ? "" : "  (not eligible: no independent root)") << "\n";
+    }
+    w.end_array();
+    w.key("evaluated"); w.value(set.candidates);
+    w.end_object();
+    x.result = w.take();
+    x.out.variant = "proposals";
+    x.out.set = std::make_shared<const systems::ProposalSet>(std::move(set));
+    return {};
+}
+
+std::expected<void, Failure> Session::Impl::exec_homology(Exec& x) {
+    if (auto r = pin_view(x, false); !r) return r;
+    const uint32_t dim = s.embed_dim();
+    std::vector<uint32_t> eligible;
+    for (uint32_t n = 0; n < x.g->num_nodes(); ++n)
+        if (!x.masked.count(n) && s.get_node_vector(n)) eligible.push_back(n);
+    if (dim == 0 || eligible.empty())
+        return std::unexpected(fail("UNAVAILABLE", "no stored vectors to compute a persistence barcode on"));
+    const uint64_t seed = uint_opt(x, "seed", 42);
+    uint64_t sample = eligible.size();
+    if (const auto* r = option(x, "sample"); r && r->explicit_value) {
+        if (r->uint > eligible.size())
+            return std::unexpected(fail("RANGE", "sample=" + std::to_string(r->uint) + " is above the eligible population of " +
+                                                     std::to_string(eligible.size()) + " rows",
+                                        r->span, "validate"));
+        sample = r->uint;
+    }
+    if (sample < 2) return std::unexpected(fail("RANGE", "a barcode needs at least 2 sampled rows", std::nullopt, "validate"));
+    std::vector<uint32_t> rows = eligible;
+    if (sample < eligible.size()) {
+        // Seeded and platform-independent: order by a digest of (seed, key).
+        std::vector<std::pair<std::string, uint32_t>> order;
+        for (const auto n : eligible) {
+            core::FramedDigest d("aprn/sample/1");
+            d.u64(seed).bytes(node_key(n));
+            order.emplace_back(core::to_hex(d.finish()), n);
+        }
+        std::sort(order.begin(), order.end());
+        rows.clear();
+        for (std::size_t i = 0; i < sample; ++i) rows.push_back(order[i].second);
+        std::sort(rows.begin(), rows.end());
+        x.trail.push_back("sampled " + std::to_string(sample) + " of " + std::to_string(eligible.size()) +
+                          " eligible rows with seed " + std::to_string(seed));
+    }
+    std::vector<std::string> sample_keys;
+    for (const auto n : rows) sample_keys.push_back(node_key(n));
+    std::sort(sample_keys.begin(), sample_keys.end());
+    // The sample's identity is the set of rows; the seed that drew it is
+    // part of the recipe.
+    core::FramedDigest sd("aprn/sample-set/1");
+    for (const auto& k : sample_keys) sd.bytes(k);
+    std::vector<float> vecs(rows.size() * dim);
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const float* v = s.get_node_vector(rows[i]);
+        std::copy(v, v + dim, vecs.data() + i * dim);
+    }
+    systems::HomologyConfig cfg;
+    cfg.max_dimension = static_cast<uint8_t>(uint_opt(x, "max_dim", 1));
+    const auto* th = option(x, "threshold");
+    const bool bounded = th && th->explicit_value;
+    cfg.max_threshold = bounded ? static_cast<float>(th->number) : -1.0f;
+    cfg.control = x.control;
+    const float* basep = vecs.data();
+    const auto report = systems::compute_persistence_report(
+        [basep, dim](uint32_t i, uint32_t j) {
+            return core::simd::distance_l2(basep + static_cast<std::size_t>(i) * dim,
+                                           basep + static_cast<std::size_t>(j) * dim, dim);
+        },
+        static_cast<uint32_t>(rows.size()), cfg);
+    using HS = systems::HomologyStatus;
+    if (report.status == HS::Stopped) return std::unexpected(stop_failure(report.stop_reason, "HOMOLOGY"));
+    if (report.status == HS::InvalidInput) return std::unexpected(fail("NUMERICAL", report.detail));
+    const bool cutoff_complete = report.status != HS::Truncated;
+    if (report.status == HS::Truncated)
+        partial(x, "TRUNCATED: exact through radius " + util::json_number(report.completed_radius) + ": " + report.detail);
+    if (report.status == HS::H1Refused)
+        partial(x, "H1_REFUSED: dimension 0 is exact, dimension 1 was not computed: " + report.detail +
+                       (report.suggested_radius > 0 ? "; threshold=" + util::json_number(report.suggested_radius) + " fits"
+                                                    : std::string()));
+    x.trail.push_back("Vietoris-Rips on Euclidean distances of " + std::to_string(rows.size()) + " stored vectors; " +
+                      std::to_string(report.edges) + " edges, " + std::to_string(report.triangles) + " triangles");
+    JsonWriter w;
+    w.begin_object();
+    w.key("kind"); w.value("homology");
+    w.key("space"); w.value("vectors");
+    w.key("sample"); w.value("sample:" + core::to_hex(sd.finish()));
+    w.key("completed_radius");
+    if (std::isfinite(report.completed_radius)) w.value(static_cast<double>(report.completed_radius));
+    else w.null_value();
+    w.key("cutoff_complete"); w.value(cutoff_complete);
+    w.key("intervals");
+    w.begin_array();
+    uint32_t b0 = 0, b1 = 0;
+    for (const auto& iv : report.intervals) {
+        if (iv.dimension > 1) continue;
+        const bool infinite = !std::isfinite(iv.death);
+        w.begin_object();
+        w.key("dimension"); w.value(static_cast<uint32_t>(iv.dimension));
+        w.key("birth"); w.value(static_cast<double>(std::max(0.0f, iv.birth)));
+        w.key("death");
+        if (infinite) w.null_value();
+        else w.value(static_cast<double>(iv.death));
+        w.key("end_kind");
+        w.value(!infinite ? "finite" : (cutoff_complete && !bounded ? "essential" : "right_censored"));
+        w.end_object();
+        (iv.dimension == 0 ? b0 : b1) += 1;
+    }
+    w.end_array();
+    w.end_object();
+    x.result = w.take();
+    x.out.variant = "homology";
+    x.text << "  " << b0 << " bars in H0, " << b1 << " in H1 [" << systems::homology_status_name(report.status) << "]\n";
+    return {};
+}
+
+std::expected<void, Failure> Session::Impl::exec_community(Exec& x) {
+    if (auto r = pin_view(x, false); !r) return r;
+    systems::LouvainConfig cfg = s.executor_context().community;
+    cfg.seed = uint_opt(x, "seed", 42);
+    cfg.control = x.control;
+    const auto r = systems::louvain(*x.g, cfg);
+    if (r.stop_reason != core::StopReason::None) return std::unexpected(stop_failure(r.stop_reason, "COMMUNITY"));
+    x.trail.push_back("Louvain, resolution 1, seed " + std::to_string(cfg.seed) + ": " + std::to_string(r.levels) +
+                      " level(s), modularity " + util::json_number(static_cast<double>(r.modularity)));
+    JsonWriter w;
+    w.begin_object();
+    w.key("kind"); w.value("communities");
+    w.key("method"); w.value("louvain");
+    w.key("seed"); w.value(cfg.seed);
+    w.key("modularity"); w.value(static_cast<double>(r.modularity));
+    w.key("count"); w.value(r.num_communities);
+    w.key("levels"); w.value(r.levels);
+    w.key("memberships");
+    w.begin_array();
+    uint64_t total = 0, listed = 0;
+    for (uint32_t n = 0; n < x.g->num_nodes() && n < r.community_ids.size(); ++n) {
+        if (x.masked.count(n)) continue;
+        ++total;
+        if (listed >= opt.limits.max_rows) continue;
+        ++listed;
+        w.begin_object();
+        w.key("passage_id"); w.value(node_key(n));
+        w.key("community"); w.value(r.community_ids[n]);
+        w.end_object();
+    }
+    w.end_array();
+    w.key("total"); w.value(total);
+    w.end_object();
+    if (listed < total) partial(x, "ROWS_CUT: " + std::to_string(listed) + " of " + std::to_string(total) + " memberships listed (max_rows)");
+    x.result = w.take();
+    x.out.variant = "communities";
+    x.out.labels = r.community_ids;
+    x.text << "  " << r.num_communities << " communities, modularity " << util::json_number(static_cast<double>(r.modularity)) << "\n";
+    return {};
+}
+
+std::expected<void, Failure> Session::Impl::exec_mapper(Exec& x) {
+    if (auto r = pin_view(x, false); !r) return r;
+    const core::Graph& g = *x.g;
+    const std::string lens_name = text_opt(x, "lens", "degree");
+    systems::LensFunction lens;
+    if (lens_name == "eccentricity") {
+        core::StopReason stopped = core::StopReason::None;
+        lens = systems::make_eccentricity_lens(g, x.control, &stopped);
+        if (stopped != core::StopReason::None) return std::unexpected(stop_failure(stopped, "MAPPER"));
+    } else if (lens_name == "density") {
+        lens = systems::make_density_lens(g);
+    } else if (lens_name == "component") {
+        lens = systems::make_component_lens(g);
+    } else {
+        lens = systems::make_degree_lens(g);
+    }
+    systems::MapperConfig cfg;
+    cfg.num_intervals = static_cast<uint32_t>(uint_opt(x, "intervals", 8));
+    cfg.overlap = static_cast<float>(option(x, "overlap") ? option(x, "overlap")->number : 0.3);
+    cfg.dbscan.epsilon = static_cast<float>(option(x, "min_affinity") ? option(x, "min_affinity")->number : 0.5);
+    cfg.dbscan.min_points = static_cast<uint32_t>(uint_opt(x, "min_pts", 3));
+    cfg.control = x.control;
+    auto m = std::make_shared<systems::MapperResult>(systems::Mapper(cfg).compute(g, lens));
+    if (m->stop_reason != core::StopReason::None) return std::unexpected(stop_failure(m->stop_reason, "MAPPER"));
+    x.trail.push_back("cover of " + std::to_string(cfg.num_intervals) + " intervals, overlap " +
+                      util::json_number(static_cast<double>(cfg.overlap)) + "; relations of affinity at least " +
+                      util::json_number(static_cast<double>(cfg.dbscan.epsilon)) + " join a cluster, cores of " +
+                      std::to_string(cfg.dbscan.min_points));
+    JsonWriter w;
+    w.begin_object();
+    w.key("kind"); w.value("mapper");
+    w.key("lens"); w.value(lens_name);
+    w.key("intervals"); w.value(cfg.num_intervals);
+    w.key("overlap"); w.value(static_cast<double>(cfg.overlap));
+    w.key("min_affinity"); w.value(static_cast<double>(cfg.dbscan.epsilon));
+    w.key("min_pts"); w.value(cfg.dbscan.min_points);
+    w.key("clusters");
+    w.begin_array();
+    uint64_t total = 0, listed = 0;
+    for (std::size_t i = 0; i < m->nodes.size(); ++i) {
+        const auto& rn = m->nodes[i];
+        w.begin_object();
+        w.key("id"); w.value(static_cast<uint64_t>(i));
+        w.key("cell"); w.value(rn.interval_index);
+        w.key("center"); w.value(static_cast<double>(rn.interval_center));
+        w.key("members");
+        w.begin_array();
+        for (const auto n : rn.members) {
+            if (x.masked.count(n)) continue;
+            ++total;
+            if (listed >= opt.limits.max_rows) continue;
+            ++listed;
+            w.value(node_key(n));
+        }
+        w.end_array();
+        w.end_object();
+    }
+    w.end_array();
+    w.key("links");
+    w.begin_array();
+    std::set<std::pair<uint32_t, uint32_t>> links;
+    m->reeb_graph.for_each_edge([&](uint32_t u, const core::HalfEdge& e) {
+        if (u != e.target) links.insert({std::min(u, e.target), std::max(u, e.target)});
+    });
+    for (const auto& [u, v] : links) {
+        w.begin_array();
+        w.value(u);
+        w.value(v);
+        w.end_array();
+    }
+    w.end_array();
+    std::set<uint32_t> noise(m->noise_points.begin(), m->noise_points.end());
+    w.key("noise");
+    w.begin_array();
+    for (const auto n : noise)
+        if (!x.masked.count(n)) w.value(node_key(n));
+    w.end_array();
+    w.key("unassigned");
+    w.begin_array();
+    for (const auto n : m->unassigned)
+        if (!x.masked.count(n) && !noise.count(n)) w.value(node_key(n));
+    w.end_array();
+    w.key("members_total"); w.value(total);
+    w.end_object();
+    if (listed < total) partial(x, "ROWS_CUT: " + std::to_string(listed) + " of " + std::to_string(total) + " memberships listed (max_rows)");
+    x.result = w.take();
+    x.out.variant = "mapper";
+    x.text << "  " << m->nodes.size() << " clusters, " << links.size() << " links, " << noise.size() << " noise\n";
+    x.out.mapper = std::move(m);
+    return {};
+}
+
+std::expected<void, Failure> Session::Impl::exec_consistency(Exec& x) {
+    if (auto r = pin_view(x, false); !r) return r;
+    const core::Graph& g = *x.g;
+    const bool metadata = text_opt(x, "mode", "identity") == "metadata";
+    auto& ctx = s.executor_context();
+    if (!metadata && s.embed_dim() == 0) return std::unexpected(fail("UNAVAILABLE", "no stored vectors to compare"));
+    if (metadata && !ctx.get_metadata) return std::unexpected(fail("UNAVAILABLE", "this session reads no metadata"));
+    systems::SheafConfig cfg;
+    cfg.mode = metadata ? systems::SheafMode::Metadata : systems::SheafMode::Embedding;
+    if (const auto* t = option(x, "threshold"); t && t->explicit_value) cfg.threshold = static_cast<float>(t->number);
+    cfg.control = x.control;
+    const auto result = systems::compute_consistency(
+        [this](uint32_t n) { return s.get_node_vector(n); },
+        [&g](uint32_t n) {
+            std::vector<std::pair<uint32_t, float>> out;
+            if (n < g.num_nodes())
+                for (const auto& e : g.neighbors(n)) out.emplace_back(e.target, e.weight);
+            return out;
+        },
+        g.num_nodes(), s.embed_dim(), cfg, [&ctx](uint32_t n) { return ctx.get_metadata ? ctx.get_metadata(n) : std::string(); },
+        nullptr);
+    if (result.stop_reason != core::StopReason::None) return std::unexpected(stop_failure(result.stop_reason, "CONSISTENCY"));
+    if (!result.error.empty()) return std::unexpected(fail("INVALID_INPUT", result.error));
+    x.trail.push_back(std::string("stalks: ") + (metadata ? "metadata fields over Z2" : "stored vectors, identity maps") +
+                      "; rank by " + result.rank_method);
+    const auto nn = [](float v) { return std::isfinite(v) ? std::max(0.0, static_cast<double>(v)) : 0.0; };
+    JsonWriter w;
+    w.begin_object();
+    w.key("kind"); w.value("consistency");
+    w.key("mode"); w.value(metadata ? "metadata" : "identity");
+    w.key("field"); w.value(result.field.empty() ? std::string(metadata ? "Z2" : "real") : result.field);
+    w.key("units"); w.value(metadata ? "fields that disagree on a relation" : "Euclidean norm of the difference of stored vectors");
+    w.key("threshold");
+    if (metadata) w.null_value();
+    else w.value(nn(result.threshold_used));
+    w.key("nodes"); w.value(result.num_nodes());
+    w.key("relations"); w.value(result.total_edges);
+    w.key("active_rows"); w.value(result.active_rows);
+    w.key("flagged");
+    w.begin_array();
+    for (const auto n : result.flagged_nodes)
+        if (!x.masked.count(n)) w.value(node_key(n));
+    w.end_array();
+    w.key("inconsistent_relations"); w.value(result.inconsistent_edges);
+    w.key("residual");
+    w.begin_object();
+    w.key("mean"); w.value(nn(result.mean_delta));
+    w.key("median"); w.value(nn(result.median_delta));
+    w.key("max"); w.value(nn(result.max_delta));
+    w.key("frobenius"); w.value(nn(result.global_frobenius));
+    w.end_object();
+    w.key("h1_dimension"); w.value(result.h1_dimension);
+    w.key("rank_method"); w.value(result.rank_method);
+    // The engine counts two different things under one name: in metadata
+    // mode the components with no disagreeing relation, in identity mode
+    // the components of the subgraph of relations within the threshold
+    // (which can outnumber the components of the graph).
+    w.key("components");
+    w.begin_object();
+    w.key("total"); w.value(result.total_components);
+    w.key("without_inconsistency");
+    if (metadata) w.value(result.consistent_components);
+    else w.null_value();
+    w.key("of_consistent_relations");
+    if (metadata) w.null_value();
+    else w.value(result.consistent_components);
+    w.end_object();
+    w.key("worst");
+    w.begin_array();
+    for (const auto& e : result.worst_edges) {
+        w.begin_object();
+        w.key("src"); w.value(node_key(e.source));
+        w.key("dst"); w.value(node_key(e.target));
+        w.key("residual"); w.value(nn(e.delta));
+        w.end_object();
+    }
+    w.end_array();
+    w.key("parity_classes"); w.value(result.parity_classes);
+    w.key("parity_fields");
+    w.begin_array();
+    for (const auto& f : result.parity_fields) w.value(f);
+    w.end_array();
+    w.key("skipped_fields");
+    w.begin_array();
+    for (const auto& f : result.skipped_fields) w.value(f);
+    w.end_array();
+    w.end_object();
+    x.result = w.take();
+    x.out.variant = "consistency";
+    x.text << "  " << result.total_edges << " relations, " << result.inconsistent_edges << " above the threshold, "
+           << result.flagged_nodes.size() << " rows flagged\n";
+    return {};
+}
+
+std::expected<void, Failure> Session::Impl::exec_stats(Exec& x) {
+    if (auto r = pin_view(x, false); !r) return r;
+    const bool graph = text_opt(x, "scope", "available") == "graph";
+    const core::Graph& g = *x.g;
+    std::map<std::string, uint64_t> by_type;
+    uint64_t relations = 0, overlay = 0;
+    g.for_each_edge([&](uint32_t u, const core::HalfEdge& e) {
+        if (!lists_arc(g, u, e)) return;
+        ++relations;
+        ++by_type[relation_name(e.type)];
+        if (e.type == core::EdgeType::Hallucinated && !has_arc(*base, u, e.target, e.type)) ++overlay;
+    });
+    const uint64_t visible = g.num_nodes() - x.masked.size();
+    JsonWriter w;
+    w.begin_object();
+    w.key("kind"); w.value("stats");
+    w.key("scope"); w.value(graph ? "graph" : "available");
+    w.key("branch"); w.value(x.branch);
+    w.key("rows"); w.value(static_cast<uint64_t>(s.live_entities().size()));
+    w.key("generation"); w.value(generation);
+    w.key("nodes"); w.value(visible);
+    w.key("relations"); w.value(relations);
+    w.key("by_type");
+    w.begin_object();
+    for (const auto& [t, c] : by_type) {
+        w.key(t);
+        w.value(c);
+    }
+    w.end_object();
+    w.key("overlay"); w.value(overlay);
+    w.key("masked_rows"); w.value(static_cast<uint64_t>(x.masked.size()));
+    w.key("degree");
+    if (graph && visible > 0) {
+        uint32_t lo = UINT32_MAX, hi = 0;
+        double sum = 0;
+        for (uint32_t n = 0; n < g.num_nodes(); ++n) {
+            if (x.masked.count(n)) continue;
+            const uint32_t d = g.degree(n);
+            lo = std::min(lo, d);
+            hi = std::max(hi, d);
+            sum += d;
+        }
+        w.begin_object();
+        w.key("min"); w.value(lo);
+        w.key("max"); w.value(hi);
+        w.key("mean"); w.value(sum / static_cast<double>(visible));
+        w.end_object();
+    } else {
+        w.null_value();
+    }
+    w.key("families"); w.value(families.families);
+    w.key("unknown_family_rows"); w.value(families.unknown);
+    w.key("named_results"); w.value(static_cast<uint64_t>(named.size()));
+    w.key("branches"); w.value(static_cast<uint64_t>(exp->branches().size()));
+    w.end_object();
+    x.result = w.take();
+    x.out.variant = "stats";
+    x.text << "  branch " << x.branch << ": " << visible << " rows, " << relations << " relations (" << overlay
+           << " overlay), " << x.masked.size() << " masked\n";
+    return {};
+}
+
+std::expected<void, Failure> Session::Impl::exec_help(Exec& x) {
+    x.view = "current";
+    const std::string topic = x.o->topic;
+    std::string entry = topic.empty() ? registry_json() : registry_json(topic);
+    if (entry.empty()) return std::unexpected(fail("UNDEFINED_NAME", "no statement or table named " + topic, x.o->topic_span));
+    JsonWriter w;
+    w.begin_object();
+    w.key("kind"); w.value("help");
+    w.key("topic");
+    if (topic.empty()) w.null_value();
+    else w.value(topic);
+    w.key("entry"); w.raw(entry);
+    w.end_object();
+    x.result = w.take();
+    x.out.variant = "help";
+    if (topic.empty()) {
+        for (const auto& sp : registry())
+            x.text << "  " << sp.syntax << (sp.supported ? "" : "  (not implemented)") << "\n";
+    } else if (const auto* sp = find_spec(upper(topic))) {
+        x.text << "  " << sp->syntax << "\n  " << sp->doc << "\n";
+        for (const auto& o : sp->options)
+            x.text << "    " << o.name << " (" << opt_type_name(o.type) << (o.default_value.empty() ? "" : ", default " + o.default_value)
+                   << ")" << (o.supported ? "" : " not implemented") << ": " << o.doc << "\n";
+    } else if (const auto* f = table_fields(lower(topic))) {
+        x.text << "  table " << lower(topic) << ":";
+        for (const auto& fs : *f) x.text << " " << fs.name;
+        x.text << "\n";
+    }
+    return {};
+}
+
+// ---- SELECT -------------------------------------------------------------------------
+
+namespace {
+
+struct TableRows {
+    std::vector<std::string> columns;
+    std::vector<std::vector<Cell>> rows;
+    std::vector<uint32_t> node;  ///< nodes table: the row's node, for functions
+};
+
+Tri compare(const Cell& lhs, const std::string& op0, const Value& v) {
+    if (std::holds_alternative<std::monostate>(lhs) || v.kind == Value::Kind::Null) return Tri::Unknown;
+    const std::string op = op0 == "<>" ? "!=" : op0;
+    auto cmp = [&op](auto a, auto b) {
+        if (op == "=") return a == b;
+        if (op == "!=") return a != b;
+        if (op == "<") return a < b;
+        if (op == "<=") return a <= b;
+        if (op == ">") return a > b;
+        return a >= b;
+    };
+    if (const auto* d = std::get_if<double>(&lhs)) {
+        if (v.kind != Value::Kind::Number) return Tri::False;
+        double r = 0;
+        const auto p = std::from_chars(v.text.data(), v.text.data() + v.text.size(), r);
+        if (p.ec != std::errc{}) return Tri::False;
+        return cmp(*d, r) ? Tri::True : Tri::False;
+    }
+    if (const auto* sv = std::get_if<std::string>(&lhs)) {
+        if (v.kind != Value::Kind::String && v.kind != Value::Kind::Name) return Tri::False;
+        return cmp(*sv, v.text) ? Tri::True : Tri::False;
+    }
+    const bool b = std::get<bool>(lhs);
+    if (v.kind != Value::Kind::True && v.kind != Value::Kind::False) return Tri::False;
+    return cmp(b, v.kind == Value::Kind::True) ? Tri::True : Tri::False;
+}
+
+void write_cell(JsonWriter& w, const Cell& c) {
+    if (std::holds_alternative<std::monostate>(c)) w.null_value();
+    else if (const auto* d = std::get_if<double>(&c)) w.value(*d);
+    else if (const auto* s = std::get_if<std::string>(&c)) w.value(*s);
+    else w.value(std::get<bool>(c));
+}
+
+std::string cell_text(const Cell& c) {
+    if (std::holds_alternative<std::monostate>(c)) return "null";
+    if (const auto* d = std::get_if<double>(&c)) return util::json_number(*d);
+    if (const auto* s = std::get_if<std::string>(&c)) return *s;
+    return std::get<bool>(c) ? "true" : "false";
+}
+
+}  // namespace
+
+std::expected<void, Failure> Session::Impl::exec_select(Exec& x) {
+    if (auto r = pin_view(x, false); !r) return r;
+    const core::Graph& g = *x.g;
+    const std::string& table = x.o->table;
+    TableRows t;
+    const std::string head = head_of(x.branch);
+    auto current = [&](const std::string& kind) -> std::shared_ptr<const Stored> {
+        auto st = latest_of(x.branch, kind);
+        if (st && st->head != head) {
+            x.warnings.push_back("STALE_IMPLICIT_RESULT: the latest " + kind + " result of branch " + x.branch +
+                                 " was computed at another head; name it to use it");
+            return nullptr;
+        }
+        return st;
+    };
+    if (table == "nodes") {
+        t.columns = {"id", "passage_id", "degree", "community"};
+        const auto comm = current("communities");
+        for (uint32_t n = 0; n < g.num_nodes(); ++n) {
+            if (x.masked.count(n)) continue;
+            Cell c;
+            if (comm && n < comm->labels.size()) c = static_cast<double>(comm->labels[n]);
+            // passage_id is a durable passage ID, null for a row without
+            // verified lineage (results name such a row by its row: key).
+            Cell pid;
+            if (const auto k = node_key(n); k.starts_with("passage:")) pid = k;
+            t.rows.push_back({static_cast<double>(n), pid, static_cast<double>(g.degree(n)), c});
+            t.node.push_back(n);
+        }
+    } else if (table == "edges") {
+        t.columns = {"edge_id", "src", "dst", "layer", "relation", "affinity", "length", "disposition"};
+        std::vector<std::tuple<uint32_t, uint32_t, uint8_t, std::vector<Cell>>> rows;
+        g.for_each_edge([&](uint32_t u, const core::HalfEdge& e) {
+            if (!lists_arc(g, u, e)) return;
+            const bool sym = symmetric_arc(g, u, e);
+            const bool ov = e.type == core::EdgeType::Hallucinated && !has_arc(*base, u, e.target, e.type);
+            rows.emplace_back(u, e.target, static_cast<uint8_t>(e.type),
+                              std::vector<Cell>{edge_key(u, e.target, e.type, sym), static_cast<double>(u),
+                                                static_cast<double>(e.target),
+                                                std::string(layer_name(e.type)), relation_name(e.type),
+                                                static_cast<double>(e.weight), static_cast<double>(e.length),
+                                                std::string(ov ? "overlay" : "evidence")});
+        });
+        std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+            return std::tie(std::get<0>(a), std::get<1>(a), std::get<2>(a)) < std::tie(std::get<0>(b), std::get<1>(b), std::get<2>(b));
+        });
+        for (auto& r : rows) t.rows.push_back(std::move(std::get<3>(r)));
+    } else if (table == "clusters") {
+        t.columns = {"id", "size", "cell"};
+        if (const auto m = current("mapper"); m && m->mapper)
+            for (std::size_t i = 0; i < m->mapper->nodes.size(); ++i) {
+                const auto& rn = m->mapper->nodes[i];
+                uint64_t size = 0;
+                for (const auto n : rn.members) size += x.masked.count(n) ? 0u : 1u;
+                t.rows.push_back({static_cast<double>(i), static_cast<double>(size), static_cast<double>(rn.interval_index)});
+            }
+        else x.warnings.push_back("NO_CURRENT_RESULT: run MAPPER on this branch first");
+    } else if (table == "proposals") {
+        t.columns = {"id", "src", "dst", "score", "eligible"};
+        if (const auto p = current("proposals"); p && p->set)
+            for (const auto& pr : p->set->proposals) {
+                const auto na = node_of.find(pr.a.entity), nb = node_of.find(pr.b.entity);
+                if (na == node_of.end() || nb == node_of.end()) continue;
+                t.rows.push_back({pr.id, static_cast<double>(na->second), static_cast<double>(nb->second), pr.score,
+                                  pr.eligible()});
+            }
+        else x.warnings.push_back("NO_CURRENT_RESULT: run PREDICT on this branch first");
+    } else {  // evidence
+        t.columns = {"id", "kind", "family", "status"};
+        for (uint32_t n = 0; n < g.num_nodes(); ++n) {
+            Cell fam;
+            if (auto f = family_of(n)) fam = *f;
+            t.rows.push_back({static_cast<double>(n), std::string("passage"), fam,
+                              x.masked.count(n) ? std::string("excluded") : citation_status(n)});
+        }
+    }
+    // WHERE: true rows only; null comparisons are unknown.
+    std::function<Tri(const Expr&, std::size_t)> eval = [&](const Expr& e, std::size_t row) -> Tri {
+        switch (e.kind) {
+        case Expr::Kind::Or: {
+            Tri out = Tri::False;
+            for (const auto& ch : e.children) {
+                const Tri v = eval(*ch, row);
+                if (v == Tri::True) return Tri::True;
+                if (v == Tri::Unknown) out = Tri::Unknown;
+            }
+            return out;
+        }
+        case Expr::Kind::And: {
+            Tri out = Tri::True;
+            for (const auto& ch : e.children) {
+                const Tri v = eval(*ch, row);
+                if (v == Tri::False) return Tri::False;
+                if (v == Tri::Unknown) out = Tri::Unknown;
+            }
+            return out;
+        }
+        case Expr::Kind::Not: return tri_not(eval(*e.children.front(), row));
+        case Expr::Kind::Compare: {
+            const auto it = std::find(t.columns.begin(), t.columns.end(), lower(e.name));
+            if (it == t.columns.end()) return Tri::Unknown;
+            return compare(t.rows[row][static_cast<std::size_t>(it - t.columns.begin())], e.op, e.args.front());
+        }
+        case Expr::Kind::Call: {
+            const std::string fn = lower(e.name);
+            if (fn == "missing") {
+                const auto it = std::find(t.columns.begin(), t.columns.end(), e.args.front().text);
+                if (it == t.columns.end()) return Tri::Unknown;
+                return std::holds_alternative<std::monostate>(t.rows[row][static_cast<std::size_t>(it - t.columns.begin())])
+                           ? Tri::True
+                           : Tri::False;
+            }
+            const uint32_t n = t.node[row];
+            if (fn == "isolated") return g.degree(n) == 0 ? Tri::True : Tri::False;
+            if (fn == "connected_to") {
+                const auto& a = e.args.front();
+                auto m = resolve_text(a.text, a.kind == Value::Kind::String, a.span);
+                if (!m) return Tri::False;
+                for (const auto& h : g.neighbors(n))
+                    if (h.target == *m) return Tri::True;
+                for (const auto& h : g.neighbors(*m))
+                    if (h.target == n) return Tri::True;
+                return Tri::False;
+            }
+            return Tri::Unknown;
+        }
+        }
+        return Tri::Unknown;
+    };
+    // connected_to(node) with an unknown node is an error, not an empty answer.
+    std::function<std::optional<Failure>(const Expr&)> check_refs = [&](const Expr& e) -> std::optional<Failure> {
+        for (const auto& ch : e.children)
+            if (auto f = check_refs(*ch)) return f;
+        if (e.kind == Expr::Kind::Call && lower(e.name) == "connected_to") {
+            const auto& a = e.args.front();
+            if (auto m = resolve_text(a.text, a.kind == Value::Kind::String, a.span); !m) return m.error();
+        }
+        return std::nullopt;
+    };
+    if (x.o->where)
+        if (auto f = check_refs(*x.o->where)) return std::unexpected(*f);
+    const uint64_t limit = uint_opt(x, "limit", 100);
+    JsonWriter w;
+    w.begin_object();
+    w.key("kind"); w.value("table");
+    w.key("table"); w.value(table);
+    w.key("columns");
+    w.begin_array();
+    for (const auto& c : t.columns) w.value(c);
+    w.end_array();
+    w.key("rows");
+    w.begin_array();
+    uint64_t total = 0;
+    for (std::size_t i = 0; i < t.rows.size(); ++i) {
+        if (x.o->where && eval(*x.o->where, i) != Tri::True) continue;
+        ++total;
+        if (total > limit) continue;
+        w.begin_array();
+        for (const auto& c : t.rows[i]) write_cell(w, c);
+        w.end_array();
+        x.text << " ";
+        for (const auto& c : t.rows[i]) x.text << " " << cell_text(c);
+        x.text << "\n";
+    }
+    w.end_array();
+    w.key("total"); w.value(total);
+    w.key("limit"); w.value(limit);
+    w.end_object();
+    x.result = w.take();
+    x.out.variant = "table";
+    x.trail.push_back("table " + table + ": " + std::to_string(t.rows.size()) + " rows scanned, " + std::to_string(total) +
+                      " matched, limit " + std::to_string(limit));
+    return {};
+}
+
+std::expected<void, Failure> Session::Impl::run_query(Exec& x) {
+    switch (x.o->op) {
+    case Op::Search: return exec_search(x);
+    case Op::Nearest: return exec_nearest(x);
+    case Op::Pathfind: return exec_pathfind(x);
+    case Op::Predict: return exec_predict(x);
+    case Op::Homology: return exec_homology(x);
+    case Op::Community: return exec_community(x);
+    case Op::Mapper: return exec_mapper(x);
+    case Op::Consistency: return exec_consistency(x);
+    case Op::Stats: return exec_stats(x);
+    case Op::Help: return exec_help(x);
+    case Op::Select: return exec_select(x);
+    case Op::Explore: break;
+    }
+    return std::unexpected(fail("UNSUPPORTED", std::string(op_name(x.o->op)) + " is not implemented", x.o->span, "plan"));
+}
+
+// ============================================================================
+// Branch operations, COMPARE and SAVE
+// ============================================================================
+
+namespace {
+
+void write_branch_head(JsonWriter& w, const std::string& action, const std::string& branch, const std::string& active,
+                       const std::string& head, bool changed) {
+    w.key("kind"); w.value("branch");
+    w.key("action"); w.value(action);
+    w.key("branch"); w.value(branch);
+    w.key("active"); w.value(active);
+    w.key("head"); w.value("snapshot:" + head);
+    w.key("changed"); w.value(changed);
+}
+
+}  // namespace
+
+std::expected<void, Failure> Session::Impl::run_branch_op(Exec& x) {
+    const Statement& st = x.c.statement;
+    JsonWriter w;
+    w.begin_object();
+    x.out.variant = "branch";
+    switch (st.kind) {
+    case Kind::Fork: {
+        auto h = exp->fork(st.name, st.other);
+        if (!h) return std::unexpected(branch_failure(h.error(), st.name_span));
+        write_branch_head(w, "fork", st.name, exp->active(), *h, true);
+        w.key("parent"); w.value(st.other);
+        x.text << "  forked " << st.name << " from " << st.other << " at " << h->substr(0, 16) << "\n";
+        break;
+    }
+    case Kind::Use: {
+        if (auto r = exp->use(st.name); !r) return std::unexpected(branch_failure(r.error(), st.name_span));
+        write_branch_head(w, "use", st.name, exp->active(), head_of(st.name), false);
+        x.text << "  active branch: " << st.name << "\n";
+        break;
+    }
+    case Kind::Discard: {
+        const std::string head = head_of(st.name);
+        if (auto r = exp->discard(st.name); !r) return std::unexpected(branch_failure(r.error(), st.name_span));
+        for (auto it = latest.begin(); it != latest.end();)
+            it = it->first.first == st.name ? latest.erase(it) : std::next(it);
+        write_branch_head(w, "discard", st.name, exp->active(), head, true);
+        x.text << "  discarded " << st.name << "; active: " << exp->active() << "\n";
+        break;
+    }
+    case Kind::Apply: {
+        const auto it = named.find(st.name);
+        if (it == named.end() || !it->second->set)
+            return std::unexpected(fail("UNDEFINED_NAME", "no proposal result named " + st.name, st.name_span));
+        systems::ApplyOptions ao;
+        ao.max = static_cast<uint32_t>(uint_opt(x, "max", 1));
+        ao.budget = opt.apply_budget;
+        if (const auto* e = option(x, "edge"); e && e->explicit_value) {
+            const auto pr = row_pair(e->text);
+            const uint32_t n = base->num_nodes();
+            if (!pr || pr->first >= n || pr->second >= n)
+                return std::unexpected(fail("INVALID_TARGET", "edge= is \"A-B\" with rows of this snapshot", e->span));
+            ao.edge = std::pair{base->node_entity(pr->first), base->node_entity(pr->second)};
+        }
+        auto r = exp->apply(*it->second->set, ao);
+        if (!r) return std::unexpected(branch_failure(r.error(), st.name_span));
+        write_branch_head(w, "apply", r->branch, exp->active(), r->head, !r->noop);
+        w.key("applied");
+        w.begin_array();
+        for (const auto& a : r->accepted) w.value(a);
+        w.end_array();
+        w.key("skipped");
+        w.begin_array();
+        for (const auto& sk : r->skipped) {
+            w.begin_object();
+            w.key("proposal"); w.value(sk.proposal);
+            w.key("reason"); w.value(sk.reason);
+            w.end_object();
+        }
+        w.end_array();
+        w.key("not_examined"); w.value(r->not_examined);
+        w.key("budget"); w.value(r->budget);
+        w.key("overlay"); w.value(r->overlay);
+        x.text << "  applied " << r->accepted.size() << ", skipped " << r->skipped.size() << " (overlay " << r->overlay
+               << " of budget " << r->budget << ")" << (r->noop ? "; no change, no undo entry" : "") << "\n";
+        for (const auto& sk : r->skipped) x.text << "    " << sk.proposal << ": " << sk.reason << "\n";
+        break;
+    }
+    case Kind::Exclude: {
+        const auto kind = systems::parse_exclude_kind(st.target_kind);
+        systems::ExcludeOptions eo;
+        eo.mode = text_opt(x, "mode", "mask") == "recompute" ? systems::ExcludeMode::Recompute : systems::ExcludeMode::Mask;
+        eo.max_work = uint_opt(x, "max_work", 0);
+        std::string target = st.text;
+        // Translate dialect 2 references to the engine's: rows to entity ids,
+        // keys to what the experiment names.
+        if (kind == systems::ExcludeKind::Edge) {
+            if (const auto pr = row_pair(target)) {
+                const uint32_t n = base->num_nodes();
+                if (pr->first >= n || pr->second >= n)
+                    return std::unexpected(fail("INVALID_TARGET", "rows " + target + " are not in this snapshot", st.text_span));
+                target = std::to_string(base->node_entity(pr->first)) + "-" + std::to_string(base->node_entity(pr->second));
+            } else if (target.starts_with("edge:")) {
+                auto v = exp->view(exp->active());
+                if (!v) return std::unexpected(branch_failure(v.error()));
+                const core::Graph& g = **v;
+                std::optional<std::string> found;
+                g.for_each_edge([&](uint32_t u, const core::HalfEdge& e) {
+                    if (!found && edge_key(u, e.target, e.type, symmetric_arc(g, u, e)) == target) {
+                        const bool sym = symmetric_arc(g, u, e);
+                        const EntityId a = g.node_entity(u), b = g.node_entity(e.target);
+                        found = query::relation_key_hex(core::relation_key(a, b, e.type, sym, true));
+                    }
+                });
+                if (!found) return std::unexpected(fail("INVALID_TARGET", "no relation " + target + " in this view", st.text_span));
+                target = *found;
+            }
+        } else if (kind == systems::ExcludeKind::Passage) {
+            if (target.starts_with("row:") || target.starts_with("passage:") || target.find('@') != std::string::npos ||
+                is_hex64(target) || std::all_of(target.begin(), target.end(), [](char ch) { return ch >= '0' && ch <= '9'; })) {
+                const bool numeric = !target.empty() && std::all_of(target.begin(), target.end(), [](char ch) { return ch >= '0' && ch <= '9'; });
+                auto n = resolve_text(target, !numeric, st.text_span);
+                if (!n) return std::unexpected(n.error());
+                target = std::to_string(base->node_entity(*n));
+            }
+        } else if (kind == systems::ExcludeKind::Family && target.starts_with("family:")) {
+            for (const auto& [e, f] : families.family)
+                if (family_key(f) == target) {
+                    target = f;
+                    break;
+                }
+        }
+        auto r = exp->exclude(*kind, target, eo);
+        if (!r) return std::unexpected(branch_failure(r.error(), st.text_span));
+        write_branch_head(w, "exclude", r->branch, exp->active(), r->head, !r->noop);
+        w.key("masked_rows");
+        w.begin_array();
+        for (const auto e : r->rows_masked)
+            if (const auto it = node_of.find(e); it != node_of.end()) w.value(node_key(it->second));
+        w.end_array();
+        w.key("relations_masked"); w.value(r->relations_masked);
+        w.key("overlay_hidden");
+        w.begin_array();
+        for (const auto& h : r->overlay_hidden) {
+            w.begin_object();
+            w.key("proposal"); w.value(h.proposal);
+            w.key("missing"); w.value(h.missing);
+            w.end_object();
+        }
+        w.end_array();
+        w.key("relations_recomputed"); w.value(r->relations_recomputed);
+        w.key("declared_cost"); w.value(r->declared_cost);
+        x.text << "  excluded " << st.target_kind << " " << st.text << ": " << r->rows_masked.size() << " rows, "
+               << r->relations_masked << " relations, " << r->overlay_hidden.size() << " overlay links hidden"
+               << (r->noop ? "; no change, no undo entry" : "") << "\n";
+        break;
+    }
+    case Kind::Undo:
+    case Kind::Redo: {
+        const bool undo = st.kind == Kind::Undo;
+        auto h = undo ? exp->undo() : exp->redo();
+        if (!h) return std::unexpected(branch_failure(h.error(), st.span));
+        write_branch_head(w, undo ? "undo" : "redo", exp->active(), exp->active(), *h, true);
+        x.text << "  " << (undo ? "undone" : "redone") << "; " << exp->active() << " at " << h->substr(0, 16) << "\n";
+        break;
+    }
+    case Kind::Compare: {
+        systems::CompareOptions co;
+        const auto* m = option(x, "measures");
+        const std::vector<std::string> measures = m ? m->list : std::vector<std::string>{"edges"};
+        co.edges = std::find(measures.begin(), measures.end(), "edges") != measures.end();
+        co.paths = std::find(measures.begin(), measures.end(), "paths") != measures.end();
+        co.coverage = std::find(measures.begin(), measures.end(), "source_coverage") != measures.end();
+        co.route.control = x.control;
+        std::optional<std::pair<uint32_t, uint32_t>> ref;
+        if (const auto* r = option(x, "reference"); r && r->explicit_value) {
+            const auto it = named.find(r->text);
+            if (it == named.end() || !it->second->endpoints)
+                return std::unexpected(fail("UNDEFINED_NAME", "no path result named " + r->text, r->span));
+            ref = it->second->endpoints;
+            co.reference = std::pair{base->node_entity(ref->first), base->node_entity(ref->second)};
+        }
+        // COMPARE a WITH b describes a against b: the engine diffs its right
+        // side against its left, so b goes left and a right, and the report
+        // names a first.
+        auto r = exp->compare(st.other, st.name, co);
+        if (!r) return std::unexpected(branch_failure(r.error(), st.name_span));
+        x.out.variant = "comparison";
+        const auto rel = [&](const systems::RelationDelta& d) {
+            const auto na = node_of.find(d.a), nb = node_of.find(d.b);
+            const uint32_t u = na == node_of.end() ? 0 : na->second, v = nb == node_of.end() ? 0 : nb->second;
+            w.begin_object();
+            w.key("edge_id"); w.value(edge_key(u, v, d.type, d.symmetric));
+            w.key("src"); w.value(node_key(u));
+            w.key("dst"); w.value(node_key(v));
+            w.key("relation"); w.value(relation_name(d.type));
+            w.key("disposition"); w.value(d.disposition == "overlay" ? "overlay" : "evidence");
+            w.end_object();
+        };
+        const auto counts = [&](const std::map<std::string, uint64_t>& c) {
+            w.begin_object();
+            for (const auto& [k, v] : c) {
+                w.key(k);
+                w.value(v);
+            }
+            w.end_object();
+        };
+        const auto side = [&](const std::optional<systems::PathSide>& p) {
+            w.begin_object();
+            w.key("status"); w.value(p ? p->status : std::string("not_computed"));
+            w.key("nodes");
+            w.begin_array();
+            std::size_t shown = 0;
+            if (p)
+                for (const auto e : p->rows)
+                    if (const auto it = node_of.find(e); it != node_of.end()) {
+                        w.value(node_key(it->second));
+                        ++shown;
+                    }
+            w.end_array();
+            w.key("cost");
+            if (shown == 0) w.null_value();
+            else w.value(shown == 1 ? 0.0 : std::max(0.0, p->cost));
+            w.key("hops"); w.value(static_cast<uint64_t>(shown == 0 ? 0 : shown - 1));
+            w.key("overlay_steps"); w.value(p ? p->overlay_steps : 0u);
+            w.end_object();
+        };
+        const auto coverage = [&](const std::optional<systems::PathSide>& p) {
+            w.begin_object();
+            w.key("families");
+            w.begin_array();
+            if (p)
+                for (const auto& f : p->families) w.value(family_key(f));
+            w.end_array();
+            w.key("unknown_rows"); w.value(p ? p->unknown_rows : 0u);
+            w.key("inferred_roots");
+            w.begin_array();
+            if (p)
+                for (const auto& f : p->inferred_roots) w.value(family_key(f));
+            w.end_array();
+            w.end_object();
+        };
+        w.key("kind"); w.value("comparison");
+        w.key("left"); w.value(r->right);
+        w.key("right"); w.value(r->left);
+        w.key("left_head"); w.value("snapshot:" + r->right_head);
+        w.key("right_head"); w.value("snapshot:" + r->left_head);
+        w.key("same_baseline"); w.value(r->same_baseline);
+        w.key("measures");
+        w.begin_array();
+        for (const auto& mm : measures) w.value(mm);
+        w.end_array();
+        w.key("edges");
+        if (co.edges) {
+            w.begin_object();
+            w.key("added");
+            w.begin_array();
+            for (const auto& d : r->added) rel(d);
+            w.end_array();
+            w.key("removed");
+            w.begin_array();
+            for (const auto& d : r->removed) rel(d);
+            w.end_array();
+            w.key("left_counts"); counts(r->right_counts);
+            w.key("right_counts"); counts(r->left_counts);
+            w.end_object();
+        } else {
+            w.null_value();
+        }
+        w.key("paths");
+        if (co.paths && ref) {
+            w.begin_object();
+            w.key("source"); w.value(node_key(ref->first));
+            w.key("target"); w.value(node_key(ref->second));
+            w.key("left"); side(r->right_path);
+            w.key("right"); side(r->left_path);
+            w.key("changed"); w.value(r->path_changed);
+            w.end_object();
+        } else {
+            w.null_value();
+        }
+        w.key("source_coverage");
+        if (co.coverage) {
+            w.begin_object();
+            w.key("left"); coverage(r->right_path);
+            w.key("right"); coverage(r->left_path);
+            w.end_object();
+        } else {
+            w.null_value();
+        }
+        w.key("conditional"); w.value(r->conditional);
+        w.key("conditional_reason");
+        if (r->conditional) w.value(r->conditional_reason.empty() ? std::string("conditional") : r->conditional_reason);
+        else w.null_value();
+        x.text << "  " << r->right << " against " << r->left << ": " << r->added.size() << " relations added, "
+               << r->removed.size() << " removed";
+        if (co.paths && ref) x.text << "; route " << (r->path_changed ? "changed" : "unchanged");
+        x.text << "\n";
+        if (r->conditional) x.warnings.push_back("CONDITIONAL: " + (r->conditional_reason.empty() ? std::string("conditional") : r->conditional_reason));
+        break;
+    }
+    case Kind::Save: {
+        x.out.variant = "saved";
+        std::string why;
+        const auto dest = opt.save_root ? save_destination(st.text, *opt.save_root, why) : std::nullopt;
+        if (!dest) return std::unexpected(fail("CAPABILITY", why.empty() ? "no destination is granted" : why, st.text_span, "plan"));
+        std::string source, digest;
+        uint64_t bytes = 0;
+        if (const auto it = named.find(st.name); it != named.end()) {
+            source = "result";
+            const std::string body = it->second->envelope + "\n";
+            const int fd = ::open(dest->c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+            if (fd < 0) {
+                if (errno == EEXIST) return std::unexpected(fail("DESTINATION_EXISTS", dest->string() + " exists", st.text_span));
+                return std::unexpected(fail("IO", "cannot create " + dest->string() + ": " + std::strerror(errno), st.text_span));
+            }
+            std::size_t off = 0;
+            while (off < body.size()) {
+                const auto n = ::write(fd, body.data() + off, body.size() - off);
+                if (n <= 0) {
+                    ::close(fd);
+                    return std::unexpected(fail("IO", "write failed on " + dest->string(), st.text_span));
+                }
+                off += static_cast<std::size_t>(n);
+            }
+            const bool synced = ::fsync(fd) == 0;
+            ::close(fd);
+            if (!synced) return std::unexpected(fail("IO", "fsync failed on " + dest->string(), st.text_span));
+            digest = sha256_hex(body);
+            bytes = body.size();
+        } else {
+            source = "branch";
+            auto r = exp->save(st.name, *dest);
+            if (!r) return std::unexpected(branch_failure(r.error(), st.text_span));
+            digest = r->digest;
+            std::error_code ec;
+            bytes = std::filesystem::file_size(*dest, ec);
+        }
+        w.key("kind"); w.value("saved");
+        w.key("source"); w.value(source);
+        w.key("name"); w.value(st.name);
+        w.key("path"); w.value(dest->string());
+        w.key("digest"); w.value("sha256:" + digest);
+        w.key("bytes"); w.value(bytes);
+        x.text << "  saved " << source << " " << st.name << " to " << dest->string() << "\n";
+        break;
+    }
+    default: return std::unexpected(fail("UNSUPPORTED", "not a branch statement", st.span, "plan"));
+    }
+    w.end_object();
+    x.result = w.take();
+    return {};
+}
+
+// ============================================================================
+// One statement
+// ============================================================================
+
+Outcome Session::Impl::execute(const Checked& c, std::size_t index) {
+    Outcome out;
+    out.statement = index;
+    out.operation_id = next_op();
+    const std::string at = opt.clock();
+    Exec x(c);
+    x.branch = exp->active();
+    x.control = core::OpControl::with_deadline_ms(opt.deadline_ms, opt.stop);
+    const Statement& st = c.statement;
+    const bool query = st.kind == Kind::Query || st.kind == Kind::Explain;
+    if (query) x.o = &*st.operation;
+    std::expected<void, Failure> r;
+    try {
+        r = query ? run_query(x) : run_branch_op(x);
+    } catch (const std::exception& e) {
+        r = std::unexpected(fail("NUMERICAL", std::string("internal failure: ") + e.what()));
+    }
+    // Context after the statement: a branch operation reports the head it made.
+    const std::string branch = query ? x.branch : exp->active();
+    const std::string context = context_json(branch, x.view, recipe_of(c), at);
+    if (!r) {
+        const Failure& f = r.error();
+        out.status = "ERROR";
+        out.kind = "error";
+        out.code = f.code;
+        out.exit_code = exit_code_for(f.code);
+        out.json = envelope(out.operation_id, "ERROR", context, x.warnings, error_json(f));
+        out.text = "error[" + f.code + "] " + f.stage + ": " + f.message;
+        return out;
+    }
+    std::string result = x.result;
+    if (st.kind == Kind::Explain) {
+        JsonWriter w;
+        w.begin_object();
+        w.key("kind"); w.value("explain");
+        w.key("statement"); w.value(normalize(st));
+        w.key("plan");
+        w.begin_object();
+        w.key("operation"); w.value(op_name(x.o->op));
+        w.key("branch"); w.value(x.branch);
+        w.key("view"); w.value(x.view);
+        w.key("effect"); w.value(c.effect);
+        w.key("options");
+        w.begin_object();
+        for (const auto& [name, rv] : c.options) {
+            w.key(name);
+            switch (rv.type) {
+            case OptType::UInt: w.value(rv.uint); break;
+            case OptType::Number: w.value(rv.number); break;
+            case OptType::Bool: w.value(rv.boolean); break;
+            case OptType::List:
+                w.begin_array();
+                for (const auto& v : rv.list) w.value(v);
+                w.end_array();
+                break;
+            default: w.value(rv.text); break;
+            }
+        }
+        w.end_object();
+        w.end_object();
+        w.key("trail");
+        w.begin_array();
+        if (x.trail.empty()) x.trail.push_back("no decisions beyond the statement itself");
+        for (const auto& t : x.trail) w.value(t);
+        w.end_array();
+        w.key("result"); w.raw(result);
+        w.end_object();
+        result = w.take();
+        std::ostringstream t;
+        t << "  plan: " << op_name(x.o->op) << " on " << x.branch << " (" << x.view << ")\n";
+        for (const auto& line : x.trail) t << "  - " << line << "\n";
+        x.text.str(t.str() + x.text.str());
+        x.out.variant = "explain";
+    }
+    out.status = x.status;
+    out.kind = x.out.variant;
+    out.exit_code = x.status == "PARTIAL" ? 5 : 0;
+    out.json = envelope(out.operation_id, x.status, context, x.warnings, result);
+    std::string head = normalize(st) + "  [" + x.status + (x.warnings.empty() ? "" : ": " + x.warnings.front()) + "]\n";
+    out.text = head + x.text.str();
+    if (!out.text.empty() && out.text.back() == '\n') out.text.pop_back();
+    // Retain: named results are immutable; the latest of each kind per branch.
+    if (query) {
+        auto stored = std::make_shared<Stored>(std::move(x.out));
+        stored->name = st.alias;
+        stored->kind = c.result_kind;
+        stored->branch = x.branch;
+        stored->head = head_of(x.branch);
+        stored->envelope = out.json;
+        if (st.kind == Kind::Query) latest[{x.branch, c.result_kind}] = stored;
+        if (!st.alias.empty()) named.emplace(st.alias, std::move(stored));
+    }
+    return out;
+}
+
+// ============================================================================
+// Session
+// ============================================================================
+
+Session::Session(ArenaSession& session, SessionOptions options)
+    : impl_(std::make_unique<Impl>(session, std::move(options))) {}
+
+Session::~Session() = default;
+
+const systems::Experiment& Session::experiment() const { return *impl_->exp; }
+
+Environment Session::environment() const {
+    Environment env;
+    env.active = impl_->exp->active();
+    env.branches.clear();
+    for (const auto& b : impl_->exp->branches()) env.branches.insert(b.name);
+    for (const auto& [name, st] : impl_->named) env.results[name] = st->kind;
+    env.save_root = impl_->opt.save_root;
+    return env;
+}
+
+std::string Session::result_json(std::string_view name) const {
+    const auto it = impl_->named.find(name);
+    return it == impl_->named.end() ? std::string() : it->second->envelope;
+}
+
+RunReport Session::run(std::string_view text, bool script_mode) {
+    RunReport rep;
+    const auto checked = check(text, script_mode, environment(), impl_->opt.limits);
+    if (checked.error) {
+        const Diagnostic& d = *checked.error;
+        Outcome o;
+        o.statement = d.statement;
+        o.operation_id = impl_->next_op();
+        o.status = "ERROR";
+        o.kind = "error";
+        o.code = d.code;
+        o.exit_code = exit_code_for(d.code);
+        Failure f{.code = d.code, .stage = d.stage, .message = d.message, .span = d.span};
+        // Nothing was pinned: the context is null before execution.
+        o.json = Impl::envelope(o.operation_id, "ERROR", {}, {}, Impl::error_json(f));
+        o.text = "error[" + d.code + "] " + d.stage + ": " + d.message;
+        o.diagnostic = d;
+        rep.outcomes.push_back(std::move(o));
+        rep.complete = false;
+        return rep;
+    }
+    rep.statements = checked.statements.size();
+    for (std::size_t i = 0; i < checked.statements.size(); ++i) {
+        auto o = impl_->execute(checked.statements[i], i);
+        const bool failed = o.status == "ERROR";
+        rep.outcomes.push_back(std::move(o));
+        if (failed) {
+            rep.complete = false;
+            break;  // CQL-01: stop at the first error; earlier statements stay done
+        }
+    }
+    return rep;
+}
+
+}  // namespace apeiron::query::cql2

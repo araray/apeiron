@@ -450,7 +450,7 @@ std::expected<void, std::string> ProposalStore::append_line(const std::string& l
     return {};
 }
 
-std::expected<std::string, std::string> ProposalStore::record_set(ProposalSet set, bool* existed) {
+void ProposalStore::prepare_set(ProposalSet& set) const {
     // Negative decisions: a pair rejected under the same lineage is held
     // back; with a new lineage it is proposed again and names the prior.
     std::vector<Proposal> kept;
@@ -485,6 +485,10 @@ std::expected<std::string, std::string> ProposalStore::record_set(ProposalSet se
     set.digest = proposal_set_digest(set);
     set.id = short_id(set.digest);
     for (auto& p : set.proposals) p.id = set.id + "/" + std::to_string(p.rank);
+}
+
+std::expected<std::string, std::string> ProposalStore::record_set(ProposalSet set, bool* existed) {
+    prepare_set(set);
     if (find_set(set.id)) {
         if (existed) *existed = true;
         return set.id;
@@ -767,11 +771,7 @@ std::string projection_digest(const ArenaSession& s) {
     return core::to_hex(d.finish());
 }
 
-std::expected<ProposeReport, std::string> propose(const ArenaSession& s, const ProposeOptions& opt) {
-    StoreLock lock(s);
-    if (!lock.error().empty()) return std::unexpected(lock.error());
-    auto store = load_proposals(s);
-    if (!store) return std::unexpected("proposal store unusable: " + store.error());
+std::expected<ProposalSet, std::string> score_proposal_set(const ArenaSession& s, const ProposeOptions& opt) {
     const core::Graph& g = baseline_of(s);
     LinkScoreConfig cfg = opt.score;
     cfg.evidence_only = true;  // a prediction reads B, never a hypothesis
@@ -816,6 +816,7 @@ std::expected<ProposeReport, std::string> propose(const ArenaSession& s, const P
                 }
                 refs.push_back(*rr);
             }
+            if (!ok) break;
             if (refs.front().entity != p.a.entity) std::reverse(refs.begin(), refs.end());
             p.witnesses.push_back(std::move(refs));
         }
@@ -836,8 +837,18 @@ std::expected<ProposeReport, std::string> propose(const ArenaSession& s, const P
         p.unknown_witnesses = static_cast<uint32_t>(unknown.size());
         set.proposals.push_back(std::move(p));
     }
+    return set;
+}
+
+std::expected<ProposeReport, std::string> propose(const ArenaSession& s, const ProposeOptions& opt) {
+    StoreLock lock(s);
+    if (!lock.error().empty()) return std::unexpected(lock.error());
+    auto store = load_proposals(s);
+    if (!store) return std::unexpected("proposal store unusable: " + store.error());
+    auto set = score_proposal_set(s, opt);
+    if (!set) return std::unexpected(set.error());
     ProposeReport rep;
-    auto id = store->record_set(std::move(set), &rep.existed);
+    auto id = store->record_set(std::move(*set), &rep.existed);
     if (!id) return std::unexpected(id.error());
     rep.set_id = *id;
     rep.store = std::move(*store);

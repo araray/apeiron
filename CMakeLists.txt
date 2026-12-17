@@ -390,6 +390,7 @@ add_library(apeiron_core_obj OBJECT
     src/query/Parser.cpp
     src/query/Cql2Parser.cpp
     src/query/Cql2Check.cpp
+    src/query/Cql2Session.cpp
     src/query/Executor.cpp
 
     # v0.9.0: Audit remediation — shared init helper, background automata
@@ -668,6 +669,7 @@ if(BUILD_TESTING)
         tests/test_proposals.cpp
         tests/test_branches.cpp
         tests/test_cql2.cpp
+        tests/test_cql2_session.cpp
         # T2-09: shell REPL (escape routing, history, NL hook, completion)
         tests/test_shell.cpp
         # T2-12: JSON output / export / info introspection tests
