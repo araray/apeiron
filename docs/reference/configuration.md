@@ -141,7 +141,17 @@ The signals recorded now:
 - `aprn_flow_failures_total`, a counter by `reason`: a flow that did not settle (`not_converged`, `numerical_failure`, `route_disconnected` or `stopped`).
 - `aprn_topology_stops_total`, a counter by `reason` and `mode` (`h0` or `h1`): a persistence report short of complete.
 
-The catalogue also holds `aprn_candidates_total`, `aprn_pinned_bytes`, `aprn_projection_build_seconds` and `aprn_publish_total`. Nothing records these yet.
+- `aprn_candidates_total`, a counter by `stage` and `disposition`, tracing where each `SEARCH` candidate goes:
+  - in the `dense` stage, what the index `retrieved`, split into `kept`, `deleted`, `masked` (hidden on this branch), `duplicate` and `over_limit`;
+  - in the `lexical` stage, what BM25 `retrieved`;
+  - in the `result` stage, what was `returned` and what `k` `cut`.
+- `aprn_pinned_bytes`, a gauge by `owner` (`pinned_view`): the estimated bytes of pinned read views still alive, including old ones a slow consumer still holds.
+- `aprn_projection_build_seconds`, a histogram by `recipe`: link-scoring projections `evidence` or `all_relations` (with `_excluding` when passages or relations are excluded), and the legacy engine's `legacy_evidence` or `legacy_all_relations`.
+- `aprn_publish_total`, a counter by `outcome` for every collection publication:
+  - `confirmed`;
+  - `uncertain`, when the commit may not have reached the disk;
+  - `no_change`, when the operation was already published;
+  - `rejected`.
 
 Label values are short identifiers: letters, digits, `_`, `-` and `.`, at most 40 characters, with at least one letter. A record whose labels break this rule, or that names a signal or label outside the catalogue, is dropped. So no individual row, node, query or path can become a label. Lines are only appended, so one file can collect several runs.
 
