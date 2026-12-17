@@ -8,6 +8,7 @@
 //
 // ============================================================================
 
+#include "apeiron/core/Metrics.hpp"
 #include "apeiron/BuildInfo.hpp"
 #include "apeiron/ConfigKeys.hpp"
 #include "apeiron/util/Json.hpp"
@@ -86,6 +87,23 @@ std::string find_config_path(const std::string& explicit_path = {}) {
 
 /// Load configuration from TOML file + environment variables + defaults.
 /// Environment variables use the APRN_ prefix (e.g. APRN_ARENA_SIZE_MB).
+// Operational signals: with observability.metrics_path set, the process's
+// metrics are appended there as JSON Lines when it exits (once, however
+// many times the configuration is loaded).
+std::string g_metrics_path;
+void arm_metrics_sink(const confy::Config &cfg) {
+  if (!cfg.contains("observability.metrics_path")) return;
+  const auto &v = cfg.get("observability.metrics_path");
+  if (!v.is_string() || v.get<std::string>().empty()) return;
+  const bool first = g_metrics_path.empty();
+  g_metrics_path = v.get<std::string>();
+  if (first)
+    std::atexit([] {
+      if (!apeiron::core::write_metrics_jsonl(g_metrics_path))
+        std::fprintf(stderr, "warning: cannot append metrics to %s\n", g_metrics_path.c_str());
+    });
+}
+
 confy::Config load_config(const std::string& config_path = {}) {
   confy::LoadOptions cfg_opts;
 
@@ -107,6 +125,8 @@ confy::Config load_config(const std::string& config_path = {}) {
       {"dbscan", {{"auto_epsilon_k", 5}, {"auto_epsilon_percentile", 0.9}}},
       // T2-16: plugin autoload (both keys empty = no autoload)
       {"plugins", {{"directory", ""}, {"libraries", confy::Value::array()}}},
+      // Operational signals: a JSON Lines file appended at exit ("" = off).
+      {"observability", {{"metrics_path", ""}}},
   };
 
   // Wire the TOML file if it exists
@@ -119,7 +139,9 @@ confy::Config load_config(const std::string& config_path = {}) {
   cfg_opts.prefix = "APRN";
   cfg_opts.load_dotenv_file = false;
 
-  return confy::Config::load(cfg_opts);
+  confy::Config cfg = confy::Config::load(cfg_opts);
+  arm_metrics_sink(cfg);
+  return cfg;
 }
 
 void print_version() {

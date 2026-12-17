@@ -8,6 +8,7 @@
 //
 // ============================================================================
 
+#include "apeiron/core/Metrics.hpp"
 #include "apeiron/systems/Proposals.hpp"
 
 #include "apeiron/ArenaSession.hpp"
@@ -554,12 +555,20 @@ std::expected<std::string, std::string> ProposalStore::record_set(ProposalSet se
 
 std::expected<Decision, std::string> ProposalStore::decide(std::string_view proposal_id,
                                                            const Transition& t) {
+    // Operational signal aprn_proposal_decisions_total: every call counts
+    // once, by outcome — the state reached, a duplicate operation, a stale
+    // revision, or refused (any other refusal).
+    struct Outcome {
+        const char* reason = "refused";
+        ~Outcome() { (void)core::metric_count("aprn_proposal_decisions_total", {{"reason", reason}}); }
+    } outcome;
     if (!t.op_id.empty()) {
         const auto it = op_index_.find(t.op_id);
         if (it != op_index_.end()) {
             const Proposal* p = find(it->second);
             for (const auto& d : p->history) {
                 if (d.op_id != t.op_id) continue;
+                outcome.reason = "duplicate";
                 if (it->second == proposal_id && d.to == t.to) return d;  // a retry
                 return std::unexpected("op_id " + t.op_id + " already recorded " +
                                        proposal_state_name(d.to) + " for " + it->second +
@@ -572,6 +581,7 @@ std::expected<Decision, std::string> ProposalStore::decide(std::string_view prop
     const std::string now = t.now.empty() ? utc_now() : t.now;
     const ProposalState from = effective_state(*p, now);
     if (t.expected_revision && *t.expected_revision != p->revision) {
+        outcome.reason = "stale";
         return std::unexpected("stale revision: " + p->id + " is at revision " +
                                std::to_string(p->revision) + ", not " +
                                std::to_string(*t.expected_revision) + "; read it again");
@@ -610,6 +620,7 @@ std::expected<Decision, std::string> ProposalStore::decide(std::string_view prop
     p->revision = d.revision;
     if (!d.op_id.empty()) op_index_[d.op_id] = p->id;
     p->history.push_back(d);
+    outcome.reason = proposal_state_name(d.to);
     return d;
 }
 

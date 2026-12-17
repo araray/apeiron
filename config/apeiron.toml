@@ -87,6 +87,11 @@ auto_epsilon_percentile = 0.9 # Percentile of sorted k-distances to use [0,1]
 directory = ""                # Drop-in folder: every *.so inside, by file name
 libraries = []                # Explicit .so paths, loaded before the folder scan
 
+[observability]
+# Operational signals (query time, proposal decisions, flow failures,
+# topology stops ...) appended as JSON Lines when `aprn` exits. "" = off.
+metrics_path = ""
+
 [ipc]
 # Engine side of the aprn-viz live view. Read by `aprn tui -f ARENA` only;
 # aprn-viz takes the socket path from --connect and never reads this section.

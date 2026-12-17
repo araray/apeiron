@@ -15,6 +15,7 @@
 //
 // ============================================================================
 
+#include "apeiron/core/Metrics.hpp"
 #include "apeiron/systems/PersistentHomology.hpp"
 #include "apeiron/core/SimdVec.hpp"
 
@@ -599,7 +600,29 @@ const char* homology_status_name(HomologyStatus s) noexcept {
     return "unknown";
 }
 
+namespace {
+PersistenceReport persistence_report_unmetered(
+    const std::function<float(uint32_t, uint32_t)>& distance_fn,
+    uint32_t n,
+    const HomologyConfig& config);
+}  // namespace
+
 PersistenceReport compute_persistence_report(
+    const std::function<float(uint32_t, uint32_t)>& distance_fn,
+    uint32_t n,
+    const HomologyConfig& config) {
+    PersistenceReport rep = persistence_report_unmetered(distance_fn, n, config);
+    // Operational signal aprn_topology_stops_total: a report short of
+    // complete, by status and by the dimensions asked for.
+    if (rep.status != HomologyStatus::Complete)
+        (void)core::metric_count("aprn_topology_stops_total",
+                                 {{"reason", homology_status_name(rep.status)},
+                                  {"mode", config.max_dimension == 0 ? "h0" : "h1"}});
+    return rep;
+}
+
+namespace {
+PersistenceReport persistence_report_unmetered(
     const std::function<float(uint32_t, uint32_t)>& distance_fn,
     uint32_t n,
     const HomologyConfig& config) {
@@ -710,6 +733,7 @@ PersistenceReport compute_persistence_report(
     });
     return rep;
 }
+}  // namespace
 
 std::vector<PersistenceInterval> compute_persistence(
     const std::function<float(uint32_t, uint32_t)>& distance_fn,

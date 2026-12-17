@@ -15,6 +15,7 @@
 //
 // ============================================================================
 
+#include "apeiron/core/Metrics.hpp"
 #include "apeiron/systems/PhysarumSolver.hpp"
 
 #include <algorithm>
@@ -181,10 +182,23 @@ bool solve_pressures(const Component& c, const std::vector<double>& g,
 
 PhysarumSolver::PhysarumSolver(const PhysarumConfig& config) : config_(config) {}
 
+namespace {
+// Operational signal aprn_flow_failures_total: a flow that did not settle
+// (not converged, numerically failed, no forward route, stopped). Found,
+// identical, no path, invalid input and a work limit are not failures of
+// the flow itself.
+void count_flow_failure(PathStatus s) {
+    if (s == PathStatus::NotConverged || s == PathStatus::NumericalFailure ||
+        s == PathStatus::RouteDisconnected || s == PathStatus::Stopped)
+        (void)core::metric_count("aprn_flow_failures_total", {{"reason", path_status_name(s)}});
+}
+}  // namespace
+
 PhysarumResult PhysarumSolver::solve(const core::Graph& graph, uint32_t source,
                                      uint32_t sink,
                                      core::EventLog* event_log) const {
     PhysarumResult r = solve_impl(graph, {source}, sink);
+    count_flow_failure(r.status);
     if (event_log &&
         (r.status == PathStatus::Found || r.status == PathStatus::NoPath)) {
         event_log->record(core::EventType::PhysarumSolveCompleted, source, sink,
@@ -196,7 +210,9 @@ PhysarumResult PhysarumSolver::solve(const core::Graph& graph, uint32_t source,
 PhysarumResult PhysarumSolver::solve_multi(const core::Graph& graph,
                                            const std::vector<uint32_t>& sources,
                                            uint32_t sink) const {
-    return solve_impl(graph, sources, sink);
+    PhysarumResult r = solve_impl(graph, sources, sink);
+    count_flow_failure(r.status);
+    return r;
 }
 
 PhysarumResult PhysarumSolver::solve_impl(const core::Graph& graph,

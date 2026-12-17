@@ -3,6 +3,7 @@
 // Apeiron — CQL Executor Implementation
 // ============================================================================
 
+#include "apeiron/core/Metrics.hpp"
 #include "apeiron/query/Executor.hpp"
 #include "apeiron/query/Lexer.hpp"
 #include "apeiron/query/Parser.hpp"
@@ -18,6 +19,7 @@
 #include "apeiron/util/Json.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <bit>
 #include <charconv>
 #include <filesystem>
@@ -1633,11 +1635,19 @@ QueryResult Executor::execute(const Statement& stmt) {
     if (ctx_.prepare) ctx_.prepare(stmt);
     const uint64_t generation = ctx_.generation ? ctx_.generation() : 0;
     const uint64_t operation = ++operations_;
+    const auto t0 = std::chrono::steady_clock::now();
     QueryResult result = execute_admitted(stmt);
     result.generation = generation;
     result.arena = ctx_.arena_id;
     if (result.success) cap_returned_rows(result);
     classify(result, operation);
+    // Operational signal aprn_query_seconds: the statement's first keyword.
+    std::string op = dump_ast(stmt);
+    op = op.substr(0, op.find(' '));
+    for (char& ch : op) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    (void)core::metric_observe(
+        "aprn_query_seconds", {{"operation", op}, {"mode", "cql1"}, {"status", status_name(result.status)}},
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     return result;
 }
 

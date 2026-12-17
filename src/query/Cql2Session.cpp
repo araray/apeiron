@@ -3,6 +3,7 @@
 // Executing CQL dialect 2 (see include/apeiron/query/Cql2Session.hpp).
 // ============================================================================
 
+#include "apeiron/core/Metrics.hpp"
 #include "apeiron/query/Cql2Session.hpp"
 
 #include "apeiron/ArenaSession.hpp"
@@ -33,6 +34,7 @@
 #include "apeiron/util/Json.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <array>
 #include <limits>
 #include <queue>
@@ -4556,7 +4558,20 @@ RunReport Session::run(std::string_view text, bool script_mode) {
     }
     rep.statements = checked.statements.size();
     for (std::size_t i = 0; i < checked.statements.size(); ++i) {
+        // Operational signal aprn_query_seconds: the operation keyword (a
+        // query's operation, else the statement kind), lowercase.
+        const Statement& st = checked.statements[i].statement;
+        std::string op = (st.kind == Kind::Query || st.kind == Kind::Explain) && st.operation
+                             ? op_name(st.operation->op)
+                             : kind_name(st.kind);
+        if (st.kind == Kind::Explain) op = "explain_" + op;
+        for (char& ch : op) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        const auto t0 = std::chrono::steady_clock::now();
         auto o = impl_->execute(checked.statements[i], i);
+        std::string status = o.status;
+        for (char& ch : status) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        (void)core::metric_observe("aprn_query_seconds", {{"operation", op}, {"mode", "cql2"}, {"status", status}},
+                                   std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         const bool failed = o.status == "ERROR";
         rep.outcomes.push_back(std::move(o));
         if (failed) {

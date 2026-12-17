@@ -57,7 +57,7 @@ const std::vector<std::string_view>& known_config_keys()
             "ingest.embedding_provider", "ingest.embedding_file", "ingest.embedding_dim",
             "ingest.graph_k", "ingest.threads",
             "dbscan.auto_epsilon_k", "dbscan.auto_epsilon_percentile",
-            "plugins.directory", "plugins.libraries",
+            "plugins.directory", "plugins.libraries", "observability.metrics_path",
             "ipc.enabled", "ipc.socket_path", "ipc.max_clients", "ipc.buffer_size_kb",
             "ipc.heartbeat_interval_ms",
             "viz.backend", "viz.window_width", "viz.window_height", "viz.target_fps", "viz.theme",
