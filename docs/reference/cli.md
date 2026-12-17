@@ -164,16 +164,24 @@ With `--json`, the index preamble is suppressed and each query row prints one co
 - connected components and the largest one;
 - the isolate fraction (no arcs in or out);
 - degree quantiles, and the share of arcs held by the top 1% of nodes;
-- edge-length quantiles.
+- edge-length quantiles, and component-size quantiles;
+- the duplicate fraction: rows with a zero-length visible arc to another row, and the count of zero-length edges;
+- the proposal share: logical edges whose visible relation is a proposal (`Hallucinated`), null without edges;
+- the reciprocal neighbor rate, over the sampled `random` rows: of each row's exact `-k` nearest, the share that list the row among their own exact `-k` nearest;
+- source-family diversity, from the [lineage companion](../guides/ingestion.md#trace-passages-to-their-sources):
+  - distinct evidence families per known row;
+  - the unknown rows;
+  - the number of families the largest component spans.
 
 The row part compares each sampled node's geometric row with its exact `-k` nearest other entities (default 10). The row is the node's HNSW relations, visible or suppressed. For each stratum the report gives mean and minimum recall, mean Jaccard, and the worst row as a witness. Up to `--samples` rows are drawn per stratum (default 50) with `--seed` (default 1), so a report repeats exactly. The strata are:
 
 - `random`: every row;
 - `high_degree`: the top tenth by degree;
 - `low_density`: the top tenth by the row's longest geometric edge;
-- `newly_ingested`: the top tenth by entity ID.
+- `newly_ingested`: the top tenth by entity ID;
+- `family`: one row per evidence family, the lowest node of each, which resamples at the document-family level. It needs the lineage companion; without it the report says family resampling is unavailable.
 
-`multilingual` is reported as unavailable because the arena records no language per row. Resampling by document family is reported as unavailable because no family IDs are stored.
+`multilingual` is reported as unavailable because the arena records no language per row.
 
 The comparison part rebuilds the geometric graph the way ingestion builds it, each node's `--graph-k` nearest with the node itself counted (default `ingest.graph_k`, 10), but from exact search, on the same nodes. It then compares what an analysis would conclude from each graph:
 
