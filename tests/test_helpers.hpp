@@ -53,7 +53,7 @@ private:
         std::error_code ec;
         std::filesystem::remove(p, ec);
         for (const char* side : {".lineage.jsonl", ".lock", ".projection", ".proposals.jsonl", ".assertions.jsonl",
-                                 ".log", ".history", ".journal", ".map.jsonl", ".export.csv", ".tmp"})
+                                 ".log", ".history", ".journal", ".map.jsonl", ".export.csv", ".tmp", ".migrating"})
             std::filesystem::remove(p.string() + side, ec);
         std::filesystem::remove_all(p.string() + ".projections", ec);
     }

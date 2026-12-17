@@ -306,3 +306,76 @@ TEST(Migrate, TheMigrateCommandDryRunsMigratesAndRefuses) {
     EXPECT_EQ(apeiron::test::run_aprn("migrate " + s).first, 1);
 }
 #endif
+
+// T06 (STO-01/02/03): at every failed migration checkpoint the old arena
+// stays byte for byte as it was and nothing takes the destination's name.
+// The image is written and checked as DEST.migrating; a process that dies
+// after writing it leaves only that file, never an unchecked DEST, and the
+// next run refuses until it is removed.
+TEST(Migrate, EveryFailedCheckpointKeepsTheOldFileAndNamesNothing) {
+    TempFile src(".aprn");
+    create_arena(src, 8);
+    const std::string before = slurp(src.path());
+    TempFile slot(".aprn");
+    std::filesystem::remove(slot.path());
+    const std::filesystem::path staged = slot.string() + ".migrating";
+
+    // Damaged after writing: the comparison fails, the staging file goes.
+    systems::MigrateOptions damage;
+    damage.after_write = [](const std::filesystem::path& p) {
+        std::fstream io(p, std::ios::binary | std::ios::in | std::ios::out);
+        io.seekp(0, std::ios::end);
+        const auto end = static_cast<std::streamoff>(io.tellp());
+        io.seekg(end - 1);
+        const char c = static_cast<char>(io.get());
+        io.seekp(end - 1);
+        io.put(static_cast<char>(c ^ 1));
+    };
+    auto r = systems::migrate_v2(src.path(), slot.path(), damage);
+    ASSERT_TRUE(r.has_value()) << r.error();
+    EXPECT_FALSE(r->ok());
+    EXPECT_FALSE(std::filesystem::exists(slot.path()));
+    EXPECT_FALSE(std::filesystem::exists(staged));
+    EXPECT_EQ(slurp(src.path()), before);
+
+    // A process that dies between writing and checking.
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        systems::MigrateOptions die;
+        die.after_write = [](const std::filesystem::path&) { ::_exit(42); };
+        (void)systems::migrate_v2(src.path(), slot.path(), die);
+        ::_exit(0);
+    }
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    ASSERT_TRUE(WIFEXITED(status));
+    ASSERT_EQ(WEXITSTATUS(status), 42) << "the child did not reach the write";
+    EXPECT_FALSE(std::filesystem::exists(slot.path())) << "an unchecked image took the destination's name";
+    EXPECT_TRUE(std::filesystem::exists(staged));
+    EXPECT_EQ(slurp(src.path()), before);
+    auto refused = systems::migrate_v2(src.path(), slot.path());
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_NE(refused.error().find("was interrupted"), std::string::npos) << refused.error();
+
+    // Removed, the next run succeeds and leaves no staging file.
+    std::filesystem::remove(staged);
+    r = systems::migrate_v2(src.path(), slot.path());
+    ASSERT_TRUE(r.has_value()) << r.error();
+    EXPECT_TRUE(r->ok()) << (r->problems.empty() ? "" : r->problems.front());
+    EXPECT_TRUE(std::filesystem::exists(slot.path()));
+    EXPECT_FALSE(std::filesystem::exists(staged));
+    EXPECT_TRUE(v2::verify_file(slot.path(), v2::Level::Full).ok);
+    EXPECT_EQ(slurp(src.path()), before);
+
+    // A destination that appears while the image is checked is not replaced.
+    TempFile late(".aprn");
+    std::filesystem::remove(late.path());
+    systems::MigrateOptions race;
+    race.after_write = [&late](const std::filesystem::path&) { std::ofstream(late.path()) << "someone else"; };
+    r = systems::migrate_v2(src.path(), late.path(), race);
+    ASSERT_TRUE(r.has_value()) << r.error();
+    EXPECT_FALSE(r->ok());
+    EXPECT_EQ(slurp(late.path()), "someone else");
+    EXPECT_FALSE(std::filesystem::exists(late.string() + ".migrating"));
+    EXPECT_EQ(slurp(src.path()), before);
+}
