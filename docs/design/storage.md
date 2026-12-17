@@ -175,6 +175,63 @@ The 16-byte [TopologyComponent](../../include/apeiron/components/Components.hpp)
 
 The CLI's `init` attempts upfront registration. A writable session can register on demand. A read-only session can read an existing column. The full Mapper graph, barcodes and predicted links do not fit in these four fields.
 
+## Format 2: the sealed snapshot (reader and verifier)
+
+Format 2 is the portable sealed snapshot of spec v1.1 Part 05 ("Format 2 · proposed byte contract"). Following the S3 order, the reader and verifier exist before any writer: [FormatV2](../../include/apeiron/core/FormatV2.hpp) verifies a file image, and [`aprn verify`](../reference/cli.md#verify) runs it.
+
+Every integer is unsigned little-endian and is read with bounded decoders, never struct casts. Every offset and length is checked, with overflow-checked arithmetic, before a slice is taken.
+
+The file has three parts, in this order:
+
+1. **Header.** 4,096 bytes:
+   - the magic `41 50 52 4e 32 0d 0a 1a`;
+   - the major and minor version, the header size and the exact sealed length;
+   - the generation ordinal;
+   - the manifest and directory SHA-256s;
+   - the directory offset, the entry count and stride, and the required and optional feature masks;
+   - a header SHA-256 computed with its own bytes zeroed. Bytes 160 to 4,095 are zero.
+2. **Directory.** 96-byte entries: type, version, flags (bit 0 marks a required section), section id, offset, stored and raw lengths, row count, stride, alignment and SHA-256.
+3. **Sections.** Each starts on a 64-byte boundary.
+
+**What is refused (STO-02).** The verifier refuses:
+
+- the wrong magic, an unknown major version, or a header size other than 4,096;
+- a sealed length that differs from the file's size, or a header or directory checksum mismatch;
+- nonzero reserved bytes or flag bits;
+- an unknown required feature, or a required section of an unknown type;
+- a directory that is out of bounds, has an entry stride other than 96, or is not in ascending section-id order;
+- a duplicate section id;
+- a zero or non-power-of-two alignment, or an unaligned offset;
+- stored and raw lengths that differ (2.0 has no codecs);
+- a section outside the section area, or overlapping another section or the directory;
+- a row count times stride that does not equal the section length;
+- any number of manifest or passage sections other than exactly one.
+
+A newer minor version verifies as read-only. An optional section of an unknown type is reported as `skipped`. An optional accelerator or report (ANN index, graph projection, analysis artifact, lexical postings) that fails its checksum is reported as `quarantined`; the file still verifies.
+
+**The manifest.** The spec leaves its schema open. This build reads `aprn.manifest/2.0`: canonical UTF-8 JSON, meaning the compact serialization with sorted keys. Both the header and the entry carry its SHA-256. It names sections by id:
+
+```json
+{"format":"aprn/2.0",
+ "passages":{"rows":N,"section":ID},
+ "profiles":[{"dimension":D,"id":"P","metric":"cosine","row_map":{"section":ID},"vectors":{"rows":V,"section":ID}}],
+ "sources":{"rows":M,"schema":"aprn.source/1","section":ID},
+ "text":{"section":ID}}
+```
+
+`text` and `sources` may be null. Other members, such as build inputs, are kept and not interpreted.
+
+Every reference must name a section of the right type, with matching row counts. A vector section's stride is 4 × dimension, and a row map has 8-byte entries, one per passage. Every text, source, vector and row-map section must be referenced, and no section can serve two roles.
+
+**Levels.** Lazy verification checks the header, the directory, every entry's bounds and the manifest with its references. Full verification also hashes every section and checks every record:
+
+- **Passage rows.** Rows are ordered by passage digest; equal digests are allowed, for two revisions of one sentence. Only flag bit 0 (absent text) may be set. Absent text has offset `UINT64_MAX` and length 0. Present text lies inside the text section, counted from the section start, and is valid UTF-8. Source ordinals are in range or `UINT64_MAX`.
+- **Source records.** One canonical JSON object per LF-terminated line, as many lines as the directory says.
+- **Vectors.** Finite values only.
+- **Row maps.** Each entry is in range or `UINT64_MAX`, and every vector row resolves to exactly one passage.
+
+The result lists the sections whose bytes were checked. A lazy run checks only the manifest.
+
 ## Compatibility checks
 
 When changing the format, review [layout tests](../../tests/test_superblock.cpp), [session reopen tests](../../tests/test_arena_session.cpp), [topology tests](../../tests/test_topology_persistence.cpp) and the [Python offset reader](../../bindings/python/apeiron_native/ctypes_api/_layout.py) together. Test fresh files and a preserved prior-version fixture. Verify read-only reopen, exact vector bytes, snippets and ID translation before changing the format version or offsets.

@@ -13,6 +13,7 @@ Use `./build/bin/aprn` from the project root or put `build/bin` on `PATH`. Run `
 | `cite PATH ENTITY...` | Read | Source stream, byte range and passage key per entity |
 | `resize PATH SIZE_MIB` | Write | Grown, or safely refused, blob heap in place |
 | `compact SRC DST` | Writes DST only | A new dense arena and an old-to-new map; SRC unchanged |
+| `verify FILE` | Read | A format 2 snapshot verified, lazily or in full |
 | `query PATH MATRIX` | Read | IDs and distances per query row; `--json` for NDJSON |
 | `recall PATH` | Read | Index recall@k against exact search, per beam |
 | `graph info PATH` / `graph build PATH` | Read / Write | The stored graph's source and counts; a derived k-NN graph committed on request |
@@ -339,6 +340,26 @@ aprn resize PATH SIZE_MIB
 ```
 
 Grows or shrinks an existing arena to a whole number of MiB. Only the blob heap and the backup superblock page move; entity capacity, the bitmask, registry, dense columns and the graph region keep their offsets, so every persisted pointer stays valid. Shrinking is refused when it would clip used blob data, the backup page or any fixed region. Because fixed regions scale with the entity capacity fixed at creation, a dense arena cannot shrink as far as a sparse one. The backup page relocates to the new file tail through the copy-on-write protocol, so a crash mid-resize still leaves a consistent, openable arena. See [storage](../design/storage.md#superblock) for that protocol. Objects holding raw pointers into the arena must be re-created after a resize; the CLI opens a fresh session per command and is unaffected.
+
+## verify
+
+```text
+aprn verify FILE [--full] [--json]
+```
+
+Verifies a format 2 sealed snapshot ([format 2](../design/storage.md#format-2-the-sealed-snapshot-reader-and-verifier), spec STO-02). The default lazy level checks the header, the directory, every section's bounds and the manifest with its references. It reads no other section, and the report says how many sections it checked. `--full` hashes every section and checks every record and cross-reference.
+
+The text output lists:
+
+- the version (a newer minor version reads as read-only);
+- the generation;
+- the section count;
+- `verified` or `FAILED` with the level;
+- one line per diagnostic: `error`, `skipped` (an optional section of an unknown type) or `quarantined` (an optional accelerator that failed its checksum).
+
+`--json` prints `aprn.verify/1`: `ok`, `level`, `major`, `minor`, `read_only`, `generation`, `file_length`, `sections`, `checked` and `diagnostics`.
+
+A format 1 arena is not a format 2 snapshot. It is reported as such (use [`doctor`](#doctor)) and exits 2. Exit status: 0 when the file verifies, 2 when it does not, 1 on usage errors or an unreadable file.
 
 ## compact
 
