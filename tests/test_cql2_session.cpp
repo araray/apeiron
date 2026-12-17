@@ -1565,3 +1565,101 @@ TEST_F(Cql2Ring, CommunityExportsTheObjectiveAndSaysWhenItIsUndefined) {
     EXPECT_TRUE(has(evens, "NO_RELATIONS: ")) << evens;
     expect_contract(jsons(r));
 }
+
+// ---- Inspection (S2 deliverable 18) -----------------------------------------
+
+TEST_F(Cql2Ring, InspectShowsScopeWitnessesExclusionAndRationale) {
+    Session q(*s_, options());
+    ok(q, "PREDICT max=5 AS p; FORK b FROM base; USE b; APPLY p max=1; EXCLUDE PASSAGE \"4\"");
+    // Row 5 is a ring neighbour of the masked row 4 (steps 1 and 5).
+    const auto five = q.inspect("5", "0");
+    ASSERT_TRUE(five.ok) << five.message;
+    EXPECT_EQ(five.branch, "b");
+    ASSERT_EQ(five.scope.size(), 2u);
+    EXPECT_EQ(five.scope[0].op_id, "t.4");
+    EXPECT_EQ(five.scope[0].kind, "apply");
+    EXPECT_EQ(five.scope[1].op_id, "t.5");
+    EXPECT_TRUE(five.scope[1].touches);
+    EXPECT_EQ(five.scope[1].summary, "EXCLUDE PASSAGE 4 (mask): 1 row(s) masked, 4 relation(s) and 1 applied prediction(s) hidden");
+    ASSERT_EQ(five.witnesses.size(), 1u);
+    EXPECT_EQ(five.witnesses[0].change, "masked_neighbour");
+    EXPECT_EQ(five.witnesses[0].other_row, 4u);
+    EXPECT_EQ(five.witnesses[0].op_id, "t.5");
+    EXPECT_FALSE(five.masked);
+    EXPECT_FALSE(five.rationale_changed);
+    EXPECT_EQ(five.after->rows, (std::vector<uint32_t>{0, 5}));
+    // The masked row: excluded, its four ring relations hidden, and the
+    // route from row 0 lost.
+    const auto four = q.inspect("4", "0");
+    EXPECT_TRUE(four.masked);
+    EXPECT_EQ(four.masked_by, "t.5");
+    std::set<uint32_t> hidden;
+    for (const auto& w : four.witnesses)
+        if (w.change == "hidden" && w.relation == "original") hidden.insert(w.other_row);
+    EXPECT_EQ(hidden, (std::set<uint32_t>{3, 5, 9, 19}));
+    EXPECT_EQ(std::count_if(four.witnesses.begin(), four.witnesses.end(),
+                            [](const InspectWitness& w) { return w.change == "hidden" && w.relation == "original"; }),
+              4);  // one line per relation, not per direction
+    // The applied prediction ends at row 4, so masking it hides that too.
+    const auto added = std::find_if(four.witnesses.begin(), four.witnesses.end(),
+                                    [](const InspectWitness& w) { return w.change == "added"; });
+    ASSERT_NE(added, four.witnesses.end());
+    EXPECT_EQ(added->op_id, "t.4");
+    EXPECT_TRUE(std::any_of(four.witnesses.begin(), four.witnesses.end(), [&](const InspectWitness& w) {
+        return w.change == "hidden" && w.proposal == added->proposal && w.op_id == "t.5";
+    }));
+    EXPECT_TRUE(four.rationale_changed);
+    EXPECT_EQ(four.after->status, "no_path");
+    EXPECT_EQ(four.before->status, "found");
+    EXPECT_DOUBLE_EQ(four.before->cost, 2.0);
+    // A row the branch leaves alone.
+    const auto two = q.inspect("2", "0");
+    EXPECT_TRUE(two.witnesses.empty());
+    EXPECT_FALSE(two.scope[0].touches || two.scope[1].touches);
+    const auto lines = render_inspection(two);
+    EXPECT_EQ(lines[0], "passage row 2 " + two.passage_id);
+    EXPECT_NE(std::find(lines.begin(), lines.end(), "witnesses: none changed from the baseline"), lines.end());
+    EXPECT_NE(std::find(lines.begin(), lines.end(), "  branch  : 0 -> 1 -> 2  cost 2"), lines.end());
+    // Errors are typed.
+    const auto bad = q.inspect("99");
+    EXPECT_FALSE(bad.ok);
+    EXPECT_EQ(bad.code, "UNKNOWN_NODE");
+    EXPECT_EQ(render_inspection(bad)[0].rfind("error[UNKNOWN_NODE] ", 0), 0u);
+}
+
+TEST_F(Cql2Ring, InspectShowsAnAppliedPredictionChangingTheRationale) {
+    Session q(*s_, options());
+    ok(q, "PREDICT max=5 AS p; FORK c FROM base; USE c; APPLY p max=1");
+    // Find the applied link from its witness.
+    std::optional<std::pair<uint32_t, InspectWitness>> found;
+    for (uint32_t r = 0; r < 20 && !found; ++r)
+        for (const auto& w : q.inspect(std::to_string(r)).witnesses)
+            if (w.change == "added") found = std::pair{r, w};
+    ASSERT_TRUE(found);
+    const auto& [a, w] = *found;
+    EXPECT_EQ(w.op_id, "t.4");
+    EXPECT_FALSE(w.proposal.empty());
+    EXPECT_GT(w.score, 0.0);
+    EXPECT_FALSE(w.roots.empty());
+    // From one end of the applied link, the other end is now one inferred step away.
+    const auto in = q.inspect(std::to_string(w.other_row), std::to_string(a));
+    ASSERT_TRUE(in.ok);
+    EXPECT_TRUE(in.rationale_changed);
+    EXPECT_EQ(in.after->rows, (std::vector<uint32_t>{a, w.other_row}));
+    EXPECT_EQ(in.after->inferred_steps, 1u);
+    EXPECT_GT(in.before->rows.size(), 2u);
+    // The JSON carries the same lines.
+    const std::string j = inspection_json(in);
+    EXPECT_TRUE(has(j, "\"schema\":\"aprn.inspect/1\""));
+    for (const auto& l : render_inspection(in)) {
+        std::string esc;
+        for (const char c : l) esc += (c == '"' || c == '\\') ? std::string("\\") + c : std::string(1, c);
+        EXPECT_TRUE(has(j, "\"" + esc + "\"")) << l;
+    }
+    // On base nothing is in scope.
+    ok(q, "USE base");
+    const auto plain = q.inspect(std::to_string(w.other_row), std::to_string(a));
+    EXPECT_TRUE(plain.scope.empty());
+    EXPECT_TRUE(plain.witnesses.empty());
+    EXPECT_FALSE(plain.rationale_changed);
+}
