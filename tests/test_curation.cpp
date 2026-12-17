@@ -26,6 +26,7 @@
 // ============================================================================
 
 #include "apeiron/Apeiron.hpp"
+#include "apeiron/systems/Proposals.hpp"
 
 #include "test_helpers.hpp"
 
@@ -785,4 +786,85 @@ TEST_F(CurationTest, ReadOnlySessionRefusesEveryMutation) {
     // Nothing was logged for a refused op.
     EXPECT_FALSE(std::filesystem::exists(
         systems::provenance_log_path(arena_file_.path())));
+}
+
+// ---------------------------------------------------------------------------
+// PRD-04: every mutation states what it changes and how long it lasts
+// ---------------------------------------------------------------------------
+
+TEST_F(CurationTest, EveryMutationStatesItsObjectAndLifetime) {
+    auto session = open_writable();
+    ASSERT_TRUE(session.has_value());
+    // The effect is the outcome's last line, "effect: changes X; lasts Y".
+    const auto effect = [](const systems::CurationResult& r) -> std::string {
+        EXPECT_TRUE(r.has_value()) << r.error();
+        if (!r) return {};
+        const auto at = r->find("\neffect: changes ");
+        if (at == std::string::npos) return {};
+        EXPECT_EQ(r->find('\n', at + 1), std::string::npos) << *r;
+        EXPECT_NE(r->find("; lasts ", at), std::string::npos) << *r;
+        return r->substr(at + 1);
+    };
+    EXPECT_NE(effect(systems::add_note(*session, 2, "checked")).find("entity 2's annotation only"), std::string::npos);
+    EXPECT_NE(effect(systems::set_tags(*session, 2, std::vector<std::string>{"a"})).find("entity 2's tags only"), std::string::npos);
+    EXPECT_NE(effect(systems::edit_meta(*session, 2, "{\"k\":1}")).find("entity 2's metadata only"), std::string::npos);
+    auto e = effect(systems::link(*session, 0, 1, 0.5f));
+    EXPECT_NE(e.find("the committed Manual relation 0 <-> 1 and the assertion ledger"), std::string::npos) << e;
+    EXPECT_NE(e.find("until its assertions are withdrawn"), std::string::npos) << e;
+    e = effect(systems::set_relation_weight(*session, 0, 1, static_cast<uint8_t>(core::EdgeType::Manual), 0.25f));
+    EXPECT_NE(e.find("the weight and length of the committed Manual relation 0 <-> 1"), std::string::npos) << e;
+    ASSERT_TRUE(systems::link(*session, 0, 1, 0.5f).has_value());  // a second assertion
+    e = effect(systems::unlink_assertion(*session, 1));
+    EXPECT_NE(e.find("the assertion ledger and, at most, the relation's weight"), std::string::npos) << e;
+    e = effect(systems::unlink_assertion(*session, 2));
+    EXPECT_NE(e.find("the assertion ledger and the committed relation"), std::string::npos) << e;
+    ASSERT_TRUE(systems::link(*session, 0, 1).has_value());
+    e = effect(systems::unlink_relation(*session, 0, 1, static_cast<uint8_t>(core::EdgeType::Manual)));
+    EXPECT_NE(e.find("the committed Manual relation between 0 and 1 and its assertions"), std::string::npos) << e;
+    ASSERT_TRUE(systems::link(*session, 0, 1).has_value());
+    e = effect(systems::unlink(*session, 0, 1));
+    EXPECT_NE(e.find("every relation between 0 and 1"), std::string::npos) << e;
+    e = effect(systems::delete_entity(*session, 3));
+    EXPECT_NE(e.find("entity 3: its text, vector"), std::string::npos) << e;
+    EXPECT_NE(e.find("cannot be undone"), std::string::npos) << e;
+    // Nothing changed, nothing to state.
+    EXPECT_EQ(effect(systems::unlink(*session, 0, 1)), "");
+    EXPECT_EQ(effect(systems::unlink_relation(*session, 0, 1, static_cast<uint8_t>(core::EdgeType::Manual))), "");
+}
+
+TEST(CurationCli, AReviewStatesThatOnlyTheProposalLedgerChanges) {
+    if (apeiron::test::aprn_binary_path().empty()) GTEST_SKIP() << "needs the aprn CLI";
+    const std::filesystem::path root = APEIRON_SOURCE_DIR;
+    TempFile arena(".aprn");
+    std::filesystem::remove(arena.path());
+    using apeiron::test::run_aprn;
+    ASSERT_EQ(run_aprn("ingest \"" + (root / "docs/examples/fieldnotes.jsonl").string() + "\" -o \"" + arena.string() +
+                       "\" --config \"" + (root / "docs/examples/fieldnotes.toml").string() + "\"")
+                  .first,
+              0);
+    const auto [prc, listing] = run_aprn("propose \"" + arena.string() + "\"");
+    ASSERT_EQ(prc, 0) << listing;
+    const auto at = listing.find("pset:");
+    ASSERT_NE(at, std::string::npos) << listing;
+    const auto set_end = listing.find_first_of(" \n", at);
+    std::string id = listing.substr(at, set_end - at);
+    if (id.find('/') == std::string::npos) id += "/1";
+    const auto [rc, out] = run_aprn("review \"" + arena.string() + "\" " + id + " --to in_review");
+    ASSERT_EQ(rc, 0) << out;
+    EXPECT_NE(out.find("\neffect: changes the review state of proposal " + id + " in the proposal ledger; lasts "),
+              std::string::npos)
+        << out;
+    EXPECT_NE(out.find("the corpus is unchanged"), std::string::npos) << out;
+    const auto [jrc, json] = run_aprn("review \"" + arena.string() + "\" " + id +
+                                      " --to accepted --reason \"same site\" --json");
+    ASSERT_EQ(jrc, 0) << json;
+    const auto v = confy::Value::parse(json);
+    EXPECT_EQ(v["effect"]["object"].get<std::string>(),
+              "the review state of proposal " + id + " in the proposal ledger");
+    EXPECT_NE(v["effect"]["lifetime"].get<std::string>().find("until the next review"), std::string::npos);
+    for (const auto& side : {systems::ProposalStore::path_for(arena.path()), systems::lineage_path(arena.path()),
+                             systems::provenance_log_path(arena.path())}) {
+        std::error_code ec;
+        std::filesystem::remove(side, ec);
+    }
 }

@@ -2383,3 +2383,35 @@ TEST_F(Cql2Ring, MissingProvenanceIsAVisibleLimitation) {
     EXPECT_TRUE(mentions(l, "1 row in the result has no verified source passage")) << ::testing::PrintToString(l);
     EXPECT_FALSE(mentions(limits("STATS"), "no verified source passage"));
 }
+
+// ---- PRD-04: every mutation states its object and lifetime --------------------------
+
+TEST_F(Cql2Ring, EveryBranchStatementStatesWhatItChangesAndForHowLong) {
+    ScratchDir dir;
+    Session q(*s_, options(dir.path()));
+    const auto r = ok(q, "PREDICT max=5 AS p; FORK b FROM base; USE b; APPLY p max=1; EXCLUDE PASSAGE \"3\"; UNDO; "
+                         "REDO; SAVE b AS \"b.json\"; STATS AS s; SAVE s AS \"s.json\"; RESTORE c FROM \"b.json\"; "
+                         "USE base; DISCARD c");
+    const auto effect = [&](std::size_t i) {
+        const auto v = confy::Value::parse(r.outcomes[i].json)["result"]["effect"];
+        return std::pair{v["object"].get<std::string>(), v["lifetime"].get<std::string>()};
+    };
+    const auto starts = [](const std::string& s, const std::string& p) { return s.rfind(p, 0) == 0; };
+    EXPECT_TRUE(starts(effect(1).first, "a new branch b: a view of the pinned baseline")) << effect(1).first;
+    EXPECT_NE(effect(1).second.find("SAVE records it"), std::string::npos);
+    EXPECT_EQ(effect(2).first, "the session's active branch, where later statements read and write");
+    EXPECT_EQ(effect(2).second, "this session");
+    EXPECT_TRUE(starts(effect(3).first, "branch b's view: overlay links from proposals, not relations of the corpus"));
+    EXPECT_TRUE(starts(effect(4).first, "branch b's view: masked rows or hidden relations, not deletions"));
+    for (std::size_t i : {3u, 4u, 5u, 6u})
+        EXPECT_TRUE(starts(effect(i).second, "this session, until UNDO or DISCARD")) << i;
+    EXPECT_TRUE(starts(effect(5).first, "branch b's head")) << effect(5).first;
+    EXPECT_TRUE(starts(effect(6).first, "branch b's head")) << effect(6).first;
+    EXPECT_EQ(effect(7).first, "a new file at path: a reproducible record of branch b's alternate view");
+    EXPECT_TRUE(starts(effect(7).second, "on disk until removed"));
+    EXPECT_EQ(effect(9).first, "a new file at path: the record of result s");
+    EXPECT_EQ(effect(10).first, "a new branch c rebuilt from the saved record");
+    EXPECT_TRUE(starts(effect(12).first, "branch c and its operations, removed from the session"));
+    EXPECT_TRUE(starts(effect(12).second, "permanent for this session"));
+    expect_contract(jsons(r));
+}
