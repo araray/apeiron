@@ -1389,7 +1389,7 @@ int cmd_collection(int argc, char *argv[]) {
   const auto usage = [] {
     std::cerr << "Usage: aprn collection init DIR\n"
                  "       aprn collection publish DIR FILE --op ID [--expect GEN | --expect-empty]\n"
-                 "       aprn collection status DIR [--json]\n"
+                 "       aprn collection status DIR [--op ID] [--json]\n"
                  "       aprn collection verify DIR [--full] [--generation GEN]\n"
                  "       aprn collection export DIR --out FILE [--generation GEN | --branch NAME]\n"
                  "       aprn collection branch DIR NAME [GEN]\n"
@@ -1484,6 +1484,10 @@ int cmd_collection(int argc, char *argv[]) {
     auto prev = c->previous();
     const auto hist = c->history();
     const auto br = c->branches();
+    const auto leases = c->leases();
+    // --op: settle an uncertain publication against the verified root.
+    std::optional<std::expected<std::optional<v2::Descriptor>, std::string>> resolved;
+    if (!op.empty()) resolved = c->resolve(op);
     if (json_out) {
       apeiron::util::JsonWriter w;
       w.begin_object();
@@ -1509,6 +1513,34 @@ int cmd_collection(int argc, char *argv[]) {
       w.begin_object();
       for (const auto &[name, id] : br) { w.key(name); w.value(id); }
       w.end_object();
+      w.key("leases");
+      w.begin_array();
+      for (const auto &l : leases) {
+        apeiron::util::JsonWriter row;
+        row.begin_object();
+        row.key("generation"); row.value(l.generation);
+        row.key("pid");
+        if (l.pid) row.value(*l.pid); else row.null_value();
+        row.key("held"); row.value(l.held);
+        row.end_object();
+        w.raw(row.take());
+      }
+      w.end_array();
+      if (resolved) {
+        w.key("operation");
+        w.begin_object();
+        w.key("id"); w.value(op);
+        if (!*resolved) {
+          w.key("error"); w.value(resolved->error());
+        } else if (**resolved) {
+          w.key("published"); w.value(true);
+          w.key("generation"); w.value((**resolved)->generation);
+          w.key("ordinal"); w.value((**resolved)->ordinal);
+        } else {
+          w.key("published"); w.value(false);
+        }
+        w.end_object();
+      }
       w.end_object();
       std::cout << w.take() << "\n";
       return cur ? 0 : 2;
@@ -1528,6 +1560,18 @@ int cmd_collection(int argc, char *argv[]) {
                 << d.generation << " (" << d.operation << ")\n";
     if (prev && *prev) std::cout << "  Recovery point: generation " << (*prev)->ordinal << "\n";
     for (const auto &[name, id] : br) std::cout << "  Branch " << name << " -> " << id << "\n";
+    for (const auto &l : leases)
+      std::cout << "  Lease " << l.generation << " (pid " << (l.pid ? std::to_string(*l.pid) : "?") << "): "
+                << (l.held ? "held by a live reader" : "stale; gc removes it") << "\n";
+    if (resolved) {
+      if (!*resolved)
+        std::cout << "  Operation " << op << ": cannot resolve: " << resolved->error() << "\n";
+      else if (**resolved)
+        std::cout << "  Operation " << op << ": published as generation " << (**resolved)->ordinal << " "
+                  << (**resolved)->generation << "; it is already published\n";
+      else
+        std::cout << "  Operation " << op << ": not published; retrying is safe\n";
+    }
     return 0;
   }
   if (sub == "verify") {

@@ -173,6 +173,18 @@ public:
 
     [[nodiscard]] std::expected<Lease, std::string> lease(const std::string& generation) const;
 
+    /// One reader lease file, as leases() finds it.
+    struct LeaseInfo {
+        std::string generation;
+        std::string file;              ///< The lease's file name under leases/
+        std::optional<uint64_t> pid;   ///< The process that created it, from the name
+        bool held = false;             ///< A live reader holds its lock; false = stale
+    };
+    /// The reader leases, by file name (spec recovery guide, "Pinned bytes
+    /// keep growing: identify retained leases"). Probing a lease's lock
+    /// changes nothing: a stale one stays until gc removes it.
+    [[nodiscard]] std::vector<LeaseInfo> leases() const;
+
     /// Offline garbage collection (takes the writer lock). `retain` >= 1.
     [[nodiscard]] std::expected<GcReport, std::string> collect(std::size_t retain = 2);
 

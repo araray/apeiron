@@ -591,6 +591,35 @@ std::expected<Collection::Lease, std::string> Collection::lease(const std::strin
 #endif
 }
 
+std::vector<Collection::LeaseInfo> Collection::leases() const {
+    std::vector<LeaseInfo> out;
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(dir_ / "leases", ec)) {
+        LeaseInfo info;
+        info.file = e.path().filename().string();
+        // <generation>.<pid>.<counter>
+        const auto dot = info.file.find('.');
+        info.generation = info.file.substr(0, dot);
+        if (dot != std::string::npos) {
+            const auto end = info.file.find('.', dot + 1);
+            try {
+                info.pid = std::stoull(info.file.substr(dot + 1, end - dot - 1));
+            } catch (...) {
+            }
+        }
+#ifndef _WIN32
+        const int fd = ::open(e.path().c_str(), O_RDWR | O_CLOEXEC);
+        if (fd < 0) continue;
+        if (::flock(fd, LOCK_EX | LOCK_NB) == 0) ::flock(fd, LOCK_UN);  // nobody holds it
+        else info.held = true;
+        ::close(fd);
+#endif
+        out.push_back(std::move(info));
+    }
+    std::sort(out.begin(), out.end(), [](const LeaseInfo& a, const LeaseInfo& b) { return a.file < b.file; });
+    return out;
+}
+
 std::expected<GcReport, std::string> Collection::collect(std::size_t retain) {
     if (retain == 0) return std::unexpected("retain at least one generation");
     auto lock = DirLock::acquire(dir_);
