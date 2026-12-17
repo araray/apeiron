@@ -115,6 +115,24 @@ with Cql2Session("notes.aprn", output_dir="out", embed_cmd="python3 docs/example
 
 In Rust, `Cql2Session::open(&session, output_dir, operation_prefix)?` returns a session whose `run(text, script)?` gives a `Run { exit_code, records }` of envelope strings (the crate has no JSON dependency); `set_limit`, `cancel`, `result(name)` and `environment()` mirror the C calls, and `Session::open_with_encoder` opens a session with an encoder for `SEARCH`.
 
+### Typed results (ABI 2)
+
+The [typed-result ABI](c.md#typed-results-abi-2) (`aprn_v2_*`) has an adapter in each binding, all with one shape: open a session over an arena (inspect mode by default, `experiments=True` for branches, an options object as in `apeiron_v2.h`), then one statement per call, each returning the C status and its envelope. A domain error is a reply with a negative status; only a failed open raises, with the ERROR envelope.
+
+```python
+from apeiron_native import abi2
+
+with abi2.open_session("notes.aprn", backend="ctypes",          # or "nanobind"
+                       experiments=True, options={"output_dir": "out"}) as q:
+    reply = q.execute("PATHFIND 0 TO 7")
+    reply.status, reply.result.kind, reply.result.data["nodes"]
+    q.capabilities()["statements"]
+```
+
+Python has two adapters over the same symbols: `abi2.Abi2Session` calls them through ctypes, and `backend="nanobind"` through the compiled extension (`_native.Abi2`). Both return a `Reply(status, result)` with the frozen `Result` of the CQL 2 module; `abi2.CancelToken().request()` cancels an execute that was given it. In Rust, `apeiron::abi2::Abi2Session::open(path, experiments, options_json)` returns the session or an `OpenError { status, envelope }`; `execute(statement)` and `execute_with(statement, Some(&token))` return a `Reply { status, envelope }`.
+
+**Golden requests.** [contracts/golden](../../contracts/golden/README.md) holds one request set and the records it must produce: every client runs `fieldnotes.cql` over the field-notes arena, one statement per call, and compares the statuses and normalized envelopes with `fieldnotes.expected`, byte for byte. The C++ test, both Python adapters and Rust run it, so a client that drifts fails against the same file. The request set reaches every result variant, and [contracts/fixtures](../../contracts/fixtures/) keeps one envelope of each, checked against the [result schema](../../contracts/result.schema.json).
+
 ## Why answers differ from the CLI
 
 - An `ArenaSession` loads the arena's stored edges. A C-backed `Graph(n)` begins empty. Construct the edges you need before using graph statistics or analysis.
