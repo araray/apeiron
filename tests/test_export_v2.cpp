@@ -244,3 +244,189 @@ TEST(ExportV2, TheExportCommandWritesASnapshotThatVerifies) {
     EXPECT_EQ(apeiron::test::run_aprn("export " + s + " --format v2").first, 1);
 }
 #endif
+
+// ---- Source truth (S3: "compare recovered rows against source truth") ------------------
+
+namespace {
+
+void write_file(const std::filesystem::path& p, const std::string& s) {
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    out << s;
+}
+
+/// Rows 0-2 from plain-text files, row 3 in memory.
+void create_sourced_arena(const TempFile& file, const std::vector<std::filesystem::path>& sources,
+                          const std::vector<std::string>& texts) {
+    core::ArenaOptions opts{.path = file.path(), .size_mb = 8, .entity_capacity = 64};
+    core::HyperArena arena(opts);
+    systems::IngestConfig cfg;
+    cfg.chunk = {.chunk_size = 256, .chunk_overlap = 0, .min_chunk_len = 8};
+    cfg.build_graph = true;
+    cfg.graph_k = 2;
+    cfg.hnsw.seed = 42;
+    std::vector<systems::StructuredDocument> batch;
+    for (std::size_t i = 0; i < texts.size(); ++i) {
+        const float f = 0.1f + 0.2f * static_cast<float>(i);
+        systems::StructuredDocument d{texts[i], {f, 1.0f - f, 0.5f, -f}, ""};
+        if (i < sources.size()) {
+            write_file(sources[i], texts[i]);
+            d.source_label = sources[i].string();
+            d.source_format = "plain";
+        }
+        batch.push_back(d);
+    }
+    systems::IngestPipeline pipeline(arena, std::make_unique<systems::StubEmbeddingProvider>(kDim), cfg);
+    auto run = pipeline.ingest_structured(batch);
+    ASSERT_TRUE(run.has_value()) << run.error();
+    ASSERT_EQ(run->entities_stored, texts.size());
+    ASSERT_TRUE(core::EdgeStore::save_graph(arena, pipeline.graph()).ok);
+    arena.flush();
+}
+
+/// Change one byte of `needle` inside the arena file (same length).
+void corrupt_arena_text(const std::filesystem::path& arena, const std::string& needle) {
+    std::fstream io(arena, std::ios::binary | std::ios::in | std::ios::out);
+    std::string bytes((std::istreambuf_iterator<char>(io)), {});
+    const auto at = bytes.find(needle);
+    ASSERT_NE(at, std::string::npos);
+    ASSERT_EQ(bytes.find(needle, at + 1), std::string::npos);
+    io.seekp(static_cast<std::streamoff>(at));
+    io.put('X');
+}
+
+const std::vector<std::string> kTexts = {
+    "Sourced passage zero, read back from its own file.",
+    "Sourced passage one, whose file will be edited.",
+    "Sourced passage two, whose file will be deleted.",
+    "An in-memory passage with no file behind it.",
+};
+
+} // namespace
+
+TEST(ExportV2, SourceTruthClassifiesEveryRow) {
+    TempFile src(".aprn"), f0(".txt"), f1(".txt"), f2(".txt");
+    create_sourced_arena(src, {f0.path(), f1.path(), f2.path()}, kTexts);
+    write_file(f1.path(), "Sourced passage one, now with different words.");
+    std::filesystem::remove(f2.path());
+
+    TempFile slot(".aprn");
+    std::filesystem::remove(slot.path());
+    auto r = systems::export_v2(src.path(), slot.path(), {.check_source = true});
+    ASSERT_TRUE(r.has_value()) << r.error();
+    EXPECT_EQ(r->source_matches, 1u);
+    EXPECT_EQ(r->source_changed, 1u);
+    EXPECT_EQ(r->source_missing, 1u);
+    EXPECT_EQ(r->source_unchecked, 1u);
+    EXPECT_EQ(r->source_differs, 0u);
+    EXPECT_EQ(r->recovered, 0u);
+    confy::Value manifest;
+    const auto rows = read_back(slot.path(), manifest);
+    EXPECT_EQ(rows.at(0).evidence["source_check"], "matches");
+    EXPECT_EQ(rows.at(1).evidence["source_check"], "changed");
+    EXPECT_EQ(rows.at(2).evidence["source_check"], "missing");
+    EXPECT_EQ(rows.at(3).evidence["source_check"], "unchecked");
+    EXPECT_EQ(manifest["build"]["source_check"]["matches"], 1);
+    EXPECT_EQ(manifest["build"]["source_check"]["missing"], 1);
+    for (const auto& [eid, x] : rows) EXPECT_EQ(x.text, kTexts[eid]);
+
+    // Without the check, no outcome is claimed.
+    TempFile plain(".aprn");
+    std::filesystem::remove(plain.path());
+    ASSERT_TRUE(systems::export_v2(src.path(), plain.path()).has_value());
+    confy::Value m2;
+    for (const auto& [eid, x] : read_back(plain.path(), m2)) EXPECT_FALSE(x.evidence.contains("source_check"));
+    EXPECT_FALSE(m2["build"].contains("source_check"));
+}
+
+TEST(ExportV2, ARowTheLedgerAndItsSourceAgreeOnIsRecoveredOnlyWhenAsked) {
+    TempFile src(".aprn"), f0(".txt"), f1(".txt"), f2(".txt");
+    create_sourced_arena(src, {f0.path(), f1.path(), f2.path()}, kTexts);
+    corrupt_arena_text(src.path(), kTexts[0]);
+    const auto lineage = systems::LineageIndex::load(src.path());
+    const auto* lp = lineage.find(0);
+    ASSERT_NE(lp, nullptr);
+
+    // Checked, not recovered: the row differs and keeps the arena's text, keyed by it.
+    TempFile a(".aprn");
+    std::filesystem::remove(a.path());
+    auto r = systems::export_v2(src.path(), a.path(), {.check_source = true});
+    ASSERT_TRUE(r.has_value()) << r.error();
+    EXPECT_EQ(r->source_differs, 1u);
+    EXPECT_EQ(r->source_matches, 2u);
+    EXPECT_EQ(r->recovered, 0u);
+    EXPECT_EQ(r->text_identity, 1u);  // the corrupted row (the in-memory one has inline lineage)
+    confy::Value m;
+    auto rows = read_back(a.path(), m);
+    EXPECT_EQ(rows.at(0).evidence["source_check"], "differs");
+    EXPECT_EQ(rows.at(0).evidence["lineage"], "stale");
+    EXPECT_EQ(rows.at(0).evidence["identity"], "text");
+    EXPECT_NE(rows.at(0).text, kTexts[0]);
+    EXPECT_EQ(rows.at(0).text.size(), kTexts[0].size());
+
+    // Recovered: the source's text under the ledger's identity, the arena digest kept.
+    TempFile b(".aprn");
+    std::filesystem::remove(b.path());
+    r = systems::export_v2(src.path(), b.path(), {.recover = true});
+    ASSERT_TRUE(r.has_value()) << r.error();
+    EXPECT_EQ(r->recovered, 1u);
+    EXPECT_EQ(r->source_differs, 1u);
+    EXPECT_EQ(r->lineage_identity, 4u);
+    rows = read_back(b.path(), m);
+    const auto& x = rows.at(0);
+    EXPECT_EQ(x.text, kTexts[0]);
+    EXPECT_EQ(x.evidence["recovered"], true);
+    EXPECT_EQ(x.evidence["identity"], "lineage");
+    EXPECT_EQ(x.digest, lp->passage);
+    std::string arena_text = kTexts[0];
+    arena_text[0] = 'X';
+    EXPECT_EQ(x.evidence["arena_text_sha256"].get<std::string>(), core::to_hex(core::Sha256::of(arena_text)));
+    EXPECT_EQ(m["build"]["source_check"]["recovered"], 1);
+
+    // A ledger whose range no longer yields its own text digest recovers nothing.
+    {
+        const auto ledger_path = systems::lineage_path(src.path());
+        std::ifstream in(ledger_path);
+        std::string ledger((std::istreambuf_iterator<char>(in)), {});
+        in.close();
+        const std::string from = "\"end\":" + std::to_string(lp->end) + ",";
+        const std::string to = "\"end\":" + std::to_string(lp->end - 1) + ",";
+        const auto at = ledger.find(from);
+        ASSERT_NE(at, std::string::npos) << ledger;
+        const std::string original = ledger;
+        ledger.replace(at, from.size(), to);
+        write_file(ledger_path, ledger);
+        TempFile d(".aprn");
+        std::filesystem::remove(d.path());
+        r = systems::export_v2(src.path(), d.path(), {.recover = true});
+        ASSERT_TRUE(r.has_value()) << r.error();
+        EXPECT_EQ(r->source_differs, 1u);
+        EXPECT_EQ(r->recovered, 0u);
+        write_file(ledger_path, original);
+    }
+
+    // A source that no longer agrees with the ledger recovers nothing.
+    write_file(f0.path(), "Sourced passage zero, rewritten so the ledger no longer holds.");
+    TempFile c(".aprn");
+    std::filesystem::remove(c.path());
+    r = systems::export_v2(src.path(), c.path(), {.recover = true});
+    ASSERT_TRUE(r.has_value()) << r.error();
+    EXPECT_EQ(r->recovered, 0u);
+    EXPECT_EQ(r->source_changed, 1u);
+}
+
+#ifndef _WIN32
+TEST(ExportV2, TheExportCommandReportsSourceTruth) {
+    if (apeiron::test::aprn_binary_path().empty()) GTEST_SKIP() << "aprn binary not built";
+    TempFile src(".aprn"), f0(".txt"), f1(".txt"), f2(".txt");
+    create_sourced_arena(src, {f0.path(), f1.path(), f2.path()}, kTexts);
+    corrupt_arena_text(src.path(), kTexts[0]);
+    TempFile slot(".aprn");
+    std::filesystem::remove(slot.path());
+    const std::string s = "\"" + src.string() + "\"", d = "\"" + slot.string() + "\"";
+    auto [code, out] = apeiron::test::run_aprn("export " + s + " --format v2 --recover -o " + d);
+    EXPECT_EQ(code, 0) << out;
+    EXPECT_NE(out.find("Source truth: 2 match, 1 differ, 0 changed, 0 missing, 1 unchecked; 1 recovered from the source"),
+              std::string::npos) << out;
+    EXPECT_EQ(apeiron::test::run_aprn("export " + s + " --check-source").first, 1);
+}
+#endif
