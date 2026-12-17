@@ -2102,7 +2102,7 @@ int cmd_ingest(int argc, char *argv[]) {
     std::cerr << "Error: usage: aprn ingest <file|dir|-> [-o arena.aprn] "
                  "[--dim N] [--mapping map.toml] [--text-col NAME] "
                  "[--ext .json,.csv] [--dry-run] [--partial] [--resume] "
-               "[--accept-unknown-lineage] [--chunk-size N] "
+               "[--checkpoint-every N] [--accept-unknown-lineage] [--chunk-size N] "
                  "[--threads N] [--config path]\n";
     return 1;
   }
@@ -2142,6 +2142,8 @@ int cmd_ingest(int argc, char *argv[]) {
   bool dry_run = false;
   bool partial = false;  // ING-01: --partial records rejected rows instead of failing
   bool resume = false;   // ING-03: --resume skips sources already published
+  // ING-03 in-run checkpoints: publish every N sources as its own run.
+  uint64_t checkpoint_every = 0;
   bool accept_unknown_lineage = false;  // ING-04: extend an arena without a ledger
   std::vector<apeiron::systems::IngestRejection> rejections;
   std::string mapping_path;
@@ -2258,6 +2260,17 @@ int cmd_ingest(int argc, char *argv[]) {
       }
     } else if (arg == "--resume") {
       resume = true;
+    } else if (arg == "--checkpoint-every") {
+      char *end = nullptr;
+      const char *value = i + 1 < argc ? argv[++i] : "";
+      errno = 0;
+      const unsigned long long n = std::strtoull(value, &end, 10);
+      if (*value == '\0' || *value == '-' || end == nullptr || *end != '\0' || errno != 0 || n == 0) {
+        std::cerr << "Error: --checkpoint-every needs a positive number of sources, got '"
+                  << value << "'\n";
+        return 1;
+      }
+      checkpoint_every = n;
     } else if (arg == "--accept-unknown-lineage") {
       accept_unknown_lineage = true;
     } else if (arg == "--partial") {
@@ -2301,6 +2314,12 @@ int cmd_ingest(int argc, char *argv[]) {
     std::cerr << "Error: --resume cannot be combined with --embeddings: the matrix "
                  "rows are served in order, and a skipped source would shift every "
                  "later vector\n";
+    return 1;
+  }
+  if (checkpoint_every > 0 && embed_provider == "file") {
+    std::cerr << "Error: --checkpoint-every cannot be combined with --embeddings: the "
+                 "matrix rows are served in order from the start, so a later checkpoint "
+                 "would take the first rows again\n";
     return 1;
   }
   if (input_path == "-") {
@@ -2477,14 +2496,15 @@ int cmd_ingest(int argc, char *argv[]) {
       embedder =
           std::make_unique<apeiron::systems::FileEmbeddingProvider>(embed_file);
       embed_dim = embedder->dim();
-    } else if (embed_provider == "external" && !embed_file.empty()) {
-      embedder =
-          std::make_unique<apeiron::systems::ExternalEmbeddingProvider>(
-              embed_file, embed_dim);
-    } else {
-      embedder =
-          std::make_unique<apeiron::systems::StubEmbeddingProvider>(embed_dim);
     }
+    // A fresh provider per checkpoint (the first is `embedder`).
+    const auto make_embedder = [&]() -> std::unique_ptr<apeiron::systems::EmbeddingProvider> {
+      if (embed_provider == "external" && !embed_file.empty()) {
+        return std::make_unique<apeiron::systems::ExternalEmbeddingProvider>(embed_file, embed_dim);
+      }
+      return std::make_unique<apeiron::systems::StubEmbeddingProvider>(embed_dim);
+    };
+    if (!embedder) embedder = make_embedder();
 
     std::cout << "Ingesting: " << input_path
               << (from_directory
@@ -2587,6 +2607,26 @@ int cmd_ingest(int argc, char *argv[]) {
                   << rest.size() << "\n";
         documents = std::move(rest);
       }
+    }
+
+    // ING-03 in-run checkpoints: the first N sources take the usual route
+    // below (staged copy or fresh file); each later batch of N is then
+    // ingested through a writable session under the arena's write journal
+    // and recorded as its own lineage run, so an interruption loses at
+    // most the batch in progress and --resume continues after the last
+    // published one. Batches keep the input order.
+    std::vector<std::vector<apeiron::systems::StructuredDocument>> checkpoints;
+    const std::size_t total_sources = documents.size();
+    if (!dry_run && checkpoint_every > 0 && documents.size() > checkpoint_every) {
+      const auto n = static_cast<std::size_t>(checkpoint_every);
+      for (std::size_t at = n; at < documents.size(); at += n) {
+        const auto end = std::min(documents.size(), at + n);
+        checkpoints.emplace_back(std::make_move_iterator(documents.begin() + static_cast<std::ptrdiff_t>(at)),
+                                 std::make_move_iterator(documents.begin() + static_cast<std::ptrdiff_t>(end)));
+      }
+      documents.resize(n);
+      std::cout << "  Checkpoints:  " << checkpoints.size() + 1 << " batches of up to " << n
+                << " source(s), each published as its own run\n";
     }
 
     // ARC-03: Ctrl-C asks the run to stop (a second press kills). A stop
@@ -2789,6 +2829,62 @@ int cmd_ingest(int argc, char *argv[]) {
       }
     }
     std::cout << "Arena saved to: " << target_path << "\n";
+    if (checkpoints.empty()) return 0;
+
+    // Later checkpoints: the session takes the writer lock itself.
+    target_lock.reset();
+    std::size_t published = documents.size();
+    const auto stopped_note = [&](std::size_t batch) {
+      return "checkpoint " + std::to_string(batch + 2) + " of " + std::to_string(checkpoints.size() + 1) +
+             " was rolled back; " + std::to_string(published) + " of " + std::to_string(total_sources) +
+             " source(s) are published in " + target_path +
+             ". Run the same command with --resume to continue after them";
+    };
+    std::cout << "Checkpoint 1 of " << checkpoints.size() + 1 << ": " << published << " of "
+              << total_sources << " source(s) published\n";
+    auto opts = session_options_from(cfg, "", true);
+    opts.graph_k = graph_k;
+    std::string why;
+    auto session = apeiron::ArenaSession::open(target_path, opts, why);
+    if (!session) {
+      std::cerr << "Error: cannot reopen " << target_path << " for the next checkpoint: " << why << "; "
+                << published << " of " << total_sources
+                << " source(s) are published. Run the same command with --resume to continue\n";
+      return 1;
+    }
+    apeiron::systems::DocumentChunker chunker(
+        apeiron::systems::ChunkConfig{chunk_size, chunk_overlap, min_chunk_len});
+    for (std::size_t b = 0; b < checkpoints.size(); ++b) {
+      const auto &batch = checkpoints[b];
+      uint32_t chunk_count = 0;
+      for (uint32_t i = 0; i < batch.size(); ++i) {
+        chunk_count += static_cast<uint32_t>(chunker.chunk(batch[i].text, i).size());
+      }
+      const std::string args = "{\"input\":\"" + json_escape(input_path) + "\",\"documents\":" +
+                               std::to_string(batch.size()) + ",\"chunks\":" + std::to_string(chunk_count) +
+                               ",\"entities\":" + std::to_string(chunk_count) + ",\"checkpoint\":" +
+                               std::to_string(b + 2) + "}";
+      auto result = session->ingest_documents(
+          batch, make_embedder(), icfg, "ingest", args, [](uint32_t current, uint32_t total) {
+            std::cout << "\r  Progress: " << current << " / " << total << " entities" << std::flush;
+          });
+      if (!result) {
+        if (interrupt.interrupted()) {
+          std::cerr << "\nIngest stopped (interrupted): " << stopped_note(b) << ".\n";
+          return 130;
+        }
+        std::cerr << "\nError: " << result.error() << "\n  " << stopped_note(b) << "\n";
+        return 1;
+      }
+      published += batch.size();
+      std::cout << "\nCheckpoint " << b + 2 << " of " << checkpoints.size() + 1 << ": " << published
+                << " of " << total_sources << " source(s) published"
+                << (result->lineage_run.empty() ? std::string()
+                                                : " (run " + result->lineage_run.substr(0, 16) + ")")
+                << "\n";
+    }
+    std::cout << "Arena totals: " << session->live_entities().size() << " entities, "
+              << session->graph().num_edges() / 2 << " graph edges\n";
     return 0;
 
   } catch (const std::exception &e) {
