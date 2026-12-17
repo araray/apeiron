@@ -14,6 +14,7 @@ Use `./build/bin/aprn` from the project root or put `build/bin` on `PATH`. Run `
 | `resize PATH SIZE_MIB` | Write | Grown, or safely refused, blob heap in place |
 | `compact SRC DST` | Writes DST only | A new dense arena and an old-to-new map; SRC unchanged |
 | `verify FILE` | Read | A format 2 snapshot verified, lazily or in full |
+| `migrate OLD --out NEW` | Writes NEW only | A format 2 file compared row by row with OLD; OLD unchanged |
 | `query PATH MATRIX` | Read | IDs and distances per query row; `--json` for NDJSON |
 | `recall PATH` | Read | Index recall@k against exact search, per beam |
 | `graph info PATH` / `graph build PATH` | Read / Write | The stored graph's source and counts; a derived k-NN graph committed on request |
@@ -373,6 +374,30 @@ The text output lists:
 `--json` prints `aprn.verify/1`: `ok`, `level`, `major`, `minor`, `read_only`, `generation`, `file_length`, `sections`, `checked` and `diagnostics`.
 
 A format 1 arena is not a format 2 snapshot. It is reported as such (use [`doctor`](#doctor)) and exits 2. Exit status: 0 when the file verifies, 2 when it does not, 1 on usage errors or an unreadable file.
+
+## migrate
+
+```text
+aprn migrate OLD --out NEW [--dry-run] [--check-source] [--recover] [--json]
+```
+
+Migrates a format 1 arena to a format 2 sealed snapshot without guessing (spec Part 05). OLD is opened read-only and never changed, and an existing NEW is refused. The report covers:
+
+- live rows and index nodes;
+- rows with and without text;
+- recorded lineage intervals that do not match their text's length;
+- identity confidence (verified lineage or text alone);
+- the profile and its model evidence: the recorded model, or `legacy_unknown`;
+- the fields format 2 cannot hold yet, with counts.
+
+`--dry-run` builds and verifies the image in memory and writes nothing. Otherwise NEW is written ([as `export --format v2`](#export)) and then reopened on its own, with no sidecar, and verified in full. It is compared with OLD row by row using the stable key, which is the source entity in each row's evidence:
+
+- every live row appears exactly once;
+- the raw text digest matches (a row recovered with `--recover` is checked against the ledger's digest instead);
+- the vector bytes match;
+- the exact top-10 neighbours of up to 64 evenly sampled rows match under the profile's metric.
+
+Any difference removes NEW and lists the first problems. `--check-source` and `--recover` work [as in the export](#export). `--json` prints `aprn.migrate/1`. Exit status: 0 when clean, 2 when the comparison failed, 1 on usage errors or a failed export.
 
 ## compact
 

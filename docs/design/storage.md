@@ -266,6 +266,30 @@ This is the S3 step "compare recovered rows against source truth". `--check-sour
 
 `--recover` exports a `differs` row with the source's slice, under its lineage identity, only when the slice's digest is the ledger's recorded text digest. In that case the ledger and the source agree against the arena. The evidence keeps `arena_text_sha256` and `recovered: true`, and nothing else is ever substituted. The manifest's `build.source_check` member counts the outcomes and recoveries.
 
+### Reading format 2
+
+`core::v2::Snapshot::open(path, level)` opens a sealed file on its own, with no sidecar or companion. A file that does not verify at the requested level is refused. It gives access to:
+
+- the canonical manifest;
+- passage rows in digest order (digest, revision, text or absent, evidence ordinal);
+- evidence records;
+- profiles (id, dimension, metric, role, normalization, model);
+- each row's vector through the profile's row map;
+- `exact_top_k`, a brute-force search by the profile's metric that skips rows without a vector and breaks ties by row.
+
+`exact_distance` computes in doubles, so a comparison between two readers agrees bit for bit.
+
+### Migration
+
+[`aprn migrate`](../reference/cli.md#migrate) (`systems::migrate_v2`) is the spec's "migration without guessing". A dry run inspects the arena and builds the image in memory:
+
+- rows, index coverage and text associations;
+- recorded lineage intervals checked against their text;
+- model evidence, with `legacy_unknown` kept for raw-vector inspection;
+- the unavailable fields.
+
+A written migration reopens the new file alone, verifies it in full, and compares it with the old arena by stable key: one row per live entity, raw text digest, vector bytes, and exact top-k of sampled rows. Any difference removes the new file; the old one is never touched. The tests forge valid images (changed text, swapped vectors, a dropped or duplicated row, a foreign entity) between writing and checking, so the comparison, not the verifier, has to catch them.
+
 ## Compatibility checks
 
 When changing the format, review [layout tests](../../tests/test_superblock.cpp), [session reopen tests](../../tests/test_arena_session.cpp), [topology tests](../../tests/test_topology_persistence.cpp) and the [Python offset reader](../../bindings/python/apeiron_native/ctypes_api/_layout.py) together. Test fresh files and a preserved prior-version fixture. Verify read-only reopen, exact vector bytes, snippets and ID translation before changing the format version or offsets.
