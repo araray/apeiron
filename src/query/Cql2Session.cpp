@@ -3109,6 +3109,18 @@ std::expected<void, Failure> Session::Impl::run_query(Exec& x) {
 
 namespace {
 
+/// PRD-04: what a statement changes and how long the change lasts.
+void write_effect(JsonWriter& w, const std::string& object, const std::string& lifetime) {
+    w.key("effect");
+    w.begin_object();
+    w.key("object"); w.value(object);
+    w.key("lifetime"); w.value(lifetime);
+    w.end_object();
+}
+
+constexpr const char* kSessionLifetime =
+    "this session, until UNDO or DISCARD; SAVE records the branch as a reproducible experiment; the arena is unchanged";
+
 void write_branch_head(JsonWriter& w, const std::string& action, const std::string& branch, const std::string& active,
                        const std::string& head, bool changed) {
     w.key("kind"); w.value("branch");
@@ -3117,6 +3129,22 @@ void write_branch_head(JsonWriter& w, const std::string& action, const std::stri
     w.key("active"); w.value(active);
     w.key("head"); w.value("snapshot:" + head);
     w.key("changed"); w.value(changed);
+    if (action == "fork")
+        write_effect(w, "a new branch " + branch + ": a view of the pinned baseline with its parent's operations",
+                     "this session, until DISCARD; SAVE records it as a reproducible experiment; the arena is unchanged");
+    else if (action == "use")
+        write_effect(w, "the session's active branch, where later statements read and write", "this session");
+    else if (action == "discard")
+        write_effect(w, "branch " + branch + " and its operations, removed from the session",
+                     "permanent for this session; a saved record of it is unaffected; the arena is unchanged");
+    else if (action == "apply")
+        write_effect(w, "branch " + branch + "'s view: overlay links from proposals, not relations of the corpus",
+                     kSessionLifetime);
+    else if (action == "exclude")
+        write_effect(w, "branch " + branch + "'s view: masked rows or hidden relations, not deletions",
+                     kSessionLifetime);
+    else
+        write_effect(w, "branch " + branch + "'s head: which of its operations its view replays", kSessionLifetime);
 }
 
 }  // namespace
@@ -3743,6 +3771,8 @@ std::expected<void, Failure> Session::Impl::run_branch_op(Exec& x) {
         auto r = exp->restore(st.name, *record);
         if (!r) return std::unexpected(branch_failure(r.error(), st.text_span));
         w.key("kind"); w.value("restored");
+        write_effect(w, "a new branch " + r->name + " rebuilt from the saved record",
+                     "this session, until DISCARD; the record file and the arena are unchanged");
         w.key("branch"); w.value(r->name);
         w.key("saved_branch"); w.value(r->branch);
         w.key("path"); w.value(src->string());
@@ -3812,6 +3842,11 @@ std::expected<void, Failure> Session::Impl::run_branch_op(Exec& x) {
             bytes = std::filesystem::file_size(*dest, ec);
         }
         w.key("kind"); w.value("saved");
+        write_effect(w,
+                     source == "branch" ? "a new file at path: a reproducible record of branch " + st.name +
+                                              "'s alternate view"
+                                        : "a new file at path: the record of result " + st.name,
+                     "on disk until removed; it is never overwritten; the session and the arena are unchanged");
         w.key("source"); w.value(source);
         w.key("name"); w.value(st.name);
         w.key("path"); w.value(dest->string());

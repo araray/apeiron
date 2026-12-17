@@ -1590,7 +1590,8 @@
         "branch",
         "active",
         "head",
-        "changed"
+        "changed",
+        "effect"
       ],
       "properties": {
         "kind": {
@@ -1680,6 +1681,24 @@
         "declared_cost": {
           "type": "integer",
           "minimum": 0
+        },
+        "effect": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "object",
+            "lifetime"
+          ],
+          "properties": {
+            "object": {
+              "type": "string",
+              "minLength": 1
+            },
+            "lifetime": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
         }
       }
     },
@@ -2449,7 +2468,8 @@
         "name",
         "path",
         "digest",
-        "bytes"
+        "bytes",
+        "effect"
       ],
       "properties": {
         "kind": {
@@ -2476,6 +2496,24 @@
         "bytes": {
           "type": "integer",
           "minimum": 0
+        },
+        "effect": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "object",
+            "lifetime"
+          ],
+          "properties": {
+            "object": {
+              "type": "string",
+              "minLength": 1
+            },
+            "lifetime": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
         }
       }
     },
@@ -2491,7 +2529,8 @@
         "head",
         "operations",
         "active",
-        "witnesses"
+        "witnesses",
+        "effect"
       ],
       "properties": {
         "kind": {
@@ -2559,6 +2598,24 @@
                   ]
                 }
               }
+            }
+          }
+        },
+        "effect": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "object",
+            "lifetime"
+          ],
+          "properties": {
+            "object": {
+              "type": "string",
+              "minLength": 1
+            },
+            "lifetime": {
+              "type": "string",
+              "minLength": 1
             }
           }
         }

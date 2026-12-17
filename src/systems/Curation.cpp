@@ -43,6 +43,16 @@ namespace apeiron::systems {
 
 namespace {
 
+/// PRD-04: every mutation states the object it changes and the lifetime of
+/// that change, on its own line after the outcome.
+std::string effect(const std::string& object, const std::string& lifetime) {
+    return "\neffect: changes " + object + "; lasts " + lifetime;
+}
+
+}  // namespace
+
+namespace {
+
 // ---- Small JSON / time helpers ----------------------------------------------
 
 /// Escape `s` into a JSON string BODY (no surrounding quotes).
@@ -458,6 +468,9 @@ CurationResult assert_link(ArenaSession& session, EntityId a, EntityId b, float 
         msg += " — the relation was already present; " +
                std::to_string(active.size() + recorded.size()) + " assertion(s) now support it";
     }
+    msg += effect("the committed " + tname + " relation " + std::to_string(a) + " <-> " + std::to_string(b) +
+                      " and the assertion ledger (no text, vector, tag or note)",
+                  "in the arena until its assertions are withdrawn or the relation is unlinked");
     auto done = finish_relations(session, std::move(msg));
     if (!done) {
         // Undo in memory, and end what was recorded: the store kept its
@@ -615,7 +628,8 @@ CurationResult unlink_assertion(ArenaSession& session, uint64_t id, std::string_
         });
         msg = "withdrew assertion " + std::to_string(id) + "; it was the last support of the " +
               tname + " relation " + std::to_string(a.src) + " <-> " + std::to_string(a.dst) +
-              ", which was removed";
+              ", which was removed" +
+              effect("the assertion ledger and the committed relation", "in the arena");
     } else {
         if (fwd && left != old_weight) {
             session.apply_relation_delta([&](core::Graph& g, bool) {
@@ -627,7 +641,8 @@ CurationResult unlink_assertion(ArenaSession& session, uint64_t id, std::string_
         msg = "withdrew assertion " + std::to_string(id) + "; the " + tname + " relation " +
               std::to_string(a.src) + " <-> " + std::to_string(a.dst) +
               " stays, supported by assertion(s) " + id_list(ids) + " (weight " +
-              json_number(left) + ")";
+              json_number(left) + ")" +
+              effect("the assertion ledger and, at most, the relation's weight", "in the arena");
     }
     auto done = finish_relations(session, std::move(msg));
     if (!done) {
@@ -685,6 +700,10 @@ CurationResult unlink(ArenaSession& session, EntityId a, EntityId b) {
             : "no edge between " + std::to_string(a) + " and " +
                   std::to_string(b) + " — nothing changed";
     if (!ending.empty()) msg += "; withdrew assertion(s) " + id_list(ending);
+    if (severed > 0)
+        msg += effect("every relation between " + std::to_string(a) + " and " + std::to_string(b) +
+                          " in the committed set, and their assertions",
+                      "in the arena; a later link is a new assertion");
     auto done = finish_relations(session, std::move(msg));
     if (!done) {
         return done;
@@ -740,6 +759,10 @@ CurationResult unlink_relation(ArenaSession& session, EntityId a, EntityId b,
             : "no " + tname + " relation between " + std::to_string(a) + " and " +
                   std::to_string(b) + " — nothing changed";
     if (!ending.empty()) msg += "; withdrew assertion(s) " + id_list(ending);
+    if (removed > 0)
+        msg += effect("the committed " + tname + " relation between " + std::to_string(a) + " and " +
+                          std::to_string(b) + " and its assertions",
+                      "in the arena; a later link is a new assertion");
     auto done = finish_relations(session, std::move(msg));
     if (!done) {
         return done;
@@ -800,7 +823,10 @@ CurationResult set_relation_weight(ArenaSession& session, EntityId a, EntityId b
         revising.push_back(x->id);
     auto done = finish_relations(
         session, "weight set: " + std::to_string(a) + " <-> " + std::to_string(b) + " (" +
-                     tname + ") = " + json_number(weight));
+                     tname + ") = " + json_number(weight) +
+                     effect("the weight and length of the committed " + tname + " relation " + std::to_string(a) +
+                                " <-> " + std::to_string(b) + " and its assertions' recorded weight",
+                            "in the arena until the weight is set again"));
     if (!done) {
         return done;
     }
@@ -927,6 +953,9 @@ CurationResult delete_entity(ArenaSession& session, EntityId id) {
                        std::to_string(severed) +
                        " half-edges severed, store rewritten)";
     if (!retiring.empty()) msg += "; retired assertion(s) " + id_list(retiring);
+    msg += effect("entity " + std::to_string(id) + ": its text, vector, tags, notes and metadata, its relations, "
+                      "and its place in search",
+                  "in the arena, and it cannot be undone: the row may be recycled");
     auto done = finish_relations(session, std::move(msg));
     if (!done) {
         return done;
@@ -967,7 +996,9 @@ CurationResult set_tags(ArenaSession& session, EntityId id,
     }
     auto done = finish_fields(session,
                       "set " + std::to_string(tags.size()) + " tag(s) on entity " +
-                          std::to_string(id));
+                          std::to_string(id) +
+                          effect("entity " + std::to_string(id) + "'s tags only (no relation, text or vector)",
+                                 "in the arena until the tags are set again"));
     if (!done) {
         return done;
     }
@@ -1004,7 +1035,10 @@ CurationResult add_note(ArenaSession& session, EntityId id,
     }
     auto done =
         finish_fields(session, "noted entity " + std::to_string(id) + " (" +
-                            std::to_string(notes.size()) + " note(s) logged)");
+                            std::to_string(notes.size()) + " note(s) logged)" +
+                            effect("entity " + std::to_string(id) +
+                                       "'s annotation only (no relation, text, vector or tag)",
+                                   "in the arena: notes are appended, never replaced"));
     if (!done) {
         return done;
     }
@@ -1059,7 +1093,9 @@ CurationResult edit_meta(ArenaSession& session, EntityId id,
 
     auto done = finish_fields(session,
                       "metadata set on entity " + std::to_string(id) +
-                          " (" + std::to_string(blob.size()) + " bytes)");
+                          " (" + std::to_string(blob.size()) + " bytes)" +
+                          effect("entity " + std::to_string(id) + "'s metadata only (no relation, text or vector)",
+                                 "in the arena until the metadata is set again"));
     if (!done) {
         return done;
     }

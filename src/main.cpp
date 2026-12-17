@@ -7199,6 +7199,12 @@ int cmd_review(int argc, char *argv[]) {
         w.key("grants"); w.value(sys::grant_names(d->grants));
       }
       w.key("at"); w.value(d->at);
+      // PRD-04: the object changed and the lifetime of the change.
+      w.key("effect");
+      w.begin_object();
+      w.key("object"); w.value("the review state of proposal " + positional[1] + " in the proposal ledger");
+      w.key("lifetime"); w.value("in the ledger beside the arena until the next review; the corpus is unchanged");
+      w.end_object();
       w.end_object();
       std::cout << w.str() << "\n";
       return 0;
@@ -7212,7 +7218,9 @@ int cmd_review(int argc, char *argv[]) {
       if (d->grants & sys::kGrantAssert) std::cout << " displayed as a reviewed assertion;";
       std::cout << " not a relation of the corpus";
     }
-    std::cout << "\n";
+    std::cout << "\neffect: changes the review state of proposal " << positional[1]
+              << " in the proposal ledger; lasts in the ledger beside the arena until the next review; "
+                 "the corpus is unchanged\n";
     return 0;
   });
 }
