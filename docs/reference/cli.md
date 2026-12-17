@@ -24,6 +24,7 @@ Use `./build/bin/aprn` from the project root or put `build/bin` on `PATH`. Run `
 | `shell [-f PATH]` | Read; write with `--write` | A persistent CQL loop; `:tui`, `:render`, `:stats`, `:history` escapes |
 | `mcp -f PATH` | Read | A Model Context Protocol server on stdio: six read-only evidence tools on a scope the host binds |
 | `shadow -f PATH --tasks F --out F` | Read | Recorded tasks through the retrieval arms C–H, records to a new file |
+| `bundle -f PATH --experiment F --out DIR` | Read | A review bundle of a saved experiment (witnesses, recipe, shared text); `--verify DIR` checks one |
 | `ask PATH QUESTION` | Read | One natural-language answer through the Python NL agent |
 | `tui -f PATH` | Read; write with `--write` | A long-lived interactive graph; the engine side of the [live view](#live-view-over-ipc) |
 | `export PATH` | Read | The session graph as CSV or JSON, stdout by default |
@@ -421,6 +422,25 @@ Every record (`aprn.shadow/1`, `kind` `arm`) carries:
 A metric whose denominator is zero is null, never zero. Answer accuracy, supported-claim precision and appropriate abstention need an answering model and judges, so each record holds them as null `judgments` for a host to fill.
 
 The last line is the summary: per arm, each metric's `mean` and `n`; `paired` mean differences over the tasks both arms measured (C − C.lex, D − C, E − C, E − F, G − H, for evidence recall and nDCG); and the `unjudged` judgments. It also names the `corpus` and `projection` measured and the expansion `profile`. Its `expansion` object applies a stated rule: expansion is `validated` when at least `--min-tasks` tasks (10 by default) measured both E and F, E's mean evidence recall exceeds the cost-matched F's, and E's mean nDCG is not below F's where measured. Otherwise the `reason` says why, and the default (no expansion) stands, as the spec asks when the cost-matched comparison is inconclusive. A validated run's records are what `aprn mcp --expansion-profile` takes. The command also prints a table of the means and the expansion verdict. It exits 0, or 1 when an arm's statement failed. A bad option or task file, or an existing `--out`, exits 2. An arena it cannot open exits 3.
+
+## bundle
+
+```text
+aprn bundle -f ARENA --experiment SAVED.json --out DIR [--share keys|text] [--withhold TERMS] [--check-source]
+aprn bundle --verify DIR [-f ARENA]
+```
+
+`aprn bundle` exports a review bundle of a saved experiment (spec EXP-02): the smallest portable set of files a reviewer needs to check it. Save the experiment first with dialect 2's `SAVE branch AS "file"`. The record is replayed on the arena, as `RESTORE` does, so it must have been saved on this arena's baseline. `--out` is a new directory holding three files:
+
+- `experiment.json` is the record, byte for byte: the replay recipe.
+- `witnesses.jsonl` has one line per source witness of the replay, the rows an operation touched, ascending. Each line gives the row's `passage` key and `roles`, its `citation` status, its `source` (label, format, digest, revision, record), its byte `interval`, its `family`, and the `text_sha256` and `bytes` of its text. The `text` itself appears only when it is shared.
+- `bundle.json` is the manifest (`aprn.bundle/1`). It holds the record's digest, the head and operation count, the arena context (corpus, snapshot, projection), the share policy, the withheld terms with their `filter:` digest, the counts, and the SHA-256 of the other two files.
+
+Nothing else is included: no other passage, no vector and no arena file. `--share keys`, the default, includes no text. `--share text` includes the text of every witness that the `--withhold` terms do not match. The terms use the syntax of `--filter`: `tag:`, `family:` and `source:` terms, each excludable with `-`. A withheld witness keeps its key, citation and text digest, so a reviewer who holds the source can still check it. `--check-source` reads plain-text sources back for each citation.
+
+`--verify` checks a bundle on its own: the file digests, the counts, every shared text against its digest, and that withheld witnesses and keys-only bundles carry no text. With `-f ARENA` it also replays the record there. It then compares the head, the witnesses and their roles, and the arena's current text of each witness.
+
+Exit status: 0 for a written or intact bundle. 1 when verification finds a problem (each one is printed as `problem: ...`) or the record does not replay on this arena (`REPLAY_UNAVAILABLE`, `RECORD_MISMATCH`). 2 for usage errors, an existing `--out`, a bad withhold term or an unreadable record. 3 for arena errors.
 
 ## ask
 
