@@ -206,6 +206,8 @@ Quote the whole [statement](../CQL_USAGE.md) so the shell passes `*`, comparison
 
 The arena opens read-only by default. `--write` opens it writable: the DML statements (`LOAD`, `LINK`, `UNLINK`, `DELETE`, `INSERT NODE`, `UPDATE`) run and are logged — see [writable sessions](../CQL_USAGE.md#writable-sessions) — and `COMMUNITY` and `MAPPER` save their labels to the arena. Without it those statements fail with `arena opened read-only: use --write to enable DML`, and analysis labels stay in memory.
 
+**Projection sidecar.** A read-only command on a legacy arena (no edge store) that needs the graph writes `ARENA.projection` beside it, and later commands load it instead of rebuilding the k-NN graph ([projection sidecar](../design/storage.md#projection-sidecar)). Set `APRN_PROJECTION_CACHE=read` to use an existing sidecar without writing one, or `off` to bypass it. The file is disposable.
+
 ```sh
 ./build/bin/aprn cql 'SELECT * FROM nodes WHERE degree > 3'
 ```

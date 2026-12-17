@@ -96,6 +96,29 @@ Each record is one logical relation (spec v1.1 GRA-01: "a single logical symmetr
 
 Curation commands also mutate this store: `EdgeType::Manual` (value 4) records manual links. A writable session keeps the committed relations separately from its working graph; link, unlink and delete apply their change to both and then rewrite the store in place from the committed relations alone, so predicted links and path conductivities never reach the file as a side effect. Notes, tags and metadata edits do not touch the store. Only an explicit `persist_edges()` call saves the whole working graph — deletions leave no tombstone rows behind, they are only recorded in the [provenance log](../guides/operations.md#curation-and-the-provenance-log).
 
+### Projection sidecar
+
+A read-only session that derives its k-NN graph (`Absent` or `Unsaved` above) keeps the result in a disposable sidecar, `<arena>.projection` ([ProjectionCache](../../include/apeiron/core/ProjectionCache.hpp); spec v1.1 "Fast opening without a second source of truth"). The next read-only open loads it instead of searching every row again: on a 57k-row, 512 MiB legacy arena with `graph_k = 10`, a first open derives the graph in about 30 s, and a later open loads it in 2.4 to 3 s. Almost all of that is the SHA-256 of the file. The sidecar is never authoritative. A missing, stale or invalid sidecar is a miss, and the graph is derived exactly as without one. A loaded graph equals the derived one, including each row's neighbour order.
+
+**Key.** The sidecar stores the framed digest (`aprn/projection-key/1`) of:
+
+- the sealed file digest, a SHA-256 of every byte of the arena file. A legacy arena is mutable, so its identity is proven by content and never by size or modification time. Any write makes the sidecar stale;
+- the recipe (`hnsw-knn/1`);
+- the scope (the live rows in order);
+- the representation profile id from the run ledger, or null;
+- the ANN parameters as searched (node count, entry point, top layer, dimension, metric, neighbour selection, `ef_search`);
+- the neighbour width `graph_k`;
+- the tie policy;
+- the codec.
+
+**Codec `csr16/1`.** The header is `APRNPRJ1`, the codec version, the record size 16, the key digest, `N`, the arc count, flags (bit 0: symmetric) and a reserved word. Then come `u64 offset[N+1]` and the arc records `target:u32, affinity:f32, length:f32, edge_ordinal:u32`. A trailing SHA-256 covers everything before it. Reading checks the size, the checksum and the key. It then validates the offsets (`offset[0] = 0`, `offset[N] =` the arc count, monotone), target bounds, strict target order within a row, finite values with non-negative lengths, and the edge ordinals. In a row the ordinals are either all missing (`0xFFFFFFFF`) or a permutation of the row's record ordinals. When the file is marked symmetric, the reader also checks that every arc has an equal reverse arc. For a derived projection the ordinal is the order in which the derivation inserted the arc, which is how a load restores neighbour order. A projection that fails validation is never written. A write goes to a temporary file in the same directory, is synced, and is renamed over the sidecar.
+
+**Modes.** `ArenaSession::Options::projection_cache` sets the mode. `Auto` (the default) follows `APRN_PROJECTION_CACHE`: `off`, `read` (load a matching sidecar but never write one), or `on` (unset means on). A writable session never uses the sidecar, because it commits the derived edges to the arena's own store. `introspect_json()` reports `projection_cache` as `{mode, state, detail, key}`:
+
+- `state` is `pending`, `hit`, `missing`, `stale`, `invalid` or `off`;
+- `detail` gives the reason for a miss and what was written;
+- the object is null when the graph was not derived.
+
 ### Assertions behind a relation
 
 The store holds one record per relation (pair, type, direction). The reasons behind a relation live in a companion, `ARENA.assertions.jsonl` (spec GRA-04), an append-only log whose first line binds it to the superblock `arena_id`:

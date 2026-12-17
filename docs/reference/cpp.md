@@ -47,7 +47,7 @@ Look for `persisted to TopologyComponent` on the first run. The second reads the
 | `persist_edges()` | Explicitly saves the whole working graph, predictions included, and makes it the committed relations |
 | `forget_entity(eid)` | Re-indexes the session after a destroyed entity; false when alive or no node |
 
-Set `graph_k`, `embed_cmd`, `snippet_max_len`, `homology_sample_cap`, `graph_rerank_weight`, `graph_rerank_predicted_bonus` (0 by default), `physarum` and `community` on the options before opening. The C++ API does not automatically read the CLI's TOML file.
+Set `graph_k`, `projection_cache` (the [projection sidecar](../design/storage.md#projection-sidecar) mode: `Auto`, `Off`, `Read` or `ReadWrite`), `embed_cmd`, `snippet_max_len`, `homology_sample_cap`, `graph_rerank_weight`, `graph_rerank_predicted_bonus` (0 by default), `physarum` and `community` on the options before opening. The C++ API does not automatically read the CLI's TOML file.
 
 `query::parse` yields a statement or a parse error. `Executor::run` parses and executes. `execute` accepts a parsed statement. Inspect `success` before using `data`. The formatted view limits node and edge tables to 50 entries and proposal lists to 20. For complete data use [the result variant](../../include/apeiron/query/Executor.hpp).
 
@@ -193,7 +193,7 @@ int main() {
 
 ## Persisted edges, durability and resize
 
-A writable session keeps two adjacency images: `graph()`, the working copy that `PREDICT` and the automata change, and `committed_graph()`, what the edge store holds. Curation saves only the committed relations. To make the working graph durable, call `persist_edges()` explicitly; it returns true when the records were stored and the working graph becomes the committed relations. [EdgeStore::save_graph](../../include/apeiron/core/EdgeStore.hpp) is the lower-level entry point and also reports stored and duplicate-skipped counts. On open, a populated store is loaded into the graph directly and the k-NN rebuild stays a fallback for legacy arenas. A read-only session defers that rebuild until `graph()`, `pin()`, `introspect_json()` or a statement other than `HELP` needs it; `graph_deferred()` reports whether it is still pending.
+A writable session keeps two adjacency images: `graph()`, the working copy that `PREDICT` and the automata change, and `committed_graph()`, what the edge store holds. Curation saves only the committed relations. To make the working graph durable, call `persist_edges()` explicitly; it returns true when the records were stored and the working graph becomes the committed relations. [EdgeStore::save_graph](../../include/apeiron/core/EdgeStore.hpp) is the lower-level entry point and also reports stored and duplicate-skipped counts. On open, a populated store is loaded into the graph directly and the k-NN rebuild stays a fallback for legacy arenas. A read-only session defers that rebuild until `graph()`, `pin()`, `introspect_json()` or a statement other than `HELP` needs it; `graph_deferred()` reports whether it is still pending. That rebuild loads a matching [projection sidecar](../design/storage.md#projection-sidecar) instead when one exists, and writes one otherwise; `projection_cache_json()` reports which happened.
 
 ```cpp
 if (session.persist_edges())
