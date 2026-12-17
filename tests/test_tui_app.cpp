@@ -1304,3 +1304,98 @@ TEST(AccessibleRender, DescriptionIsAPlainTextEquivalent)
     // The edge list is capped with a count of the rest.
     EXPECT_NE(describe_graph(g, {}, 1).find("and 2 more"), std::string::npos);
 }
+
+// ============================================================================
+// Visible-node ceiling (UX-02)
+// ============================================================================
+
+namespace {
+std::vector<std::pair<uint32_t, uint32_t>> spread_pixels(uint32_t n, uint32_t w, uint32_t h) {
+    std::vector<std::pair<uint32_t, uint32_t>> px(n);
+    for (uint32_t i = 0; i < n; ++i) px[i] = {(i * 37u) % w, (i * 53u) % h};
+    return px;
+}
+}  // namespace
+
+TEST(MapCeiling, BelowTheCeilingEveryNodeIsDrawn) {
+    auto g = make_path(30);
+    BrailleCanvas c(80, 40);
+    const auto s = draw_map(c, g, spread_pixels(30, 80, 40), 3, {}, {}, 1.0f, {}, MapOptions{30, {}});
+    EXPECT_FALSE(s.summarized);
+    EXPECT_EQ(s.nodes_drawn, 30u);
+    EXPECT_TRUE(s.groups.empty());
+    BrailleCanvas off(80, 40);
+    EXPECT_EQ(draw_map(off, g, spread_pixels(30, 80, 40), 3, {}, {}, 1.0f, {}, MapOptions{}).nodes_drawn, 30u);
+}
+
+TEST(MapCeiling, AboveItGroupsCarryMemberCountsAndTheNeighbourhoodIsDrawnInFull) {
+    auto g = make_path(100);
+    std::vector<uint32_t> comm(100);
+    for (uint32_t i = 0; i < 100; ++i) comm[i] = 7 - i / 25;  // 4 communities, ids 4..7
+    const auto px = spread_pixels(100, 160, 80);
+    BrailleCanvas c(160, 80);
+    auto s = draw_map(c, g, px, 50, comm, {}, 1.0f, {}, MapOptions{40, {}});
+    ASSERT_TRUE(s.summarized);
+    EXPECT_TRUE(s.by_community);
+    ASSERT_EQ(s.groups.size(), 4u);
+    uint32_t total = 0;
+    for (std::size_t i = 0; i < 4; ++i) {
+        EXPECT_EQ(s.groups[i].id, 4u + i);  // ascending id
+        EXPECT_EQ(s.groups[i].members, 25u);
+        EXPECT_FALSE(s.groups[i].expanded);
+        total += s.groups[i].members;
+    }
+    EXPECT_EQ(total, 100u);
+    // The selected node and its two path neighbours, one by one.
+    EXPECT_EQ(s.nodes_drawn, 3u);
+    EXPECT_EQ(s.selected_group, comm[50]);
+    for (const uint32_t v : {49u, 50u, 51u}) EXPECT_TRUE(c.get(px[v].first, px[v].second)) << v;
+    // A group's centroid is the mean of its members' positions.
+    uint64_t sx = 0;
+    for (uint32_t i = 0; i < 25; ++i) sx += px[i].first;
+    EXPECT_EQ(s.groups[3].x, static_cast<uint32_t>(sx / 25));
+    // Expanded on demand: that group's members are drawn one by one.
+    BrailleCanvas c2(160, 80);
+    s = draw_map(c2, g, px, 50, comm, {}, 1.0f, {}, MapOptions{40, {7}});
+    EXPECT_TRUE(s.groups[3].expanded);
+    EXPECT_EQ(s.nodes_drawn, 3u + 25u);
+    // Without communities the groups are grid cells, members still counted.
+    BrailleCanvas c3(160, 80);
+    s = draw_map(c3, g, px, UINT32_MAX, {}, {}, 1.0f, {}, MapOptions{40, {}});
+    ASSERT_TRUE(s.summarized);
+    EXPECT_FALSE(s.by_community);
+    total = 0;
+    for (const auto& grp : s.groups) total += grp.members;
+    EXPECT_EQ(total, 100u);
+    EXPECT_GT(s.groups.size(), 4u);
+    EXPECT_EQ(s.nodes_drawn, 0u);
+    EXPECT_EQ(s.selected_group, UINT32_MAX);
+}
+
+TEST(MapCeiling, TheTuiExpandsAndFoldsTheSelectedNodesGroup) {
+    TuiApp app;
+    auto g = make_path(60);
+    app.set_graph(g);
+    std::vector<uint32_t> comm(60);
+    for (uint32_t i = 0; i < 60; ++i) comm[i] = i / 20;
+    app.set_communities(comm);
+    app.set_visible_node_ceiling(10);
+    EXPECT_FALSE(app.toggle_selected_group());  // nothing drawn yet
+    app.select_node(25);
+    (void)app.render_frame(60, 20);
+    ASSERT_TRUE(app.map_summary().summarized);
+    EXPECT_EQ(app.map_summary().nodes_drawn, 3u);
+    ASSERT_TRUE(app.toggle_selected_group());
+    (void)app.render_frame(60, 20);
+    EXPECT_TRUE(app.map_summary().groups[1].expanded);
+    EXPECT_EQ(app.map_summary().nodes_drawn, 20u);  // group 1 holds 25's neighbours too
+    ASSERT_TRUE(app.toggle_selected_group());
+    (void)app.render_frame(60, 20);
+    EXPECT_EQ(app.map_summary().nodes_drawn, 3u);
+    // No ceiling: everything, no groups.
+    app.set_visible_node_ceiling(0);
+    (void)app.render_frame(60, 20);
+    EXPECT_FALSE(app.map_summary().summarized);
+    EXPECT_EQ(app.map_summary().nodes_drawn, 60u);
+    EXPECT_FALSE(app.toggle_selected_group());
+}
