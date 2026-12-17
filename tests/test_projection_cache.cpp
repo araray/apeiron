@@ -22,6 +22,9 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
+#include <set>
+#include <tuple>
 #include <optional>
 #include <string>
 #include <vector>
@@ -398,4 +401,220 @@ TEST_F(ProjectionSidecarTest, AWritableSessionCommitsTheStoreAndWritesNoSidecar)
     EXPECT_EQ(r->graph_source(), ArenaSession::GraphSource::Loaded);
     EXPECT_EQ(r->projection_cache_json(), "null");
     EXPECT_FALSE(std::filesystem::exists(sidecar()));
+}
+
+// ---- Named disposable projections (`aprn graph build --name`, `--graph`) ---------------
+
+namespace {
+
+/// Directed arcs (u, v) of a graph's HNSW relations.
+std::set<std::pair<uint32_t, uint32_t>> arcs_of(const core::Graph& g) {
+    std::set<std::pair<uint32_t, uint32_t>> out;
+    for (uint32_t u = 0; u < g.num_nodes(); ++u)
+        for (const auto& e : g.neighbors(u)) out.insert({u, e.target});
+    return out;
+}
+
+}  // namespace
+
+class NamedProjectionTest : public ProjectionSidecarTest {
+protected:
+    void TearDown() override {
+        std::filesystem::remove_all(core::named_projection_dir(arena_file_.path()));
+        ProjectionSidecarTest::TearDown();
+    }
+
+    std::optional<ArenaSession> named(const std::string& name,
+                                      std::optional<core::ProjectionRecipe> build = std::nullopt, uint32_t k = 4,
+                                      Mode mode = Mode::Auto) {
+        ArenaSession::Options o;
+        o.read_only = true;
+        o.graph_k = k;
+        o.projection_cache = mode;
+        o.projection_name = name;
+        o.projection_build = build;
+        return ArenaSession::open(arena_file_.string(), o);
+    }
+
+    void flip_last_byte() {
+        const auto size = std::filesystem::file_size(arena_file_.path());
+        std::fstream f(arena_file_.path(), std::ios::in | std::ios::out | std::ios::binary);
+        f.seekp(static_cast<std::streamoff>(size - 1));
+        f.put('\x02');
+    }
+};
+
+TEST_F(NamedProjectionTest, EachRecipeFollowsFromTheSameChoices) {
+    const auto [state, fresh] = run(Mode::Off);
+    using R = core::ProjectionRecipe;
+    std::map<R, std::set<std::pair<uint32_t, uint32_t>>> got;
+    for (const auto r : {R::Union, R::Mutual, R::Directed}) {
+        const std::string name(core::projection_recipe_name(r));
+        auto s = named(name, r);
+        ASSERT_TRUE(s.has_value());
+        EXPECT_EQ(s->graph_source(), ArenaSession::GraphSource::Projection);
+        got[r] = arcs_of(s->graph());
+        if (r == R::Union) EXPECT_EQ(lists(s->graph()), fresh) << "union is the historical derivation";
+        std::string why;
+        const auto d = core::read_projection_descriptor(core::named_projection_descriptor(arena_file_.path(), name), why);
+        ASSERT_TRUE(d.has_value()) << why;
+        EXPECT_EQ(d->recipe, r);
+        EXPECT_EQ(d->k, 4u);
+        EXPECT_EQ(d->arcs, got[r].size());
+        EXPECT_EQ(d->symmetric, r != R::Directed);
+        EXPECT_NE(s->projection_cache_json().find("\"key\":\"" + d->key + "\""), std::string::npos);
+    }
+    const auto& directed = got[R::Directed];
+    ASSERT_FALSE(directed.empty());
+    // Union: a pair when either row chose the other; mutual: when both did.
+    std::set<std::pair<uint32_t, uint32_t>> want_union, want_mutual;
+    for (const auto& [u, v] : directed) {
+        want_union.insert({u, v});
+        want_union.insert({v, u});
+        if (directed.count({v, u})) want_mutual.insert({u, v});
+    }
+    EXPECT_EQ(got[R::Union], want_union);
+    EXPECT_EQ(got[R::Mutual], want_mutual);
+    EXPECT_LT(got[R::Mutual].size(), got[R::Union].size());
+    // At most k choices per row; a named build leaves the default sidecar alone.
+    std::map<uint32_t, int> out;
+    for (const auto& [u, v] : directed) ++out[u];
+    for (const auto& [u, n] : out) EXPECT_LE(n, 4) << u;
+    EXPECT_FALSE(std::filesystem::exists(sidecar()));
+    EXPECT_EQ(core::named_projections(arena_file_.path()),
+              (std::vector<std::string>{"directed", "mutual", "union"}));
+}
+
+TEST_F(NamedProjectionTest, AStoredProjectionIsLoadedAndAStaleOneIsDerivedAgain) {
+    std::set<std::pair<uint32_t, uint32_t>> built;
+    {
+        auto s = named("tight", core::ProjectionRecipe::Mutual, 3);
+        ASSERT_TRUE(s.has_value());
+        built = arcs_of(s->graph());
+    }
+    // Opened by name: the descriptor gives the recipe and width; no search.
+    {
+        auto s = named("tight", std::nullopt, /*k ignored*/ 9);
+        ASSERT_TRUE(s.has_value());
+        EXPECT_EQ(s->probe_projection(), "hit");
+        EXPECT_FALSE(s->graph_deferred());
+        EXPECT_EQ(arcs_of(s->graph()), built);
+        EXPECT_NE(s->graph_source_detail().find("projection tight: mutual k-NN, k=3"), std::string::npos)
+            << s->graph_source_detail();
+    }
+    flip_last_byte();
+    // Read mode: a stale projection is derived again and not written.
+    {
+        auto s = named("tight", std::nullopt, 4, Mode::Read);
+        ASSERT_TRUE(s.has_value());
+        EXPECT_EQ(s->probe_projection(), "stale");
+        EXPECT_EQ(arcs_of(s->graph()), built);
+    }
+    {
+        auto s = named("tight");
+        ASSERT_TRUE(s.has_value());
+        EXPECT_EQ(s->probe_projection(), "stale");
+        EXPECT_EQ(arcs_of(s->graph()), built) << "the same recipe over the same rows";
+        EXPECT_NE(s->projection_cache_json().find("derived and written"), std::string::npos);
+    }
+    auto s = named("tight");
+    ASSERT_TRUE(s.has_value());
+    EXPECT_EQ(s->probe_projection(), "hit");
+}
+
+TEST_F(NamedProjectionTest, TheRecipeIsPartOfTheKeyAndABuildAlwaysWrites) {
+    // A build writes even where the cache mode would not.
+    ::setenv("APRN_PROJECTION_CACHE", "off", 1);
+    ASSERT_TRUE(named("x", core::ProjectionRecipe::Mutual).has_value());
+    ASSERT_TRUE(named("x", core::ProjectionRecipe::Mutual)->graph().num_nodes() > 0);
+    ::unsetenv("APRN_PROJECTION_CACHE");
+    ASSERT_TRUE(std::filesystem::exists(core::named_projection_csr(arena_file_.path(), "x")));
+    std::string why;
+    const auto path = core::named_projection_descriptor(arena_file_.path(), "x");
+    auto d = core::read_projection_descriptor(path, why);
+    ASSERT_TRUE(d.has_value()) << why;
+    EXPECT_EQ(named("x")->probe_projection(), "hit");
+    // The same arcs claimed for another recipe do not match its key.
+    for (const auto r : {core::ProjectionRecipe::Directed, core::ProjectionRecipe::Union}) {
+        d->recipe = r;
+        ASSERT_FALSE(core::write_projection_descriptor(path, *d));
+        auto s = named("x", std::nullopt, 4, Mode::Read);
+        ASSERT_TRUE(s.has_value());
+        EXPECT_EQ(s->probe_projection(), "stale") << core::projection_recipe_name(r);
+    }
+    // One-way arcs relabelled as the union are stale too.
+    ASSERT_TRUE(named("y", core::ProjectionRecipe::Directed)->graph().num_nodes() > 0);
+    const auto ypath = core::named_projection_descriptor(arena_file_.path(), "y");
+    auto y = core::read_projection_descriptor(ypath, why);
+    ASSERT_TRUE(y.has_value()) << why;
+    y->recipe = core::ProjectionRecipe::Union;
+    ASSERT_FALSE(core::write_projection_descriptor(ypath, *y));
+    EXPECT_EQ(named("y", std::nullopt, 4, Mode::Read)->probe_projection(), "stale");
+}
+
+TEST_F(NamedProjectionTest, NamesRecipesAndModesAreChecked) {
+    EXPECT_TRUE(core::valid_projection_name("local"));
+    EXPECT_TRUE(core::valid_projection_name("_a-1"));
+    EXPECT_FALSE(core::valid_projection_name(""));
+    EXPECT_FALSE(core::valid_projection_name("1a"));
+    EXPECT_FALSE(core::valid_projection_name("a/b"));
+    EXPECT_FALSE(core::valid_projection_name("../x"));
+    EXPECT_FALSE(core::valid_projection_name(std::string(65, 'a')));
+    EXPECT_EQ(core::parse_projection_recipe("mutual"), core::ProjectionRecipe::Mutual);
+    EXPECT_FALSE(core::parse_projection_recipe("knn").has_value());
+    EXPECT_THROW((void)named("a/b", core::ProjectionRecipe::Union), std::invalid_argument);
+    try {
+        (void)named("absent");
+        FAIL() << "a missing projection opened";
+    } catch (const std::runtime_error& e) {
+        EXPECT_NE(std::string(e.what()).find("aprn graph build"), std::string::npos) << e.what();
+    }
+    {
+        ArenaSession::Options o;
+        o.read_only = false;
+        o.projection_name = "w";
+        o.projection_build = core::ProjectionRecipe::Union;
+        EXPECT_THROW((void)ArenaSession::open(arena_file_.string(), o), std::invalid_argument);
+    }
+    // A damaged descriptor is refused; a stray file is not listed.
+    std::filesystem::create_directories(core::named_projection_dir(arena_file_.path()));
+    std::ofstream(core::named_projection_descriptor(arena_file_.path(), "bad")) << "{\"format\":\"other\"}";
+    std::ofstream(core::named_projection_dir(arena_file_.path()) / "9x.json") << "{}";
+    EXPECT_THROW((void)named("bad"), std::runtime_error);
+    EXPECT_EQ(core::named_projections(arena_file_.path()), std::vector<std::string>{"bad"});
+    std::string why;
+    core::ProjectionDescriptor d{"ok", core::ProjectionRecipe::Directed, 5, "ab", 7, false};
+    ASSERT_FALSE(core::write_projection_descriptor(core::named_projection_descriptor(arena_file_.path(), "ok"), d));
+    const auto back = core::read_projection_descriptor(core::named_projection_descriptor(arena_file_.path(), "ok"), why);
+    ASSERT_TRUE(back.has_value()) << why;
+    EXPECT_EQ(core::projection_descriptor_json(*back), core::projection_descriptor_json(d));
+}
+
+TEST_F(NamedProjectionTest, TheCliBuildsListsAndUsesThem) {
+    if (apeiron::test::aprn_binary_path().empty()) GTEST_SKIP() << "build/bin/aprn not found";
+    const std::string a = "\"" + arena_file_.string() + "\"";
+    auto [code, out] = apeiron::test::run_aprn("graph build " + a + " --neighbors 3 --projection mutual --name local");
+    EXPECT_EQ(code, 0) << out;
+    EXPECT_NE(out.find("Projection local: mutual k-NN, k=3"), std::string::npos) << out;
+    std::tie(code, out) = apeiron::test::run_aprn("graph build " + a + " --neighbors 3 --projection mutual --name local --json");
+    EXPECT_EQ(code, 0);
+    EXPECT_NE(out.find("{\"state\":\"current\",\"format\":\"aprn.projection/1\",\"name\":\"local\""), std::string::npos) << out;
+    std::tie(code, out) = apeiron::test::run_aprn("graph info " + a + " --json");
+    EXPECT_EQ(code, 0);
+    EXPECT_NE(out.find("\"projections\":[{\"name\":\"local\",\"recipe\":\"mutual\",\"k\":3,"), std::string::npos) << out;
+    EXPECT_NE(out.find("\"state\":\"current\""), std::string::npos) << out;
+    std::tie(code, out) = apeiron::test::run_aprn("cql -f " + a + " --dialect 2 --graph local --format json STATS");
+    EXPECT_EQ(code, 0) << out;
+    std::tie(code, out) = apeiron::test::run_aprn("cql -f " + a + " --graph local --introspect");
+    EXPECT_NE(out.find("\"graph_source\":\"projection\""), std::string::npos) << out;
+    // Refusals.
+    EXPECT_EQ(apeiron::test::run_aprn("cql -f " + a + " --dialect 2 --graph none STATS").first, 3);
+    EXPECT_EQ(apeiron::test::run_aprn("graph build " + a + " --projection union").first, 2);
+    EXPECT_EQ(apeiron::test::run_aprn("graph build " + a + " --projection knn --name x").first, 2);
+    EXPECT_EQ(apeiron::test::run_aprn("graph build " + a + " --name 1x").first, 2);
+    // After any change to the arena the listing says stale.
+    flip_last_byte();
+    std::tie(code, out) = apeiron::test::run_aprn("graph info " + a);
+    EXPECT_NE(out.find("Projection local: mutual k-NN, k=3"), std::string::npos) << out;
+    EXPECT_NE(out.find(", stale ("), std::string::npos) << out;
 }
