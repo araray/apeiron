@@ -93,6 +93,8 @@ def semantics(record):
         assert len(set(m["passage_id"] for m in r["memberships"])) == len(r["memberships"])
         assert all(m["community"] < max(r["count"], 1) for m in r["memberships"])
         assert r["total"] == len(r["memberships"]) or record["status"] == "PARTIAL"
+        if r["total"] == len(r["memberships"]):
+            assert r["count"] == len(set(m["community"] for m in r["memberships"]))
     elif kind == "mapper":
         ids = [c["id"] for c in r["clusters"]]
         assert ids == list(range(len(ids)))
@@ -124,11 +126,31 @@ def semantics(record):
             assert r["active"] == r["branch"] or r["action"] == "fork"
     elif kind == "comparison":
         for m in r["measures"]:
-            assert m in ("edges", "paths", "source_coverage", "ranks")
+            assert m in ("edges", "paths", "source_coverage", "ranks", "communities")
         assert (r["edges"] is not None) == ("edges" in r["measures"])
         assert (r["paths"] is not None) == ("paths" in r["measures"])
         assert (r["source_coverage"] is not None) == ("source_coverage" in r["measures"])
         assert (r["ranks"] is not None) == ("ranks" in r["measures"])
+        assert (r["communities"] is not None) == ("communities" in r["measures"])
+        if r["communities"] is not None:
+            c = r["communities"]
+            assert c["moved"] <= c["shared"] <= min(c["left"]["covered"], c["right"]["covered"])
+            for side in (c["left"], c["right"]):
+                assert side["disconnected"] <= side["count"] <= side["covered"]
+            assert len(c["matches"]) <= c["total"]
+            assert len(c["matches"]) == c["total"] or record["status"] == "PARTIAL"
+            for m in c["matches"]:
+                assert m["left"] is not None or m["right"] is not None
+                assert m["overlap"] <= min(m["left_size"], m["right_size"])
+                assert (m["left"] is None) == (m["left_size"] == 0)
+                assert (m["right"] is None) == (m["right_size"] == 0)
+            if len(c["matches"]) == c["total"]:
+                paired = sum(m["overlap"] for m in c["matches"])
+                assert c["shared"] - paired == c["moved"]
+                assert sum(m["left_size"] for m in c["matches"]) == c["left"]["covered"]
+                assert sum(m["right_size"] for m in c["matches"]) == c["right"]["covered"]
+                assert sum(1 for m in c["matches"] if m["left"]) == c["left"]["count"]
+            assert (c["adjusted_rand"] is None) == (c["shared"] < 2)
         if r["ranks"] is not None:
             k = r["ranks"]
             rows = k["rows"]

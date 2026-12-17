@@ -1545,6 +1545,7 @@
         "paths",
         "source_coverage",
         "ranks",
+        "communities",
         "conditional",
         "conditional_reason"
       ],
@@ -1804,6 +1805,168 @@
                   "minimum": 0
                 },
                 "right_only": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "communities": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "method",
+                "seed",
+                "left",
+                "right",
+                "shared",
+                "moved",
+                "adjusted_rand",
+                "matches",
+                "total"
+              ],
+              "properties": {
+                "method": {
+                  "const": "louvain"
+                },
+                "seed": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "left": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "count",
+                    "covered",
+                    "disconnected",
+                    "modularity"
+                  ],
+                  "properties": {
+                    "count": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "covered": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "disconnected": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "modularity": {
+                      "type": "number"
+                    }
+                  }
+                },
+                "right": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "count",
+                    "covered",
+                    "disconnected",
+                    "modularity"
+                  ],
+                  "properties": {
+                    "count": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "covered": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "disconnected": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "modularity": {
+                      "type": "number"
+                    }
+                  }
+                },
+                "shared": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "moved": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "adjusted_rand": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "maximum": 1
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "matches": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "left",
+                      "right",
+                      "left_size",
+                      "right_size",
+                      "overlap",
+                      "jaccard"
+                    ],
+                    "properties": {
+                      "left": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/$defs/key"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "right": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/$defs/key"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "left_size": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "right_size": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "overlap": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "jaccard": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 1
+                      }
+                    }
+                  }
+                },
+                "total": {
                   "type": "integer",
                   "minimum": 0
                 }

@@ -11,6 +11,7 @@
 #include "apeiron/core/SimdVec.hpp"
 #include "apeiron/core/Superblock.hpp"
 #include "apeiron/query/Executor.hpp"
+#include "apeiron/systems/CommunityAlign.hpp"
 #include "apeiron/systems/Explore.hpp"
 #include "apeiron/systems/Lexical.hpp"
 #include "apeiron/systems/Branches.hpp"
@@ -1328,15 +1329,31 @@ std::expected<void, Failure> Session::Impl::exec_community(Exec& x) {
     cfg.control = x.control;
     const auto r = systems::louvain(*x.g, cfg);
     if (r.stop_reason != core::StopReason::None) return std::unexpected(stop_failure(r.stop_reason, "COMMUNITY"));
+    // Count the communities with a visible member: a masked row, cut off
+    // from the graph, would otherwise add a singleton nobody can see.
+    std::set<uint32_t> visible;
+    for (uint32_t n = 0; n < x.g->num_nodes() && n < r.community_ids.size(); ++n)
+        if (!x.masked.count(n)) visible.insert(r.community_ids[n]);
+    const uint32_t community_count = static_cast<uint32_t>(visible.size());
+    // Labels close ranks over the visible communities, in order (unchanged
+    // when nothing is masked).
+    std::vector<uint32_t> labels = r.community_ids;
+    {
+        std::unordered_map<uint32_t, uint32_t> dense;
+        for (const auto l : visible) dense.emplace(l, static_cast<uint32_t>(dense.size()));
+        for (auto& l : labels)
+            if (const auto it = dense.find(l); it != dense.end()) l = it->second;
+    }
     x.trail.push_back("Louvain, resolution 1, seed " + std::to_string(cfg.seed) + ": " + std::to_string(r.levels) +
-                      " level(s), modularity " + util::json_number(static_cast<double>(r.modularity)));
+                      " level(s), modularity " + util::json_number(static_cast<double>(r.modularity)) + ", " +
+                      std::to_string(community_count) + " communities with a visible member");
     JsonWriter w;
     w.begin_object();
     w.key("kind"); w.value("communities");
     w.key("method"); w.value("louvain");
     w.key("seed"); w.value(cfg.seed);
     w.key("modularity"); w.value(static_cast<double>(r.modularity));
-    w.key("count"); w.value(r.num_communities);
+    w.key("count"); w.value(community_count);
     w.key("levels"); w.value(r.levels);
     w.key("memberships");
     w.begin_array();
@@ -1348,7 +1365,7 @@ std::expected<void, Failure> Session::Impl::exec_community(Exec& x) {
         ++listed;
         w.begin_object();
         w.key("passage_id"); w.value(node_key(n));
-        w.key("community"); w.value(r.community_ids[n]);
+        w.key("community"); w.value(labels[n]);
         w.end_object();
     }
     w.end_array();
@@ -1357,8 +1374,8 @@ std::expected<void, Failure> Session::Impl::exec_community(Exec& x) {
     if (listed < total) partial(x, "ROWS_CUT: " + std::to_string(listed) + " of " + std::to_string(total) + " memberships listed (max_rows)");
     x.result = w.take();
     x.out.variant = "communities";
-    x.out.labels = r.community_ids;
-    x.text << "  " << r.num_communities << " communities, modularity " << util::json_number(static_cast<double>(r.modularity)) << "\n";
+    x.out.labels = std::move(labels);
+    x.text << "  " << community_count << " communities, modularity " << util::json_number(static_cast<double>(r.modularity)) << "\n";
     return {};
 }
 
@@ -2279,6 +2296,89 @@ std::expected<void, Failure> Session::Impl::run_branch_op(Exec& x) {
         } else {
             w.null_value();
         }
+        // communities (Part 16): Louvain on each branch with the COMMUNITY
+        // defaults, paired independently of the numeric labels.
+        std::optional<systems::CommunityAlignment> aligned;
+        w.key("communities");
+        if (std::find(measures.begin(), measures.end(), "communities") != measures.end()) {
+            struct CommSide {
+                systems::Partition p;
+                uint32_t count = 0;
+                uint64_t covered = 0, disconnected = 0;
+                double modularity = 0;
+            };
+            std::array<CommSide, 2> cs;
+            const std::array<std::string, 2> sides{st.name, st.other};
+            systems::LouvainConfig cfg = s.executor_context().community;
+            cfg.seed = 42;
+            cfg.control = x.control;
+            for (std::size_t i = 0; i < 2; ++i) {
+                auto v = exp->view(sides[i], false);
+                if (!v) return std::unexpected(branch_failure(v.error()));
+                std::set<uint32_t> masked;
+                if (auto m = exp->masked(sides[i]))
+                    for (const auto e : *m)
+                        if (const auto it = node_of.find(e); it != node_of.end()) masked.insert(it->second);
+                const auto lr = systems::louvain(**v, cfg);
+                if (lr.stop_reason != core::StopReason::None)
+                    return std::unexpected(stop_failure(lr.stop_reason, "COMPARE"));
+                cs[i].p.assign((*v)->num_nodes(), std::nullopt);
+                std::set<uint32_t> labels;
+                for (uint32_t n = 0; n < (*v)->num_nodes() && n < lr.community_ids.size(); ++n) {
+                    if (masked.count(n)) continue;
+                    cs[i].p[n] = lr.community_ids[n];
+                    labels.insert(lr.community_ids[n]);
+                    ++cs[i].covered;
+                }
+                cs[i].count = static_cast<uint32_t>(labels.size());
+                cs[i].modularity = static_cast<double>(lr.modularity);
+                cs[i].disconnected = systems::disconnected_communities(**v, cs[i].p);
+            }
+            aligned = systems::align_communities(cs[0].p, cs[1].p,
+                                                 [this](uint32_t a, uint32_t b) { return node_key(a) < node_key(b); });
+            const auto side_json = [&](const CommSide& c) {
+                w.begin_object();
+                w.key("count"); w.value(c.count);
+                w.key("covered"); w.value(c.covered);
+                w.key("disconnected"); w.value(c.disconnected);
+                w.key("modularity"); w.value(c.modularity);
+                w.end_object();
+            };
+            w.begin_object();
+            w.key("method"); w.value("louvain");
+            w.key("seed"); w.value(static_cast<uint64_t>(cfg.seed));
+            w.key("left"); side_json(cs[0]);
+            w.key("right"); side_json(cs[1]);
+            w.key("shared"); w.value(aligned->shared);
+            w.key("moved"); w.value(aligned->moved);
+            w.key("adjusted_rand");
+            if (aligned->adjusted_rand) w.value(*aligned->adjusted_rand); else w.null_value();
+            w.key("matches");
+            w.begin_array();
+            std::size_t listed = 0;
+            for (const auto& m : aligned->matches) {
+                if (listed == opt.limits.max_rows) break;
+                ++listed;
+                w.begin_object();
+                w.key("left");
+                if (m.left) w.value(node_key(*m.left)); else w.null_value();
+                w.key("right");
+                if (m.right) w.value(node_key(*m.right)); else w.null_value();
+                w.key("left_size"); w.value(m.left_size);
+                w.key("right_size"); w.value(m.right_size);
+                w.key("overlap"); w.value(m.overlap);
+                w.key("jaccard"); w.value(m.jaccard);
+                w.end_object();
+            }
+            w.end_array();
+            w.key("total"); w.value(static_cast<uint64_t>(aligned->matches.size()));
+            w.end_object();
+            if (listed < aligned->matches.size())
+                partial(x, "ROWS_CUT: " + std::to_string(listed) + " of " + std::to_string(aligned->matches.size()) +
+                               " community pairs listed (max_rows)");
+        } else {
+            w.null_value();
+        }
         w.key("conditional"); w.value(conditional);
         w.key("conditional_reason");
         if (conditional) w.value(conditional_reason.empty() ? std::string("conditional") : conditional_reason);
@@ -2286,6 +2386,9 @@ std::expected<void, Failure> Session::Impl::run_branch_op(Exec& x) {
         x.text << "  " << r->right << " against " << r->left << ": " << r->added.size() << " relations added, "
                << r->removed.size() << " removed";
         if (co.paths && ref) x.text << "; route " << (r->path_changed ? "changed" : "unchanged");
+        if (aligned)
+            x.text << "; communities: " << aligned->moved << " of " << aligned->shared << " shared passages moved"
+                   << (aligned->adjusted_rand ? ", adjusted Rand " + util::json_number(*aligned->adjusted_rand) : "");
         if (ranks && rank_query)
             x.text << "; " << rank_ref << " hits: " << both << " on both (" << moved << " moved), " << left_only
                    << " only on " << r->right << ", " << right_only << " only on " << r->left;

@@ -228,7 +228,7 @@ std::vector<StatementSpec> build_registry() {
                     {"paths", true, ""},
                     {"source_coverage", true, ""},
                     {"ranks", true, ""},
-                    {"communities", false, "community comparison is not implemented yet"},
+                    {"communities", true, ""},
                     {"topology", false, "topology comparison is not implemented yet"}};
         m.default_value = "edges";
         m.doc = "comma-separated measures";

@@ -1,0 +1,50 @@
+#pragma once
+// Comparing two community partitions (spec v1.1 Part 16, comparison
+// contract: "Align memberships independently of numeric IDs. Report
+// coverage and disconnectedness").
+//
+// A partition is a label per node, or none for a node it does not cover
+// (a masked row). Communities are paired one to one, greedily by the
+// number of shared members (then Jaccard, then the order of each
+// community's anchor — its first member in the caller's node order), so
+// the numeric labels never matter. Agreement over the nodes both sides
+// cover is the adjusted Rand index.
+
+#include "apeiron/core/Graph.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <vector>
+
+namespace apeiron::systems {
+
+using Partition = std::vector<std::optional<uint32_t>>;
+
+struct CommunityMatch {
+    std::optional<uint32_t> left, right;   ///< Anchor nodes; none: unpaired
+    uint64_t left_size = 0, right_size = 0;
+    uint64_t overlap = 0;
+    double jaccard = 0.0;
+};
+
+struct CommunityAlignment {
+    std::vector<CommunityMatch> matches;   ///< Pairs, then unpaired left, then unpaired right
+    uint64_t shared = 0;                   ///< Nodes both sides cover
+    uint64_t moved = 0;                    ///< Shared nodes outside their community's pair
+    std::optional<double> adjusted_rand;   ///< None with fewer than two shared nodes
+};
+
+[[nodiscard]] CommunityAlignment align_communities(const Partition& left, const Partition& right,
+                                                   const std::function<bool(uint32_t, uint32_t)>& node_less);
+
+/// Adjusted Rand index of two labelings of the same items (Hubert and
+/// Arabie). Identical trivial partitions score 1. None below two items.
+[[nodiscard]] std::optional<double> adjusted_rand_index(const std::vector<uint32_t>& a,
+                                                        const std::vector<uint32_t>& b);
+
+/// Communities whose covered members are not connected through the
+/// graph's links among themselves.
+[[nodiscard]] uint64_t disconnected_communities(const core::Graph& graph, const Partition& p);
+
+}  // namespace apeiron::systems
