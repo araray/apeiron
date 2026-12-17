@@ -24,6 +24,7 @@
 #include "apeiron/core/EntityManager.hpp"
 #include "apeiron/core/Superblock.hpp"
 #include "apeiron/core/Types.hpp"
+#include "apeiron/core/WriteJournal.hpp"
 #include "apeiron/platform/MemoryMap.hpp"
 
 #include <cstddef>
@@ -108,6 +109,18 @@ public:
 
     // -- Graph region -------------------------------------------------------
 
+    /// The whole mapping (spec T16 write journal: saved and restored by
+    /// byte range); its size is mapped_size().
+    [[nodiscard]] void*       mapped_data() noexcept { return mmap_.data(); }
+
+    /// After metadata bytes were written back into the mapping (a
+    /// journal rollback): rebuild the entity free list and the component
+    /// registry's counters from them.
+    void reload_after_restore();
+
+    /// What opening found: a rolled-back or discarded write journal.
+    [[nodiscard]] const JournalRecovery& journal_recovery() const noexcept { return journal_recovery_; }
+
     /// Raw pointer to the graph region (HNSW + adjacency).
     [[nodiscard]] std::byte*       graph_base()       { return graph_base_; }
     [[nodiscard]] const std::byte* graph_base() const { return graph_base_; }
@@ -182,6 +195,7 @@ private:
     // Cached pointers into the mapped region
     std::byte* blob_base_  = nullptr;
     std::byte* graph_base_ = nullptr;
+    JournalRecovery journal_recovery_{};
 
     // -- T2-02 crash-safe superblock internals -------------------------------
 

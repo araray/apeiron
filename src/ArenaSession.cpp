@@ -9,6 +9,7 @@
 // ============================================================================
 
 #include "apeiron/ArenaSession.hpp"
+#include "apeiron/core/WriteJournal.hpp"
 #include "apeiron/core/EdgeStore.hpp"
 #include "apeiron/core/WriterLock.hpp"
 #include "apeiron/systems/Curation.hpp"
@@ -1123,6 +1124,27 @@ std::string json_escape(std::string_view s) {
 
 } // anonymous namespace
 
+namespace {
+
+/// A failure after a write journal began: roll the arena and its
+/// companions back to the journaled state (spec ING-01, T16), then report.
+std::unexpected<std::string> journal_fail(core::WriteJournal& journal, core::HyperArena& arena,
+                                          std::string message) {
+    if (auto rb = journal.rollback(arena); !rb) {
+        message += " (and the rollback failed: " + rb.error() +
+                   "; the write journal stays, so the next writable open retries it)";
+    } else {
+        message += "; the arena was rolled back to its state before the write";
+    }
+    return std::unexpected(std::move(message));
+}
+
+void journal_boundary(std::string_view where) {
+    if (core::WriteJournal::crash_hook) core::WriteJournal::crash_hook(where);
+}
+
+}  // namespace
+
 ArenaSession::IngestSnapshot ArenaSession::take_ingest_snapshot()
     const {
     ensure_graph();
@@ -1223,6 +1245,10 @@ ArenaSession::load_file(const std::string& path,
     if (auto ready = prepare_append("LOAD"); !ready) {
         return std::unexpected(ready.error());
     }
+    auto journal = core::WriteJournal::begin(*arena_, arena_path_, "LOAD");
+    if (!journal) {
+        return std::unexpected("LOAD refused before writing: " + journal.error());
+    }
     const IngestSnapshot snap = take_ingest_snapshot();
 
     systems::IngestConfig icfg{};
@@ -1236,8 +1262,9 @@ ArenaSession::load_file(const std::string& path,
         *arena_, make_embedder(provider_dim), icfg);
     auto result = pipeline.ingest_file(path, mapping);
     if (!result) {
-        return std::unexpected("ingest failed: " + result.error());
+        return journal_fail(*journal, *arena_, "ingest failed: " + result.error());
     }
+    journal_boundary("pipeline");
 
     // Provenance args: machine-readable summary of the load.
     std::string args = "{\"path\":\"" + json_escape(path) + "\"";
@@ -1252,7 +1279,11 @@ ArenaSession::load_file(const std::string& path,
 
     auto adopted = adopt_ingest(pipeline, snap, "load", args);
     if (!adopted) {
-        return std::unexpected(adopted.error());
+        return journal_fail(*journal, *arena_, adopted.error());
+    }
+    journal_boundary("adopted");
+    if (auto committed = journal->commit(*arena_); !committed) {
+        return std::unexpected("LOAD wrote the arena but could not commit it: " + committed.error());
     }
 
     std::string msg =
@@ -1314,6 +1345,10 @@ ArenaSession::insert_node(const std::string& text,
     if (auto ready = prepare_append("INSERT", 1); !ready) {
         return std::unexpected(ready.error());
     }
+    auto journal = core::WriteJournal::begin(*arena_, arena_path_, "INSERT");
+    if (!journal) {
+        return std::unexpected("INSERT refused before writing: " + journal.error());
+    }
     const IngestSnapshot snap = take_ingest_snapshot();
 
     systems::StructuredDocument doc{
@@ -1339,8 +1374,9 @@ ArenaSession::insert_node(const std::string& text,
         *arena_, make_embedder(provider_dim), icfg);
     auto result = pipeline.ingest_structured({doc});
     if (!result) {
-        return std::unexpected("ingest failed: " + result.error());
+        return journal_fail(*journal, *arena_, "ingest failed: " + result.error());
     }
+    journal_boundary("pipeline");
 
     std::string args =
         "{\"chars\":" + std::to_string(text.size()) +
@@ -1349,12 +1385,16 @@ ArenaSession::insert_node(const std::string& text,
         "}";
     auto adopted = adopt_ingest(pipeline, snap, "insert", args);
     if (!adopted) {
-        return std::unexpected(adopted.error());
+        return journal_fail(*journal, *arena_, adopted.error());
     }
     if (adopted->size() != 1) {
-        return std::unexpected("pipeline stored " +
-                               std::to_string(adopted->size()) +
-                               " entities, expected exactly 1");
+        return journal_fail(*journal, *arena_,
+                            "pipeline stored " + std::to_string(adopted->size()) +
+                                " entities, expected exactly 1");
+    }
+    journal_boundary("adopted");
+    if (auto committed = journal->commit(*arena_); !committed) {
+        return std::unexpected("INSERT wrote the arena but could not commit it: " + committed.error());
     }
     return adopted->front();
 }
@@ -1394,6 +1434,10 @@ ArenaSession::ingest_documents(
     if (auto ready = prepare_append("ingest"); !ready) {
         return std::unexpected(ready.error());
     }
+    auto journal = core::WriteJournal::begin(*arena_, arena_path_, std::string(provenance_op));
+    if (!journal) {
+        return std::unexpected("ingest refused before writing: " + journal.error());
+    }
     const IngestSnapshot snap = take_ingest_snapshot();
 
     systems::IngestConfig icfg = config;
@@ -1407,13 +1451,18 @@ ArenaSession::ingest_documents(
     }
     auto result = pipeline.ingest_structured(documents);
     if (!result) {
-        return std::unexpected("ingest failed: " + result.error());
+        return journal_fail(*journal, *arena_, "ingest failed: " + result.error());
     }
+    journal_boundary("pipeline");
 
     auto adopted = adopt_ingest(pipeline, snap, provenance_op,
                               provenance_args);
     if (!adopted) {
-        return std::unexpected(adopted.error());
+        return journal_fail(*journal, *arena_, adopted.error());
+    }
+    journal_boundary("adopted");
+    if (auto committed = journal->commit(*arena_); !committed) {
+        return std::unexpected("ingest wrote the arena but could not commit it: " + committed.error());
     }
     return result;
 }

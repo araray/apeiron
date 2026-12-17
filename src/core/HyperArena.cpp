@@ -7,6 +7,7 @@
 #include "apeiron/core/EdgeStore.hpp"
 
 #include <cstring>
+#include <filesystem>
 #include <stdexcept>
 
 namespace apeiron::core {
@@ -40,6 +41,28 @@ HyperArena::HyperArena(const ArenaOptions &opts) {
         "Arena size too small: need at least " +
         std::to_string(min_size / (1024 * 1024) + 1) + " MiB for " +
         std::to_string(opts.entity_capacity) + " entities");
+  }
+
+  // T16 write journal: an unacknowledged in-place write is rolled back
+  // before the file is mapped (writable opens hold the writer lock). A
+  // read-only open does not write; it refuses a pending journal unless a
+  // writer holds the lock, whose journal is then live.
+  {
+    std::error_code ec;
+    if (std::filesystem::exists(opts.path, ec) && write_journal_pending(opts.path)) {
+      if (!opts.read_only) {
+        auto rec = recover_write_journal(opts.path);
+        if (!rec) {
+          throw std::runtime_error("Invalid arena file: " + rec.error());
+        }
+        journal_recovery_ = *rec;
+      } else if (!writer_lock_held(opts.path)) {
+        throw std::runtime_error(
+            "arena " + opts.path.string() + " has an unfinished write (" +
+            WriteJournal::path_for(opts.path).string() +
+            "): open it writable once to roll that write back");
+      }
+    }
   }
 
   // Open or create the memory-mapped file
@@ -197,6 +220,11 @@ std::string_view HyperArena::blob_read_string(uint64_t offset,
 }
 
 // ---- Crash-safe superblock (T2-02) ----------------------------------------
+
+void HyperArena::reload_after_restore() {
+  entities_->reorder_free_ids_lowest_first();  // rebuilds the free list from the bitmask
+  components_->resync();
+}
 
 void HyperArena::flush(bool async) {
   // Read-only mappings and pre-migration (legacy) arenas keep the plain

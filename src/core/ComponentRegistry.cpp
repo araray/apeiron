@@ -18,6 +18,12 @@ ComponentRegistry::ComponentRegistry(void *registry_base, void *dense_base,
       dense_base_(static_cast<std::byte *>(dense_base)),
       dense_capacity_(dense_capacity), entity_capacity_(entity_capacity),
       registered_count_(0), dense_used_(0) {
+  resync();
+}
+
+void ComponentRegistry::resync() noexcept {
+  registered_count_ = 0;
+  dense_used_ = 0;
   // Count already-registered components (from a reopened file).
   for (uint32_t i = 0; i < kMaxComponentTypes; ++i) {
     if (registry_[i].flags & kComponentRegistered) {

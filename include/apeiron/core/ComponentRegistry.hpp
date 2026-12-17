@@ -114,6 +114,10 @@ public:
     /// Number of registered component types.
     [[nodiscard]] uint32_t registered_count() const noexcept { return registered_count_; }
 
+    /// Recount registered types and the dense high-water mark from the
+    /// registry bytes (after they were restored in place).
+    void resync() noexcept;
+
     // -- Data Access --------------------------------------------------------
 
     /// Get a raw pointer to the start of a component's array.

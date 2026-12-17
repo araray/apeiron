@@ -23,6 +23,7 @@
 #include "apeiron/systems/Proposals.hpp"
 #include "apeiron/core/Digest.hpp"
 #include "apeiron/core/WriterLock.hpp"
+#include "apeiron/core/WriteJournal.hpp"
 #include "apeiron/Apeiron.hpp"
 // T2-06: schema discovery for `aprn analyze`
 #include "apeiron/systems/SchemaDiscoverer.hpp"
@@ -1310,9 +1311,15 @@ int cmd_doctor(int argc, char *argv[], const std::string &config_path) {
     std::string proposals_error;
     uint64_t proposal_sets = 0, proposals_total = 0, proposals_accepted = 0,
              proposals_in_review = 0, proposal_root_issues = 0;
+    // T16 write journal: "none", "in_progress" (a writer holds the lock)
+    // or "unfinished" (an interrupted write a writable open rolls back).
+    std::string write_journal = "none";
   } arena;
   if (!arena_path.empty()) {
     arena.present = true;
+    if (apeiron::core::write_journal_pending(arena_path)) {
+      arena.write_journal = apeiron::core::writer_lock_held(arena_path) ? "in_progress" : "unfinished";
+    }
     if (!std::filesystem::exists(arena_path)) {
       arena.error = "arena not found";
     } else {
@@ -1468,6 +1475,7 @@ int cmd_doctor(int argc, char *argv[], const std::string &config_path) {
       w.key("arena");
       w.begin_object();
       w.key("path"); w.value(arena_path);
+      w.key("write_journal"); w.value(arena.write_journal);
       if (!arena.error.empty()) {
         w.key("error"); w.value(arena.error);
       } else {
@@ -1550,6 +1558,13 @@ int cmd_doctor(int argc, char *argv[], const std::string &config_path) {
             << " at built-in defaults (--json lists every key and source)\n";
   if (arena.present) {
     std::cout << "Arena " << arena_path << "\n";
+    if (arena.write_journal == "unfinished") {
+      std::cout << "  Write journal: an interrupted write left "
+                << apeiron::core::WriteJournal::path_for(arena_path).string()
+                << "; opening the arena writable (any write command) rolls it back\n";
+    } else if (arena.write_journal == "in_progress") {
+      std::cout << "  Write journal: a writer is changing the arena now\n";
+    }
     if (!arena.error.empty()) {
       std::cout << "  " << arena.error << "\n";
       return 1;

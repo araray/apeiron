@@ -333,6 +333,7 @@ add_library(apeiron_core_obj OBJECT
     # T2-01: persisted graph-edge store
     src/core/EdgeStore.cpp
     src/core/WriterLock.cpp
+    src/core/WriteJournal.cpp
     # Tier-3: viz interchange snapshot (viz spec §2.2; seeded stub —
     # implementation lands with the wave)
     src/core/GraphSnapshot.cpp
