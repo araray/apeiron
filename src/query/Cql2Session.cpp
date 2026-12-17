@@ -13,6 +13,7 @@
 #include "apeiron/query/Executor.hpp"
 #include "apeiron/systems/CommunityAlign.hpp"
 #include "apeiron/systems/Explore.hpp"
+#include "apeiron/systems/GraphSpaces.hpp"
 #include "apeiron/systems/Lexical.hpp"
 #include "apeiron/systems/Branches.hpp"
 #include "apeiron/systems/Curation.hpp"
@@ -30,6 +31,8 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
+#include <queue>
 #include <charconv>
 #include <cmath>
 #include <expected>
@@ -1220,11 +1223,17 @@ std::expected<void, Failure> Session::Impl::exec_predict(Exec& x) {
 std::expected<void, Failure> Session::Impl::exec_homology(Exec& x) {
     if (auto r = pin_view(x, false); !r) return r;
     const uint32_t dim = s.embed_dim();
+    const std::string space = text_opt(x, "space", "vectors");
+    const bool vectors = space == "vectors";
+    const core::Graph& g = *x.g;
+    // TDA-01: the vector space covers rows with a stored vector; a graph
+    // space covers every row the branch can see.
     std::vector<uint32_t> eligible;
-    for (uint32_t n = 0; n < x.g->num_nodes(); ++n)
-        if (!x.masked.count(n) && s.get_node_vector(n)) eligible.push_back(n);
-    if (dim == 0 || eligible.empty())
+    for (uint32_t n = 0; n < g.num_nodes(); ++n)
+        if (!x.masked.count(n) && (!vectors || s.get_node_vector(n))) eligible.push_back(n);
+    if (vectors && (dim == 0 || eligible.empty()))
         return std::unexpected(fail("UNAVAILABLE", "no stored vectors to compute a persistence barcode on"));
+    if (eligible.empty()) return std::unexpected(fail("UNAVAILABLE", "the branch has no visible rows"));
     const uint64_t seed = uint_opt(x, "seed", 42);
     uint64_t sample = eligible.size();
     if (const auto* r = option(x, "sample"); r && r->explicit_value) {
@@ -1258,10 +1267,31 @@ std::expected<void, Failure> Session::Impl::exec_homology(Exec& x) {
     // part of the recipe.
     core::FramedDigest sd("aprn/sample-set/1");
     for (const auto& k : sample_keys) sd.bytes(k);
-    std::vector<float> vecs(rows.size() * dim);
-    for (std::size_t i = 0; i < rows.size(); ++i) {
-        const float* v = s.get_node_vector(rows[i]);
-        std::copy(v, v + dim, vecs.data() + i * dim);
+    std::vector<float> vecs(vectors ? rows.size() * dim : 0);
+    if (vectors)
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            const float* v = s.get_node_vector(rows[i]);
+            std::copy(v, v + dim, vecs.data() + i * dim);
+        }
+    // Graph spaces: a matrix over the sample. Infinity is an absent edge:
+    // the engine never joins such a pair, so disconnected components stay
+    // apart and keep their own essential H0 bars (no substitute distance).
+    std::vector<float> matrix;
+    if (!vectors) {
+        auto gm = space == "flag"
+                      ? systems::flag_matrix(g, rows)
+                      : systems::graph_distance_matrix(g, rows, [&x](uint32_t n) { return x.masked.count(n) > 0; },
+                                                       x.control);
+        if (!gm) return std::unexpected(fail("NUMERICAL", gm.error()));
+        if (gm->stopped != core::StopReason::None) return std::unexpected(stop_failure(gm->stopped, "HOMOLOGY"));
+        matrix = std::move(gm->d);
+        if (space == "flag")
+            x.trail.push_back("flag complex of the branch graph: edge filtration by relation length, " +
+                              std::to_string(gm->arcs) + " visible arcs among the sampled rows; absent relations stay absent");
+        else
+            x.trail.push_back("graph shortest-path lengths over the branch's visible relations (units: relation "
+                              "length), " + std::to_string(gm->unreachable) +
+                              " sampled pairs in different components are never joined");
     }
     systems::HomologyConfig cfg;
     cfg.max_dimension = static_cast<uint8_t>(uint_opt(x, "max_dim", 1));
@@ -1270,12 +1300,17 @@ std::expected<void, Failure> Session::Impl::exec_homology(Exec& x) {
     cfg.max_threshold = bounded ? static_cast<float>(th->number) : -1.0f;
     cfg.control = x.control;
     const float* basep = vecs.data();
-    const auto report = systems::compute_persistence_report(
-        [basep, dim](uint32_t i, uint32_t j) {
-            return core::simd::distance_l2(basep + static_cast<std::size_t>(i) * dim,
-                                           basep + static_cast<std::size_t>(j) * dim, dim);
-        },
-        static_cast<uint32_t>(rows.size()), cfg);
+    const std::size_t m = rows.size();
+    const auto report = vectors
+        ? systems::compute_persistence_report(
+              [basep, dim](uint32_t i, uint32_t j) {
+                  return core::simd::distance_l2(basep + static_cast<std::size_t>(i) * dim,
+                                                 basep + static_cast<std::size_t>(j) * dim, dim);
+              },
+              static_cast<uint32_t>(m), cfg)
+        : systems::compute_persistence_report(
+              [&matrix, m](uint32_t i, uint32_t j) { return matrix[static_cast<std::size_t>(i) * m + j]; },
+              static_cast<uint32_t>(m), cfg);
     using HS = systems::HomologyStatus;
     if (report.status == HS::Stopped) return std::unexpected(stop_failure(report.stop_reason, "HOMOLOGY"));
     if (report.status == HS::InvalidInput) return std::unexpected(fail("NUMERICAL", report.detail));
@@ -1286,12 +1321,13 @@ std::expected<void, Failure> Session::Impl::exec_homology(Exec& x) {
         partial(x, "H1_REFUSED: dimension 0 is exact, dimension 1 was not computed: " + report.detail +
                        (report.suggested_radius > 0 ? "; threshold=" + util::json_number(report.suggested_radius) + " fits"
                                                     : std::string()));
-    x.trail.push_back("Vietoris-Rips on Euclidean distances of " + std::to_string(rows.size()) + " stored vectors; " +
+    x.trail.push_back(std::string(vectors ? "Vietoris-Rips on Euclidean distances of " : "Vietoris-Rips on the graph metric of ") +
+                      std::to_string(rows.size()) + (vectors ? " stored vectors; " : " rows; ") +
                       std::to_string(report.edges) + " edges, " + std::to_string(report.triangles) + " triangles");
     JsonWriter w;
     w.begin_object();
     w.key("kind"); w.value("homology");
-    w.key("space"); w.value("vectors");
+    w.key("space"); w.value(space);
     w.key("sample"); w.value("sample:" + core::to_hex(sd.finish()));
     w.key("completed_radius");
     if (std::isfinite(report.completed_radius)) w.value(static_cast<double>(report.completed_radius));
