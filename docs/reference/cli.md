@@ -18,7 +18,7 @@ Use `./build/bin/aprn` from the project root or put `build/bin` on `PATH`. Run `
 | `collection SUB DIR` | Writes DIR (`init`, `publish`, `branch`, `gc`) | A local collection of format 2 generations |
 | `query PATH MATRIX` | Read | IDs and distances per query row; `--json` for NDJSON |
 | `recall PATH` | Read | Index recall@k against exact search, per beam |
-| `graph info PATH` / `graph build PATH` | Read / Write | The stored graph's source and counts; a derived k-NN graph committed on request |
+| `graph info PATH` / `graph build PATH` | Read / Write | The stored graph's source and counts; a derived k-NN graph committed on request; named disposable projections built and listed |
 | `doctor [PATH]` | Read | Build, host IPC permission, effective configuration with sources, and arena facts |
 | `cql -f PATH STATEMENT` | Read; write with `--write` | One formatted result; `--json` for machine output |
 | `shell [-f PATH]` | Read; write with `--write` | A persistent CQL loop; `:tui`, `:render`, `:stats`, `:history` escapes |
@@ -178,11 +178,28 @@ Only geometric relations take part; declared and curated links have no exact cou
 ```text
 aprn graph info PATH [--json]
 aprn graph build PATH [--neighbors K] [--config FILE]
+aprn graph build PATH --name NAME [--projection union|mutual|directed] [--neighbors K] [--json]
 ```
 
 `graph info` reports where the session graph comes from (`loaded`, `committed-empty`, `derived` or `withheld`), the store detail, the node count and the edge count. It never builds anything. For an arena without committed edges it says the k-NN graph is not built, and `--json` gives `"built":false,"edges":null`.
 
 `graph build` is the explicit way to commit a derived graph. It opens the arena for writing, derives the k-NN graph with `--neighbors` (default `ingest.graph_k`) and commits it to the edge store. An arena whose store already holds committed edges is left as it is (exit 0), except that a store holding symmetric records under format version 1 is resaved to stamp version 2 (see [storage](../design/storage.md#edge-store)). A store that failed verification is never overwritten (exit 1). See [store states](../design/storage.md#store-states).
+
+**Named projections.** `graph build --name NAME` materializes a named disposable projection instead (spec "Materialize or inspect a named disposable projection"). It opens the arena read-only, derives the k-NN graph from the HNSW index with `--neighbors` (default `ingest.graph_k`) and the recipe `--projection` names, and writes `PATH.projections/NAME.csr` and its descriptor `NAME.json`. The arena itself is not touched. The recipes:
+
+- `union` (the default): a relation for every pair where either row lists the other among its k nearest; this is the graph a legacy arena derives;
+- `mutual`: only pairs where each row lists the other;
+- `directed`: each row's own choices, as one-way arcs.
+
+A name is a letter or `_`, then letters, digits, `_` or `-`, at most 64 characters. When the stored projection still matches the arena, the build says `already current` and writes nothing. `--json` prints the descriptor with a `state` of `built` or `current`. `--projection` without `--name`, an unknown recipe or an invalid name exits 2.
+
+```bash
+aprn graph build notes.aprn --neighbors 3 --projection union --name local
+aprn run -f notes.aprn --graph local --dialect 2 --script fieldnotes.cql
+aprn tui -f notes.aprn --graph local
+```
+
+`--graph NAME` on `aprn cql` (both dialects), `aprn run` and `aprn tui` uses the projection as the session's graph in place of the edge store; the graph source is then `projection`. These sessions are read-only, so `--graph` with `--write` is refused. A missing projection exits 3 with the `graph build` command that makes it. A projection the arena has moved past (any change to the file, as for the [projection sidecar](../design/storage.md#projection-sidecar)) is a cache miss: the session derives it again with the descriptor's recipe and width and rewrites it, unless `APRN_PROJECTION_CACHE` is `read` or `off`. `graph info` lists every projection with its recipe, width, arc count and state (`current`, `stale`, `missing` or `invalid`), and `--json` adds a `projections` array. It never derives one.
 
 ## doctor
 
@@ -202,7 +219,7 @@ The exit status is 1 for a missing or unreadable arena or an unknown option, els
 ## cql
 
 ```text
-aprn cql [-f PATH | --file PATH] [--embed-cmd COMMAND] [--emodel NAME] [--json] [--write] [--introspect] [--config FILE] [STATEMENT]
+aprn cql [-f PATH | --file PATH] [--embed-cmd COMMAND] [--emodel NAME] [--graph NAME] [--json] [--write] [--introspect] [--config FILE] [STATEMENT]
 ```
 
 Quote the whole [statement](../CQL_USAGE.md) so the shell passes `*`, comparison signs and string literals intact. One process runs one statement. When provided, `--embed-cmd` supplies the query encoder for `SEARCH`. Always repeat your ingestion encoder for text retrieval. With `--write`, `--emodel NAME` declares the model `LOAD` and `INSERT` record, as `ingest --emodel` does. Besides row queries, statements cover aggregates with `GROUP BY` and `LIMIT`, `CONTAINS` and metadata predicates, `SEARCH … FILTER IN community[M]` and `DESCRIBE` for schema introspection.
@@ -221,7 +238,7 @@ With `--json`, the result is one compact machine-readable object instead of the 
 
 ```text
 aprn cql -f ARENA --dialect 2 [--format text|json|jsonl] [--allow-partial] [--allow-degraded] [--output-dir DIR] [--map NAME=SRC[/TGT[/WEIGHTS]]]...
-         [--embed-cmd CMD] [--emodel NAME] (STATEMENT | --script FILE)
+         [--embed-cmd CMD] [--emodel NAME] [--graph NAME] (STATEMENT | --script FILE)
 aprn run -f ARENA --dialect 2 [--format jsonl|json|text] [options as above] --script FILE
 aprn cql --dialect 2 --check [--json | --format json|text] [--output-dir DIR] (STATEMENT | --script FILE)
 aprn cql --dialect 2 --registry
@@ -326,7 +343,7 @@ There is no demo fallback: without an arena path the command fails, unlike [`she
 ## tui
 
 ```text
-aprn tui [-f PATH | --file PATH] [--embed-cmd COMMAND] [--emodel NAME] [--automata] [--write] [--config FILE]
+aprn tui [-f PATH | --file PATH] [--embed-cmd COMMAND] [--emodel NAME] [--graph NAME] [--automata] [--write] [--config FILE]
 ```
 
 Reuses an executor until exit. `--automata` steps link-prediction scans on the dashboard's refresh tick (no background thread); `--write` opens a writable session: the inspector can edit nodes in place, and DML statements typed in the command pane run as under [`cql --write`](#cql). With `[ipc] enabled = true` and an arena open, this command also starts the IPC listener for [`aprn-viz --connect`](#live-view-over-ipc); it is the only command that does. See the [dashboard guide](../guides/exploration.md) before combining it with graph operations. Use `quit` in the input or `q` outside it.
