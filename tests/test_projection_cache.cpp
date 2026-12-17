@@ -11,7 +11,9 @@
 // ============================================================================
 
 #include "apeiron/Apeiron.hpp"
+#include "apeiron/core/Metrics.hpp"
 #include "apeiron/core/ProjectionCache.hpp"
+#include "apeiron/core/Trace.hpp"
 
 #include "test_helpers.hpp"
 
@@ -617,4 +619,82 @@ TEST_F(NamedProjectionTest, TheCliBuildsListsAndUsesThem) {
     std::tie(code, out) = apeiron::test::run_aprn("graph info " + a);
     EXPECT_NE(out.find("Projection local: mutual k-NN, k=3"), std::string::npos) << out;
     EXPECT_NE(out.find(", stale ("), std::string::npos) << out;
+}
+
+// Spec v1.1 recovery guide, "Opening is slow: separate mapping,
+// verification and projection costs": the open is a trace root with a
+// mapping span; the sidecar key's file hash is a validation span and its
+// load a graph_build span whose status is the cache state; a derivation is
+// a graph_build span of its own. aprn_projection_build_seconds tells a
+// load (knn_load) from a derivation (knn_derive).
+TEST_F(ProjectionSidecarTest, OpeningIsTracedByStageAndProjectionsAreTimedByRecipe) {
+    const auto field = [](const std::string& line, const std::string& key) {
+        const auto at = line.find("\"" + key + "\":");
+        if (at == std::string::npos) return std::string();
+        const auto b = at + key.size() + 3;
+        return line.substr(b, line.find_first_of(",}", b) - b);
+    };
+    const auto spans = [&](const std::string& stage) {
+        std::vector<std::string> out;
+        for (const auto& l : core::trace_captured())
+            if (field(l, "stage") == "\"" + stage + "\"") out.push_back(l);
+        return out;
+    };
+    const auto timed = [](const char* recipe) {
+        return core::metric_histogram_count("aprn_projection_build_seconds", {{"recipe", recipe}});
+    };
+    core::metrics_reset();
+    core::trace_reset();
+    core::trace_capture(true);
+
+    // First open: the sidecar is missing, the graph is derived.
+    (void)run();
+    auto opens = spans("open");
+    ASSERT_EQ(opens.size(), 1u);
+    EXPECT_EQ(field(opens[0], "status"), "\"ok\"");
+    auto mapping = spans("mapping");
+    ASSERT_EQ(mapping.size(), 1u);
+    EXPECT_EQ(field(mapping[0], "parent"), field(opens[0], "span"));
+    EXPECT_EQ(field(mapping[0], "bytes"), std::to_string(std::filesystem::file_size(arena_file_.path())));
+    auto builds = spans("graph_build");
+    ASSERT_EQ(builds.size(), 2u);  // the missed load, then the derivation
+    EXPECT_EQ(field(builds[0], "status"), "\"missing\"");
+    EXPECT_NE(field(builds[1], "rows"), "");
+    EXPECT_EQ(timed("knn_derive"), 1u);
+    EXPECT_EQ(timed("knn_load"), 0u);  // a miss loads nothing
+    auto hashing = spans("validation");
+    ASSERT_EQ(hashing.size(), 1u);
+    EXPECT_EQ(field(hashing[0], "bytes"), std::to_string(std::filesystem::file_size(arena_file_.path())));
+
+    // Second open: the sidecar hits and nothing is derived.
+    core::trace_reset();
+    core::trace_capture(true);
+    (void)run();
+    builds = spans("graph_build");
+    ASSERT_EQ(builds.size(), 1u);
+    EXPECT_EQ(field(builds[0], "status"), "\"hit\"");
+    EXPECT_NE(field(builds[0], "arcs"), "0");
+    EXPECT_EQ(timed("knn_derive"), 1u);
+    EXPECT_EQ(timed("knn_load"), 1u);
+
+    // An open that fails after it began is a root with status error.
+    core::trace_reset();
+    core::trace_capture(true);
+    apeiron::test::TempFile empty;
+    {
+        core::ArenaOptions o;
+        o.path = empty.path();
+        o.size_mb = 4;
+        o.entity_capacity = 16;
+        core::HyperArena a(o);
+        a.flush();
+    }
+    EXPECT_FALSE(ArenaSession::open(empty.string(), ArenaSession::Options{}).has_value());
+    opens = spans("open");
+    ASSERT_EQ(opens.size(), 1u);
+    EXPECT_EQ(field(opens[0], "status"), "\"error\"");
+
+    core::trace_capture(false);
+    core::trace_reset();
+    core::metrics_reset();
 }

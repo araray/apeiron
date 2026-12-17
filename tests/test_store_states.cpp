@@ -22,6 +22,7 @@
 // ============================================================================
 
 #include "apeiron/Apeiron.hpp"
+#include "apeiron/core/Trace.hpp"
 
 #include "test_helpers.hpp"
 
@@ -345,6 +346,22 @@ TEST_P(WithheldStoreTest, ViewIsWithheldAndNoWriterOverwritesTheStore) {
         EXPECT_FALSE(core::EdgeStore::save_graph(arena, g).ok);
         EXPECT_EQ(store_bytes(arena), before);
     }
+}
+
+// The open traces its verification: the records checked, and status
+// withheld for a store that fails (ok, the default, for one that passes).
+TEST_P(WithheldStoreTest, VerificationIsTracedAsWithheld) {
+    corrupt();
+    core::trace_reset();
+    core::trace_capture(true);
+    ASSERT_TRUE(open(true).has_value());
+    std::string line;
+    for (const auto& l : core::trace_captured())
+        if (l.find("\"stage\":\"validation\"") != std::string::npos) line = l;
+    core::trace_capture(false);
+    core::trace_reset();
+    EXPECT_NE(line.find("\"status\":\"withheld\""), std::string::npos) << line;
+    EXPECT_NE(line.find("\"counters\":{\"records\":"), std::string::npos) << line;
 }
 
 TEST_P(WithheldStoreTest, RawIngestMergeRefusesBeforeWriting) {
