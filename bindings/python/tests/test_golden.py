@@ -22,7 +22,7 @@ REPO = Path(__file__).resolve().parents[3]
 GOLDEN = REPO / "contracts" / "golden"
 ENCODER = "python3 docs/examples/terms.py"
 
-_DIGEST = re.compile(r"(corpus:|snapshot:|replay:)([0-9a-f]{64})(?![0-9a-f])")
+_DIGEST = re.compile(r"(corpus:|snapshot:|replay:|receipt:)([0-9a-f]{64})(?![0-9a-f])")
 _HEAD = re.compile(r"at head ([0-9a-f]{8,})")
 
 
@@ -105,12 +105,14 @@ def test_normalization_matches_the_specification():
         '"head":"snapshot:%s"}}' % (a, b),
         '{"result":{"kind":"path","path":"keep","digest":"keep","x":"snapshot:%sf"}}' % a,
         '{"result":{"kind":"packet","replay":"replay:%s","x":"corpus:%s"}}' % ("c" * 64, a),
+        '{"result":{"kind":"reranked","receipt":{"id":"receipt:%s"}}}' % ("d" * 64),
     ])
     assert got[0] == ('{"operation_id":"-","context":{"corpus":"corpus:#1","snapshot":"snapshot:#2","at":"-"},'
                       '"result":{"trail":["view: branch base at head #2, 3 rows"]}}')
     assert got[1] == '{"operation_id":"-","result":{"kind":"saved","path":"-","digest":"-","head":"snapshot:#2"}}'
     assert got[2] == '{"result":{"kind":"path","path":"keep","digest":"keep","x":"snapshot:%sf"}}' % a
     assert got[3] == '{"result":{"kind":"packet","replay":"replay:#3","x":"corpus:#1"}}'
+    assert got[4] == '{"result":{"kind":"reranked","receipt":{"id":"receipt:#4"}}}'
 
 
 @pytest.mark.parametrize("backend", _backends())

@@ -20,11 +20,11 @@ the envelope after normalization. Normalization works on the envelope's bytes, t
 way in every language:
 
 1. The value of every `"operation_id":"…"` and every `"at":"…"` becomes `-`.
-2. A `corpus:`, `snapshot:` or `replay:` followed by 64 lowercase hex digits becomes
-   `corpus:#N`, `snapshot:#N` or `replay:#N`, where N counts distinct digests in order of
-   first appearance across the whole run (one numbering for the three prefixes). These
-   digests name the arena instance, which differs between two ingestions of the same
-   corpus; a packet's `replay` covers its corpus.
+2. A `corpus:`, `snapshot:`, `replay:` or `receipt:` followed by 64 lowercase hex digits
+   becomes `corpus:#N`, `snapshot:#N`, `replay:#N` or `receipt:#N`, where N counts distinct
+   digests in order of first appearance across the whole run (one numbering for the four
+   prefixes). These digests name the arena instance, which differs between two ingestions
+   of the same corpus; a packet's `replay` and a rerank `receipt` cover their corpus.
 3. `at head ` followed by a run of 8 or more hex digits (the explain trail shows a prefix
    of the head) becomes `at head #N` when a numbered digest starts with that run.
 4. In a `saved` or `restored` result, the values of `"path"` and `"digest"` become `-`
