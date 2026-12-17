@@ -241,7 +241,7 @@ python3 scripts/check_result.py out.jsonl      # schema and semantic checks of e
 ## export
 
 ```text
-aprn export PATH [-o OUT | --output OUT] [--format csv|json|v2] [--config FILE]
+aprn export PATH [-o OUT | --output OUT] [--format csv|json|v2 [--check-source] [--recover]] [--config FILE]
 ```
 
 `--format v2` is different from the graph dumps below. It writes the whole arena as a [format 2 sealed snapshot](../design/storage.md#writing-format-2) to `-o OUT`; standard output is refused. The arena is read-only throughout, and an existing `OUT` is never replaced. The report gives:
@@ -252,6 +252,10 @@ aprn export PATH [-o OUT | --output OUT] [--format csv|json|v2] [--config FILE]
 - what format 2 cannot hold yet: curated and derived relations, tags, notes, assertions and proposal sets.
 
 The written file verifies with [`aprn verify --full`](#verify).
+
+`--check-source` compares every row against [source truth](../design/storage.md#source-truth): the recorded source stream as the ingest's reader derives it today, sliced at the recorded byte range. Each row's evidence records `matches`, `differs`, `changed`, `missing` or `unchecked`, and the report counts them.
+
+`--recover` implies the check. A `differs` row is exported with the source's text, under its lineage identity, only when the slice has the recorded text digest: the ledger and the source agree and the arena does not. Nothing else is substituted. Both flags apply only to `--format v2`.
 
 Opens the arena read-only through a session and dumps the loaded graph. Without `-o` (or with `-o -`) the dump goes to standard output for piping; with a file target the command prints a one-line confirmation instead. A conventional target is `PATH.export.csv` or `PATH.export.json`.
 

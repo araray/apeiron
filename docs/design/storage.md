@@ -252,6 +252,20 @@ Every passage has an `aprn.evidence/1` record. It holds the source entity, the i
 
 The single profile takes the source's dimension and metric, and the recorded representation profile's id when there is one. Format 2 has no section yet for relations, tags, notes, assertions or proposal sets. Each is counted under the manifest's `omitted` member and in the command's report, never dropped silently. The source arena is not changed.
 
+#### Source truth
+
+This is the S3 step "compare recovered rows against source truth". `--check-source` (`ExportV2Options::check_source`) re-derives each row's recorded source stream with the ingest's readers: a plain file is its own stream, Markdown, HTML and PDF are re-extracted, and CSV, JSONL and JSON rows are re-read. Each file is read once. The stream whose digest is the recorded one is sliced at the recorded byte range, and the row's evidence gets one outcome:
+
+| Outcome | Meaning |
+| --- | --- |
+| `matches` | The slice is the row's text |
+| `differs` | The stream is found, but the slice is not the row's text |
+| `changed` | The source no longer yields the recorded stream, or the range is outside it |
+| `missing` | The source file is gone |
+| `unchecked` | In-memory input, or no reader here (a PDF without `pdftotext`) |
+
+`--recover` exports a `differs` row with the source's slice, under its lineage identity, only when the slice's digest is the ledger's recorded text digest. In that case the ledger and the source agree against the arena. The evidence keeps `arena_text_sha256` and `recovered: true`, and nothing else is ever substituted. The manifest's `build.source_check` member counts the outcomes and recoveries.
+
 ## Compatibility checks
 
 When changing the format, review [layout tests](../../tests/test_superblock.cpp), [session reopen tests](../../tests/test_arena_session.cpp), [topology tests](../../tests/test_topology_persistence.cpp) and the [Python offset reader](../../bindings/python/apeiron_native/ctypes_api/_layout.py) together. Test fresh files and a preserved prior-version fixture. Verify read-only reopen, exact vector bytes, snippets and ID translation before changing the format version or offsets.
