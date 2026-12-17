@@ -5,6 +5,7 @@
 
 #include "benchmarks/bench_scenarios.hpp"
 
+#include "apeiron/core/Workers.hpp"
 #include "apeiron/core/SimdVec.hpp"
 
 #include <algorithm>
@@ -458,14 +459,13 @@ std::vector<ScenarioReport> run_ch_predict(const ChPredictParams& p) {
 
     // Threaded mode. Also verifies the parallel result against the
     // sequential one element-by-element (source, target, bitwise float).
-    const uint32_t threads = [&] {
-        if (p.threads != 0) {
-            return std::min<uint32_t>(16, p.threads);
-        }
-        const unsigned hw = std::thread::hardware_concurrency();
-        return hw == 0 ? 1u
-                        : std::min<uint32_t>(16, static_cast<uint32_t>(hw));
-    }();
+    // Requested: the flag, else the process worker limit (spec ARC-02).
+    const uint32_t threads = p.threads != 0 ? std::min<uint32_t>(16, p.threads)
+                                            : core::worker_limit();
+    // What a background section actually runs on: never above the worker
+    // limit, less the helper held for the foreground lane.
+    const uint32_t running =
+        std::max(1u, std::min(threads, core::worker_limit() - core::foreground_reserve()));
 
     systems::CannistraciHebbConfig par_cfg = base;
     par_cfg.threads = threads;
@@ -498,7 +498,8 @@ std::vector<ScenarioReport> run_ch_predict(const ChPredictParams& p) {
     char buf[32];
     std::snprintf(buf, sizeof(buf), "%.2fx", rows.front().seconds / row.seconds);
 
-    row.metrics.push_back({"threads", std::to_string(threads)});
+    row.metrics.push_back({"threads", std::to_string(running)});
+    if (running != threads) row.metrics.push_back({"requested", std::to_string(threads)});
     row.metrics.push_back({"candidates",
                            std::to_string(par_result.candidates_evaluated)});
     row.metrics.push_back({"proposals",

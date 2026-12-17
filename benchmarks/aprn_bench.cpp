@@ -16,7 +16,8 @@
 //
 // Options:
 //   --threads N    worker threads for the threaded CH scan
-//                  (default: auto = min(16, hardware_concurrency);
+//                  (default: auto = the process worker limit, see
+//                  APRN_WORKERS;
 //                  the APRN_BENCH_THREADS environment variable is honored
 //                  when the flag is absent)
 //   --hnsw-1m      also run the optional 1M-vector HNSW scenario
@@ -348,7 +349,11 @@ int main(int argc, char* argv[]) {
     }
 
     // ARC-02: an automatic thread count is the engine's worker limit.
-    const uint32_t threads_note = threads_flag.value_or(apeiron::core::worker_limit());
+    // The header states what the scan runs on (the row's `threads`): a
+    // background section leaves the foreground lane's helper free.
+    const uint32_t threads_note = std::max(
+        1u, std::min({threads_flag ? std::min<uint32_t>(16, *threads_flag) : apeiron::core::worker_limit(),
+                      apeiron::core::worker_limit() - apeiron::core::foreground_reserve()}));
 
     using SlotFn = std::vector<ScenarioReport> (*)();
     struct Slot {
