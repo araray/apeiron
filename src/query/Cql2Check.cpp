@@ -94,10 +94,10 @@ std::vector<StatementSpec> build_registry() {
          enum_opt("mode",
                   {{"dense", true, "the stored approximate index"},
                    {"exact", true, "an exhaustive scan of the stored vectors"},
-                   {"lexical", false, "lexical retrieval is not implemented yet"},
-                   {"hybrid", false, "hybrid retrieval is not implemented yet"}},
+                   {"lexical", true, "BM25 over passage text (analyzer aprn.lex/1); needs no encoder"},
+                   {"hybrid", true, "reciprocal rank fusion of the dense and lexical channels"}},
                   "dense", "retrieval mode"),
-         when(uint_opt("ef", 1, 100000, "", "search beam width of the dense index"), "mode", {"dense"}),
+         when(uint_opt("ef", 1, 100000, "", "search beam width of the dense index"), "mode", {"dense", "hybrid"}),
          unsupported(typed_opt("filter", OptType::Text, "a host-bound filter by name"),
                      "this host binds no filters")},
         "Rank stored passages against the encoded query text.");

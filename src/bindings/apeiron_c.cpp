@@ -882,14 +882,16 @@ int aprn_cql2_run(aprn_cql2_t* cql2, const char* text, size_t text_len, int scri
         }
         std::string lines;
         int code = 0;
-        bool partial = false;
+        bool partial = false, degraded = false;
         for (const auto& o : report.outcomes) {
             lines += o.json;
             lines += '\n';
             if (o.status == "ERROR" && code == 0) code = o.exit_code;
             if (o.status == "PARTIAL") partial = true;
+            if (o.status == "DEGRADED") degraded = true;
         }
         if (code == 0 && partial) code = 5;
+        if (code == 0 && degraded) code = 8;
         *out = dup_c_string(lines);
         if (*out == nullptr) {
             set_error("out of memory");

@@ -357,6 +357,7 @@ add_library(apeiron_core_obj OBJECT
     # Phase 5: Data Pipeline (Ingestion)
     src/systems/Ingest.cpp
     src/systems/Lineage.cpp
+    src/systems/Lexical.cpp
     src/systems/Grapheme.cpp
     src/systems/Assertions.cpp
     src/systems/LinkScores.cpp

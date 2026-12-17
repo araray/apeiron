@@ -3750,6 +3750,7 @@ int cmd_cql2(int argc, char *argv[], const std::string &config_path, bool run_cm
   std::string query, script_path, arena_path, embed_cmd, embed_model;
   std::optional<std::filesystem::path> output_dir;
   bool json_out = false, check_only = false, registry = false, allow_partial = false;
+  bool allow_degraded = false;
   // aprn run: a script, JSON Lines by default (spec UX-01).
   std::string format = run_cmd ? "jsonl" : "text";
   for (int i = 2; i < argc; ++i) {
@@ -3773,6 +3774,8 @@ int cmd_cql2(int argc, char *argv[], const std::string &config_path, bool run_cm
       json_out = f != "text";
     } else if (arg == "--allow-partial") {
       allow_partial = true;
+    } else if (arg == "--allow-degraded") {
+      allow_degraded = true;
     } else if (arg == "--embed-cmd" && i + 1 < argc) {
       embed_cmd = argv[++i];
     } else if (arg == "--emodel" && i + 1 < argc) {
@@ -3864,7 +3867,7 @@ int cmd_cql2(int argc, char *argv[], const std::string &config_path, bool run_cm
     c2::Session cql(*session, so);
     const auto report = cql.run(query, script_mode);
     int code = 0;
-    std::size_t partial = 0;
+    std::size_t partial = 0, degraded = 0;
     for (const auto &o : report.outcomes) {
       if (json_out) {
         std::cout << o.json << "\n";
@@ -3875,6 +3878,7 @@ int cmd_cql2(int argc, char *argv[], const std::string &config_path, bool run_cm
         std::cout << o.text << "\n";
       }
       if (o.status == "PARTIAL") ++partial;
+      if (o.status == "DEGRADED") ++degraded;
       if (o.status == "ERROR") code = interrupt.interrupted() ? 130 : o.exit_code;
     }
     std::cout.flush();
@@ -3890,6 +3894,12 @@ int cmd_cql2(int argc, char *argv[], const std::string &config_path, bool run_cm
     if (code == 0 && partial > 0 && !allow_partial) {
       std::cerr << partial << " partial result(s); --allow-partial accepts them\n";
       code = 5;
+    }
+    // UX-01: 8 for an unaccepted degradation (a result computed under a
+    // declared fallback, such as hybrid search without its dense channel).
+    if (code == 0 && degraded > 0 && !allow_degraded) {
+      std::cerr << degraded << " degraded result(s); --allow-degraded accepts them\n";
+      code = 8;
     }
     return code;
   }

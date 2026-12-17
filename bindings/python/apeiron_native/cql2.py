@@ -60,6 +60,7 @@ __all__ = [
     "Cql2NumericalError",
     "Cql2Interrupted",
     "Cql2PartialError",
+    "Cql2DegradedError",
     "abi_version",
 ]
 
@@ -158,6 +159,11 @@ class Run:
         return any(r.status == "PARTIAL" for r in self.results)
 
     @property
+    def degraded(self) -> bool:
+        """A result was computed under a declared fallback (UX-01 class 8)."""
+        return any(r.status == "DEGRADED" for r in self.results)
+
+    @property
     def error(self) -> Result | None:
         for r in self.results:
             if not r.ok:
@@ -228,6 +234,12 @@ class Cql2NumericalError(Cql2Error):
     exit_code = 7
 
 
+class Cql2DegradedError(Cql2Error):
+    """A result came back DEGRADED (computed under a declared fallback) and
+    the caller did not accept it (exit 8)."""
+    exit_code = 8
+
+
 class Cql2Interrupted(Cql2Error):
     """The statement was cancelled (exit 130)."""
     exit_code = 130
@@ -235,7 +247,7 @@ class Cql2Interrupted(Cql2Error):
 
 _BY_EXIT = {2: Cql2InputError, 3: Cql2FileError, 4: Cql2CapabilityError,
             5: Cql2LimitError, 6: Cql2ConflictError, 7: Cql2NumericalError,
-            130: Cql2Interrupted}
+            8: Cql2DegradedError, 130: Cql2Interrupted}
 
 
 def abi_version() -> tuple[int, int]:
@@ -367,9 +379,11 @@ class Cql2Session:
         results = tuple(Result.from_json(l) for l in body.splitlines() if l.strip())
         return Run(results=results, exit_code=int(code))
 
-    def execute(self, text: str, *, script: bool = False, allow_partial: bool = False) -> Run:
-        """As :meth:`run`, raising the first error's class, or
-        :class:`Cql2PartialError` for an unaccepted PARTIAL result."""
+    def execute(self, text: str, *, script: bool = False, allow_partial: bool = False,
+                allow_degraded: bool = False) -> Run:
+        """As :meth:`run`, raising the first error's class,
+        :class:`Cql2PartialError` for an unaccepted PARTIAL result or
+        :class:`Cql2DegradedError` for an unaccepted DEGRADED one."""
         run = self.run(text, script=script)
         bad = run.error
         if bad is not None:
@@ -382,6 +396,10 @@ class Cql2Session:
             first = next(r for r in run.results if r.status == "PARTIAL")
             raise Cql2PartialError("a result is PARTIAL: " + "; ".join(first.warnings),
                                    code="PARTIAL", stage="execute", exit_code=5, run=run)
+        if run.degraded and not allow_degraded:
+            first = next(r for r in run.results if r.status == "DEGRADED")
+            raise Cql2DegradedError("a result is DEGRADED: " + "; ".join(first.warnings),
+                                    code="DEGRADED", stage="execute", exit_code=8, run=run)
         return run
 
     async def arun(self, text: str, *, script: bool = False) -> Run:

@@ -451,7 +451,8 @@ void aprn_cql2_close(aprn_cql2_t* cql2);
 /// run it until the first error. *out receives the result envelopes, one
 /// aprn.result/2.0 JSON object per line, also on failure. Returns the
 /// spec UX-01 exit class (0; 2 input; 3 file; 4 capability; 5 limit or an
-/// unaccepted PARTIAL; 6 state conflict; 7 numerical; 130 interrupted),
+/// unaccepted PARTIAL; 6 state conflict; 7 numerical; 8 an unaccepted
+/// DEGRADED result; 130 interrupted),
 /// or APRN_E_INVALID_INPUT with *out NULL for a NULL handle or out, a NULL
 /// text with nonzero length, or an embedded NUL. Free *out with
 /// aprn_free_string.

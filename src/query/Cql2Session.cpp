@@ -11,6 +11,7 @@
 #include "apeiron/core/SimdVec.hpp"
 #include "apeiron/core/Superblock.hpp"
 #include "apeiron/query/Executor.hpp"
+#include "apeiron/systems/Lexical.hpp"
 #include "apeiron/systems/Branches.hpp"
 #include "apeiron/systems/Curation.hpp"
 #include "apeiron/systems/Families.hpp"
@@ -481,6 +482,21 @@ struct Session::Impl {
     std::expected<void, Failure> run_branch_op(Exec& x);
 
     std::expected<void, Failure> exec_search(Exec& x);
+    /// One hit row before identities are written: score, its kind and the
+    /// dense measurement when the dense channel produced one.
+    struct Ranked {
+        uint32_t node = 0;
+        double score = 0.0;
+        std::string score_kind;
+        std::optional<double> distance;
+    };
+    std::vector<Ranked> dense_rows(Exec& x, const std::vector<core::SearchResult>& found, std::size_t limit,
+                                   std::optional<uint32_t> self, uint64_t* considered);
+    std::expected<void, Failure> write_hits(Exec& x, const std::vector<Ranked>& rows, uint64_t candidate_count);
+    const systems::LexicalIndex& lexical_index();
+    std::optional<systems::LexicalIndex> lexical;  ///< Built on the first lexical or hybrid search
+    /// Candidates each fusion channel contributes (at least k).
+    static constexpr std::size_t kFusionWindow = 100;
     std::expected<void, Failure> exec_nearest(Exec& x);
     std::expected<void, Failure> exec_pathfind(Exec& x);
     std::expected<void, Failure> exec_predict(Exec& x);
@@ -527,8 +543,42 @@ void Session::Impl::write_hit_citations(JsonWriter& w, uint32_t n) {
     w.end_array();
 }
 
-std::expected<void, Failure> Session::Impl::hits(Exec& x, const std::vector<core::SearchResult>& found,
-                                                 std::size_t k, std::optional<uint32_t> self) {
+std::vector<Session::Impl::Ranked> Session::Impl::dense_rows(Exec& x, const std::vector<core::SearchResult>& found,
+                                                              std::size_t limit, std::optional<uint32_t> self,
+                                                              uint64_t* considered) {
+    const auto metric = s.hnsw().metric();
+    std::vector<Ranked> rows;
+    std::set<uint32_t> seen;
+    uint64_t seen_rows = 0;
+    for (const auto& r : found) {
+        const auto it = node_of.find(r.entity_id);
+        if (it == node_of.end()) continue;
+        const uint32_t n = it->second;
+        if (self && n == *self) continue;
+        ++seen_rows;
+        if (x.masked.count(n) || !seen.insert(n).second) continue;
+        if (rows.size() == limit) continue;
+        const double d = r.distance;
+        Ranked row;
+        row.node = n;
+        row.distance = d;
+        row.score = -d;
+        row.score_kind = "negated_distance";
+        if (metric == core::simd::Metric::Cosine) {
+            row.score = 1.0 - d;
+            row.score_kind = "cosine_similarity";
+        } else if (metric == core::simd::Metric::IP) {
+            row.score = -d;
+            row.score_kind = "inner_product";
+        }
+        rows.push_back(std::move(row));
+    }
+    if (considered) *considered = seen_rows;
+    return rows;
+}
+
+std::expected<void, Failure> Session::Impl::write_hits(Exec& x, const std::vector<Ranked>& rows,
+                                                       uint64_t candidate_count) {
     const auto metric = s.hnsw().metric();
     JsonWriter w;
     w.begin_object();
@@ -536,34 +586,20 @@ std::expected<void, Failure> Session::Impl::hits(Exec& x, const std::vector<core
     w.key("rows");
     w.begin_array();
     uint32_t rank = 0;
-    std::set<uint32_t> seen;
-    uint64_t considered = 0;
-    for (const auto& r : found) {
-        const auto it = node_of.find(r.entity_id);
-        if (it == node_of.end()) continue;
-        const uint32_t n = it->second;
-        if (self && n == *self) continue;
-        ++considered;
-        if (x.masked.count(n) || !seen.insert(n).second) continue;
-        if (rank == k) continue;
+    for (const auto& row : rows) {
         ++rank;
-        const double d = r.distance;
-        double score = -d;
-        std::string kind = "negated_distance";
-        if (metric == core::simd::Metric::Cosine) {
-            score = 1.0 - d;
-            kind = "cosine_similarity";
-        } else if (metric == core::simd::Metric::IP) {
-            score = -d;
-            kind = "inner_product";
-        }
+        const uint32_t n = row.node;
         w.begin_object();
         w.key("passage_id"); w.value(node_key(n));
         w.key("rank"); w.value(rank);
-        w.key("distance"); w.value(d);
-        w.key("metric"); w.value(metric_name(metric));
-        w.key("score"); w.value(score);
-        w.key("score_kind"); w.value(kind);
+        w.key("distance");
+        if (row.distance) w.value(*row.distance);
+        else w.null_value();
+        w.key("metric");
+        if (row.distance) w.value(metric_name(metric));
+        else w.null_value();
+        w.key("score"); w.value(row.score);
+        w.key("score_kind"); w.value(row.score_kind);
         w.key("citations"); write_hit_citations(w, n);
         w.key("witnesses");
         w.begin_array();
@@ -571,11 +607,13 @@ std::expected<void, Failure> Session::Impl::hits(Exec& x, const std::vector<core
         w.end_object();
         std::string snippet = s.get_text(n);
         if (snippet.size() > 80) snippet = snippet.substr(0, 77) + "...";
-        x.text << "  " << rank << ". row " << n << "  " << node_key(n).substr(0, 24) << "  d=" << util::json_number(d)
-               << "  " << snippet << "\n";
+        x.text << "  " << rank << ". row " << n << "  " << node_key(n).substr(0, 24) << "  ";
+        if (row.score_kind == "bm25" || row.score_kind == "rrf") x.text << row.score_kind << "=" << util::json_number(row.score);
+        else x.text << "d=" << util::json_number(*row.distance);
+        x.text << "  " << snippet << "\n";
     }
     w.end_array();
-    w.key("candidate_count"); w.value(std::max<uint64_t>(considered, rank));
+    w.key("candidate_count"); w.value(std::max<uint64_t>(candidate_count, rank));
     w.end_object();
     x.result = w.take();
     x.out.variant = "hits";
@@ -583,30 +621,139 @@ std::expected<void, Failure> Session::Impl::hits(Exec& x, const std::vector<core
     return {};
 }
 
+std::expected<void, Failure> Session::Impl::hits(Exec& x, const std::vector<core::SearchResult>& found,
+                                                 std::size_t k, std::optional<uint32_t> self) {
+    uint64_t considered = 0;
+    const auto rows = dense_rows(x, found, k, self, &considered);
+    return write_hits(x, rows, considered);
+}
+
+const systems::LexicalIndex& Session::Impl::lexical_index() {
+    if (!lexical) {
+        const uint32_t n = base ? base->num_nodes() : 0;
+        lexical = systems::LexicalIndex::build(n, [this](uint32_t i) { return std::string(s.get_text(i)); });
+    }
+    return *lexical;
+}
+
 std::expected<void, Failure> Session::Impl::exec_search(Exec& x) {
     if (auto r = pin_view(x, false); !r) return r;
     auto& ctx = s.executor_context();
-    if (!ctx.embed_text || ctx.embed_dim == 0) {
-        const std::string why = ctx.embed_unavailable.empty()
-                                    ? std::string("no query encoder is configured (pass --embed-cmd)")
-                                    : "encoder_unavailable: " + ctx.embed_unavailable;
-        return std::unexpected(fail("UNAVAILABLE", why, x.o->text_span));
-    }
-    std::vector<float> q(ctx.embed_dim);
-    if (!ctx.embed_text(x.o->text, q)) return std::unexpected(fail("UNAVAILABLE", "the encoder failed on the query text", x.o->text_span));
     const uint64_t k = uint_opt(x, "k", 10);
     const std::string mode = text_opt(x, "mode", "dense");
-    const std::size_t fetch = static_cast<std::size_t>(k) + x.masked.size();
-    std::vector<core::SearchResult> found;
-    if (mode == "exact") {
-        found = s.hnsw().exact_search(q.data(), fetch);
-        x.trail.push_back("exact scan of every stored vector (" + std::string(metric_name(s.hnsw().metric())) + ")");
-    } else {
-        const std::size_t ef = explicit_opt(x, "ef") ? static_cast<std::size_t>(uint_opt(x, "ef", 0)) : 0;
-        found = s.hnsw().search(q.data(), fetch, ef);
-        x.trail.push_back("dense index search, beam " + std::to_string(ef ? ef : s.hnsw().ef_search()));
+    const bool wants_dense = mode != "lexical";
+    std::string dense_unavailable;
+    std::vector<float> q;
+    if (wants_dense) {
+        if (!ctx.embed_text || ctx.embed_dim == 0) {
+            dense_unavailable = ctx.embed_unavailable.empty()
+                                    ? std::string("no query encoder is configured (pass --embed-cmd)")
+                                    : "encoder_unavailable: " + ctx.embed_unavailable;
+        } else {
+            q.assign(ctx.embed_dim, 0.0f);
+            if (!ctx.embed_text(x.o->text, q)) dense_unavailable = "the encoder failed on the query text";
+        }
+        // Dense and exact need the dense channel; hybrid degrades to the
+        // lexical channel alone (spec: a failed channel is DEGRADED).
+        if (!dense_unavailable.empty() && mode != "hybrid")
+            return std::unexpected(fail("UNAVAILABLE", dense_unavailable, x.o->text_span));
     }
-    return hits(x, found, static_cast<std::size_t>(k), std::nullopt);
+    if (mode == "dense" || mode == "exact") {
+        const std::size_t fetch = static_cast<std::size_t>(k) + x.masked.size();
+        std::vector<core::SearchResult> found;
+        if (mode == "exact") {
+            found = s.hnsw().exact_search(q.data(), fetch);
+            x.trail.push_back("exact scan of every stored vector (" + std::string(metric_name(s.hnsw().metric())) + ")");
+        } else {
+            const std::size_t ef = explicit_opt(x, "ef") ? static_cast<std::size_t>(uint_opt(x, "ef", 0)) : 0;
+            found = s.hnsw().search(q.data(), fetch, ef);
+            x.trail.push_back("dense index search, beam " + std::to_string(ef ? ef : s.hnsw().ef_search()));
+        }
+        return hits(x, found, static_cast<std::size_t>(k), std::nullopt);
+    }
+
+    // The lexical channel: BM25 over the passages this branch can see.
+    const auto eligible = [&x](uint32_t n) { return x.masked.count(n) == 0; };
+    systems::LexicalStats st;
+    const auto lex = lexical_index().search(x.o->text, eligible, &st);
+    x.trail.push_back("lexical channel: analyzer " + std::string(systems::kLexicalAnalyzer) + ", BM25 k1=" +
+                      util::json_number(systems::kBm25K1) + " b=" + util::json_number(systems::kBm25B) +
+                      ", one prose field, statistics over the " + std::to_string(st.visible) +
+                      " passages this branch can see (average length " + util::json_number(st.average_length) +
+                      " terms), " + std::to_string(st.query_terms) + " distinct query terms, " +
+                      std::to_string(st.matched) + " passages matched");
+    // Ties at equal score: durable passage-key order.
+    const auto tie_less = [this](uint32_t a, uint32_t b) { return node_key(a) < node_key(b); };
+
+    if (mode == "lexical") {
+        std::vector<systems::LexicalHit> ordered = lex;
+        std::stable_sort(ordered.begin(), ordered.end(), [&](const systems::LexicalHit& a, const systems::LexicalHit& b) {
+            return a.score != b.score ? a.score > b.score : tie_less(a.doc, b.doc);
+        });
+        std::vector<Ranked> rows;
+        for (const auto& h : ordered) {
+            if (rows.size() == k) break;
+            rows.push_back({h.doc, h.score, "bm25", std::nullopt});
+        }
+        return write_hits(x, rows, lex.size());
+    }
+
+    // Hybrid: weighted reciprocal rank fusion over a window per channel.
+    const std::size_t window = std::max<std::size_t>(static_cast<std::size_t>(k), kFusionWindow);
+    std::vector<systems::FusionChannel> channels;
+    std::vector<Ranked> dense;
+    if (dense_unavailable.empty()) {
+        const std::size_t ef = explicit_opt(x, "ef") ? static_cast<std::size_t>(uint_opt(x, "ef", 0)) : 0;
+        const auto found = s.hnsw().search(q.data(), window + x.masked.size(), std::max(ef, window));
+        dense = dense_rows(x, found, window, std::nullopt, nullptr);
+        systems::FusionChannel c{"dense", 1.0, {}};
+        for (const auto& r : dense) c.ranked.push_back(r.node);
+        channels.push_back(std::move(c));
+        x.trail.push_back("dense channel: index search, beam " + std::to_string(std::max(ef, window)) + ", " +
+                          std::to_string(dense.size()) + " candidates");
+    } else {
+        x.status = "DEGRADED";
+        x.warnings.push_back("DEGRADED: the dense channel is unavailable (" + dense_unavailable +
+                             "); ranked by the lexical channel alone");
+    }
+    {
+        systems::FusionChannel c{"lexical", 1.0, {}};
+        std::vector<systems::LexicalHit> ordered = lex;
+        std::stable_sort(ordered.begin(), ordered.end(), [&](const systems::LexicalHit& a, const systems::LexicalHit& b) {
+            return a.score != b.score ? a.score > b.score : tie_less(a.doc, b.doc);
+        });
+        for (std::size_t i = 0; i < ordered.size() && i < window; ++i) c.ranked.push_back(ordered[i].doc);
+        channels.push_back(std::move(c));
+    }
+    const auto fused = systems::reciprocal_rank_fusion(channels, tie_less);
+    std::string recipe = "fusion: weighted reciprocal rank fusion, F = sum w/(60 + rank), channels";
+    for (const auto& c : channels) recipe += " " + c.name + " (weight " + util::json_number(c.weight) + ")";
+    x.trail.push_back(recipe + ", at most " + std::to_string(window) + " candidates per channel");
+    std::unordered_map<uint32_t, double> dense_distance;
+    for (const auto& r : dense) dense_distance.emplace(r.node, *r.distance);
+    std::unordered_map<uint32_t, double> bm25;
+    for (const auto& h : lex) bm25.emplace(h.doc, h.score);
+    std::vector<Ranked> rows;
+    for (const auto& h : fused) {
+        if (rows.size() == k) break;
+        Ranked row{h.doc, h.score, "rrf", std::nullopt};
+        if (const auto it = dense_distance.find(h.doc); it != dense_distance.end()) row.distance = it->second;
+        rows.push_back(row);
+        std::string line = "row " + std::to_string(h.doc) + ": fused " + util::json_number(h.score);
+        for (std::size_t c = 0; c < channels.size(); ++c) {
+            line += "; " + channels[c].name + " ";
+            if (!h.ranks[c]) {
+                line += "absent";
+                continue;
+            }
+            line += "rank " + std::to_string(*h.ranks[c]) + " (+" +
+                    util::json_number(channels[c].weight / (systems::kRrfConstant + *h.ranks[c])) + ", ";
+            if (channels[c].name == "dense") line += "distance " + util::json_number(dense_distance.at(h.doc)) + ")";
+            else line += "bm25 " + util::json_number(bm25.at(h.doc)) + ")";
+        }
+        x.trail.push_back(line);
+    }
+    return write_hits(x, rows, fused.size());
 }
 
 std::expected<void, Failure> Session::Impl::exec_nearest(Exec& x) {
@@ -1973,7 +2120,8 @@ Outcome Session::Impl::execute(const Checked& c, std::size_t index) {
     }
     out.status = x.status;
     out.kind = x.out.variant;
-    out.exit_code = x.status == "PARTIAL" ? 5 : 0;
+    // UX-01: 5 a partial result, 8 an unaccepted degradation.
+    out.exit_code = x.status == "PARTIAL" ? 5 : x.status == "DEGRADED" ? 8 : 0;
     out.json = envelope(out.operation_id, x.status, context, x.warnings, result);
     std::string head = normalize(st) + "  [" + x.status + (x.warnings.empty() ? "" : ": " + x.warnings.front()) + "]\n";
     out.text = head + x.text.str();
