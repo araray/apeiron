@@ -5,6 +5,8 @@
 
 #include "apeiron/core/ProjectionCache.hpp"
 
+#include "apeiron/core/AtomicFile.hpp"
+
 #include <algorithm>
 #include <bit>
 #include <cerrno>
@@ -81,20 +83,6 @@ std::string encode(const Sha256::Digest& key, const CsrProjection& p) {
     return out;
 }
 
-#ifndef _WIN32
-bool write_all(int fd, const char* p, std::size_t n) {
-    while (n > 0) {
-        const ssize_t w = ::write(fd, p, n);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        p += w;
-        n -= static_cast<std::size_t>(w);
-    }
-    return true;
-}
-#endif
 
 } // namespace
 
@@ -299,42 +287,7 @@ std::optional<std::string> write_projection_sidecar(const std::filesystem::path&
     if (auto why = validate_projection(projection, projection.rows()))
         return "refused: " + *why;
     const std::string bytes = encode(key, projection);
-    std::filesystem::path tmp = path;
-#ifndef _WIN32
-    tmp += ".tmp." + std::to_string(::getpid());
-    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd < 0) return std::string("cannot create ") + tmp.string() + ": " + std::strerror(errno);
-    const bool ok = write_all(fd, bytes.data(), bytes.size()) && ::fsync(fd) == 0;
-    const int saved = errno;
-    ::close(fd);
-    if (!ok) {
-        std::error_code ec;
-        std::filesystem::remove(tmp, ec);
-        return std::string("cannot write ") + tmp.string() + ": " + std::strerror(saved);
-    }
-#else
-    tmp += ".tmp";
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        if (!out) return "cannot write " + tmp.string();
-    }
-#endif
-    std::error_code ec;
-    std::filesystem::rename(tmp, path, ec);
-    if (ec) {
-        std::filesystem::remove(tmp, ec);
-        return "cannot publish " + path.string() + ": " + ec.message();
-    }
-#ifndef _WIN32
-    const auto dir = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
-    const int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dfd >= 0) {
-        (void)::fsync(dfd);
-        ::close(dfd);
-    }
-#endif
-    return std::nullopt;
+    return publish_atomically(path, std::as_bytes(std::span<const char>(bytes)));
 }
 
 } // namespace apeiron::core

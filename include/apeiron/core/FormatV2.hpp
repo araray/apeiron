@@ -61,7 +61,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <filesystem>
+#include <optional>
 #include <limits>
 #include <span>
 #include <string>
@@ -153,5 +155,59 @@ struct Verification {
 
 /// The verification as one JSON object (aprn.verify/1).
 [[nodiscard]] std::string verification_json(const Verification& v, const std::string& path);
+
+// ---- Sealing writer -----------------------------------------------------------------
+//
+// The writer lays out exactly what the reader above accepts, and proves it:
+// the image is verified in full before it is returned or published, so a
+// writer bug is a refused write, never a file the reader rejects.
+//
+//   - Passages are ordered by passage digest, then revision digest, then
+//     input order; distinct revisions of one sentence stay distinct rows.
+//   - Section ids: 1 manifest, 2 passages, 3 text, 4 sources, then two per
+//     profile (vectors, row map) in input order. Text and sources are
+//     present only when some passage uses them.
+//   - The manifest is aprn.manifest/2.0 in canonical form; `extra` members
+//     are merged into it (a reserved member name is refused).
+
+struct WritePassage {
+    Sha256::Digest digest{};
+    Sha256::Digest revision{};
+    std::optional<std::string> text;  ///< nullopt = absent text (UTF-8 otherwise)
+    uint64_t source = kAbsent;        ///< Ordinal into WriteSnapshot::sources
+};
+
+struct WriteProfile {
+    std::string id;
+    uint32_t dimension = 0;
+    std::string metric;                ///< "cosine", "l2" or "ip"
+    std::string role = "passage";
+    std::string normalization;         ///< Recorded as given; empty = omitted
+    std::vector<float> vectors;        ///< rows x dimension, row-major
+    std::vector<uint64_t> row_map;     ///< Per input passage: vector row or kAbsent
+};
+
+struct WriteSnapshot {
+    uint64_t generation = 1;
+    std::vector<WritePassage> passages;
+    std::vector<std::string> sources;  ///< One JSON object each (re-serialized canonically)
+    std::string source_schema = "aprn.evidence/1";
+    std::vector<WriteProfile> profiles;
+    std::string extra_json = "{}";     ///< A JSON object merged into the manifest
+};
+
+/// The sealed image, verified in full; an error names what was refused.
+[[nodiscard]] std::expected<std::vector<std::byte>, std::string> encode(const WriteSnapshot& snapshot);
+
+struct WriteReport {
+    uint64_t bytes = 0;
+    uint64_t passages = 0;
+    std::size_t sections = 0;
+    Sha256::Digest manifest_sha{};
+};
+
+/// Encode and publish at `path` (atomic; an existing file is never replaced).
+[[nodiscard]] std::expected<WriteReport, std::string> write_sealed(const std::filesystem::path& path,
+                                                                   const WriteSnapshot& snapshot);
 
 } // namespace apeiron::core::v2
