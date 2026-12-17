@@ -289,7 +289,13 @@ c.reference = std::pair{0ull, 7ull};
 auto diff = x.compare("base", "rain", c);              // relations, routes, source coverage
 x.undo();
 x.save("rain", "rain.experiment.json");                // never overwrites
+
+sys::Experiment y(session);                            // later, in another process
+auto rec = sys::read_experiment("rain.experiment.json"); // digest, baseline, replayable
+auto back = y.restore("rain", *rec);                   // the same head and witnesses
 ```
+
+`read_experiment` reads a saved record without a session: its `sha256` digest, the branch, the head and the baseline it was saved on (arena, projection, generation, lineage, profile), and whether it carries the replay fields (`aprn/experiment-replay/1`: link incarnations and witness paths, relation weights and lengths). `restore(name, record)` rebuilds the record's operations as the new branch `name` on the same baseline, recomputes every operation digest and the head, and compares them with the record (`record_mismatch`); on another baseline, or without the replay fields, it is `replay_unavailable` and the message names the prerequisites that differ. `witnesses(name)` lists the rows a branch's operations touched, with their lineage passage keys and roles.
 
 Every call returns `std::expected<…, BranchError>`, where `code` is one of `immutable_baseline`, `stale_parent`, `parent_mismatch`, `incomplete_set`, `invalid_target`, `limit`, `nothing_to_undo`, `op_conflict` and the others listed in the header. `apply` and `exclude` report every examined candidate as accepted or skipped with a reason, and the masked rows, relations and hidden overlay links with their missing roots. A no-op records nothing. `view(name)` gives the replayed graph and `view(name, true)` the branch's pinned baseline. `sync()` re-pins after the committed evidence changes: older branches stay readable, and writing to them is a `stale_parent` conflict. Pass `op_id` in the options to make retries safe.
 
