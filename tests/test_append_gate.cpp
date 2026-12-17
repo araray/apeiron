@@ -489,3 +489,71 @@ TEST(AppendGate, CompactionClosesGapsAndKeepsRowsFieldsAndCuratedRelations)
         std::filesystem::remove(f);
     }
 }
+
+// STO-01 for compaction: the new arena and its companions are built in
+// DEST.compacting/ and take their names only when complete, the arena
+// last. A process that dies before naming leaves no arena at DEST; the
+// staging directory, or a companion left without its arena, is refused.
+TEST(AppendGate, AnInterruptedCompactionLeavesNoArenaAtTheDestination)
+{
+    TempFile src(".aprn");
+    TempFile dst_slot(".aprn");
+    const std::filesystem::path dst = dst_slot.path();
+    std::filesystem::remove(dst);
+    create_arena(src, docs(0, 8));
+    {
+        auto s = open(src, false);
+        ASSERT_TRUE(s.has_value());
+        ASSERT_TRUE(systems::delete_entity(*s, 2).has_value());
+    }
+    const std::string before = slurp(src.path());
+    const std::filesystem::path stage = dst.string() + ".compacting";
+
+    // A process that dies with the arena complete but unnamed.
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        systems::compact_stage_hook = [](const std::filesystem::path&) { ::_exit(42); };
+        systems::IngestConfig cfg;
+        (void)systems::compact_arena(src.path(), dst, cfg);
+        ::_exit(0);
+    }
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    ASSERT_TRUE(WIFEXITED(status));
+    ASSERT_EQ(WEXITSTATUS(status), 42) << "the child did not reach the naming step";
+    EXPECT_FALSE(std::filesystem::exists(dst)) << "a compaction that never finished took the name";
+    for (const auto& side : systems::companion_paths(dst)) EXPECT_FALSE(std::filesystem::exists(side)) << side;
+    EXPECT_TRUE(std::filesystem::exists(stage / dst.filename()));
+    EXPECT_EQ(slurp(src.path()), before);
+    systems::IngestConfig cfg;
+    auto refused = systems::compact_arena(src.path(), dst, cfg);
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_NE(refused.error().find("was interrupted"), std::string::npos) << refused.error();
+    std::filesystem::remove_all(stage);
+
+    // A companion left without its arena is refused too.
+    std::ofstream(systems::compact_map_path(dst)) << "{}\n";
+    refused = systems::compact_arena(src.path(), dst, cfg);
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_NE(refused.error().find(".map.jsonl exists"), std::string::npos) << refused.error();
+    EXPECT_FALSE(std::filesystem::exists(stage));
+    std::filesystem::remove(systems::compact_map_path(dst));
+
+    // A compaction that fails in process removes its staging directory.
+    auto failed = systems::compact_arena(src.path().string() + ".missing", dst, cfg);
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_FALSE(std::filesystem::exists(stage));
+    EXPECT_FALSE(std::filesystem::exists(dst));
+
+    // A clean run names the arena and its companions and leaves no stage.
+    auto done = systems::compact_arena(src.path(), dst, cfg);
+    ASSERT_TRUE(done.has_value()) << done.error();
+    EXPECT_TRUE(std::filesystem::exists(dst));
+    EXPECT_TRUE(std::filesystem::exists(systems::compact_map_path(dst)));
+    EXPECT_FALSE(std::filesystem::exists(stage));
+    auto reopened = open(dst_slot, true);
+    ASSERT_TRUE(reopened.has_value());
+    EXPECT_EQ(reopened->live_entities().size(), 7u);
+    EXPECT_EQ(slurp(src.path()), before);
+    for (const auto& side : systems::companion_paths(dst)) std::filesystem::remove(side);
+}
