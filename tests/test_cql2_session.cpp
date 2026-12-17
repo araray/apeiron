@@ -1211,3 +1211,55 @@ TEST_F(Cql2Ring, CompareCommunitiesAlignsPartitionsAndReportsCoverage) {
     EXPECT_TRUE(has(r.outcomes[5].text, "shared passages moved")) << r.outcomes[5].text;
     expect_contract(jsons(r));
 }
+
+// ---- HOMOLOGY on graph spaces (TDA-01: graph metric and flag complex) ------------
+
+namespace {
+/// All bars of a dimension, and the essential (never-dying) ones.
+std::size_t bars(const std::string& j, int dim) {
+    return count(j, "{\"dimension\":" + std::to_string(dim) + ",\"birth\":");
+}
+std::size_t essential(const std::string& j, int dim) {
+    std::size_t n = 0;
+    const std::string head = "{\"dimension\":" + std::to_string(dim) + ",";
+    for (auto at = j.find(head); at != std::string::npos; at = j.find(head, at + 1))
+        if (j.compare(j.find("\"death\":", at), 12, "\"death\":null") == 0) ++n;
+    return n;
+}
+}  // namespace
+
+TEST_F(Cql2Ring, FlagHomologyOfTheRingCountsItsCycles) {
+    Session q(*s_, options());
+    const auto r = ok(q, "HOMOLOGY space=flag; HOMOLOGY space=flag max_dim=0 threshold=0.5", true);
+    const std::string j = r.outcomes[0].json;
+    EXPECT_TRUE(has(j, "\"space\":\"flag\"")) << j;
+    // 20 rows joined at length 1: 19 H0 bars die there, one is essential.
+    EXPECT_EQ(bars(j, 0), 20u) << j;
+    EXPECT_EQ(essential(j, 0), 1u) << j;
+    EXPECT_EQ(count(j, "{\"dimension\":0,\"birth\":0,\"death\":1,"), 19u) << j;
+    // No triangles: every one of the 21 independent cycles is essential.
+    EXPECT_EQ(bars(j, 1), 21u) << j;
+    EXPECT_EQ(essential(j, 1), 21u) << j;
+    // Below the first relation every row is its own component.
+    EXPECT_EQ(essential(r.outcomes[1].json, 0), 20u) << r.outcomes[1].json;
+    expect_contract(jsons(r));
+}
+
+TEST_F(Cql2Ring, GraphDistanceHomologyKeepsComponentsApart) {
+    Session q(*s_, options());
+    auto r = ok(q, "HOMOLOGY space=graph_distance max_dim=0", false);
+    std::string j = last(r).json;
+    EXPECT_TRUE(has(j, "\"space\":\"graph_distance\"")) << j;
+    EXPECT_EQ(essential(j, 0), 1u) << j;
+    EXPECT_EQ(count(j, "{\"dimension\":0,\"birth\":0,\"death\":1,"), 19u) << j;
+    // Masking row 0's four neighbours cuts it off: paths may not pass a
+    // masked row, and the two components are never joined.
+    r = ok(q, "FORK b FROM base; USE b; EXCLUDE PASSAGE \"1\"; EXCLUDE PASSAGE \"19\"; EXCLUDE PASSAGE \"5\"; "
+              "EXCLUDE PASSAGE \"15\"; EXPLAIN HOMOLOGY space=graph_distance max_dim=0");
+    j = last(r).json;
+    EXPECT_EQ(essential(j, 0), 2u) << j;
+    EXPECT_EQ(bars(j, 0), 16u) << j;
+    EXPECT_TRUE(has(j, "pairs in different components are never joined")) << j;
+    EXPECT_FALSE(has(j, "\"death\":100")) << j;
+    expect_contract(jsons(r));
+}
