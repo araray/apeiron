@@ -120,6 +120,35 @@ libraries = ["/opt/apeiron/special.so"]
 
 Plugins register component columns through the runtime `ComponentRegistry`. When no arena is open yet at autoload time, the registration is deferred and replayed once a registry is bound. Loading Python modules as plugins is planned follow-up work; the C++ contract and in-tree examples are documented in the [C++ reference](cpp.md#plugin-architecture).
 
+## Observability
+
+| TOML key | Default | Consumer and behavior |
+| --- | --- | --- |
+| `observability.metrics_path` | `""` | When set, `aprn` appends its operational signals to this file as JSON Lines when it exits. Empty means off |
+
+Each line is one series, tagged with the process's 8-digit hexadecimal run id:
+
+```json
+{"run":"3f9c01a2","metric":"aprn_query_seconds","kind":"histogram","labels":{"operation":"stats","mode":"cql1","status":"ok"},"count":1,"sum":0.000412,"buckets":[[0.001,1],[0.005,1],…,[null,1]]}
+```
+
+A histogram's buckets are cumulative counts at each upper bound in seconds; the last, `null`, is +∞. A counter's `value` is its total and a gauge's `value` its last setting.
+
+The signals recorded now:
+
+- `aprn_query_seconds`, a histogram by `operation`, `mode` (`cql1` or `cql2`) and `status`, timing every executed statement. A statement refused while parsing is not timed.
+- `aprn_proposal_decisions_total`, a counter by `reason`, counting every review decision. The reason is the state it reached, `duplicate` for a repeated operation, `stale` for a revision mismatch, or `refused`.
+- `aprn_flow_failures_total`, a counter by `reason`: a flow that did not settle (`not_converged`, `numerical_failure`, `route_disconnected` or `stopped`).
+- `aprn_topology_stops_total`, a counter by `reason` and `mode` (`h0` or `h1`): a persistence report short of complete.
+
+The catalogue also holds `aprn_candidates_total`, `aprn_pinned_bytes`, `aprn_projection_build_seconds` and `aprn_publish_total`. Nothing records these yet.
+
+Label values are short identifiers: letters, digits, `_`, `-` and `.`, at most 40 characters, with at least one letter. A record whose labels break this rule, or that names a signal or label outside the catalogue, is dropped. So no individual row, node, query or path can become a label. Lines are only appended, so one file can collect several runs.
+
+```sh
+APRN_OBSERVABILITY_METRICS_PATH=metrics.jsonl ./build/bin/aprn cql -f notes.aprn STATS
+```
+
 ## IPC
 
 The engine side of the viewer's [live view](cli.md#live-view-over-ipc). Only `aprn tui -f PATH` reads this section and starts the listener; `aprn-viz` never reads it and takes the socket path from `--connect`.
