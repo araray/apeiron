@@ -676,6 +676,7 @@ if(BUILD_TESTING)
         tests/test_write_journal.cpp
         tests/test_ingest_checkpoints.cpp
         tests/test_lexical.cpp
+        tests/test_explore.cpp
         # T2-09: shell REPL (escape routing, history, NL hook, completion)
         tests/test_shell.cpp
         # T2-12: JSON output / export / info introspection tests

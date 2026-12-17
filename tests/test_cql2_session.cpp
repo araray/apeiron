@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 
 #include <deque>
+#include <map>
 #include <filesystem>
 #include <fstream>
 #include <optional>
@@ -1010,4 +1011,116 @@ TEST_F(Cql2Ring, TheCAbiReportsAnUnacceptedDegradationAsEight) {
     aprn_free_string(out);
     aprn_cql2_close(q);
     aprn_session_close(s);
+}
+
+// ---- EXPLORE (RET-02; deliverable 19) ------------------------------------------
+
+namespace {
+
+/// passage_id -> the row's JSON object text, for every hit row.
+std::map<std::string, std::string> hit_rows(const std::string& j) {
+    std::map<std::string, std::string> out;
+    for (std::size_t at = j.find("{\"passage_id\":"); at != std::string::npos;
+         at = j.find("{\"passage_id\":", at + 1)) {
+        const std::size_t end = j.find("]}", j.find("\"witnesses\":", at)) + 2;
+        const std::string row = j.substr(at, end - at);
+        out.emplace(field(row, "passage_id"), row);
+    }
+    return out;
+}
+
+double number_after(const std::string& row, const std::string& key) {
+    const auto at = row.find("\"" + key + "\":");
+    return std::stod(row.substr(at + key.size() + 3));
+}
+
+}  // namespace
+
+TEST_F(Cql2Ring, ExploreWidensEightSeedsThroughLinksWithWitnesses) {
+    Session q(*s_, options());
+    const auto r = ok(q, "EXPLORE \"station marker 2\" k=20 hops=2 mode=dense; "
+                         "SEARCH \"station marker 2\" k=20 mode=exact; SELECT * FROM edges LIMIT 1000");
+    const std::string ex = r.outcomes[0].json;
+    expect_contract(jsons(r));
+    const auto rows = hit_rows(ex);
+    const auto exact = hit_rows(r.outcomes[1].json);
+    std::size_t seeds = 0, expanded = 0;
+    for (const auto& [key, row] : rows) {
+        // The direct relevance check: the same distance an exact scan measures.
+        ASSERT_TRUE(exact.count(key)) << key;
+        EXPECT_DOUBLE_EQ(number_after(row, "distance"), number_after(exact.at(key), "distance"));
+        const std::string w = row.substr(row.find("\"witnesses\":"));
+        if (w == "\"witnesses\":[]}") {
+            ++seeds;
+            continue;
+        }
+        ++expanded;
+        // Every witness is an edge of the branch graph.
+        for (auto at = w.find("\"edge:"); at != std::string::npos; at = w.find("\"edge:", at + 1)) {
+            const std::string id = w.substr(at + 1, w.find('"', at + 1) - at - 1);
+            EXPECT_TRUE(has(r.outcomes[2].json, "\"" + id + "\"")) << id;
+        }
+        EXPECT_LE(count(w, "\"edge:"), 2u);
+    }
+    EXPECT_EQ(seeds, 8u);
+    EXPECT_GT(expanded, 0u);
+    EXPECT_EQ(seeds + expanded, rows.size());
+    // Ranked by direct distance, ascending.
+    double last_d = -1;
+    for (std::size_t at = ex.find("\"distance\":"); at != std::string::npos; at = ex.find("\"distance\":", at + 1)) {
+        const double d = std::stod(ex.substr(at + 11));
+        EXPECT_GE(d, last_d);
+        last_d = d;
+    }
+}
+
+TEST_F(Cql2Ring, ExploreCeilingsHopsZeroAndTheAdditionsCap) {
+    Session q(*s_, options());
+    const auto r = ok(q, "EXPLORE \"station marker 2\" k=20 hops=0 mode=dense; "
+                         "EXPLAIN EXPLORE \"station marker 2\" k=20 hops=2 additions=3 mode=dense");
+    EXPECT_EQ(count(r.outcomes[0].json, "\"rank\":"), 8u);
+    EXPECT_EQ(count(r.outcomes[0].json, "\"edge:"), 0u);
+    const std::string capped = r.outcomes[1].json;
+    EXPECT_EQ(count(capped, "\"rank\":"), 11u) << capped;
+    EXPECT_TRUE(has(capped, "3 passages added (at most 3), stopped at the cap")) << capped;
+    EXPECT_TRUE(has(capped, "seeds: 8 passages from dense retrieval")) << capped;
+    expect_contract(jsons(r));
+}
+
+TEST_F(Cql2Ring, ExploreNeverReachesOrReturnsAMaskedRow) {
+    Session q(*s_, options());
+    const auto all = ok(q, "EXPLORE \"station marker 2\" k=20 hops=2 mode=dense", false);
+    std::string gone;  // a passage only the expansion found
+    for (const auto& [key, row] : hit_rows(last(all).json))
+        if (!has(row, "\"witnesses\":[]")) gone = key;
+    ASSERT_FALSE(gone.empty());
+    const auto m = ok(q, "FORK m FROM base; USE m; EXCLUDE PASSAGE \"" + gone +
+                             "\"; EXPLORE \"station marker 2\" k=20 hops=2 mode=dense");
+    EXPECT_FALSE(has(last(m).json, gone));
+}
+
+TEST_F(Cql2Ring, ExploreLexicalDropsAdditionsWithoutDirectRelevanceAndHybridDegrades) {
+    Session q(*s_, options());
+    // "20" is in one passage: one seed; its neighbours share no query term.
+    const auto r = ok(q, "EXPLAIN EXPLORE \"20\" k=10 hops=1 mode=lexical", false);
+    const std::string j = last(r).json;
+    EXPECT_EQ(count(j, "\"rank\":"), 1u) << j;
+    EXPECT_TRUE(has(j, "seeds: 1 passages from lexical retrieval")) << j;
+    EXPECT_TRUE(has(j, "have no direct relevance in the active channels and are dropped")) << j;
+    // Hybrid on a session without an encoder: DEGRADED, exit 8.
+    ArenaSession::Options o;
+    o.read_only = true;
+    o.graph_k = 3;
+    o.embed_cmd = "false";
+    auto plain = ArenaSession::open(arena_file_.string(), o);
+    ASSERT_TRUE(plain.has_value());
+    Session p(*plain, options());
+    const auto d = p.run("EXPLORE \"reading 20\" k=5", false);
+    EXPECT_EQ(last(d).status, "DEGRADED") << last(d).json;
+    EXPECT_EQ(last(d).exit_code, 8);
+    EXPECT_EQ(last(p.run("EXPLORE \"reading 20\" k=5 mode=dense", false)).code, "UNAVAILABLE");
+    // Hybrid with the encoder fuses direct rankings.
+    const auto h = ok(q, "EXPLORE \"station marker 2\" k=5", false);
+    EXPECT_TRUE(has(last(h).json, "\"score_kind\":\"rrf\"")) << last(h).json;
+    expect_contract(jsons(h));
 }

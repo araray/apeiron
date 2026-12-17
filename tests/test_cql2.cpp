@@ -392,8 +392,7 @@ TEST(Cql2, SelectFieldsAndFunctionsArePerTable) {
 }
 
 TEST(Cql2, UnimplementedCapabilitiesAreRefusedBeforeDispatch) {
-    for (const char* q : {"EXPLORE \"a\"",
-                          "SEARCH \"a\" filter=recent", "HOMOLOGY space=flag", "HOMOLOGY mode=prefix",
+    for (const char* q : {"SEARCH \"a\" filter=recent", "HOMOLOGY space=flag", "HOMOLOGY mode=prefix",
                           "COMMUNITY resolution=1.5", "CONSISTENCY mode=coordinates",
                           "NEAREST 1 rerank=approved"}) {
         const auto d = fails(q);
@@ -403,7 +402,7 @@ TEST(Cql2, UnimplementedCapabilitiesAreRefusedBeforeDispatch) {
     }
     EXPECT_EQ(fails("CONSISTENCY maps=m").code, "WRONG_MODE");
     // Nothing in a script runs when a later statement is unsupported.
-    const auto d = fails("STATS; EXPLORE \"a\"", true);
+    const auto d = fails("STATS; HOMOLOGY space=flag", true);
     EXPECT_EQ(d.statement, 1u);
 }
 
@@ -502,7 +501,7 @@ TEST(Cql2Cli, CheckPrintsJsonAndExitsByErrorClass) {
     EXPECT_FALSE(j["ok"].get<bool>());
     EXPECT_EQ(j["error"]["code"].get<std::string>(), "RANGE");
     EXPECT_EQ(j["error"]["begin"].get<int64_t>(), 12);
-    EXPECT_EQ(run_aprn("cql --dialect 2 --check 'EXPLORE \"x\"'").first, 4);
+    EXPECT_EQ(run_aprn("cql --dialect 2 --check 'SEARCH \"x\" filter=recent'").first, 4);
     EXPECT_EQ(run_aprn("cql --dialect 2 --check 'APPLY c'").first, 6);
     EXPECT_EQ(run_aprn("cql --dialect 2 --check 'SELECT * FROM nodes LIMIT 20000'").first, 5);
     EXPECT_EQ(run_aprn("cql --dialect 3 STATS").first, 2);
