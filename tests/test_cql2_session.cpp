@@ -1263,3 +1263,57 @@ TEST_F(Cql2Ring, GraphDistanceHomologyKeepsComponentsApart) {
     EXPECT_FALSE(has(j, "\"death\":100")) << j;
     expect_contract(jsons(r));
 }
+
+// ---- COMPARE measures=topology (Part 16 comparison contract) ---------------------
+
+TEST_F(Cql2Ring, CompareTopologySeesGraphEditsOnlyInGraphSpaces) {
+    Session q(*s_, options());
+    // Cutting row 0 off: four masked neighbours on b.
+    auto r = ok(q, "HOMOLOGY space=graph_distance max_dim=0 AS g; HOMOLOGY space=vectors max_dim=0 AS v; "
+                   "FORK b FROM base; USE b; EXCLUDE PASSAGE \"1\"; EXCLUDE PASSAGE \"19\"; EXCLUDE PASSAGE \"5\"; "
+                   "EXCLUDE PASSAGE \"15\"; COMPARE b WITH base measures=\"topology\" reference=g; "
+                   "COMPARE b WITH base measures=\"topology\" reference=v; FORK c FROM base; "
+                   "COMPARE c WITH base measures=\"topology\" reference=g");
+    const std::string graph = r.outcomes[8].json;
+    // Both sides drew from the 16 rows they share, with the same sample.
+    EXPECT_TRUE(has(graph, "\"left_eligible\":16,\"right_eligible\":20,\"shared\":16,\"rows\":16")) << graph;
+    EXPECT_TRUE(has(graph, "\"query\":\"HOMOLOGY space=graph_distance max_dim=0\"")) << graph;
+    // On b row 0 is its own component: one more unbounded H0 bar, so the
+    // diagrams are infinitely far apart.
+    EXPECT_TRUE(has(graph, "\"left_unbounded\":2,\"right_unbounded\":1,\"bottleneck\":null")) << graph;
+    EXPECT_TRUE(has(graph, "\"changed\":true")) << graph;
+    // Vectors over the same rows: a graph edit leaves the barcode unchanged
+    // (the spec's acceptance criterion).
+    const std::string vec = r.outcomes[9].json;
+    EXPECT_TRUE(has(vec, "\"space\":\"vectors\"")) << vec;
+    EXPECT_TRUE(has(vec, "\"bottleneck\":0}")) << vec;
+    EXPECT_TRUE(has(vec, "\"changed\":false")) << vec;
+    // An unchanged branch, graph space: identical.
+    const std::string same = r.outcomes[11].json;
+    EXPECT_TRUE(has(same, "\"shared\":20,") && has(same, "\"changed\":false")) << same;
+    EXPECT_TRUE(has(r.outcomes[8].text, "barcode changed")) << r.outcomes[8].text;
+    // One relation fewer: the same single component, so the H0 diagrams
+    // match exactly, while the cycles move by a finite distance.
+    const auto e = ok(q, "USE base; HOMOLOGY space=graph_distance AS g1; FORK e FROM base; USE e; "
+                         "EXCLUDE EDGE \"0-1\"; COMPARE e WITH base measures=\"topology\" reference=g1");
+    const std::string cyc = last(e).json;
+    EXPECT_TRUE(has(cyc, "{\"dimension\":0,") && has(cyc, "\"left_unbounded\":1,\"right_unbounded\":1,")) << cyc;
+    const auto d1 = cyc.find("{\"dimension\":1,");
+    ASSERT_NE(d1, std::string::npos) << cyc;
+    const auto bn = cyc.find("\"bottleneck\":", d1);
+    EXPECT_GT(std::stod(cyc.substr(bn + 13)), 0.0) << cyc;
+    EXPECT_TRUE(has(cyc, "\"changed\":true")) << cyc;
+    expect_contract(jsons(r));
+}
+
+TEST_F(Cql2Ring, CompareTopologyDefaultsAndReferenceKinds) {
+    Session q(*s_, options());
+    auto r = ok(q, "FORK c FROM base; COMPARE c WITH base measures=\"edges,topology\"");
+    EXPECT_TRUE(has(last(r).json, "\"reference\":null,\"query\":\"HOMOLOGY\",\"space\":\"vectors\"")) << last(r).json;
+    ok(q, "SEARCH \"station\" k=3 mode=lexical AS s; HOMOLOGY space=flag AS h");
+    EXPECT_EQ(last(q.run("COMPARE c WITH base measures=\"topology\" reference=s", false)).code, "TYPE");
+    EXPECT_EQ(last(q.run("COMPARE c WITH base measures=\"topology,ranks\" reference=s", false)).code, "WRONG_MODE");
+    r = ok(q, "COMPARE c WITH base measures=\"topology\" reference=h", false);
+    EXPECT_TRUE(has(last(r).json, "\"dimension\":1,")) << last(r).json;
+    expect_contract(jsons(r));
+}
