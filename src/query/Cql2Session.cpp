@@ -183,6 +183,58 @@ Tri tri_not(Tri t) {
 
 }  // namespace
 
+std::expected<HostFilter, std::string> parse_filter(std::string_view spec) {
+    HostFilter f;
+    std::size_t terms = 0;
+    std::size_t start = 0;
+    while (start <= spec.size()) {
+        const auto comma = spec.find(',', start);
+        std::string term(spec.substr(start, comma == std::string_view::npos ? std::string_view::npos : comma - start));
+        const auto a = term.find_first_not_of(" \t");
+        const auto b = term.find_last_not_of(" \t");
+        term = a == std::string::npos ? std::string() : term.substr(a, b - a + 1);
+        if (term.empty()) return std::unexpected("an empty term");
+        const bool exclude = term[0] == '-';
+        if (exclude) term.erase(0, 1);
+        const auto colon = term.find(':');
+        const std::string kind = colon == std::string::npos ? term : term.substr(0, colon);
+        const std::string value = colon == std::string::npos ? std::string() : term.substr(colon + 1);
+        if (kind == "tag") {
+            if (value.empty()) return std::unexpected("tag: needs a name");
+            (exclude ? f.exclude_tags : f.tags).insert(value);
+        } else if (kind == "family") {
+            if (!is_hex64(value)) return std::unexpected("family: needs 64 lowercase hex digits");
+            (exclude ? f.exclude_families : f.families).insert("family:" + value);
+        } else if (kind == "source") {
+            if (value.empty()) return std::unexpected("source: needs a path prefix");
+            (exclude ? f.exclude_sources : f.sources).insert(value);
+        } else {
+            return std::unexpected("unknown term '" + term + "' (tag:, family: or source:, optionally with -)");
+        }
+        ++terms;
+        if (comma == std::string_view::npos) break;
+        start = comma + 1;
+    }
+    if (terms == 0) return std::unexpected("a filter needs a term");
+    return f;
+}
+
+std::string filter_terms(const HostFilter& f) {
+    std::vector<std::string> t;
+    for (const auto& v : f.tags) t.push_back("tag:" + v);
+    for (const auto& v : f.exclude_tags) t.push_back("-tag:" + v);
+    for (const auto& v : f.families) t.push_back(v);
+    for (const auto& v : f.exclude_families) t.push_back("-" + v);
+    for (const auto& v : f.sources) t.push_back("source:" + v);
+    for (const auto& v : f.exclude_sources) t.push_back("-source:" + v);
+    std::sort(t.begin(), t.end());
+    std::string out;
+    for (const auto& v : t) out += (out.empty() ? "" : ",") + v;
+    return out;
+}
+
+std::string filter_digest(const HostFilter& f) { return "filter:" + sha256_hex("aprn/filter/1\n" + filter_terms(f)); }
+
 std::optional<std::string> apply_named_limit(Limits& l, std::string_view n, uint64_t value) {
     // 0 means none, as in the [query] configuration.
     std::optional<std::string> why;
@@ -531,6 +583,66 @@ struct Session::Impl {
         return {};
     }
 
+    /// SEARCH filter=NAME: rows the host-bound filter rejects are left out
+    /// of this statement's retrieval in every channel, and counted.
+    std::expected<void, Failure> apply_filter(Exec& x) {
+        const auto* r = option(x, "filter");
+        if (!r) return {};
+        const auto it = opt.filters.find(r->text);
+        if (it == opt.filters.end())
+            return std::unexpected(fail("UNDEFINED_NAME", "no filter named \"" + r->text + "\" is bound to this session",
+                                        r->span));
+        const HostFilter& f = it->second;
+        const bool by_tag = !f.tags.empty() || !f.exclude_tags.empty();
+        const bool by_family = !f.families.empty() || !f.exclude_families.empty();
+        const bool by_source = !f.sources.empty() || !f.exclude_sources.empty();
+        const auto prefixed = [](const std::set<std::string>& prefixes, const std::string& path) {
+            return std::any_of(prefixes.begin(), prefixes.end(),
+                               [&](const std::string& p) { return path.compare(0, p.size(), p) == 0; });
+        };
+        const auto passes = [&](uint32_t n) {
+            const EntityId e = base->node_entity(n);
+            if (by_tag) {
+                const auto tags = systems::get_tags(s, e);
+                const auto has = [&](const std::set<std::string>& set) {
+                    return std::any_of(tags.begin(), tags.end(), [&](const std::string& t) { return set.count(t) > 0; });
+                };
+                if (has(f.exclude_tags) || (!f.tags.empty() && !has(f.tags))) return false;
+            }
+            if (by_family) {
+                const std::string fam = family_of(n).value_or("");
+                if (f.exclude_families.count(fam) || (!f.families.empty() && !f.families.count(fam))) return false;
+            }
+            if (by_source) {
+                const auto c = systems::cite(lineage, e, s.get_text(n));
+                const std::string path = c.source ? c.source->label : std::string();
+                if ((!path.empty() && prefixed(f.exclude_sources, path)) ||
+                    (!f.sources.empty() && (path.empty() || !prefixed(f.sources, path))))
+                    return false;
+            }
+            return true;
+        };
+        uint64_t visible = 0, passed = 0;
+        std::vector<uint32_t> out;
+        for (uint32_t n = 0; n < x.g->num_nodes(); ++n) {
+            if (x.masked.count(n)) continue;
+            if ((n & 1023u) == 0 && x.control.check() != core::StopReason::None)
+                return std::unexpected(stop_failure(x.control.check(), "the filter"));
+            ++visible;
+            if (passes(n)) ++passed;
+            else out.push_back(n);
+        }
+        x.masked.insert(out.begin(), out.end());
+        x.trail.push_back("filter " + r->text + " (" + filter_digest(f) + ", terms " + filter_terms(f) + "): " +
+                          std::to_string(passed) + " of the " + std::to_string(visible) + " visible rows pass, " +
+                          std::to_string(out.size()) + " filtered out of every channel before retrieval");
+        const uint64_t k = uint_opt(x, "k", 10);
+        if (passed < k)
+            x.warnings.push_back("FILTERED: " + std::to_string(passed) + " row(s) pass filter " + r->text + ", fewer than k=" +
+                                 std::to_string(k));
+        return {};
+    }
+
     // Declared below.
     std::expected<void, Failure> run_query(Exec& x);
     std::expected<void, Failure> run_branch_op(Exec& x);
@@ -751,6 +863,7 @@ const systems::LexicalIndex& Session::Impl::lexical_index() {
 
 std::expected<void, Failure> Session::Impl::exec_search(Exec& x) {
     if (auto r = pin_view(x, false); !r) return r;
+    if (auto r = apply_filter(x); !r) return r;
     auto& ctx = s.executor_context();
     const uint64_t k = uint_opt(x, "k", 10);
     const std::string mode = text_opt(x, "mode", "dense");

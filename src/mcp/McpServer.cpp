@@ -179,6 +179,7 @@ Server::Server(ArenaSession& session, Bindings bindings) : session_(session), bi
         o.clock = [t] { return t; };
     }
     o.deadline_ms = bind_.deadline_ms;
+    o.filters = bind_.filters;
     o.experiments = true;  // the scope is a branch; tools never build branch statements
     std::optional<std::filesystem::path> root;
     if (bind_.experiments) root = *bind_.experiments;
@@ -253,6 +254,13 @@ std::string Server::tools_json() const {
             Json props = {{"query", text_prop("what to look for")},
                           {"k", int_prop(1, bind_.max_k, "hits to return", std::min<uint64_t>(10, bind_.max_k))},
                           {"profile", enum_prop(kProfiles, "hybrid", "retrieval channel")}};
+            if (!bind_.filters.empty()) {
+                std::vector<std::string> names;
+                for (const auto& [n, f] : bind_.filters) names.push_back(n);
+                props["filter"] = {{"type", "string"},
+                                   {"enum", names},
+                                   {"description", "a filter the host binds: rows it rejects are left out"}};
+            }
             if (bind_.expansion)
                 props["expand"] = {{"type", "boolean"},
                                    {"default", false},
@@ -387,7 +395,7 @@ std::string Server::call_tool(const std::string& name, const std::string& args_j
         const Json args = Json::parse(args_json);
         std::string env;
         if (name == "apeiron_search") {
-            const Args a(args, {"query", "k", "profile", "expand"});
+            const Args a(args, {"query", "k", "profile", "expand", "filter"});
             const auto query = *a.text("query", true);
             const auto k = a.uint("k", 1, bind_.max_k, std::min<uint64_t>(10, bind_.max_k), " (the host's k budget)");
             const auto profile = a.choice("profile", kProfiles, "hybrid");
@@ -396,10 +404,16 @@ std::string Server::call_tool(const std::string& name, const std::string& args_j
                 throw ToolError{"graph expansion is not validated for this corpus: the host opts in with a shadow "
                                 "run's validated profile"};
             if (expand && profile == "exact") throw ToolError{"expand works with profile hybrid, dense or lexical"};
+            std::string filter;
+            if (const auto name = a.text("filter")) {
+                if (!bind_.filters.count(*name)) throw ToolError{"no filter named " + *name + " is bound by the host"};
+                if (expand) throw ToolError{"filter applies to a search without expand"};
+                filter = " filter=" + util::json_quote(*name);
+            }
             env = run_read(expand ? "EXPLORE " + util::json_quote(query) + " k=" + std::to_string(k) + " mode=" + profile +
                                         " hops=" + std::to_string(bind_.expansion->hops) +
                                         " additions=" + std::to_string(bind_.expansion->additions)
-                                  : "SEARCH " + util::json_quote(query) + " k=" + std::to_string(k) + " mode=" + profile,
+                                  : "SEARCH " + util::json_quote(query) + " k=" + std::to_string(k) + " mode=" + profile + filter,
                            stop, true);
             structured = shape(Json::parse(env));
             if (structured["status"] != "ERROR") {

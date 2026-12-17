@@ -33,6 +33,7 @@
 
 #pragma once
 
+#include "apeiron/query/Cql2Session.hpp"
 #include "apeiron/query/Shadow.hpp"
 
 #include <cstdint>
@@ -77,6 +78,8 @@ struct Bindings {
     /// for this corpus and projection (S4); none: apeiron_search refuses
     /// `expand`.
     std::optional<query::shadow::ExpansionProfile> expansion;
+    /// Named search filters the host binds; apeiron_search offers their names.
+    std::map<std::string, query::cql2::HostFilter, std::less<>> filters;
 };
 
 inline constexpr std::string_view kScopeBranch = "scope";

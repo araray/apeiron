@@ -4310,6 +4310,7 @@ int cmd_cql2(int argc, char *argv[], const std::string &config_path, bool run_cm
   // aprn run: a script, JSON Lines by default (spec UX-01).
   std::string format = run_cmd ? "jsonl" : "text";
   std::map<std::string, apeiron::systems::RestrictionSpec, std::less<>> restriction_maps;
+  std::map<std::string, apeiron::query::cql2::HostFilter, std::less<>> host_filters;
   for (int i = 2; i < argc; ++i) {
     std::string arg = argv[i];
     if (arg == "--dialect" || arg == "--config") {
@@ -4343,6 +4344,17 @@ int cmd_cql2(int argc, char *argv[], const std::string &config_path, bool run_cm
       script_path = argv[++i];
     } else if (arg == "--output-dir" && i + 1 < argc) {
       output_dir = argv[++i];
+    } else if (arg == "--filter" && i + 1 < argc) {
+      // NAME=TERMS: a host-bound filter for SEARCH filter=NAME.
+      const std::string spec = argv[++i];
+      const auto eq = spec.find('=');
+      auto f = eq == std::string::npos || eq == 0 ? std::unexpected(std::string("expected NAME=TERMS"))
+                                                  : apeiron::query::cql2::parse_filter(spec.substr(eq + 1));
+      if (!f) {
+        std::cerr << "Error: --filter " << spec << ": " << f.error() << "\n";
+        return 2;
+      }
+      host_filters.insert_or_assign(spec.substr(0, eq), std::move(*f));
     } else if (arg == "--map" && i + 1 < argc) {
       // NAME=SRC[/TGT[/WEIGHTS]], each a comma list: a restriction map for
       // CONSISTENCY mode=coordinates maps=NAME (STR-03).
@@ -4479,6 +4491,7 @@ int cmd_cql2(int argc, char *argv[], const std::string &config_path, bool run_cm
     c2::SessionOptions so;
     so.limits = limits;
     so.restriction_maps = restriction_maps;
+    so.filters = host_filters;
     so.save_root = output_dir;
     so.stop = interrupt.token();
     so.deadline_ms = static_cast<uint64_t>(std::max<int64_t>(0, cfg.get<int64_t>("query.deadline_ms", 0)));
@@ -5595,7 +5608,7 @@ int cmd_mcp(int argc, char *argv[], const std::string &config_path) {
     std::cerr << "Usage: aprn mcp -f ARENA [--embed-cmd CMD] [--emodel NAME] [--graph NAME]\n"
                  "                [--scope EXPERIMENT.json] [--forget KEY]... [--experiments DIR]\n"
                  "                [--max-k N] [--max-tokens N] [--max-alternatives N] [--deadline-ms N]\n"
-                 "                [--expansion-profile SHADOW_RECORDS.jsonl]\n";
+                 "                [--expansion-profile SHADOW_RECORDS.jsonl] [--filter NAME=TERMS]...\n";
     return 2;
   };
   try {
@@ -5626,6 +5639,14 @@ int cmd_mcp(int argc, char *argv[], const std::string &config_path) {
       else if (arg == "--max-alternatives") b.max_alternatives = count(1, 64);
       else if (arg == "--deadline-ms") { b.deadline_ms = count(0, UINT32_MAX); deadline_set = true; }
       else if (arg == "--expansion-profile") expansion_profile = value();
+      else if (arg == "--filter") {
+        const std::string spec = value();
+        const auto eq = spec.find('=');
+        auto f = eq == std::string::npos || eq == 0 ? std::unexpected(std::string("expected NAME=TERMS"))
+                                                    : apeiron::query::cql2::parse_filter(spec.substr(eq + 1));
+        if (!f) throw std::invalid_argument("--filter " + spec + ": " + f.error());
+        b.filters.insert_or_assign(spec.substr(0, eq), std::move(*f));
+      }
       else if (arg == "--config") ++i;
       else throw std::invalid_argument("unknown option " + arg);
     }

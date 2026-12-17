@@ -46,11 +46,13 @@
 #include "apeiron/systems/SheafConsistency.hpp"
 
 #include <cstdint>
+#include <expected>
 #include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -66,6 +68,24 @@ class Experiment;
 namespace apeiron::query::cql2 {
 
 inline constexpr std::string_view kResultSchema = "aprn.result/2.0";
+
+/// A host-bound search filter, named by SEARCH filter=NAME (spec: "the name
+/// of a host-bound filter, never arbitrary code"). Terms of one kind are
+/// alternatives; kinds present must all hold; an excluded term removes a
+/// row whatever else holds.
+struct HostFilter {
+    std::set<std::string> tags, exclude_tags;          ///< Entity tags (aprn tag)
+    std::set<std::string> families, exclude_families;  ///< family:<64 hex>, the cited source family
+    std::set<std::string> sources, exclude_sources;    ///< Prefixes of the cited source's path
+};
+
+/// A filter from its comma-separated terms: `tag:NAME`, `family:<64 hex>`,
+/// `source:PREFIX`, each optionally prefixed by `-` to exclude.
+[[nodiscard]] std::expected<HostFilter, std::string> parse_filter(std::string_view spec);
+/// The canonical terms, sorted and comma-joined.
+[[nodiscard]] std::string filter_terms(const HostFilter& f);
+/// `filter:<64 hex>`, the SHA-256 of the canonical terms.
+[[nodiscard]] std::string filter_digest(const HostFilter& f);
 
 struct SessionOptions {
     Limits limits{};
@@ -85,6 +105,8 @@ struct SessionOptions {
     /// maps=NAME (STR-03): stalk coordinates compared at each endpoint and
     /// their weights.
     std::map<std::string, systems::RestrictionSpec, std::less<>> restriction_maps;
+    /// Host-bound search filters for SEARCH filter=NAME.
+    std::map<std::string, HostFilter, std::less<>> filters;
     /// Branch statements allowed (FORK, APPLY, EXCLUDE, UNDO, REDO,
     /// RESTORE); false: they are CAPABILITY errors at plan.
     bool experiments = true;
