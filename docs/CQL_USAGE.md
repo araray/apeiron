@@ -311,7 +311,17 @@ EXPORT SNAPSHOT INTO "run.aprn-snap"
 EXPORT SNAPSHOT format=json layout=true
 ```
 
-Writes the live session to a viz snapshot file — the interchange payload an external viewer loads. `format=msgpack` (the default) is the compact form, `format=json` the readable one. Without `INTO` the path follows the format — `snapshot.aprn-snap` or `snapshot.aprn-snap.json` — and a path that already carries one of those two extensions must agree with the requested format; any other extension passes through. The flags pick optional blocks, defaulting to `layout=true`, `persistence=false`, `mapper=false`. `persistence=true` and `mapper=true` are refused with status `unavailable`: the snapshot cannot carry those results yet, and empty arrays would read as "none found". Alongside the optional blocks, the file always carries the session's recent event history — a bounded window — so the viewer's replay timeline is populated from load.
+Writes the live session to a viz snapshot file — the interchange payload an external viewer loads. `format=msgpack` (the default) is the compact form, `format=json` the readable one. Without `INTO` the path follows the format — `snapshot.aprn-snap` or `snapshot.aprn-snap.json` — and a path that already carries one of those two extensions must agree with the requested format; any other extension passes through. The flags pick optional blocks, defaulting to `layout=true`, `persistence=false`, `mapper=false`. `persistence=true` and `mapper=true` export the session's latest `HOMOLOGY` barcode and `MAPPER` skeleton (Reeb nodes with their members, each Reeb edge once).
+
+Each exported result also gets a `persistence` or `mapper` member: the statement as run, the rows it covered (for `HOMOLOGY`, its sample: the first `rows` nodes) and, for persistence, the `radius` it asked for. The radius is null for the full range; at a finite radius, a bar still alive is recorded as infinite. In JSON an infinite death is written as null and read back as +∞. MessagePack carries it exactly.
+
+When the requested result cannot be exported, the statement fails and writes nothing:
+
+- No such result was run in the session: status `unavailable`.
+- The graph changed since it ran: status `stale`, with a hint to run it again.
+- The barcode is not complete (`truncated`, `h1_refused` or `stopped`): status `unavailable`.
+
+An empty or partial array would otherwise read as a computed result. Alongside the optional blocks, the file always carries the session's recent event history — a bounded window — so the viewer's replay timeline is populated from load.
 
 The statement reads the session and writes only its target file, so it needs no `--write`. It does need an arena session behind the executor's snapshot hook: without one — the C ABI surface, graph-only contexts — it fails with `Snapshot export unavailable in this context: EXPORT SNAPSHOT requires a live arena session`. With a hook bound, the hook's own message reports the outcome, so a path that cannot open fails honestly.
 

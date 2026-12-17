@@ -532,7 +532,7 @@ The graphical graph viewer — a companion binary beside `aprn` in `build/bin`, 
 
 ### Snapshots
 
-A snapshot carries one graph, frozen: per node its id, community, sheaf score, layout position, degree, label, snippet and — when the source session carried one — an embedding vector; per edge its endpoints, weight, conductivity, length and type (`Original`, `HNSW`, `Hallucinated`, `Physarum`, `Manual`). MessagePack is the compact form, JSON the readable one, and the extension picks the reader — a path ending in `.json` loads as JSON, anything else as MessagePack. The conventional names are `snapshot.aprn-snap` and `snapshot.aprn-snap.json`. A truncated or corrupt file reports its reason on standard error and exits 1.
+A snapshot carries one graph, frozen: per node its id, community, sheaf score, layout position, degree, label, snippet and — when the source session carried one — an embedding vector; per edge its endpoints, weight, conductivity, length and type (`Original`, `HNSW`, `Hallucinated`, `Physarum`, `Manual`). When it was exported with `persistence=true` or `mapper=true`, it also carries the session's `HOMOLOGY` barcode or `MAPPER` skeleton and the statement that produced them, which the Mapper panel shows ([EXPORT SNAPSHOT](../CQL_USAGE.md#export-snapshot)). MessagePack is the compact form, JSON the readable one, and the extension picks the reader — a path ending in `.json` loads as JSON, anything else as MessagePack. The conventional names are `snapshot.aprn-snap` and `snapshot.aprn-snap.json`. A truncated or corrupt file reports its reason on standard error and exits 1.
 
 Produce one from an arena, then view it:
 
