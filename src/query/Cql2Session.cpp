@@ -914,6 +914,14 @@ std::expected<void, Failure> Session::Impl::write_hits(Exec& x, const std::vecto
     x.result = w.take();
     x.out.variant = "hits";
     if (x.masked.size() > 0) x.trail.push_back("masked rows of the branch are left out of the ranking");
+    // The fixture badge: rankings over a deterministic test encoder's
+    // vectors. A purely lexical ranking uses no vector.
+    const auto& ctx = s.executor_context();
+    if (!ctx.fixture_encoder.empty() && std::any_of(rows.begin(), rows.end(), [](const Ranked& r) {
+            return r.score_kind != "bm25";
+        })) {
+        x.warnings.push_back(fixture_warning(ctx.fixture_encoder));
+    }
     return {};
 }
 

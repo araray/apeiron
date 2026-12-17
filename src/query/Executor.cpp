@@ -2469,10 +2469,9 @@ QueryResult Executor::exec_nearest(const NearestStmt& stmt) {
             rows.push_back(NodeRow{.node_id = nid, .degree = g.degree(nid),
                                    .ch_score = r.distance, .text_snippet = {}});
         }
-        return QueryResult{.success = true,
-                           .message = std::to_string(rows.size()) + " nearest of " +
-                                      std::to_string(stmt.node_id),
-                           .data = std::move(rows)};
+        std::string message = std::to_string(rows.size()) + " nearest of " + std::to_string(stmt.node_id);
+        if (!ctx_.fixture_encoder.empty()) message += " [" + fixture_warning(ctx_.fixture_encoder) + "]";
+        return QueryResult{.success = true, .message = std::move(message), .data = std::move(rows)};
     }
     // Fallback: graph neighbors
     auto nbrs = g.neighbors(stmt.node_id);
@@ -2649,10 +2648,9 @@ QueryResult Executor::exec_search(const SearchStmt& stmt) {
         });
     }
 
-    return QueryResult{.success = true,
-                       .message = std::to_string(rows.size()) +
-                                  " result(s) for SEARCH \"" + stmt.query_text + "\"",
-                       .data = std::move(rows)};
+    std::string message = std::to_string(rows.size()) + " result(s) for SEARCH \"" + stmt.query_text + "\"";
+    if (!ctx_.fixture_encoder.empty()) message += " [" + fixture_warning(ctx_.fixture_encoder) + "]";
+    return QueryResult{.success = true, .message = std::move(message), .data = std::move(rows)};
 }
 
 QueryResult Executor::exec_homology(const HomologyStmt& stmt) {

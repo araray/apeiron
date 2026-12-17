@@ -539,9 +539,18 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
             qc.embed_model = options.embed_model;
             query_profile = systems::representation_profile(*session.embedder_, qc);
         }
-        const auto recorded =
-            query_profile ? systems::last_recorded_run(path) : std::nullopt;
-        if (recorded) {
+        const auto recorded = systems::last_recorded_run(path);
+        // The fixture badge: the stored vectors come from the deterministic
+        // stub, whose rankings carry no meaning. With no recorded run the
+        // stored vectors are unknown, and a stub query encoder decides.
+        // (Stored vectors from a real encoder keep NEAREST meaningful; a
+        // stub query against them is refused by the drift check below.)
+        if (recorded && (recorded->provider == systems::kFixtureProducer ||
+                         (recorded->profile && recorded->profile->producer == systems::kFixtureProducer)))
+            session.exec_ctx_.fixture_encoder = std::string(systems::kFixtureProducer);
+        else if (!recorded && session.embedder_ && session.embedder_->name() == systems::kFixtureProducer)
+            session.exec_ctx_.fixture_encoder = std::string(systems::kFixtureProducer);
+        if (recorded && query_profile) {
             std::optional<std::string> drift;
             if (recorded->profile) {
                 query_profile->metric = recorded->profile->metric;  // an index property

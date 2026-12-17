@@ -657,6 +657,10 @@ struct IngestResult {
 ///   auto result = pipeline.ingest_file("docs.txt");
 ///   auto& graph = pipeline.graph();  // Use the built graph
 /// @endcode
+/// The producer name of the deterministic test encoder (spec v1.1 profile
+/// mode `fixture`): StubEmbeddingProvider::name().
+inline constexpr std::string_view kFixtureProducer = "StubEmbeddingProvider";
+
 class IngestPipeline {
 public:
     /// Construct a pipeline attached to an arena with an embedding provider.

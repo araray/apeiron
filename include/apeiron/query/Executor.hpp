@@ -358,6 +358,13 @@ struct QueryLimits {
     uint64_t max_plan_work = 4'000'000'000ULL;
 };
 
+/// The warning SEARCH and NEAREST results carry when a fixture encoder is
+/// behind the vectors: the spec's "fixture badge".
+[[nodiscard]] inline std::string fixture_warning(std::string_view producer) {
+    return "FIXTURE: vectors from the deterministic test encoder " + std::string(producer) +
+           "; rankings reflect the fixture, not meaning";
+}
+
 struct ExecutorContext {
     core::Graph* graph = nullptr;  ///< The primary graph (required)
 
@@ -415,6 +422,13 @@ struct ExecutorContext {
     /// reports it as `encoder_unavailable` instead of ranking with another
     /// representation.
     std::string embed_unavailable;
+
+    /// The deterministic test encoder behind this context's vectors, the
+    /// stored ones or the query's (spec v1.1, Embedding profile: "fixture
+    /// … Results display a fixture badge"); empty when neither is one.
+    /// SEARCH and NEAREST results then carry a FIXTURE warning, because
+    /// their rankings measure the test encoder, not meaning.
+    std::string fixture_encoder;
 
     /// Optional: embedding dimension (needed to allocate temp vector for SEARCH).
     uint32_t embed_dim = 0;

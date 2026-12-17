@@ -452,6 +452,33 @@ int cmd_info(const std::string &path_str) {
               << "  File size:       " << file_size << " bytes ("
               << (file_size / (1024 * 1024)) << " MiB)\n";
 
+    // The representation profile of the last recorded run (spec v1.1,
+    // Embedding profile), with the fixture flag: the first check when
+    // search results suddenly look random.
+    if (const auto run = apeiron::systems::last_recorded_run(path)) {
+      const std::string producer = run->profile ? run->profile->producer : run->provider;
+      std::cout << "  Profile:\n"
+                << "    producer:        " << producer << "\n";
+      if (run->profile) {
+        const auto &pr = *run->profile;
+        std::cout << "    model:           " << (pr.model.empty() ? "(undeclared)" : pr.model) << "\n"
+                  << "    dim:             " << pr.dim << "\n"
+                  << "    metric:          " << pr.metric << "\n"
+                  << "    normalization:   " << pr.normalization << "\n"
+                  << "    id:              " << pr.id << "\n";
+      } else {
+        std::cout << "    dim:             " << run->dim << "\n"
+                  << "    (recorded before profiles: producer and dimension only)\n";
+      }
+      std::cout << "    fixture:         "
+                << (producer == apeiron::systems::kFixtureProducer
+                        ? "yes (deterministic test encoder: rankings carry no meaning)"
+                        : "no")
+                << "\n";
+    } else {
+      std::cout << "  Profile:         unknown (no lineage companion)\n";
+    }
+
     // Files written between the symmetric records and their version gate
     // carry them under version 1, which builds older than the records
     // misread as one arc per pair. Any save stamps the right version.
