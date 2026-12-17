@@ -3682,11 +3682,12 @@ void wire_snapshot_export(apeiron::query::ExecutorContext &ctx,
   using apeiron::query::ExecutorContext;
   ctx.export_snapshot =
       [&session](const std::string &path, const std::string &format,
-                  bool include_layout, bool include_persistence,
-                  bool include_mapper) -> ExecutorContext::MutationResult {
+                  bool include_layout,
+                  const apeiron::core::GraphSnapshot::Results &results)
+          -> ExecutorContext::MutationResult {
     try {
       auto snap = apeiron::core::GraphSnapshot::from_session(
-          session, include_persistence, include_mapper, include_layout);
+          session, results, include_layout);
       snap.arena_path = session.arena_path();
       if (format == "json")
         snap.write_json(path);

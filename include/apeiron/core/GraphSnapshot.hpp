@@ -32,6 +32,11 @@ namespace apeiron {
 
 class ArenaSession;
 
+namespace systems {
+struct MapperResult;
+struct PersistenceReport;
+}
+
 namespace core {
 
 /// Serializable snapshot of graph state for visualization.
@@ -76,6 +81,10 @@ struct GraphSnapshot {
     std::vector<Edge> edges;
 
     // --- Persistence barcodes (optional) ---
+    //
+    // A bar that never dies has death = +infinity. MessagePack carries it
+    // exactly; JSON writes it as null, and the reader reads a null death
+    // (only there) as +infinity.
     struct PersistenceBar {
         uint8_t dimension;
         float   birth;
@@ -141,6 +150,36 @@ struct GraphSnapshot {
     uint64_t assertions_active = 0;
     uint64_t assertions_collapsed = 0;
 
+    // Wave 98: where persistence_bars and the Mapper skeleton came from.
+    // `known` is set when the snapshot carries a computed result (then an
+    // empty array means "computed, none found"); unset, the arrays are
+    // empty because nothing was exported. `statement` is the statement as
+    // run, `rows` the rows it covered (HOMOLOGY: its sample, the first
+    // `rows` nodes) and `radius` the persistence radius it asked for (a
+    // negative value = the full range; bars alive at a finite radius are
+    // infinite). Serialized as the optional "persistence" and "mapper"
+    // members.
+    struct ResultSource {
+        bool        known = false;
+        std::string statement;
+        uint32_t    rows = 0;
+    };
+    ResultSource persistence_source;
+    float        persistence_radius = -1.0f;
+    ResultSource mapper_source;
+
+    /// Computed results to carry (EXPORT SNAPSHOT hands the executor's
+    /// latest ones over); a null pointer exports nothing for that part.
+    /// The persistence report must be complete (from_session throws
+    /// std::invalid_argument otherwise).
+    struct Results {
+        const systems::PersistenceReport* persistence = nullptr;
+        ResultSource persistence_source;
+        float persistence_radius = -1.0f;
+        const systems::MapperResult* mapper = nullptr;
+        ResultSource mapper_source;
+    };
+
     // --- Serialization ---
     //
     // Map-based encodings with string keys, one nested map per node/edge/bar
@@ -184,9 +223,12 @@ struct GraphSnapshot {
     //    by callers, never inside the factory.
     //  - edges carry the graph's own weight, conductivity and length
     //    (wave 20, review gap G5; before, the latter two were 0).
-    //  - include_persistence / include_mapper are accepted plumbing but the
-    //    corresponding vectors stay EMPTY: ArenaSession does not expose
-    //    live PH barcodes or Mapper skeletons yet.
+    //  - include_persistence / include_mapper copy the latest HOMOLOGY /
+    //    MAPPER result held by the session's own executor context, with
+    //    its provenance, when that result is complete and was computed on
+    //    the current generation; otherwise the source stays unknown and
+    //    the array empty. An executor (which copies the context) passes
+    //    its results explicitly through the Results overload.
     //  - arena_path stays empty — the caller/hook stamps the real path.
     //  - label = the node's first text line, snippet = its opening text;
     //    both clipped at kDefaultSnippetMaxLen bytes, UTF-8-boundary safe.
@@ -203,6 +245,12 @@ struct GraphSnapshot {
         bool include_persistence = false,
         bool include_mapper      = false,
         bool include_layout      = true);
+
+    /// As above, carrying `results` (persistence bars, the Mapper skeleton
+    /// and their provenance) instead of looking them up.
+    [[nodiscard]] static GraphSnapshot from_session(
+        const ArenaSession& session, const Results& results,
+        bool include_layout = true);
 
     /// Recompute pos_x/pos_y from this snapshot's own nodes and edges
     /// (the same deterministic ForceLayout pass from_session runs). Lets a

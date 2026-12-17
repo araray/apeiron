@@ -25,9 +25,8 @@
 //     by callers, never inside the factory.
 //   - edge conductivity/length are 0 — per-edge live values are not part
 //     of the session contract yet.
-//   - include_persistence / include_mapper are accepted plumbing but keep
-//     their vectors empty — ArenaSession does not expose live PH barcodes
-//     or Mapper skeletons yet.
+//   - include_persistence / include_mapper copy the session's latest
+//     complete HOMOLOGY / MAPPER result with its provenance (wave 98).
 //   - arena_path stays empty — the caller/hook stamps the real path.
 //   - event_log_image carries the session's recorded history as the
 //     bounded EventLog tail (wave 13, §5.5) — empty when nothing was
@@ -47,6 +46,8 @@
 
 #include "apeiron/ArenaSession.hpp"
 #include "apeiron/systems/Curation.hpp"
+#include "apeiron/systems/Mapper.hpp"
+#include "apeiron/systems/PersistentHomology.hpp"
 #include "apeiron/ui/ForceLayout.hpp"
 #include "apeiron/util/Json.hpp"
 
@@ -149,6 +150,10 @@ constexpr std::size_t kSnapshotEventBudgetBytes = 256u * 1024u;
     return type_name(o.type);
 }
 
+[[nodiscard]] bool is_null(const msgpack::object& o) {
+    return o.type == msgpack::type::NIL;
+}
+
 [[nodiscard]] bool is_object(const msgpack::object& o) {
     return o.type == msgpack::type::MAP;
 }
@@ -241,6 +246,8 @@ struct JsonValue {
     }
     return "an unknown type";
 }
+
+[[nodiscard]] bool is_null(const JsonValue& v) { return v.kind == JsonValue::Kind::Null; }
 
 [[nodiscard]] bool is_object(const JsonValue& v) {
     return v.kind == JsonValue::Kind::Object;
@@ -749,8 +756,13 @@ decode_bar(const Value& o, std::string_view container, std::size_t index) {
     FieldDecoder<Value> f(where);
     GraphSnapshot::PersistenceBar bar{};
     if (!f.uint_field(o, "dimension", bar.dimension) ||
-        !f.float_field(o, "birth", bar.birth) ||
-        !f.float_field(o, "death", bar.death)) {
+        !f.float_field(o, "birth", bar.birth)) {
+        return std::unexpected(f.error());
+    }
+    // A bar that never dies: JSON cannot hold +infinity and writes null.
+    if (const Value* death = find_member(o, "death"); death != nullptr && is_null(*death)) {
+        bar.death = std::numeric_limits<float>::infinity();
+    } else if (!f.float_field(o, "death", bar.death)) {
         return std::unexpected(f.error());
     }
     return bar;
@@ -1004,6 +1016,30 @@ template <typename Value>
         }
         snap.assertions_known = true;
     }
+    // Wave 98: the provenance of exported results, optional.
+    const auto source = [&](std::string_view key, GraphSnapshot::ResultSource& dst,
+                            float* radius) -> std::optional<std::string> {
+        const Value* member = find_member(root, key);
+        if (member == nullptr) return std::nullopt;
+        const std::string where = "snapshot." + std::string(key);
+        if (!is_object(*member)) return where + ": expected a map, got " + type_name(*member);
+        FieldDecoder<Value> d(where);
+        if (!d.string_field(*member, "statement", dst.statement) ||
+            !d.uint_field(*member, "rows", dst.rows))
+            return d.error();
+        if (radius != nullptr) {
+            const Value* r = find_member(*member, "radius");
+            if (r != nullptr && !is_null(*r)) {
+                if (!d.float_field(*member, "radius", *radius)) return d.error();
+                if (*radius < 0.0f) return where + ".radius: negative";
+            }
+        }
+        dst.known = true;
+        return std::nullopt;
+    };
+    if (auto e = source("persistence", snap.persistence_source, &snap.persistence_radius))
+        return std::unexpected(*e);
+    if (auto e = source("mapper", snap.mapper_source, nullptr)) return std::unexpected(*e);
 
     return snap;
 }
@@ -1015,8 +1051,32 @@ template <typename Value>
 // ===========================================================================
 
 GraphSnapshot GraphSnapshot::from_session(
-    const ArenaSession& session, [[maybe_unused]] bool include_persistence,
-    [[maybe_unused]] bool include_mapper, bool include_layout) {
+    const ArenaSession& session, bool include_persistence,
+    bool include_mapper, bool include_layout) {
+    // The session's own context: a result is carried only when it is
+    // complete and was computed on the graph this snapshot holds, so the
+    // empty arrays otherwise read as "not exported", never "none found".
+    Results results;
+    const auto& ctx = session.executor_context();
+    const uint64_t now = ctx.generation ? ctx.generation() : 0;
+    if (include_persistence && ctx.homology_report_owned &&
+        ctx.homology_report_owned->status == systems::HomologyStatus::Complete &&
+        ctx.homology_provenance.generation == now) {
+        results.persistence = ctx.homology_report_owned.get();
+        results.persistence_source = {true, ctx.homology_provenance.statement,
+                                      ctx.homology_provenance.rows};
+        results.persistence_radius = ctx.homology_radius;
+    }
+    if (include_mapper && ctx.mapper_result_owned && ctx.mapper_provenance.generation == now) {
+        results.mapper = ctx.mapper_result_owned.get();
+        results.mapper_source = {true, ctx.mapper_provenance.statement, ctx.mapper_provenance.rows};
+    }
+    return from_session(session, results, include_layout);
+}
+
+GraphSnapshot GraphSnapshot::from_session(const ArenaSession& session,
+                                          const Results& results,
+                                          bool include_layout) {
     GraphSnapshot snap;
     snap.version = 1;
     snap.embed_dim = session.embed_dim();
@@ -1073,9 +1133,36 @@ GraphSnapshot GraphSnapshot::from_session(
         }
     }
 
-    // include_persistence / include_mapper: plumbing only — ArenaSession
-    // exposes no live PH barcodes or Mapper skeletons yet, so the
-    // optional vectors stay empty (see the header's scope note).
+    // Wave 98: computed results, with their provenance.
+    if (results.persistence != nullptr) {
+        if (results.persistence->status != systems::HomologyStatus::Complete) {
+            throw std::invalid_argument("only a complete persistence report is exported");
+        }
+        snap.persistence_bars.reserve(results.persistence->intervals.size());
+        for (const auto& iv : results.persistence->intervals) {
+            snap.persistence_bars.push_back(PersistenceBar{iv.dimension, iv.birth, iv.death});
+        }
+        snap.persistence_source = results.persistence_source;
+        snap.persistence_source.known = true;
+        snap.persistence_radius = results.persistence_radius;
+    }
+    if (results.mapper != nullptr) {
+        snap.mapper_nodes.reserve(results.mapper->nodes.size());
+        for (const auto& rn : results.mapper->nodes) {
+            snap.mapper_nodes.push_back(
+                MapperNode{rn.id, rn.interval_index, rn.interval_center, rn.members});
+        }
+        const core::Graph& reeb = results.mapper->reeb_graph;
+        for (uint32_t u = 0; u < reeb.num_nodes(); ++u) {
+            for (const core::HalfEdge& e : reeb.neighbors(u)) {
+                if (e.target <= u) continue;
+                snap.mapper_edges.push_back(Edge{u, e.target, e.weight, e.conductivity,
+                                                 e.length, static_cast<uint8_t>(e.type)});
+            }
+        }
+        snap.mapper_source = results.mapper_source;
+        snap.mapper_source.known = true;
+    }
 
     // Wave 13 (viz spec §5.5): carry the session's recorded history
     // (the bounded tail) so a viz attaching after the event burst — a
@@ -1136,7 +1223,8 @@ void GraphSnapshot::write_msgpack_bytes(std::vector<std::byte>& out) const {
     msgpack::sbuffer buf;
     msgpack::packer<msgpack::sbuffer> pk(buf);
 
-    pk.pack_map(12u + (history_known ? 1u : 0u) + (assertions_known ? 1u : 0u));
+    pk.pack_map(12u + (history_known ? 1u : 0u) + (assertions_known ? 1u : 0u) +
+                (persistence_source.known ? 1u : 0u) + (mapper_source.known ? 1u : 0u));
     pk.pack("version");
     pk.pack(version);
     pk.pack("arena_path");
@@ -1278,6 +1366,24 @@ void GraphSnapshot::write_msgpack_bytes(std::vector<std::byte>& out) const {
         pk.pack(assertions_active);
         pk.pack("collapsed");
         pk.pack(assertions_collapsed);
+    }
+    if (persistence_source.known) {
+        pk.pack("persistence");
+        pk.pack_map(3);
+        pk.pack("statement");
+        pk.pack(persistence_source.statement);
+        pk.pack("rows");
+        pk.pack(persistence_source.rows);
+        pk.pack("radius");
+        if (persistence_radius >= 0.0f) pk.pack(persistence_radius); else pk.pack_nil();
+    }
+    if (mapper_source.known) {
+        pk.pack("mapper");
+        pk.pack_map(2);
+        pk.pack("statement");
+        pk.pack(mapper_source.statement);
+        pk.pack("rows");
+        pk.pack(mapper_source.rows);
     }
 
     const auto* raw = reinterpret_cast<const std::byte*>(buf.data());
@@ -1549,6 +1655,26 @@ void GraphSnapshot::write_json(const std::filesystem::path& path) const {
         w.value(assertions_active);
         w.key("collapsed");
         w.value(assertions_collapsed);
+        w.end_object();
+    }
+    if (persistence_source.known) {
+        w.key("persistence");
+        w.begin_object();
+        w.key("statement");
+        w.value(persistence_source.statement);
+        w.key("rows");
+        w.value(persistence_source.rows);
+        w.key("radius");
+        if (persistence_radius >= 0.0f) w.value(persistence_radius); else w.null_value();
+        w.end_object();
+    }
+    if (mapper_source.known) {
+        w.key("mapper");
+        w.begin_object();
+        w.key("statement");
+        w.value(mapper_source.statement);
+        w.key("rows");
+        w.value(mapper_source.rows);
         w.end_object();
     }
 

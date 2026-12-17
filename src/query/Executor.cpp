@@ -2527,6 +2527,14 @@ QueryResult Executor::exec_mapper(const MapperStmt& stmt) {
     if (ctx_.arena && ctx_.node_entity) {
         systems::persist_mapper_clusters(*ctx_.arena, *owned, ctx_.node_entity);
     }
+    {
+        std::ostringstream st;
+        st << "MAPPER lens=" << stmt.lens << " intervals=" << cfg.num_intervals
+           << " overlap=" << cfg.overlap << " eps=" << cfg.dbscan.epsilon
+           << " min_pts=" << cfg.dbscan.min_points;
+        ctx_.mapper_provenance = {st.str(), g.num_nodes(),
+                                  ctx_.generation ? ctx_.generation() : 0};
+    }
 
     std::vector<ClusterRow> rows;
     for (auto& rn : owned->nodes)
@@ -2768,6 +2776,15 @@ QueryResult Executor::exec_homology(const HomologyStmt& stmt) {
     if (!merge_heights.empty() && ctx_.arena && ctx_.node_entity &&
         report.status != systems::HomologyStatus::Stopped) {
         systems::persist_persistence(*ctx_.arena, merge_heights, ctx_.node_entity);
+    }
+    {
+        std::ostringstream st;
+        st << "HOMOLOGY max_dim=" << static_cast<int>(max_dim) << " threshold=";
+        if (threshold >= 0.0f) st << threshold; else st << "full";
+        st << " sample=" << sample << " on " << input_space;
+        ctx_.homology_report_owned = std::make_shared<systems::PersistenceReport>(report);
+        ctx_.homology_provenance = {st.str(), sample, ctx_.generation ? ctx_.generation() : 0};
+        ctx_.homology_radius = threshold >= 0.0f ? threshold : -1.0f;
     }
     const auto& intervals = report.intervals;
 
@@ -3346,24 +3363,63 @@ QueryResult Executor::exec_snapshot_export(const SnapshotExportStmt& stmt) {
             .data = {}};
     }
 
-    // The snapshot cannot carry persistence or Mapper results yet; asking
-    // for them is refused rather than answered with empty arrays that read
-    // as "none found" (review 7fea3c6 finding 09).
-    if (stmt.persistence || stmt.mapper) {
-        QueryResult r{.success = false,
-                      .message = std::string("EXPORT SNAPSHOT: ") +
-                                 (stmt.persistence ? "persistence=" : "mapper=") +
-                                 "true is not supported yet; the snapshot would hold an empty "
-                                 "array that reads as a computed result",
-                      .data = {}, .status = Status::Unavailable};
-        r.error = QueryError{.stage = "execute",
-                             .expected = "persistence=false and mapper=false",
-                             .hint = "run HOMOLOGY or MAPPER and export their results, or "
-                                     "compute persistence in the viewer's panel"};
+    // persistence=true / mapper=true carry this session's latest HOMOLOGY /
+    // MAPPER result. Without one, after the graph changed, or when the
+    // persistence run did not complete, the export is refused: an empty or
+    // partial array would read as a computed result (review 7fea3c6
+    // finding 09).
+    const uint64_t now = ctx_.generation ? ctx_.generation() : 0;
+    const auto refuse = [](std::string message, Status status, std::string expected,
+                           std::string hint) {
+        QueryResult r{.success = false, .message = "EXPORT SNAPSHOT: " + std::move(message),
+                      .data = {}, .status = status};
+        r.error = QueryError{.stage = "execute", .expected = std::move(expected),
+                             .hint = std::move(hint)};
         return r;
+    };
+    if (stmt.persistence) {
+        if (!ctx_.homology_report_owned)
+            return refuse("persistence=true needs a HOMOLOGY result in this session",
+                          Status::Unavailable, "a completed HOMOLOGY before the export",
+                          "run HOMOLOGY, then EXPORT SNAPSHOT persistence=true");
+        if (ctx_.homology_provenance.generation != now)
+            return refuse("persistence=true: the graph changed since " +
+                              ctx_.homology_provenance.statement + " ran",
+                          Status::Stale, "a HOMOLOGY run on the current graph",
+                          "run HOMOLOGY again, then export");
+        if (ctx_.homology_report_owned->status != systems::HomologyStatus::Complete)
+            return refuse(std::string("persistence=true: the last HOMOLOGY is ") +
+                              systems::homology_status_name(ctx_.homology_report_owned->status) +
+                              (ctx_.homology_report_owned->detail.empty()
+                                   ? std::string{}
+                                   : " (" + ctx_.homology_report_owned->detail + ")") +
+                              "; only a complete barcode is exported",
+                          Status::Unavailable, "a complete HOMOLOGY",
+                          "lower the radius or the sample so the run completes");
     }
-    auto r = ctx_.export_snapshot(path, stmt.format,
-                                stmt.layout, stmt.persistence, stmt.mapper);
+    if (stmt.mapper) {
+        if (!ctx_.mapper_result_owned)
+            return refuse("mapper=true needs a MAPPER result in this session",
+                          Status::Unavailable, "a MAPPER before the export",
+                          "run MAPPER, then EXPORT SNAPSHOT mapper=true");
+        if (ctx_.mapper_provenance.generation != now)
+            return refuse("mapper=true: the graph changed since " +
+                              ctx_.mapper_provenance.statement + " ran",
+                          Status::Stale, "a MAPPER run on the current graph",
+                          "run MAPPER again, then export");
+    }
+    core::GraphSnapshot::Results results;
+    if (stmt.persistence) {
+        results.persistence = ctx_.homology_report_owned.get();
+        results.persistence_source = {true, ctx_.homology_provenance.statement,
+                                      ctx_.homology_provenance.rows};
+        results.persistence_radius = ctx_.homology_radius;
+    }
+    if (stmt.mapper) {
+        results.mapper = ctx_.mapper_result_owned.get();
+        results.mapper_source = {true, ctx_.mapper_provenance.statement, ctx_.mapper_provenance.rows};
+    }
+    auto r = ctx_.export_snapshot(path, stmt.format, stmt.layout, results);
     if (!r) {
         return QueryResult{.success = false, .message = r.error(), .data = {}};
     }

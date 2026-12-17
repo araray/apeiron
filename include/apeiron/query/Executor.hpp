@@ -21,6 +21,7 @@
 
 #pragma once
 
+#include "apeiron/core/GraphSnapshot.hpp"
 #include "apeiron/core/OpControl.hpp"
 #include "apeiron/query/AST.hpp"
 #include "apeiron/query/Parser.hpp"
@@ -46,6 +47,7 @@
 
 namespace apeiron::systems {
 struct MapperResult;
+struct PersistenceReport;
 }
 
 namespace apeiron::query {
@@ -374,6 +376,24 @@ struct ExecutorContext {
     /// with only a forward declaration of systems::MapperResult.
     std::shared_ptr<const systems::MapperResult> mapper_result_owned;
 
+    /// Where the published results came from, for EXPORT SNAPSHOT (spec
+    /// v1.1 TDA-01 provenance): the statement as run, the rows it covered,
+    /// and the generation (see `generation`) when it finished, so an export
+    /// after the graph changed is refused as stale instead of pairing an
+    /// old result with a new graph.
+    struct ResultProvenance {
+        std::string statement;
+        uint32_t rows = 0;
+        uint64_t generation = 0;
+    };
+    ResultProvenance mapper_provenance;
+
+    /// The most recent HOMOLOGY report of this session (all statuses), with
+    /// its provenance and the radius it asked for (negative = full range).
+    std::shared_ptr<const systems::PersistenceReport> homology_report_owned;
+    ResultProvenance homology_provenance;
+    float homology_radius = -1.0f;
+
     /// Optional: callback for HNSW nearest-neighbor search on a node.
     /// (node_id, k) → vector of (neighbor_node_id, distance) pairs.
     using NNCallback = std::function<
@@ -601,10 +621,14 @@ struct ExecutorContext {
     /// file. `format` is "msgpack" or "json" (parser-normalized
     /// lowercase); the three flags mirror the AST statement (spec §5.1
     /// defaults: layout=true, persistence=false, mapper=false).
+    ///
+    /// `results` holds the executor's latest complete HOMOLOGY and MAPPER
+    /// results when persistence=true / mapper=true asked for them (null
+    /// pointers otherwise); the binding passes it to
+    /// GraphSnapshot::from_session(session, results, layout).
     using SnapshotExportHook = std::function<
         MutationResult(const std::string& path, const std::string& format,
-                         bool include_layout, bool include_persistence,
-                         bool include_mapper)>;
+                         bool include_layout, const core::GraphSnapshot::Results& results)>;
     SnapshotExportHook export_snapshot = nullptr;
 
     // -- Event log (viz spec §5.5) ------------------------------------------
