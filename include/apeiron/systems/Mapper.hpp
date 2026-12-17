@@ -45,6 +45,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -199,5 +200,31 @@ private:
         const std::vector<float>& lens_values,
         float low, float high) const;
 };
+
+/// STR-02: what a cover did with the points, over the visible points.
+struct MapperSummary {
+    uint64_t points = 0;            ///< Visible points
+    uint64_t assigned = 0;          ///< In at least one cluster
+    uint64_t noise_only = 0;        ///< Labelled noise and in no cluster
+    uint64_t unassigned = 0;        ///< In no cluster (noise_only included)
+    double assigned_fraction = 0;   ///< assigned / points (0 when no point)
+    double mean_memberships = 0;    ///< Clusters per assigned point
+    uint32_t max_memberships = 0;
+    uint64_t multi_member = 0;      ///< Assigned points in two or more clusters
+    uint32_t cells = 0;             ///< Cover intervals
+    uint32_t empty_cells = 0;       ///< Intervals no visible point falls in
+    uint32_t clusters = 0;          ///< Clusters with a visible member
+    uint32_t components = 0;        ///< Connected components of the nerve over those clusters
+    uint32_t isolated_clusters = 0; ///< Clusters linked to no other
+};
+
+[[nodiscard]] MapperSummary summarize(const MapperResult& m, const std::function<bool(uint32_t)>& visible);
+
+/// Agreement of two covers' overlapping memberships, lossless: the Jaccard
+/// index of the sets of visible point pairs that share a cluster. Null
+/// when neither has such a pair, or when either set passes `max_pairs`.
+[[nodiscard]] std::optional<double> co_membership_jaccard(const MapperResult& a, const MapperResult& b,
+                                                          const std::function<bool(uint32_t)>& visible,
+                                                          uint64_t max_pairs);
 
 } // namespace apeiron::systems

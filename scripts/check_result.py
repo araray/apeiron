@@ -111,6 +111,31 @@ def semantics(record):
         assert listed <= r["members_total"]
         assert listed == r["members_total"] or record["status"] == "PARTIAL"
         assert not (set(r["noise"]) & set(r["unassigned"]))
+
+        def summary_ok(sm):
+            assert sm["assigned"] + sm["unassigned"] == sm["points"], 'sm["assigned"] + sm["unassigned"] == sm["points"]' + " " + str(sm)
+            assert sm["noise_only"] <= sm["unassigned"], 'sm["noise_only"] <= sm["unassigned"]' + " " + str(sm)
+            assert sm["multi_member"] <= sm["assigned"], 'sm["multi_member"] <= sm["assigned"]' + " " + str(sm)
+            assert sm["empty_cells"] <= sm["cells"], 'sm["empty_cells"] <= sm["cells"]' + " " + str(sm)
+            assert sm["isolated_clusters"] <= sm["components"] <= sm["clusters"], 'sm["isolated_clusters"] <= sm["components"] <= sm["clusters"]' + " " + str(sm)
+            assert (sm["assigned"] == 0) == (sm["max_memberships"] == 0), '(sm["assigned"] == 0) == (sm["max_memberships"] == 0)' + " " + str(sm)
+            if sm["points"]:
+                assert abs(sm["assigned_fraction"] - sm["assigned"] / sm["points"]) < 1e-12, 'abs(sm["assigned_fraction"] - sm["assigned"] / sm["points"]) < 1e-12' + " " + str(sm)
+            if sm["assigned"]:
+                assert 1 <= sm["mean_memberships"] <= sm["max_memberships"], '1 <= sm["mean_memberships"] <= sm["max_memberships"]' + " " + str(sm)
+
+        sm = r["summary"]
+        summary_ok(sm)
+        # A constant lens collapses the cover to one cell.
+        assert 1 <= sm["cells"] <= r["intervals"] or sm["points"] == 0, 'cells within intervals ' + str(sm)
+        assert sm["clusters"] <= len(r["clusters"]), 'sm["clusters"] <= len(r["clusters"])' + " " + str(sm)
+        # Noise-only points are listed as noise; the others in no cluster as unassigned.
+        assert sm["unassigned"] == len(r["unassigned"]) + sm["noise_only"], 'sm["unassigned"] == len(r["unassigned"]) + sm["noise_only"]' + " " + str(sm)
+        for row in r.get("sweep", []):
+            summary_ok(row["summary"])
+            if row["base"]:
+                assert row["lens"] == r["lens"] and row["co_membership_with_base"] == 1
+                assert row["summary"] == sm, 'row["summary"] == sm' + " " + str(sm)
     elif kind == "consistency":
         q = r["residual"]
         assert q["mean"] <= q["max"] + 1e-6 and q["median"] <= q["max"] + 1e-6

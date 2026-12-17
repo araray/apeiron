@@ -2415,18 +2415,20 @@ std::expected<void, Failure> Session::Impl::exec_mapper(Exec& x) {
     if (auto r = pin_view(x, false); !r) return r;
     const core::Graph& g = *x.g;
     const std::string lens_name = text_opt(x, "lens", "degree");
-    systems::LensFunction lens;
-    if (lens_name == "eccentricity") {
-        core::StopReason stopped = core::StopReason::None;
-        lens = systems::make_eccentricity_lens(g, x.control, &stopped);
-        if (stopped != core::StopReason::None) return std::unexpected(stop_failure(stopped, "MAPPER"));
-    } else if (lens_name == "density") {
-        lens = systems::make_density_lens(g);
-    } else if (lens_name == "component") {
-        lens = systems::make_component_lens(g);
-    } else {
-        lens = systems::make_degree_lens(g);
-    }
+    const auto make_lens = [&](const std::string& name) -> std::expected<systems::LensFunction, Failure> {
+        if (name == "eccentricity") {
+            core::StopReason stopped = core::StopReason::None;
+            auto l = systems::make_eccentricity_lens(g, x.control, &stopped);
+            if (stopped != core::StopReason::None) return std::unexpected(stop_failure(stopped, "MAPPER"));
+            return l;
+        }
+        if (name == "density") return systems::make_density_lens(g);
+        if (name == "component") return systems::make_component_lens(g);
+        return systems::make_degree_lens(g);
+    };
+    auto made = make_lens(lens_name);
+    if (!made) return std::unexpected(made.error());
+    const systems::LensFunction lens = *made;
     systems::MapperConfig cfg;
     cfg.num_intervals = static_cast<uint32_t>(uint_opt(x, "intervals", 8));
     cfg.overlap = static_cast<float>(option(x, "overlap") ? option(x, "overlap")->number : 0.3);
@@ -2494,6 +2496,77 @@ std::expected<void, Failure> Session::Impl::exec_mapper(Exec& x) {
         if (!x.masked.count(n) && !noise.count(n)) w.value(node_key(n));
     w.end_array();
     w.key("members_total"); w.value(total);
+    // STR-02: what the cover did with the points (visible ones only).
+    const auto visible = [&x](uint32_t n) { return x.masked.count(n) == 0; };
+    const auto write_summary = [&w](const systems::MapperSummary& s) {
+        w.begin_object();
+        w.key("points"); w.value(s.points);
+        w.key("assigned"); w.value(s.assigned);
+        w.key("assigned_fraction"); w.value(s.assigned_fraction);
+        w.key("noise_only"); w.value(s.noise_only);
+        w.key("unassigned"); w.value(s.unassigned);
+        w.key("mean_memberships"); w.value(s.mean_memberships);
+        w.key("max_memberships"); w.value(s.max_memberships);
+        w.key("multi_member"); w.value(s.multi_member);
+        w.key("cells"); w.value(s.cells);
+        w.key("empty_cells"); w.value(s.empty_cells);
+        w.key("clusters"); w.value(s.clusters);
+        w.key("components"); w.value(s.components);
+        w.key("isolated_clusters"); w.value(s.isolated_clusters);
+        w.end_object();
+    };
+    w.key("summary");
+    write_summary(systems::summarize(*m, visible));
+    // STR-02 sweeps: the same cover under other overlaps and lenses, each
+    // summarized and compared with this one by co-membership (lossless:
+    // the Jaccard index of the point pairs sharing a cluster).
+    if (option(x, "overlaps") || option(x, "lenses")) {
+        const auto split = [](const std::string& t) {
+            std::vector<std::string> out;
+            std::stringstream in(t);
+            for (std::string p; std::getline(in, p, '|');) out.push_back(p);
+            return out;
+        };
+        const std::vector<std::string> lenses =
+            option(x, "lenses") ? split(text_opt(x, "lenses")) : std::vector<std::string>{lens_name};
+        std::vector<double> overlaps;
+        if (option(x, "overlaps"))
+            for (const auto& p : split(text_opt(x, "overlaps"))) overlaps.push_back(std::strtod(p.c_str(), nullptr));
+        else
+            overlaps.push_back(static_cast<double>(cfg.overlap));
+        constexpr uint64_t kMaxPairs = 5000000;
+        w.key("sweep");
+        w.begin_array();
+        for (const auto& ln : lenses) {
+            auto l = ln == lens_name ? std::expected<systems::LensFunction, Failure>(lens) : make_lens(ln);
+            if (!l) return std::unexpected(l.error());
+            for (const double ov : overlaps) {
+                if (x.control.check() != core::StopReason::None)
+                    return std::unexpected(stop_failure(x.control.check(), "MAPPER"));
+                systems::MapperConfig c = cfg;
+                c.overlap = static_cast<float>(ov);
+                const bool base = ln == lens_name && c.overlap == cfg.overlap;
+                const auto r = base ? m : std::make_shared<systems::MapperResult>(systems::Mapper(c).compute(g, *l));
+                if (r->stop_reason != core::StopReason::None) return std::unexpected(stop_failure(r->stop_reason, "MAPPER"));
+                w.begin_object();
+                w.key("lens"); w.value(ln);
+                w.key("overlap"); w.value(static_cast<double>(c.overlap));
+                w.key("base"); w.value(base);
+                w.key("summary");
+                write_summary(systems::summarize(*r, visible));
+                w.key("co_membership_with_base");
+                if (const auto j = base ? std::optional<double>(1.0) : systems::co_membership_jaccard(*m, *r, visible, kMaxPairs))
+                    w.value(*j);
+                else
+                    w.null_value();
+                w.end_object();
+            }
+        }
+        w.end_array();
+        x.trail.push_back("sweep: " + std::to_string(lenses.size() * overlaps.size()) +
+                          " settings, each compared with this cover by the Jaccard index of the point pairs sharing a "
+                          "cluster (null when neither has a pair, or past " + std::to_string(kMaxPairs) + " pairs)");
+    }
     w.end_object();
     if (listed < total) partial(x, "ROWS_CUT: " + std::to_string(listed) + " of " + std::to_string(total) + " memberships listed (max_rows)");
     x.result = w.take();

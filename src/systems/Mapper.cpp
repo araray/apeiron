@@ -432,4 +432,94 @@ MapperResult Mapper::compute(const core::Graph &graph,
   return result;
 }
 
+MapperSummary summarize(const MapperResult& m, const std::function<bool(uint32_t)>& visible) {
+    MapperSummary s;
+    s.cells = static_cast<uint32_t>(m.intervals.size());
+    std::vector<bool> occupied(m.intervals.size(), false);
+    std::vector<bool> noise(m.node_to_reeb.size(), false);
+    for (const auto n : m.noise_points)
+        if (n < noise.size()) noise[n] = true;
+    uint64_t memberships = 0;
+    for (uint32_t n = 0; n < m.node_to_reeb.size(); ++n) {
+        if (!visible(n)) continue;
+        ++s.points;
+        if (n < m.lens_values.size())
+            for (std::size_t i = 0; i < m.intervals.size(); ++i)
+                if (m.lens_values[n] >= m.intervals[i].first && m.lens_values[n] <= m.intervals[i].second)
+                    occupied[i] = true;
+        const auto c = static_cast<uint32_t>(m.node_to_reeb[n].size());
+        if (c == 0) {
+            ++s.unassigned;
+            if (noise[n]) ++s.noise_only;
+            continue;
+        }
+        ++s.assigned;
+        memberships += c;
+        s.max_memberships = std::max(s.max_memberships, c);
+        if (c > 1) ++s.multi_member;
+    }
+    for (const bool o : occupied) s.empty_cells += o ? 0u : 1u;
+    if (s.points) s.assigned_fraction = static_cast<double>(s.assigned) / static_cast<double>(s.points);
+    if (s.assigned) s.mean_memberships = static_cast<double>(memberships) / static_cast<double>(s.assigned);
+    // The nerve over clusters with a visible member: union-find on links.
+    std::vector<bool> live(m.nodes.size(), false);
+    for (std::size_t i = 0; i < m.nodes.size(); ++i)
+        live[i] = std::any_of(m.nodes[i].members.begin(), m.nodes[i].members.end(), visible);
+    std::vector<uint32_t> parent(m.nodes.size());
+    for (uint32_t i = 0; i < parent.size(); ++i) parent[i] = i;
+    const auto find = [&](uint32_t v) {
+        while (parent[v] != v) v = parent[v] = parent[parent[v]];
+        return v;
+    };
+    std::vector<uint32_t> degree(m.nodes.size(), 0);
+    m.reeb_graph.for_each_edge([&](uint32_t u, const core::HalfEdge& e) {
+        const uint32_t v = e.target;
+        if (u == v || u >= live.size() || v >= live.size() || !live[u] || !live[v] || u > v) return;
+        ++degree[u];
+        ++degree[v];
+        parent[find(u)] = find(v);
+    });
+    for (uint32_t i = 0; i < m.nodes.size(); ++i) {
+        if (!live[i]) continue;
+        ++s.clusters;
+        if (find(i) == i) ++s.components;
+        if (degree[i] == 0) ++s.isolated_clusters;
+    }
+    return s;
+}
+
+namespace {
+
+std::optional<std::unordered_set<uint64_t>> co_member_pairs(const MapperResult& m, const std::function<bool(uint32_t)>& visible,
+                                                            uint64_t max_pairs) {
+    std::unordered_set<uint64_t> pairs;
+    for (const auto& c : m.nodes) {
+        std::vector<uint32_t> v;
+        for (const auto n : c.members)
+            if (visible(n)) v.push_back(n);
+        std::sort(v.begin(), v.end());
+        v.erase(std::unique(v.begin(), v.end()), v.end());
+        for (std::size_t i = 0; i < v.size(); ++i)
+            for (std::size_t j = i + 1; j < v.size(); ++j) {
+                pairs.insert((static_cast<uint64_t>(v[i]) << 32) | v[j]);
+                if (pairs.size() > max_pairs) return std::nullopt;
+            }
+    }
+    return pairs;
+}
+
+}  // namespace
+
+std::optional<double> co_membership_jaccard(const MapperResult& a, const MapperResult& b,
+                                            const std::function<bool(uint32_t)>& visible, uint64_t max_pairs) {
+    const auto pa = co_member_pairs(a, visible, max_pairs);
+    const auto pb = co_member_pairs(b, visible, max_pairs);
+    if (!pa || !pb) return std::nullopt;
+    uint64_t both = 0;
+    for (const auto p : *pa) both += pb->count(p);
+    const uint64_t either = pa->size() + pb->size() - both;
+    if (either == 0) return std::nullopt;
+    return static_cast<double>(both) / static_cast<double>(either);
+}
+
 } // namespace apeiron::systems

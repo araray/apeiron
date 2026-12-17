@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <set>
+#include <sstream>
 
 namespace apeiron::query::cql2 {
 
@@ -236,8 +237,12 @@ std::vector<StatementSpec> build_registry() {
          uint_opt("intervals", 1, 1000, "8", "cover intervals"),
          num_opt("overlap", 0, 1, "0.3", "interval overlap", false, true),
          num_opt("min_affinity", 0, 1, "0.5", "least affinity clustered together"),
-         uint_opt("min_pts", 1, 1000000, "3", "least points of a dense core")},
-        "Overlapping memberships and noise.");
+         uint_opt("min_pts", 1, 1000000, "3", "least points of a dense core"),
+         typed_opt("overlaps", OptType::Text,
+                   "a sweep: overlaps separated by |, each in [0, 1), at most 8 (STR-02 sensitivity to overlap)"),
+         typed_opt("lenses", OptType::Text,
+                   "a sweep: lenses separated by |, at most 4 (STR-02 changes under alternative lenses)")},
+        "Overlapping memberships and noise, with a summary of the cover and optional parameter sweeps.");
     add("CONSISTENCY", "CONSISTENCY options [AS name]", "consistency", "compute",
         {enum_opt("mode",
                   {{"identity", true, "vectors with identity restriction maps"},
@@ -734,6 +739,40 @@ std::optional<Diagnostic> validate(const Statement& s, Checked& out) {
                 if (comma == std::string::npos) break;
                 start = comma + 1;
             }
+        }
+        if (o.op == Op::Mapper) {
+            std::size_t settings = 1;
+            for (const char* name : {"overlaps", "lenses"}) {
+                const auto it = out.options.find(name);
+                if (it == out.options.end()) continue;
+                std::vector<std::string> parts;
+                std::stringstream in(it->second.text);
+                for (std::string p; std::getline(in, p, '|');) parts.push_back(p);
+                if (!it->second.text.empty() && it->second.text.back() == '|') parts.push_back("");
+                const std::size_t cap = std::string(name) == "overlaps" ? 8 : 4;
+                if (parts.empty() || parts.size() > cap)
+                    return diag("RANGE", "validate", std::string(name) + " takes 1 to " + std::to_string(cap) + " values",
+                                it->second.span, "for example \"0.1|0.3|0.5\"");
+                std::set<std::string> seen;
+                for (const auto& p : parts) {
+                    if (std::string(name) == "overlaps") {
+                        char* end = nullptr;
+                        const double v = std::strtod(p.c_str(), &end);
+                        if (p.empty() || end != p.c_str() + p.size() || !std::isfinite(v) || v < 0 || v >= 1)
+                            return diag("RANGE", "validate", "overlap '" + p + "' is not a number in [0, 1)",
+                                        it->second.span, "0 <= overlap < 1");
+                    } else if (p != "degree" && p != "eccentricity" && p != "density" && p != "component") {
+                        return diag("TYPE", "validate", "unknown lens '" + p + "'", it->second.span,
+                                    "degree, eccentricity, density or component");
+                    }
+                    if (!seen.insert(p).second)
+                        return diag("TYPE", "validate", std::string(name) + " repeats " + p, it->second.span, "each once");
+                }
+                settings *= parts.size();
+            }
+            if (settings > 16)
+                return diag("RANGE", "validate", "a sweep of " + std::to_string(settings) + " settings; at most 16",
+                            o.span, "fewer overlaps or lenses");
         }
         if (o.op == Op::Predict) {
             const std::string& u = out.options.at("universe").text;

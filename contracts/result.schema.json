@@ -778,7 +778,8 @@
         "links",
         "noise",
         "unassigned",
-        "members_total"
+        "members_total",
+        "summary"
       ],
       "properties": {
         "kind": {
@@ -843,6 +844,54 @@
         "members_total": {
           "type": "integer",
           "minimum": 0
+        },
+        "summary": {
+          "$ref": "#/$defs/mapper_summary"
+        },
+        "sweep": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "lens",
+              "overlap",
+              "base",
+              "summary",
+              "co_membership_with_base"
+            ],
+            "properties": {
+              "lens": {
+                "enum": [
+                  "degree",
+                  "eccentricity",
+                  "density",
+                  "component"
+                ]
+              },
+              "overlap": {
+                "type": "number",
+                "minimum": 0,
+                "exclusiveMaximum": 1
+              },
+              "base": {
+                "type": "boolean"
+              },
+              "summary": {
+                "$ref": "#/$defs/mapper_summary"
+              },
+              "co_membership_with_base": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 1
+              }
+            }
+          }
         }
       }
     },
@@ -2854,6 +2903,80 @@
         "candidate_count": {
           "type": "integer",
           "minimum": 1
+        }
+      }
+    },
+    "mapper_summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "points",
+        "assigned",
+        "assigned_fraction",
+        "noise_only",
+        "unassigned",
+        "mean_memberships",
+        "max_memberships",
+        "multi_member",
+        "cells",
+        "empty_cells",
+        "clusters",
+        "components",
+        "isolated_clusters"
+      ],
+      "properties": {
+        "points": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "assigned": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "assigned_fraction": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "noise_only": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unassigned": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "mean_memberships": {
+          "type": "number",
+          "minimum": 0
+        },
+        "max_memberships": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "multi_member": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cells": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "empty_cells": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "clusters": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "components": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "isolated_clusters": {
+          "type": "integer",
+          "minimum": 0
         }
       }
     }
