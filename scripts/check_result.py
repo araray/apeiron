@@ -48,6 +48,29 @@ def semantics(record):
     kind = r["kind"]
     if kind == "explain":
         assert r["trail"], "an explanation has a trail"
+        # PRD-01: a result that is not OK, or that names rows without a
+        # verified source passage, says so among its limitations.
+        lim = r["limitations"]
+        assert (record["status"] == "OK") != any(l.startswith("the result is ") for l in lim)
+        if r["result"] is not None:
+            def field(obj, path):
+                for part in path.split("."):
+                    if obj is None:
+                        return True
+                    if part.endswith("[]"):
+                        items = obj[part[:-2]]
+                        assert isinstance(items, list)
+                        if not items:
+                            return True
+                        obj = items[0]
+                    else:
+                        if part not in obj:
+                            return False
+                        obj = obj[part]
+                return True
+            for q in r["quantities"]:
+                assert field(r["result"], q["field"]), q["field"]
+            assert ('"row:' in json.dumps(r["result"])) == any("no verified source passage" in l for l in lim)
         if "chunk" in r:
             # EXP-02: a chunk of a result over its budget, never the result itself.
             ch = r["chunk"]

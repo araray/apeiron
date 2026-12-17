@@ -3928,6 +3928,88 @@ Outcome Session::Impl::execute(const Checked& c, std::size_t index) {
                                  std::to_string(ch.count) + (ch.next ? ", continue with after=\"" + *ch.next + "\"" : ""));
             chunk = ch;
         }
+        // PRD-01: what each number in the result measures, with its unit and
+        // direction, and the limitations of this result, missing provenance
+        // among them.
+        const auto opt_text = [&](const char* name, const std::string& fallback) {
+            const auto it = c.options.find(name);
+            return it == c.options.end() || it->second.text.empty() ? fallback : it->second.text;
+        };
+        const std::string metric = metric_name(s.hnsw().metric());
+        const std::string length_note =
+            "(a neighbour relation's length is the " + metric +
+            " distance between its passages' vectors; other relations carry the length they were stored with)";
+        struct Quantity {
+            std::string field, unit, direction;
+        };
+        std::vector<Quantity> quantities;
+        const std::string& kind = x.out.variant;
+        if (kind == "path" || kind == "routes") {
+            const std::string mode = opt_text("mode", "shortest");
+            const std::string f = kind == "path" ? "cost" : "routes[].cost";
+            if (mode == "hops") quantities.push_back({f, "relations on the route", "lower is shorter"});
+            else if (mode == "widest")
+                quantities.push_back({f, "the least affinity 1/(1 + length) of a relation on the route", "higher is wider"});
+            else quantities.push_back({f, "sum of the relation lengths along the route " + length_note, "lower is closer"});
+            quantities.push_back({kind == "path" ? "hops" : "routes[].hops", "relations on the route", "lower is shorter"});
+        } else if (kind == "hits") {
+            quantities.push_back({"rows[].distance", "the " + metric + " distance between the query and the passage vectors "
+                                  "(each row names its metric; null where the row was not measured)", "lower is closer"});
+            quantities.push_back({"rows[].score", "as each row's score_kind names it", "higher ranks first"});
+        } else if (kind == "proposals") {
+            quantities.push_back({"rows[].score", "the " + opt_text("method", "ch3_l2_v1") +
+                                  " link score over the paths joining the pair: a ranking, not a probability",
+                                  "higher is stronger support"});
+        } else if (kind == "communities") {
+            quantities.push_back({"modularity", "modularity at the given resolution, without unit", "higher is a stronger partition"});
+        } else if (kind == "homology") {
+            const std::string space = opt_text("space", "vectors");
+            const std::string u = space == "vectors" ? "Euclidean distance between stored vectors"
+                                  : space == "graph_distance" ? "shortest-path sum of relation lengths " + length_note
+                                                              : "relation length " + length_note;
+            quantities.push_back({"intervals[].birth", "filtration radius: " + u, "a feature appears at this radius"});
+            quantities.push_back({"intervals[].death", "filtration radius: " + u + "; null for a feature that never dies",
+                                  "death − birth is the feature's persistence"});
+        }
+        std::vector<std::string> limitations;
+        if (x.status != "OK") limitations.push_back("the result is " + x.status + "; its warnings say what is missing");
+        if (!x.masked.empty())
+            limitations.push_back(x.masked.size() == 1 ? std::string("1 row is masked on this branch and takes no part")
+                                                       : std::to_string(x.masked.size()) +
+                                                             " rows are masked on this branch and take no part");
+        const bool graph_based = kind == "path" || kind == "routes" || kind == "proposals" || kind == "communities" ||
+                                 kind == "mapper" || kind == "consistency" ||
+                                 (kind == "homology" && opt_text("space", "vectors") != "vectors");
+        if (graph_based)
+            limitations.push_back("relations between passages come from an approximate nearest-neighbour index: "
+                                  "a close pair may be unlinked");
+        else if (kind == "hits") {
+            const std::string mode = opt_text("mode", x.o->op == Op::Explore ? "hybrid" : "dense");
+            if (mode != "exact" && mode != "lexical")
+                limitations.push_back("the dense channel searches an approximate index: a closer passage may be missed "
+                                      "(mode=exact scans every row)");
+        }
+        if (kind == "proposals")
+            limitations.push_back("a proposal's score ranks pairs and is not a probability; a probability, where one is "
+                                  "given, names its calibration; nothing here was admitted");
+        {
+            // Missing provenance: a row named by a row: key has no verified
+            // source passage (a verified passage always has a family).
+            std::set<std::string> rows;
+            for (std::size_t p = result.find("\"row:"); p != std::string::npos; p = result.find("\"row:", p + 1)) {
+                const std::size_t e = result.find('"', p + 1);
+                if (e == std::string::npos) break;
+                const std::string key = result.substr(p + 1, e - p - 1);
+                if (key_node.count(key)) rows.insert(key);
+            }
+            if (!rows.empty())
+                limitations.push_back(rows.size() == 1
+                    ? std::string("1 row in the result has no verified source passage (a row: key): its text cannot "
+                                  "be cited")
+                    : std::to_string(rows.size()) +
+                          " rows in the result have no verified source passage (row: keys): their text cannot be "
+                          "cited");
+        }
         JsonWriter w;
         w.begin_object();
         w.key("kind"); w.value("explain");
@@ -3961,6 +4043,20 @@ Outcome Session::Impl::execute(const Checked& c, std::size_t index) {
         if (x.trail.empty()) x.trail.push_back("no decisions beyond the statement itself");
         for (const auto& t : x.trail) w.value(t);
         w.end_array();
+        w.key("quantities");
+        w.begin_array();
+        for (const auto& q : quantities) {
+            w.begin_object();
+            w.key("field"); w.value(q.field);
+            w.key("unit"); w.value(q.unit);
+            w.key("direction"); w.value(q.direction);
+            w.end_object();
+        }
+        w.end_array();
+        w.key("limitations");
+        w.begin_array();
+        for (const auto& l : limitations) w.value(l);
+        w.end_array();
         if (chunk) {
             w.key("result"); w.null_value();
             w.key("chunk");
@@ -3986,6 +4082,8 @@ Outcome Session::Impl::execute(const Checked& c, std::size_t index) {
         std::ostringstream t;
         t << "  plan: " << op_name(x.o->op) << " on " << x.branch << " (" << x.view << ")\n";
         for (const auto& line : x.trail) t << "  - " << line << "\n";
+        for (const auto& q : quantities) t << "  " << q.field << ": " << q.unit << " (" << q.direction << ")\n";
+        for (const auto& l : limitations) t << "  limitation: " << l << "\n";
         x.text.str(t.str() + x.text.str());
         x.out.variant = "explain";
     }
