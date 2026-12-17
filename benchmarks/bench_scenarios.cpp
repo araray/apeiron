@@ -405,10 +405,11 @@ std::vector<ScenarioReport> run_ingest(const IngestParams& p) {
                       static_cast<double>(total_bytes) / 1.0e6);
         row.metrics.push_back({"text-MB", mbuf});
         char buf[64];
-        std::snprintf(buf, sizeof(buf), "%.0f",
+        // Enough decimals that a small, slow run never prints as zero.
+        std::snprintf(buf, sizeof(buf), "%.1f",
                       static_cast<double>(result->chunks_created) / ingest_s);
         row.metrics.push_back({"chunks/s", buf});
-        std::snprintf(buf, sizeof(buf), "%.1f",
+        std::snprintf(buf, sizeof(buf), "%.3f",
                       static_cast<double>(total_bytes) / (1000.0 * 1000.0) /
                           ingest_s);
         row.metrics.push_back({"MB/s", buf});
