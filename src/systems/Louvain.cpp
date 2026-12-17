@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 
@@ -81,14 +82,29 @@ LGraph build_lgraph(const core::Graph& g) {
     lg.adj.assign(lg.n, {});
     lg.k.assign(lg.n, 0.0f);
 
+    // Symmetric projection (spec STR-01 needs a symmetric graph): the
+    // relation u–v weighs max(w(u→v), w(v→u)), a one-way relation its own
+    // weight, so reversing every arc changes nothing. A graph that is
+    // already symmetric keeps its adjacency, in its order.
+    const auto weight_of = [&g](uint32_t u, uint32_t v) -> std::optional<float> {
+        for (const auto& e : g.neighbors(u))
+            if (e.target == v) return e.weight;
+        return std::nullopt;
+    };
     std::vector<float> self(lg.n, 0.0f);
     for (uint32_t u = 0; u < lg.n; ++u) {
         for (const auto& e : g.neighbors(u)) {
             if (e.target == u) {
                 self[u] += e.weight;
-            } else {
-                lg.adj[u].push_back({e.target, e.weight});
-                lg.k[u] += e.weight;
+                continue;
+            }
+            const auto back = weight_of(e.target, u);
+            const float w = back ? std::max(e.weight, *back) : e.weight;
+            lg.adj[u].push_back({e.target, w});
+            lg.k[u] += w;
+            if (!back) {  // the mirror the graph does not hold
+                lg.adj[e.target].push_back({u, w});
+                lg.k[e.target] += w;
             }
         }
     }
@@ -275,15 +291,27 @@ LouvainResult louvain(const core::Graph& graph, const LouvainConfig& cfg) {
     res.community_ids.assign(n, 0u);
     std::iota(res.community_ids.begin(), res.community_ids.end(), 0u);
     res.num_communities = n;
-    if (n == 0) return res;
-    if (n == 1) { res.num_communities = 1; return res; }
+    if (n == 0) {
+        res.defined = false;
+        res.end = LouvainEnd::NoRelations;
+        return res;
+    }
 
     LGraph cur = build_lgraph(graph);
     if (cur.m2 <= 0.0f) {
-        // Edgeless graph: singleton communities, Q = 0.
+        // m = 0: singleton labels; modularity is undefined (spec STR-01).
         res.num_communities = n;
+        res.defined = false;
+        res.end = LouvainEnd::NoRelations;
         return res;
     }
+    res.singleton_modularity =
+        static_cast<float>(modularity(cur, compute_sigmas(cur, res.community_ids), cfg.resolution));
+    if (n == 1) {  // one row with a loop: one community
+        res.modularity = res.singleton_modularity;
+        return res;
+    }
+    bool pass_capped = false;
 
     // orig_to_cur[o] = current-level node holding original node o.
     std::vector<uint32_t> orig_to_cur(n);
@@ -301,17 +329,19 @@ LouvainResult louvain(const core::Graph& graph, const LouvainConfig& cfg) {
         // Phase 1: local moving on the current level.
         Sigmas s = compute_sigmas(cur, comm);
         double q = modularity(cur, s, cfg.resolution);
+        bool settled = false;
         for (uint32_t pass = 0; pass < cfg.max_iterations; ++pass) {
             if (meter.check_now()) {
                 res.stop_reason = meter.reason();
                 return res;  // singleton labels: not a result (see header)
             }
             const uint32_t moves = local_pass(cur, comm, s, rng, static_cast<float>(cfg.resolution));
-            if (moves == 0) break;
+            if (moves == 0) { settled = true; break; }
             const double q2 = modularity(cur, s, cfg.resolution);
-            if (q2 - q < static_cast<double>(cfg.convergence_theta)) break;
+            if (q2 - q < static_cast<double>(cfg.convergence_theta)) { settled = true; break; }
             q = q2;
         }
+        if (!settled) pass_capped = true;
 
         // Phase 2: aggregate and iterate, or stop. Whenever iteration stops
         // here, this level's partition must still be folded into the
@@ -323,6 +353,7 @@ LouvainResult louvain(const core::Graph& graph, const LouvainConfig& cfg) {
             for (uint32_t o = 0; o < n; ++o) {
                 orig_to_cur[o] = comm[orig_to_cur[o]];
             }
+            if (cur.n > 1) res.end = LouvainEnd::LevelCap;
             break;
         }
         LGraph next = aggregate(cur, comm, orig_to_cur);
@@ -348,6 +379,7 @@ LouvainResult louvain(const core::Graph& graph, const LouvainConfig& cfg) {
     LGraph base = build_lgraph(graph);
     Sigmas s = compute_sigmas(base, res.community_ids);
     res.modularity = static_cast<float>(modularity(base, s, cfg.resolution));
+    if (res.end == LouvainEnd::Converged && pass_capped) res.end = LouvainEnd::PassCap;
 
     return res;
 }

@@ -1576,18 +1576,42 @@ std::expected<void, Failure> Session::Impl::exec_community(Exec& x) {
         for (auto& l : labels)
             if (const auto it = dense.find(l); it != dense.end()) l = it->second;
     }
-    x.trail.push_back("Louvain, resolution " + util::json_number(cfg.resolution) + ", seed " + std::to_string(cfg.seed) + ": " + std::to_string(r.levels) +
-                      " level(s), modularity " + util::json_number(static_cast<double>(r.modularity)) + ", " +
-                      std::to_string(community_count) + " communities with a visible member");
+    systems::Partition part(x.g->num_nodes());
+    for (uint32_t n = 0; n < x.g->num_nodes() && n < labels.size(); ++n)
+        if (!x.masked.count(n)) part[n] = labels[n];
+    const uint64_t disconnected = systems::disconnected_communities(*x.g, part);
+    const char* end = r.end == systems::LouvainEnd::NoRelations ? "no_relations"
+                      : r.end == systems::LouvainEnd::LevelCap  ? "level_cap"
+                      : r.end == systems::LouvainEnd::PassCap   ? "pass_cap"
+                                                                : "converged";
+    if (!r.defined)
+        x.warnings.push_back("NO_RELATIONS: the graph has no relations, so modularity is undefined and every row is its own community");
+    if (disconnected > 0)
+        x.warnings.push_back("DISCONNECTED_COMMUNITIES: " + std::to_string(disconnected) +
+                    " communit" + (disconnected == 1 ? "y is" : "ies are") + " not connected within itself");
+    x.trail.push_back("Louvain on the symmetric projection (a relation weighs the larger of its two directions), "
+                      "resolution " + util::json_number(cfg.resolution) + ", seed " + std::to_string(cfg.seed) + ": " +
+                      std::to_string(r.levels) + " level(s), ended " + end + ", modularity " +
+                      (r.defined ? util::json_number(static_cast<double>(r.modularity)) : std::string("undefined")) +
+                      ", " + std::to_string(community_count) + " communities with a visible member");
     JsonWriter w;
     w.begin_object();
     w.key("kind"); w.value("communities");
     w.key("method"); w.value("louvain");
     w.key("seed"); w.value(cfg.seed);
+    w.key("objective"); w.value("modularity");
+    w.key("projection"); w.value("symmetric_max");
     w.key("resolution"); w.value(cfg.resolution);
-    w.key("modularity"); w.value(static_cast<double>(r.modularity));
+    w.key("modularity");
+    if (r.defined) w.value(static_cast<double>(r.modularity));
+    else w.null_value();
+    w.key("achieved_gain");
+    if (r.defined) w.value(static_cast<double>(r.modularity) - static_cast<double>(r.singleton_modularity));
+    else w.null_value();
     w.key("count"); w.value(community_count);
     w.key("levels"); w.value(r.levels);
+    w.key("end"); w.value(end);
+    w.key("disconnected"); w.value(disconnected);
     w.key("memberships");
     w.begin_array();
     uint64_t total = 0, listed = 0;
@@ -1608,7 +1632,8 @@ std::expected<void, Failure> Session::Impl::exec_community(Exec& x) {
     x.result = w.take();
     x.out.variant = "communities";
     x.out.labels = std::move(labels);
-    x.text << "  " << community_count << " communities, modularity " << util::json_number(static_cast<double>(r.modularity)) << "\n";
+    x.text << "  " << community_count << " communities, modularity "
+           << (r.defined ? util::json_number(static_cast<double>(r.modularity)) : std::string("undefined")) << "\n";
     return {};
 }
 
@@ -2703,7 +2728,7 @@ std::expected<void, Failure> Session::Impl::run_branch_op(Exec& x) {
                 systems::Partition p;
                 uint32_t count = 0;
                 uint64_t covered = 0, disconnected = 0;
-                double modularity = 0;
+                std::optional<double> modularity;
             };
             std::array<CommSide, 2> cs;
             const std::array<std::string, 2> sides{st.name, st.other};
@@ -2729,7 +2754,7 @@ std::expected<void, Failure> Session::Impl::run_branch_op(Exec& x) {
                     ++cs[i].covered;
                 }
                 cs[i].count = static_cast<uint32_t>(labels.size());
-                cs[i].modularity = static_cast<double>(lr.modularity);
+                if (lr.defined) cs[i].modularity = static_cast<double>(lr.modularity);
                 cs[i].disconnected = systems::disconnected_communities(**v, cs[i].p);
             }
             aligned = systems::align_communities(cs[0].p, cs[1].p,
@@ -2739,7 +2764,9 @@ std::expected<void, Failure> Session::Impl::run_branch_op(Exec& x) {
                 w.key("count"); w.value(c.count);
                 w.key("covered"); w.value(c.covered);
                 w.key("disconnected"); w.value(c.disconnected);
-                w.key("modularity"); w.value(c.modularity);
+                w.key("modularity");
+                if (c.modularity) w.value(*c.modularity);
+                else w.null_value();
                 w.end_object();
             };
             w.begin_object();

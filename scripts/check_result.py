@@ -95,6 +95,13 @@ def semantics(record):
         assert r["total"] == len(r["memberships"]) or record["status"] == "PARTIAL"
         if r["total"] == len(r["memberships"]):
             assert r["count"] == len(set(m["community"] for m in r["memberships"]))
+        # m = 0: undefined modularity and gain, singletons, said so.
+        assert (r["modularity"] is None) == (r["end"] == "no_relations") == (r["achieved_gain"] is None)
+        if r["modularity"] is None:
+            assert any(w.startswith("NO_RELATIONS") for w in record["warnings"])
+            assert r["count"] == r["total"]
+        assert r["disconnected"] <= r["count"]
+        assert (r["disconnected"] > 0) == any(w.startswith("DISCONNECTED_COMMUNITIES") for w in record["warnings"])
     elif kind == "mapper":
         ids = [c["id"] for c in r["clusters"]]
         assert ids == list(range(len(ids)))

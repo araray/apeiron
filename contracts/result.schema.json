@@ -631,7 +631,12 @@
         "count",
         "levels",
         "memberships",
-        "total"
+        "total",
+        "objective",
+        "projection",
+        "achieved_gain",
+        "end",
+        "disconnected"
       ],
       "properties": {
         "kind": {
@@ -645,18 +650,53 @@
           "type": "integer",
           "minimum": 0
         },
+        "objective": {
+          "const": "modularity"
+        },
+        "projection": {
+          "const": "symmetric_max"
+        },
         "resolution": {
           "type": "number",
           "exclusiveMinimum": 0
         },
         "modularity": {
-          "type": "number"
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "achieved_gain": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "count": {
           "type": "integer",
           "minimum": 0
         },
         "levels": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end": {
+          "enum": [
+            "converged",
+            "pass_cap",
+            "level_cap",
+            "no_relations"
+          ]
+        },
+        "disconnected": {
           "type": "integer",
           "minimum": 0
         },
@@ -2039,7 +2079,14 @@
                       "minimum": 0
                     },
                     "modularity": {
-                      "type": "number"
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     }
                   }
                 },
@@ -2066,7 +2113,14 @@
                       "minimum": 0
                     },
                     "modularity": {
-                      "type": "number"
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     }
                   }
                 },

@@ -78,14 +78,34 @@ struct LouvainConfig {
 
 // ---- Result -----------------------------------------------------------------
 
+/// Why the method ended (spec STR-01 "stop reason").
+enum class LouvainEnd : uint8_t {
+    Converged,    ///< No move or no gain above convergence_theta, no contraction left
+    PassCap,      ///< Some level used max_iterations passes and was still moving
+    LevelCap,     ///< max_iterations aggregation levels were used
+    NoRelations,  ///< m = 0: singleton labels, modularity undefined
+};
+
 /// Output of the Louvain method.
 struct LouvainResult {
     /// Community id per input node. Ids are densely renumbered by first
     /// appearance (community ids 0..num_communities-1).
     std::vector<uint32_t> community_ids;
 
-    /// Final modularity of the partition, computed on the original graph.
+    /// Final modularity Q_γ of the partition, computed on the original
+    /// graph's symmetric projection. Meaningless when !defined.
     float modularity = 0.0f;
+
+    /// False when the graph has no relations (m = 0): the modularity is
+    /// undefined and the labels are singletons (spec STR-01).
+    bool defined = true;
+
+    /// Q_γ of the starting singleton partition; the achieved gain is
+    /// modularity − singleton_modularity.
+    float singleton_modularity = 0.0f;
+
+    /// How the run ended (when not stopped by control).
+    LouvainEnd end = LouvainEnd::Converged;
 
     /// Number of distinct communities.
     uint32_t num_communities = 0;
@@ -105,8 +125,13 @@ struct LouvainResult {
 /// @param config Algorithm parameters.
 /// @returns     Community ids, modularity, community count, level count.
 ///
+/// The graph is read through a symmetric projection: the relation u–v
+/// weighs max(w(u→v), w(v→u)), so a one-way relation counts at its weight
+/// and reversing every arc gives the same partition.
+///
 /// Degenerate inputs: an empty graph yields an empty result; a graph with
-/// no edges (m2 == 0) yields singleton communities with Q = 0.
+/// no edges (m2 == 0) yields singleton communities, defined = false and
+/// end = NoRelations.
 [[nodiscard]] LouvainResult louvain(
     const core::Graph& graph,
     const LouvainConfig& config = {});
