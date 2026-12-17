@@ -393,7 +393,7 @@ TEST(Cql2, SelectFieldsAndFunctionsArePerTable) {
 
 TEST(Cql2, UnimplementedCapabilitiesAreRefusedBeforeDispatch) {
     for (const char* q : {"SEARCH \"a\" filter=recent",
-                          "COMMUNITY resolution=1.5", "CONSISTENCY mode=coordinates",
+                          "CONSISTENCY mode=coordinates",
                           "NEAREST 1 rerank=approved"}) {
         const auto d = fails(q);
         EXPECT_EQ(d.code, "UNSUPPORTED") << q;
@@ -402,7 +402,7 @@ TEST(Cql2, UnimplementedCapabilitiesAreRefusedBeforeDispatch) {
     }
     EXPECT_EQ(fails("CONSISTENCY maps=m").code, "WRONG_MODE");
     // Nothing in a script runs when a later statement is unsupported.
-    const auto d = fails("STATS; COMMUNITY resolution=1.5", true);
+    const auto d = fails("STATS; CONSISTENCY mode=coordinates", true);
     EXPECT_EQ(d.statement, 1u);
 }
 

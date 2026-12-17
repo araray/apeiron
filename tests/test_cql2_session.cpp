@@ -1381,3 +1381,17 @@ TEST_F(Cql2Ring, LandmarksAreAnExplicitSelectionWithItsCoverage) {
     EXPECT_EQ(count(last(r).json, "\"death\":null"), 2u) << last(r).json;
     expect_contract(jsons(r));
 }
+
+TEST_F(Cql2Ring, CommunityResolutionIsAppliedAndReported) {
+    Session q(*s_, options());
+    const auto r = ok(q, "COMMUNITY resolution=0.01; COMMUNITY; COMMUNITY resolution=4");
+    const std::string low = r.outcomes[0].json;
+    EXPECT_TRUE(has(low, "\"resolution\":0.01,")) << low;
+    EXPECT_NEAR(std::stod(low.substr(low.find("\"modularity\":") + 13)), 0.99, 1e-6) << low;  // 1 − γ
+    EXPECT_TRUE(has(r.outcomes[0].json, "\"count\":1,")) << r.outcomes[0].json;
+    EXPECT_TRUE(has(r.outcomes[1].json, "\"seed\":42,\"resolution\":1,")) << r.outcomes[1].json;
+    const auto n = [](const std::string& j) { return std::stoi(j.substr(j.find("\"count\":") + 8)); };
+    EXPECT_GT(n(r.outcomes[2].json), n(r.outcomes[1].json));
+    EXPECT_EQ(last(q.run("COMMUNITY resolution=0", false)).code, "RANGE");
+    expect_contract(jsons(r));
+}

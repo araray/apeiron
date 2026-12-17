@@ -170,3 +170,35 @@ TEST(LouvainCommunityTest, EmptyAndSingletonGraphs) {
     EXPECT_FLOAT_EQ(edgeless.modularity, 0.0f);
     EXPECT_EQ(edgeless.levels, 0u);
 }
+
+// ---- Resolution γ (spec STR-01) ---------------------------------------------
+
+namespace {
+/// Two 5-cliques joined by one bridge.
+Graph bridged_cliques() {
+    Graph g(10);
+    for (uint32_t c = 0; c < 2; ++c)
+        for (uint32_t i = 0; i < 5; ++i)
+            for (uint32_t j = i + 1; j < 5; ++j) g.add_edge(c * 5 + i, c * 5 + j);
+    g.add_edge(4, 5);
+    return g;
+}
+}  // namespace
+
+TEST(LouvainResolution, LowMergesHighSplitsAndTheScoreUsesGamma) {
+    const Graph g = bridged_cliques();
+    LouvainConfig cfg;
+    cfg.seed = 7;
+    const auto one = louvain(g, cfg);
+    EXPECT_EQ(one.num_communities, 2u);
+    // Q at γ=1 for the two cliques: m=21, each side has 10 internal edges
+    // and degree total 21: 2·(20/42 − (21/42)²) = 0.452381.
+    EXPECT_NEAR(one.modularity, 2.0 * (20.0 / 42.0 - 0.25), 1e-6);
+    cfg.resolution = 0.01;
+    const auto low = louvain(g, cfg);
+    EXPECT_EQ(low.num_communities, 1u);
+    EXPECT_NEAR(low.modularity, 1.0 - 0.01, 1e-6);  // all edges inside: 1 − γ
+    cfg.resolution = 3.0;
+    const auto high = louvain(g, cfg);
+    EXPECT_GT(high.num_communities, 2u);
+}
