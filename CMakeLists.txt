@@ -616,6 +616,7 @@ if(BUILD_TESTING)
         tests/test_store_states.cpp
         tests/test_projection_cache.cpp
         tests/test_format_v2.cpp
+        tests/test_export_v2.cpp
         tests/test_deleted_hits.cpp
         tests/test_link_bounds.cpp
         tests/test_cql_contract.cpp

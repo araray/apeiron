@@ -22,6 +22,7 @@
 #include <fstream>
 #include <limits>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -492,3 +493,164 @@ TEST(FormatV2, TheVerifyCommandReportsLazyAndFullResults) {
     EXPECT_EQ(apeiron::test::run_aprn("verify").first, 1);
 }
 #endif
+
+// ---- Sealing writer (S3: "then add the sealing writer") -------------------------------
+//
+// The writer's image is read back with this file's own decoding (get64 and
+// the section table the verifier reports), not with the writer's code.
+
+namespace {
+
+uint64_t get64(const std::vector<std::byte>& b, std::size_t at) {
+    uint64_t v = 0;
+    for (std::size_t i = 0; i < 8; ++i) v |= std::to_integer<uint64_t>(b[at + i]) << (8 * i);
+    return v;
+}
+
+core::Sha256::Digest digest_of_byte(uint8_t first) {
+    core::Sha256::Digest d{};
+    d[0] = first;
+    return d;
+}
+
+v2::WriteSnapshot small_snapshot() {
+    v2::WriteSnapshot s;
+    s.generation = 3;
+    // Input order is not digest order; passage 1 has no text.
+    s.passages = {
+        {digest_of_byte(9), digest_of_byte(1), std::string("third"), 0},
+        {digest_of_byte(2), digest_of_byte(1), std::nullopt, v2::kAbsent},
+        {digest_of_byte(5), digest_of_byte(7), std::string("second"), 1},
+        {digest_of_byte(5), digest_of_byte(3), std::string("second"), 2},  // same sentence, earlier revision
+    };
+    s.sources = {R"({"b":1, "a":"x"})", R"({"n":2})", R"({"n":3})"};
+    v2::WriteProfile p;
+    p.id = "fixture";
+    p.dimension = 2;
+    p.metric = "cosine";
+    p.normalization = "l2";
+    p.vectors = {1, 0, 0, 1, 0.6f, 0.8f};
+    p.row_map = {2, v2::kAbsent, 0, 1};
+    s.profiles.push_back(p);
+    s.extra_json = R"({"build":{"from":"fixture"}})";
+    return s;
+}
+
+struct ReadBack {
+    v2::Verification v;
+    const std::vector<std::byte>* image;
+    const v2::Entry& section(uint64_t id) const {
+        for (const auto& e : v.entries)
+            if (e.section_id == id) return e;
+        throw std::runtime_error("no section " + std::to_string(id));
+    }
+    std::string text(uint64_t id) const {
+        const auto& e = section(id);
+        return {reinterpret_cast<const char*>(image->data() + e.offset), static_cast<std::size_t>(e.stored_bytes)};
+    }
+};
+
+} // namespace
+
+TEST(FormatV2Writer, ASealedImageReadsBackInDigestOrderWithItsRowMapsFollowing) {
+    const auto image = v2::encode(small_snapshot());
+    ASSERT_TRUE(image.has_value()) << image.error();
+    ReadBack rb{v2::verify(*image, v2::Level::Full), &*image};
+    ASSERT_TRUE(rb.v.ok) << v2::verification_json(rb.v, "image");
+    EXPECT_EQ(rb.v.header.generation, 3u);
+    EXPECT_EQ(rb.v.checked, (std::vector<uint64_t>{1, 2, 3, 4, 5, 6}));
+
+    // Manifest: canonical, the extra member kept, the profile described.
+    EXPECT_EQ(rb.text(1),
+              R"({"build":{"from":"fixture"},"format":"aprn/2.0","passages":{"rows":4,"section":2},)"
+              R"("profiles":[{"dimension":2,"id":"fixture","metric":"cosine","normalization":"l2","role":"passage",)"
+              R"("row_map":{"section":6},"vectors":{"rows":3,"section":5}}],)"
+              R"("sources":{"rows":3,"schema":"aprn.evidence/1","section":4},"text":{"section":3}})");
+    EXPECT_EQ(rb.text(4), "{\"a\":\"x\",\"b\":1}\n{\"n\":2}\n{\"n\":3}\n");
+
+    // Rows: digest 2 (absent), 5 rev 3, 5 rev 7, 9.
+    const auto& pe = rb.section(2);
+    const std::string text = rb.text(3);
+    const auto row = [&](std::size_t r, std::size_t field) { return get64(*image, pe.offset + r * 96 + field); };
+    const std::vector<uint8_t> digests{2, 5, 5, 9}, revisions{1, 3, 7, 1};
+    const std::vector<std::string> texts{"", "second", "second", "third"};
+    const std::vector<uint64_t> sources{v2::kAbsent, 2, 1, 0}, vector_rows{v2::kAbsent, 1, 0, 2};
+    for (std::size_t r = 0; r < 4; ++r) {
+        SCOPED_TRACE(r);
+        EXPECT_EQ(std::to_integer<uint8_t>((*image)[pe.offset + r * 96]), digests[r]);
+        EXPECT_EQ(std::to_integer<uint8_t>((*image)[pe.offset + r * 96 + 32]), revisions[r]);
+        if (r == 0) {
+            EXPECT_EQ(row(r, 64), v2::kAbsent);
+            EXPECT_EQ(row(r, 72), 0u);
+            EXPECT_EQ(row(r, 88), 1u);
+        } else {
+            EXPECT_EQ(text.substr(row(r, 64), row(r, 72)), texts[r]);
+            EXPECT_EQ(row(r, 88), 0u);
+        }
+        EXPECT_EQ(row(r, 80), sources[r]);
+        EXPECT_EQ(get64(*image, rb.section(6).offset + 8 * r), vector_rows[r]);
+    }
+
+    // Deterministic: the same snapshot gives the same bytes.
+    EXPECT_EQ(*v2::encode(small_snapshot()), *image);
+}
+
+TEST(FormatV2Writer, InputsTheReaderWouldRejectAreRefusedBeforeAnyByteIsWritten) {
+    const auto refused = [](auto change, const std::string& text) {
+        auto s = small_snapshot();
+        change(s);
+        const auto r = v2::encode(s);
+        if (r.has_value()) return ::testing::AssertionFailure() << "encoded; expected: " << text;
+        if (r.error().find(text) == std::string::npos)
+            return ::testing::AssertionFailure() << "'" << r.error() << "' lacks '" << text << "'";
+        return ::testing::AssertionSuccess();
+    };
+    EXPECT_TRUE(refused([](auto& s) { s.extra_json = R"({"profiles":[]})"; }, "'profiles' is reserved"));
+    EXPECT_TRUE(refused([](auto& s) { s.extra_json = "[1]"; }, "not a JSON object"));
+    EXPECT_TRUE(refused([](auto& s) { s.extra_json = "{"; }, "extra manifest members are not JSON"));
+    EXPECT_TRUE(refused([](auto& s) { s.sources[1] = "nope"; }, "source record 1 is not JSON"));
+    EXPECT_TRUE(refused([](auto& s) { s.sources[1] = "7"; }, "source record 1 is not a JSON object"));
+    EXPECT_TRUE(refused([](auto& s) { s.passages[0].source = 3; }, "passage 0 names source record 3 of 3"));
+    EXPECT_TRUE(refused([](auto& s) { s.profiles[0].row_map.pop_back(); }, "maps 3 of 4 passages"));
+    EXPECT_TRUE(refused([](auto& s) { s.profiles[0].vectors.pop_back(); }, "not whole rows of 2"));
+    EXPECT_TRUE(refused([](auto& s) { s.profiles[0].dimension = 0; }, "dimension 0"));
+    // What only the proof catches.
+    EXPECT_TRUE(refused([](auto& s) { s.profiles[0].vectors[1] = std::numeric_limits<float>::infinity(); },
+                        "does not verify: section 5 (vectors): vector row 0 holds a non-finite value"));
+    EXPECT_TRUE(refused([](auto& s) { s.profiles[0].row_map[2] = 1; }, "resolves to more than one passage"));
+    EXPECT_TRUE(refused([](auto& s) { s.profiles[0].metric = "hamming"; }, "has no known metric"));
+    EXPECT_TRUE(refused([](auto& s) { s.passages[2].text = std::string("\xc3("); }, "text is not valid UTF-8"));
+}
+
+TEST(FormatV2Writer, PublishingIsWholeAndNeverReplacesAFile) {
+    TempFile slot{".aprn"};
+    const auto path = slot.path();
+    std::filesystem::remove(path);
+    auto written = v2::write_sealed(path, small_snapshot());
+    ASSERT_TRUE(written.has_value()) << written.error();
+    EXPECT_EQ(written->passages, 4u);
+    EXPECT_EQ(written->sections, 6u);
+    EXPECT_EQ(written->bytes, std::filesystem::file_size(path));
+    const auto v = v2::verify_file(path, v2::Level::Full);
+    EXPECT_TRUE(v.ok);
+    EXPECT_EQ(written->manifest_sha, v.header.manifest_sha);
+
+    // A second write is refused and the file is untouched.
+    auto other = small_snapshot();
+    other.generation = 4;
+    const auto again = v2::write_sealed(path, other);
+    ASSERT_FALSE(again.has_value());
+    EXPECT_NE(again.error().find("already exists"), std::string::npos) << again.error();
+    EXPECT_EQ(v2::verify_file(path, v2::Level::Lazy).header.generation, 3u);
+
+    // A refused encoding publishes nothing.
+    TempFile slot2{".aprn"};
+    std::filesystem::remove(slot2.path());
+    auto bad = small_snapshot();
+    bad.profiles[0].row_map[2] = 1;
+    EXPECT_FALSE(v2::write_sealed(slot2.path(), bad).has_value());
+    EXPECT_FALSE(std::filesystem::exists(slot2.path()));
+    for (const auto& entry : std::filesystem::directory_iterator(slot2.path().parent_path()))
+        EXPECT_EQ(entry.path().string().find(slot2.path().filename().string() + ".tmp"), std::string::npos)
+            << entry.path();
+}
