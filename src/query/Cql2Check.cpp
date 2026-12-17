@@ -238,6 +238,8 @@ std::vector<StatementSpec> build_registry() {
     }
     add("SAVE", "SAVE name AS string", "saved", "file", {},
         "Write a named result or a branch's experiment record to a granted destination.");
+    add("RESTORE", "RESTORE name FROM string", "restored", "branch", {},
+        "Reopen a saved experiment record as a new branch, on the baseline it was saved from.");
     add("UNDO", "UNDO", "branch", "branch", {}, "Step the active branch back.");
     add("REDO", "REDO", "branch", "branch", {}, "Step it forward again.");
     return r;
@@ -850,6 +852,26 @@ CheckResult check(std::string_view text, bool script_mode, const Environment& en
                         return fail(diag("TYPE", "plan", ref->second.text + " is a " + r->second +
                                                              " result, not " + want, ref->second.span, want));
                 }
+                break;
+            }
+            case Kind::Restore: {
+                if (s.name == "base")
+                    return fail(diag("RESERVED_NAME", "plan", "base is the baseline's name", s.name_span));
+                if (!valid_branch(s.name))
+                    return fail(diag("RANGE", "plan", "a branch name has at most 64 characters", s.name_span));
+                if (env.branches.count(s.name))
+                    return fail(diag("NAME_IN_USE", "plan", "branch " + s.name + " exists", s.name_span, {},
+                                     "DISCARD it first or choose another name"));
+                if (!env.save_root)
+                    return fail(diag("CAPABILITY", "plan", "no directory is granted for RESTORE", s.text_span, {},
+                                     "grant a directory (aprn: --output-dir DIR)"));
+                std::string why;
+                const auto src = save_destination(s.text, *env.save_root, why);
+                if (!src) return fail(diag("CAPABILITY", "plan", why, s.text_span));
+                std::error_code ec;
+                if (!std::filesystem::is_regular_file(*src, ec) && !destinations.count(*src))
+                    return fail(diag("NOT_FOUND", "plan", src->string() + " does not exist", s.text_span));
+                env.branches.insert(s.name);
                 break;
             }
             case Kind::Save: {

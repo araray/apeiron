@@ -34,6 +34,14 @@
 //            removed by logical key and disposition, counts, and with a
 //            reference pair the shortest routes and their source coverage
 //   save     writes the experiment record of a branch to a new file
+//   restore  reopens a saved record as a new branch (S3 durable experiments):
+//            on the baseline it was saved from, the recorded operations are
+//            rebuilt, every operation digest and the head are recomputed
+//            and must equal the record's, and the source witnesses the
+//            operations touched are listed. On another baseline, or from a
+//            record without replay fields, it is refused as
+//            replay_unavailable, naming the missing prerequisites (the
+//            record stays readable for inspection: read_experiment)
 //   discard  drops a branch; the active branch falls back to base
 //
 // `base` is reserved and read-only. A no-op apply or exclude records no
@@ -73,6 +81,9 @@ namespace apeiron::systems {
 
 inline constexpr std::string_view kBaseBranch = "base";
 inline constexpr std::string_view kExperimentFormat = "aprn/experiment/1";
+/// Marks a record that carries everything a replay needs (incarnations,
+/// witness paths, relation weights and lengths).
+inline constexpr std::string_view kExperimentReplay = "aprn/experiment-replay/1";
 
 struct BranchError {
     /// unknown_branch, branch_exists, invalid_name, immutable_baseline,
@@ -225,6 +236,42 @@ struct CompareReport {
     std::string conditional_reason;
 };
 
+/// A saved record, read back (read_experiment): inspection without a session.
+struct ExperimentFile {
+    std::string digest;        ///< sha256 of the file's bytes (the record's identity)
+    std::string branch;
+    std::string head;
+    std::string baseline_head;
+    std::string arena;
+    std::string projection;
+    uint64_t    generation = 0;
+    std::string lineage;
+    std::string profile;
+    uint64_t    operations = 0;
+    bool        replayable = false;  ///< Carries the replay fields (records since S3)
+    std::string text;              ///< The record itself
+};
+
+/// Read and check a saved record (format, required members); the error is
+/// an invalid_record or io BranchError.
+[[nodiscard]] std::expected<ExperimentFile, BranchError> read_experiment(const std::filesystem::path& path);
+
+/// A row an experiment's operations touched, with its lineage passage key.
+struct SourceWitness {
+    EntityId entity = kInvalidEntity;
+    std::string passage;              ///< Lineage passage key; empty when unrecorded
+    std::vector<std::string> roles;   ///< linked, witness, masked, unlinked, recomputed (sorted)
+};
+
+struct RestoreReport {
+    std::string name;
+    std::string branch;               ///< The branch the record was saved from
+    std::string head;
+    std::string digest;               ///< The record's digest
+    uint64_t operations = 0;
+    std::vector<SourceWitness> witnesses;  ///< Ascending entity
+};
+
 struct SaveReport {
     std::filesystem::path path;
     std::string digest;     ///< sha256 of the record as written
@@ -291,6 +338,10 @@ public:
                                                 const std::filesystem::path& path) const;
     /// The record as JSON, without writing it.
     [[nodiscard]] BranchResult<std::string> record_json(std::string_view name) const;
+    /// Reopen a saved record as the new branch `name` (see restore above).
+    [[nodiscard]] BranchResult<RestoreReport> restore(std::string_view name, const ExperimentFile& record);
+    /// The source witnesses of a branch's operations.
+    [[nodiscard]] BranchResult<std::vector<SourceWitness>> witnesses(std::string_view name) const;
 
     /// Re-pin the baseline when the session's committed evidence changed.
     /// Returns true when it did. Existing branches keep their pinned copy.

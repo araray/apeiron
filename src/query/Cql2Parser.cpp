@@ -493,6 +493,12 @@ private:
             std::tie(s.name, s.name_span) = name("a named result or branch");
             expect_word("AS");
             std::tie(s.text, s.text_span) = string("the destination");
+        } else if (head == "restore") {
+            ++pos_;
+            s.kind = Kind::Restore;
+            std::tie(s.name, s.name_span) = name("a branch name", true);
+            expect_word("FROM");
+            std::tie(s.text, s.text_span) = string("the saved record");
         } else if (head == "undo" || head == "redo") {
             ++pos_;
             s.kind = head == "undo" ? Kind::Undo : Kind::Redo;
@@ -758,6 +764,7 @@ const char* kind_name(Kind k) noexcept {
         case Kind::Exclude: return "EXCLUDE";
         case Kind::Compare: return "COMPARE";
         case Kind::Save: return "SAVE";
+        case Kind::Restore: return "RESTORE";
         case Kind::Undo: return "UNDO";
         case Kind::Redo: return "REDO";
     }
@@ -861,6 +868,7 @@ std::string normalize(const Statement& s) {
         }
         case Kind::Compare: out = "COMPARE " + s.name + " WITH " + s.other; options_text(out, s.options); break;
         case Kind::Save: out = "SAVE " + s.name + " AS " + util::json_quote(s.text); break;
+        case Kind::Restore: out = "RESTORE " + s.name + " FROM " + util::json_quote(s.text); break;
         case Kind::Undo: out = "UNDO"; break;
         case Kind::Redo: out = "REDO"; break;
     }

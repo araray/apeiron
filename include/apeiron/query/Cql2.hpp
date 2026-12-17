@@ -134,7 +134,7 @@ struct Operation {
 };
 
 enum class Kind : uint8_t {
-    Query, Explain, Fork, Use, Discard, Apply, Exclude, Compare, Save, Undo, Redo
+    Query, Explain, Fork, Use, Discard, Apply, Exclude, Compare, Save, Restore, Undo, Redo
 };
 const char* kind_name(Kind k) noexcept;
 

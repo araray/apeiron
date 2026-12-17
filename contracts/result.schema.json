@@ -94,6 +94,9 @@
         },
         {
           "$ref": "#/$defs/saved"
+        },
+        {
+          "$ref": "#/$defs/restored"
         }
       ]
     }
@@ -2260,6 +2263,91 @@
         "bytes": {
           "type": "integer",
           "minimum": 0
+        }
+      }
+    },
+    "restored": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "branch",
+        "saved_branch",
+        "path",
+        "digest",
+        "head",
+        "operations",
+        "active",
+        "witnesses"
+      ],
+      "properties": {
+        "kind": {
+          "const": "restored"
+        },
+        "branch": {
+          "type": "string",
+          "minLength": 1
+        },
+        "saved_branch": {
+          "type": "string",
+          "minLength": 1
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "head": {
+          "type": "string",
+          "pattern": "^snapshot:[0-9a-f]{64}$"
+        },
+        "operations": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "active": {
+          "type": "string",
+          "minLength": 1
+        },
+        "witnesses": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "entity",
+              "passage",
+              "roles"
+            ],
+            "properties": {
+              "entity": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "passage": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "roles": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "enum": [
+                    "linked",
+                    "witness",
+                    "masked",
+                    "unlinked",
+                    "recomputed"
+                  ]
+                }
+              }
+            }
+          }
         }
       }
     }

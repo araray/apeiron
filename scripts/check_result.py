@@ -196,6 +196,11 @@ def semantics(record):
         assert r["conditional"] == (r["conditional_reason"] is not None)
     elif kind == "saved":
         assert r["bytes"] > 0
+    elif kind == "restored":
+        entities = [w["entity"] for w in r["witnesses"]]
+        assert entities == sorted(set(entities))
+        for w in r["witnesses"]:
+            assert w["roles"] == sorted(set(w["roles"]))
     elif kind == "error":
         assert (r["begin"] is None) == (r["end"] is None)
         assert r["begin"] is None or r["begin"] <= r["end"]

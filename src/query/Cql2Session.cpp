@@ -2825,6 +2825,47 @@ std::expected<void, Failure> Session::Impl::run_branch_op(Exec& x) {
         if (conditional) x.warnings.push_back("CONDITIONAL: " + (conditional_reason.empty() ? std::string("conditional") : conditional_reason));
         break;
     }
+    case Kind::Restore: {
+        x.out.variant = "restored";
+        std::string why;
+        const auto src = opt.save_root ? save_destination(st.text, *opt.save_root, why) : std::nullopt;
+        if (!src) return std::unexpected(fail("CAPABILITY", why.empty() ? "no directory is granted" : why, st.text_span, "plan"));
+        auto record = systems::read_experiment(*src);
+        if (!record) return std::unexpected(branch_failure(record.error(), st.text_span));
+        auto r = exp->restore(st.name, *record);
+        if (!r) return std::unexpected(branch_failure(r.error(), st.text_span));
+        w.key("kind"); w.value("restored");
+        w.key("branch"); w.value(r->name);
+        w.key("saved_branch"); w.value(r->branch);
+        w.key("path"); w.value(src->string());
+        w.key("digest"); w.value("sha256:" + r->digest);
+        w.key("head"); w.value("snapshot:" + r->head);
+        w.key("operations"); w.value(r->operations);
+        w.key("active"); w.value(exp->active());
+        w.key("witnesses");
+        w.begin_array();
+        for (const auto& wt : r->witnesses) {
+            w.begin_object();
+            w.key("entity"); w.value(static_cast<uint64_t>(wt.entity));
+            w.key("passage");
+            if (wt.passage.empty()) w.null_value(); else w.value(wt.passage);
+            w.key("roles");
+            w.begin_array();
+            for (const auto& role : wt.roles) w.value(role);
+            w.end_array();
+            w.end_object();
+        }
+        w.end_array();
+        x.text << "  restored " << r->name << " from " << src->filename().string() << " (" << r->operations
+               << " operations, head " << r->head.substr(0, 16) << ", " << r->witnesses.size()
+               << " source witnesses)\n";
+        for (const auto& wt : r->witnesses) {
+            x.text << "    " << wt.entity << " " << (wt.passage.empty() ? std::string("-") : wt.passage.substr(0, 16));
+            for (const auto& role : wt.roles) x.text << " " << role;
+            x.text << "\n";
+        }
+        break;
+    }
     case Kind::Save: {
         x.out.variant = "saved";
         std::string why;

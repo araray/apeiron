@@ -13,7 +13,12 @@
 #include "apeiron/systems/Lineage.hpp"
 #include "apeiron/util/Json.hpp"
 
+#include <confy/Value.hpp>
+
 #include <algorithm>
+#include <fstream>
+#include <iterator>
+#include <map>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
@@ -1044,6 +1049,7 @@ BranchResult<std::string> Experiment::record_json(std::string_view name) const {
     util::JsonWriter w;
     w.begin_object();
     w.key("format");  w.value(kExperimentFormat);
+    w.key("replay");  w.value(kExperimentReplay);
     w.key("branch");  w.value(b->name);
     w.key("head");    w.value(v->head);
     w.key("complete"); w.value(true);
@@ -1091,6 +1097,8 @@ BranchResult<std::string> Experiment::record_json(std::string_view name) const {
         w.key("b"); w.value(static_cast<uint64_t>(base.graph->node_entity(r.v)));
         w.key("type"); w.value(type_name(r.type));
         w.key("symmetric"); w.value(r.symmetric);
+        w.key("weight"); w.value(static_cast<double>(r.weight));
+        w.key("length"); w.value(static_cast<double>(r.length));
         w.end_object();
     };
     w.key("operations");
@@ -1116,7 +1124,22 @@ BranchResult<std::string> Experiment::record_json(std::string_view name) const {
                 w.key("proposal"); w.value(l.proposal);
                 w.key("a"); w.value(static_cast<uint64_t>(l.a.entity));
                 w.key("b"); w.value(static_cast<uint64_t>(l.b.entity));
+                w.key("a_inc"); w.value(static_cast<uint64_t>(l.a.inc));
+                w.key("b_inc"); w.value(static_cast<uint64_t>(l.b.inc));
                 w.key("score"); w.value(l.score);
+                w.key("witnesses");
+                w.begin_array();
+                for (const auto& path : l.witnesses) {
+                    w.begin_array();
+                    for (const auto& r : path) {
+                        w.begin_object();
+                        w.key("entity"); w.value(static_cast<uint64_t>(r.entity));
+                        w.key("inc"); w.value(static_cast<uint64_t>(r.inc));
+                        w.end_object();
+                    }
+                    w.end_array();
+                }
+                w.end_array();
                 w.key("roots");
                 w.begin_array();
                 for (const auto& root : l.roots) w.value(root);
@@ -1203,6 +1226,238 @@ BranchResult<SaveReport> Experiment::save(std::string_view name,
     }
     return SaveReport{.path = path, .digest = core::to_hex(core::Sha256::of(text)),
                       .head = *head(name)};
+}
+
+
+// ---- Durable experiments (S3) ------------------------------------------------------
+
+namespace {
+
+std::optional<core::EdgeType> parse_edge_type(std::string_view n) {
+    for (const auto t : {core::EdgeType::Original, core::EdgeType::HNSW, core::EdgeType::Hallucinated,
+                         core::EdgeType::Physarum, core::EdgeType::Manual})
+        if (type_name(t) == n) return t;
+    return std::nullopt;
+}
+
+}  // namespace
+
+std::expected<ExperimentFile, BranchError> read_experiment(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return std::unexpected(err("io", "cannot read " + path.string()));
+    ExperimentFile f;
+    f.text.assign(std::istreambuf_iterator<char>(in), {});
+    f.digest = core::to_hex(core::Sha256::of(f.text));
+    try {
+        const auto v = confy::Value::parse(f.text);
+        if (!v.is_object() || v.value("format", std::string()) != kExperimentFormat)
+            return std::unexpected(err("invalid_record", path.string() + " is not an " +
+                                                         std::string(kExperimentFormat) + " record"));
+        f.branch = v.at("branch").get<std::string>();
+        f.head = v.at("head").get<std::string>();
+        const auto& b = v.at("baseline");
+        f.baseline_head = b.at("head").get<std::string>();
+        f.arena = b.value("arena", std::string());
+        f.projection = b.value("projection", std::string());
+        f.generation = b.value("generation", uint64_t{0});
+        f.lineage = b.value("lineage", std::string());
+        f.profile = b.value("profile", std::string());
+        f.operations = v.at("operations").size();
+        f.replayable = v.value("replay", std::string()) == kExperimentReplay;
+    } catch (const std::exception& ex) {
+        return std::unexpected(err("invalid_record", path.string() + " is not a readable record: " + ex.what()));
+    }
+    return f;
+}
+
+BranchResult<std::vector<SourceWitness>> Experiment::witnesses(std::string_view name) const {
+    const Branch* b = find(name);
+    if (!b) return std::unexpected(err("unknown_branch", "no branch '" + std::string(name) + "'"));
+    const Baseline& base = *b->base;
+    std::map<EntityId, std::set<std::string>> roles;
+    const auto node_entity = [&](uint32_t n) { return base.graph->node_entity(n); };
+    for (const auto* op : view_ops(*b)) {
+        for (const auto& l : op->added) {
+            roles[l.a.entity].insert("linked");
+            roles[l.b.entity].insert("linked");
+            for (const auto& path : l.witnesses)
+                for (const auto& r : path) roles[r.entity].insert("witness");
+        }
+        for (const auto n : op->rows_masked) roles[node_entity(n)].insert("masked");
+        for (const auto& r : op->removed) {
+            roles[node_entity(r.u)].insert("unlinked");
+            roles[node_entity(r.v)].insert("unlinked");
+        }
+        for (const auto& r : op->recomputed) {
+            roles[node_entity(r.u)].insert("recomputed");
+            roles[node_entity(r.v)].insert("recomputed");
+        }
+    }
+    std::unordered_map<EntityId, std::string> key_of;
+    for (const auto& [key, e] : base.passage) key_of.emplace(e, key);
+    std::vector<SourceWitness> out;
+    for (const auto& [e, rs] : roles) {
+        SourceWitness w;
+        w.entity = e;
+        if (const auto it = key_of.find(e); it != key_of.end()) w.passage = it->second;
+        w.roles.assign(rs.begin(), rs.end());
+        out.push_back(std::move(w));
+    }
+    return out;
+}
+
+BranchResult<RestoreReport> Experiment::restore(std::string_view name, const ExperimentFile& record) {
+    if (name == kBaseBranch)
+        return std::unexpected(err("invalid_name", "'base' is reserved for the baseline"));
+    if (!valid_name(name))
+        return std::unexpected(err("invalid_name", "a branch name is a letter or _ followed by "
+                                                   "letters, digits or _, at most 64"));
+    if (find(name)) return std::unexpected(err("branch_exists", "branch '" + std::string(name) +
+                                                                "' exists; DISCARD it first"));
+    const Baseline& base = *base_;
+    if (record.baseline_head != base.head) {
+        // Name what differs: the prerequisites a replay would need.
+        std::vector<std::string> missing;
+        if (record.arena != base.arena_id) missing.push_back("arena " + record.arena);
+        if (record.projection != base.projection) missing.push_back("projection " + record.projection);
+        if (record.generation != base.generation)
+            missing.push_back("generation " + std::to_string(record.generation));
+        if (record.lineage != base.lineage_digest) missing.push_back("lineage " + record.lineage);
+        if (record.profile != base.profile) missing.push_back("profile " + record.profile);
+        std::string why = "the record was saved on baseline " + record.baseline_head + ", this session pins " +
+                          base.head + "; re-execution is unavailable";
+        if (!missing.empty()) {
+            why += " (missing:";
+            for (const auto& m : missing) why += " " + m + ";";
+            why.back() = ')';
+        }
+        return std::unexpected(err("replay_unavailable", why));
+    }
+    if (!record.replayable)
+        return std::unexpected(err("replay_unavailable", "the record predates the replay fields (" +
+                                                             std::string(kExperimentReplay) +
+                                                             "); it can be inspected, not re-executed"));
+    const auto node = [&](uint64_t e, std::optional<uint64_t> inc) -> std::optional<uint32_t> {
+        const auto it = base.node_of.find(static_cast<EntityId>(e));
+        if (it == base.node_of.end()) return std::nullopt;
+        if (inc) {
+            const auto i = base.inc.find(static_cast<EntityId>(e));
+            if (i == base.inc.end() || i->second != *inc) return std::nullopt;
+        }
+        return it->second;
+    };
+    const auto mismatch = [](std::string what) { return std::unexpected(err("record_mismatch", std::move(what))); };
+
+    std::vector<BranchOp> ops;
+    try {
+        const auto v = confy::Value::parse(record.text);
+        const auto relation = [&](const confy::Value& r, ViewRelation& out) {
+            const auto u = node(r.at("a").get<uint64_t>(), std::nullopt);
+            const auto w = node(r.at("b").get<uint64_t>(), std::nullopt);
+            const auto t = parse_edge_type(r.at("type").get<std::string>());
+            if (!u || !w || !t) return false;
+            out = ViewRelation{.u = *u, .v = *w, .type = *t,
+                               .weight = static_cast<float>(r.at("weight").get<double>()),
+                               .length = static_cast<float>(r.at("length").get<double>()),
+                               .symmetric = r.at("symmetric").get<bool>()};
+            return true;
+        };
+        for (const auto& o : v.at("operations")) {
+            BranchOp op;
+            op.op_id = o.value("op_id", std::string());
+            op.at = o.value("at", std::string());
+            const std::string kind = o.at("kind").get<std::string>();
+            if (kind == "apply") {
+                op.kind = BranchOp::Kind::Apply;
+                op.source = o.at("source").get<std::string>();
+                op.source_digest = o.at("source_digest").get<std::string>();
+                op.max = o.at("max").get<uint32_t>();
+                op.budget = o.at("budget").get<uint64_t>();
+                for (const auto& l : o.at("added")) {
+                    OverlayLink link;
+                    link.a = {static_cast<EntityId>(l.at("a").get<uint64_t>()), l.at("a_inc").get<uint32_t>()};
+                    link.b = {static_cast<EntityId>(l.at("b").get<uint64_t>()), l.at("b_inc").get<uint32_t>()};
+                    const auto u = node(link.a.entity, link.a.inc), w = node(link.b.entity, link.b.inc);
+                    if (!u || !w)
+                        return mismatch("an applied link names row " + std::to_string(link.a.entity) + " or " +
+                                        std::to_string(link.b.entity) + ", not in this baseline");
+                    link.u = *u;
+                    link.v = *w;
+                    link.proposal = l.at("proposal").get<std::string>();
+                    link.score = l.at("score").get<double>();
+                    for (const auto& root : l.at("roots")) link.roots.push_back(root.get<std::string>());
+                    for (const auto& path : l.at("witnesses")) {
+                        std::vector<EntityRef> p;
+                        for (const auto& r : path)
+                            p.push_back({static_cast<EntityId>(r.at("entity").get<uint64_t>()), r.at("inc").get<uint32_t>()});
+                        link.witnesses.push_back(std::move(p));
+                    }
+                    op.added.push_back(std::move(link));
+                }
+            } else if (kind == "exclude") {
+                op.kind = BranchOp::Kind::Exclude;
+                const auto k = parse_exclude_kind(o.at("target_kind").get<std::string>());
+                const auto m = parse_exclude_mode(o.at("mode").get<std::string>());
+                if (!k || !m) return mismatch("an exclusion has an unknown kind or mode");
+                op.exclude_kind = *k;
+                op.mode = *m;
+                op.target = o.at("target").get<std::string>();
+                for (const auto& e : o.at("rows_masked")) {
+                    const auto n = node(e.get<uint64_t>(), std::nullopt);
+                    if (!n) return mismatch("masked row " + std::to_string(e.get<uint64_t>()) + " is not in this baseline");
+                    op.rows_masked.push_back(*n);
+                }
+                for (const auto& r : o.at("removed")) {
+                    ViewRelation rel;
+                    if (!relation(r, rel)) return mismatch("a hidden relation is not in this baseline");
+                    op.removed.push_back(rel);
+                }
+                for (const auto& h : o.at("overlay_hidden")) op.overlay_hidden.push_back(h.get<std::string>());
+                for (const auto& r : o.at("recomputed")) {
+                    ViewRelation rel;
+                    if (!relation(r, rel)) return mismatch("a recomputed relation is not in this baseline");
+                    op.recomputed.push_back(rel);
+                }
+                op.graph_k = o.at("graph_k").get<uint32_t>();
+                op.distance_evaluations = o.value("distance_evaluations", uint64_t{0});
+            } else {
+                return mismatch("an operation of unknown kind '" + kind + "'");
+            }
+            op.digest = op_digest(base, op);
+            const std::string recorded = o.at("digest").get<std::string>();
+            if (op.digest != recorded)
+                return mismatch("operation " + std::to_string(ops.size()) + " rebuilds to digest " + op.digest +
+                                ", the record says " + recorded);
+            ops.push_back(std::move(op));
+        }
+    } catch (const std::exception& ex) {
+        return std::unexpected(err("invalid_record", std::string("the record cannot be replayed: ") + ex.what()));
+    }
+
+    auto b = std::make_unique<Branch>();
+    b->name = std::string(name);
+    b->parent = std::string(kBaseBranch);
+    b->parent_head = base.head;
+    b->base = base_;
+    b->ops = std::move(ops);
+    b->head = b->ops.size();
+    b->ancestors.emplace_back(std::string(kBaseBranch), base.head);
+    b->created_at = utc_now();
+    const std::string h = head_of(*b);
+    if (h != record.head)
+        return mismatch("the rebuilt head is " + h + ", the record says " + record.head);
+    b->events.push_back({.kind = "restore", .op_id = {}, .op = {}, .head = h, .at = b->created_at,
+                         .detail = "from record " + record.digest + " (branch " + record.branch + ")"});
+    RestoreReport rep;
+    rep.name = b->name;
+    rep.branch = record.branch;
+    rep.head = h;
+    rep.digest = record.digest;
+    rep.operations = b->ops.size();
+    branches_.emplace(b->name, std::move(b));
+    auto w = witnesses(name);
+    if (w) rep.witnesses = std::move(*w);
+    return rep;
 }
 
 }  // namespace apeiron::systems
