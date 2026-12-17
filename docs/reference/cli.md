@@ -23,6 +23,7 @@ Use `./build/bin/aprn` from the project root or put `build/bin` on `PATH`. Run `
 | `cql -f PATH STATEMENT` | Read; write with `--write` | One formatted result; `--json` for machine output |
 | `shell [-f PATH]` | Read; write with `--write` | A persistent CQL loop; `:tui`, `:render`, `:stats`, `:history` escapes |
 | `mcp -f PATH` | Read | A Model Context Protocol server on stdio: six read-only evidence tools on a scope the host binds |
+| `shadow -f PATH --tasks F --out F` | Read | Recorded tasks through the retrieval arms C–H, records to a new file |
 | `ask PATH QUESTION` | Read | One natural-language answer through the Python NL agent |
 | `tui -f PATH` | Read; write with `--write` | A long-lived interactive graph; the engine side of the [live view](#live-view-over-ipc) |
 | `export PATH` | Read | The session graph as CSV or JSON, stdout by default |
@@ -368,6 +369,53 @@ The server builds each statement from typed arguments. Strings are quoted, keys 
 aprn mcp -f notes.aprn --embed-cmd "python3 docs/examples/terms.py" \
   --forget family:<64 hex> --experiments ./experiments --max-k 20 --max-tokens 8000
 ```
+
+## shadow
+
+```text
+aprn shadow -f ARENA --tasks TASKS.jsonl --out RECORDS.jsonl
+            [--arms C.lex,C,D,E,F,G,H] [-k N] [--hops N] [--additions N]
+            [--budget N] [--reserve N] [--embed-cmd CMD] [--emodel NAME] [--graph NAME]
+```
+
+`aprn shadow` runs recorded tasks in shadow mode (spec S4) and compares the retrieval arms of the spec's "Retrieval and agent ablations". The arena is opened read-only. Each task runs on a dialect 2 session of its own, on branches of its own. The records go to `--out`, a file that must not exist yet. Nothing a host sees is altered.
+
+A task file holds one `aprn.task/1` object per line; blank lines are skipped:
+
+```json
+{"schema": "aprn.task/1", "id": "salt", "question": "why is the ocean salty",
+ "relevant": {"passage:<64 hex>": 3, "passage:<64 hex>": 1},
+ "facets": [{"text": "salt", "evidence": ["passage:<64 hex>"]}],
+ "against": "the ocean is fresh", "counter": ["passage:<64 hex>"],
+ "withhold": ["family:<64 hex>"]}
+```
+
+- Only `id` (unique in the file) and `question` are required.
+- `relevant` grades passages 0–3, or lists them with grade 1.
+- A facet's `evidence` lists passages, any one of which covers it.
+- `counter` names the passages that answer the contrary claim `against`.
+- `withhold` names the sources arm H masks: `family:` or `passage:` keys.
+- Unknown fields are refused.
+
+| Arm | Statement | Isolates |
+| --- | --- | --- |
+| C.lex | `SEARCH mode=lexical k=K` | The lexical signal alone |
+| C | `SEARCH mode=hybrid k=K` | Lexical plus the dense channel: fusion |
+| D | C with `rerank=approved` | Ranking contribution of approved links, fixed candidates |
+| E | `EXPLORE mode=hybrid k=K hops additions` | Coverage gained by bounded expansion, same final k |
+| F | `SEARCH mode=hybrid` as deep as E's candidate pool, the first K shown | Cost-matched direct retrieval |
+| G | `PACKET candidates=<E's rows>` with the task's facets and `against` | Context selection at the token cap (`--budget`, `--reserve`) |
+| H | G on a branch with the `withhold` sources masked (none named: the family of G's first item) | Dependence on a specific source |
+
+Every record (`aprn.shadow/1`, `kind` `arm`) carries:
+
+- the statement, its status, `ok`, the passages shown, the envelope context, warnings and any error;
+- for a packet, the `replay` id;
+- `metrics`: `ndcg_at_k` (gains 2^g − 1, ranking arms only), `mrr`, `evidence_recall` (shown over required: relevant passages and facet evidence), `all_facets` (every facet with named evidence covered), `facets_covered`, `contradiction_covered`, `tokens` (the packet's count, or the shown passages' estimated tokens), `wall_ms` and `retries`.
+
+A metric whose denominator is zero is null, never zero. Answer accuracy, supported-claim precision and appropriate abstention need an answering model and judges, so each record holds them as null `judgments` for a host to fill.
+
+The last line is the summary: per arm, each metric's `mean` and `n`; `paired` mean differences over the tasks both arms measured (C − C.lex, D − C, E − C, E − F, G − H, for evidence recall and nDCG); and the `unjudged` judgments. The command also prints a table of the means. It exits 0, or 1 when an arm's statement failed. A bad option or task file, or an existing `--out`, exits 2. An arena it cannot open exits 3.
 
 ## ask
 
