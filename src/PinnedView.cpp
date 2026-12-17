@@ -6,8 +6,40 @@
 #include "apeiron/PinnedView.hpp"
 
 #include "apeiron/core/HyperArena.hpp"
+#include "apeiron/core/Metrics.hpp"
+
+#include <atomic>
 
 namespace apeiron {
+
+namespace {
+
+std::atomic<uint64_t> g_pinned_bytes{0};
+
+void publish_pinned(uint64_t total) {
+    (void)core::metric_set("aprn_pinned_bytes", {{"owner", "pinned_view"}}, static_cast<double>(total));
+}
+
+}  // namespace
+
+void PinnedView::Data::account() {
+    if (bytes != 0) return;
+    uint64_t b = sizeof(Data);
+    b += static_cast<uint64_t>(graph.num_edges()) * sizeof(core::HalfEdge) +
+         (static_cast<uint64_t>(graph.num_nodes()) + 1) * 2 * sizeof(uint32_t);
+    b += communities.size() * sizeof(uint32_t) + live.size() * sizeof(EntityId);
+    b += to_node.size() * (sizeof(EntityId) + sizeof(uint32_t) + 2 * sizeof(void*));
+    b += text_table.size() * sizeof(TextOffsetEntry) + text_entry_for_node.size() * sizeof(uint32_t);
+    for (const auto& m : metadata) b += sizeof(std::string) + m.size();
+    bytes = b;
+    publish_pinned(g_pinned_bytes.fetch_add(bytes) + bytes);
+}
+
+PinnedView::Data::~Data() {
+    if (bytes != 0) publish_pinned(g_pinned_bytes.fetch_sub(bytes) - bytes);
+}
+
+uint64_t PinnedView::pinned_bytes_in_use() noexcept { return g_pinned_bytes.load(); }
 
 namespace {
 

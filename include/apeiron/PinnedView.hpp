@@ -110,9 +110,24 @@ public:
         std::vector<std::string> metadata;
         bool has_metadata = false;
         std::string arena_id;  ///< The arena's identity (spec ID-04); empty when unassigned
+        /// The copy's estimated size, counted into pinned_bytes_in_use()
+        /// by account() and out again when the data is freed.
+        uint64_t bytes = 0;
+
+        Data() = default;
+        Data(const Data&) = delete;
+        Data& operator=(const Data&) = delete;
+        ~Data();
+        /// Estimate `bytes` and add it to the process total (once).
+        void account();
     };
 
     explicit PinnedView(std::shared_ptr<Data> data) : data_(std::move(data)) {}
+
+    /// Bytes held by pinned view copies still alive in this process (the
+    /// operational signal aprn_pinned_bytes, owner "pinned_view"): a view
+    /// a slow consumer keeps after the session moved on stays counted.
+    [[nodiscard]] static uint64_t pinned_bytes_in_use() noexcept;
 
     [[nodiscard]] const SessionIdentity& identity() const noexcept { return data_->identity; }
     [[nodiscard]] uint64_t generation() const noexcept { return data_->identity.generation; }

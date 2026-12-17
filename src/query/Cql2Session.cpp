@@ -754,6 +754,15 @@ void Session::Impl::write_hit_citations(JsonWriter& w, uint32_t n) {
     w.end_array();
 }
 
+namespace {
+// aprn_candidates_total by stage and disposition (zero counts are not recorded).
+void count_candidates(const char* stage, std::initializer_list<std::pair<const char*, uint64_t>> counts) {
+    for (const auto& [disposition, n] : counts)
+        if (n > 0)
+            (void)core::metric_count("aprn_candidates_total", {{"stage", stage}, {"disposition", disposition}}, n);
+}
+}  // namespace
+
 std::vector<Session::Impl::Ranked> Session::Impl::dense_rows(Exec& x, const std::vector<core::SearchResult>& found,
                                                               std::size_t limit, std::optional<uint32_t> self,
                                                               uint64_t* considered) {
@@ -761,14 +770,30 @@ std::vector<Session::Impl::Ranked> Session::Impl::dense_rows(Exec& x, const std:
     std::vector<Ranked> rows;
     std::set<uint32_t> seen;
     uint64_t seen_rows = 0;
+    // Operational signal aprn_candidates_total, stage "dense": where the
+    // index's candidates went.
+    uint64_t gone = 0, masked = 0, repeated = 0, over = 0;
     for (const auto& r : found) {
         const auto it = node_of.find(r.entity_id);
-        if (it == node_of.end()) continue;
+        if (it == node_of.end()) {
+            ++gone;
+            continue;
+        }
         const uint32_t n = it->second;
         if (self && n == *self) continue;
         ++seen_rows;
-        if (x.masked.count(n) || !seen.insert(n).second) continue;
-        if (rows.size() == limit) continue;
+        if (x.masked.count(n)) {
+            ++masked;
+            continue;
+        }
+        if (!seen.insert(n).second) {
+            ++repeated;
+            continue;
+        }
+        if (rows.size() == limit) {
+            ++over;
+            continue;
+        }
         const double d = r.distance;
         Ranked row;
         row.node = n;
@@ -784,12 +809,17 @@ std::vector<Session::Impl::Ranked> Session::Impl::dense_rows(Exec& x, const std:
         }
         rows.push_back(std::move(row));
     }
+    count_candidates("dense", {{"retrieved", found.size()}, {"deleted", gone}, {"masked", masked},
+                               {"duplicate", repeated}, {"over_limit", over}, {"kept", rows.size()}});
     if (considered) *considered = seen_rows;
     return rows;
 }
 
 std::expected<void, Failure> Session::Impl::write_hits(Exec& x, const std::vector<Ranked>& channel_rows,
                                                        uint64_t candidate_count) {
+    // aprn_candidates_total, stage "result": returned, and cut by k.
+    count_candidates("result", {{"returned", channel_rows.size()},
+                                {"cut", candidate_count > channel_rows.size() ? candidate_count - channel_rows.size() : 0}});
     // SEARCH rerank=approved (RET-02 arm D): the same rows, reordered by
     // fusing the channel order with the order of their approved relations
     // to one another (an observed relation, or a prediction applied on this
@@ -936,6 +966,7 @@ std::expected<void, Failure> Session::Impl::exec_search(Exec& x) {
     const auto eligible = [&x](uint32_t n) { return x.masked.count(n) == 0; };
     systems::LexicalStats st;
     const auto lex = lexical_index().search(x.o->text, eligible, &st);
+    count_candidates("lexical", {{"retrieved", lex.size()}});
     x.trail.push_back("lexical channel: analyzer " + std::string(systems::kLexicalAnalyzer) + ", BM25 k1=" +
                       util::json_number(systems::kBm25K1) + " b=" + util::json_number(systems::kBm25B) +
                       ", one prose field, statistics over the " + std::to_string(st.visible) +

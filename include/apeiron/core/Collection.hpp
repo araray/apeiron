@@ -178,6 +178,10 @@ public:
 
 private:
     explicit Collection(std::filesystem::path dir) : dir_(std::move(dir)) {}
+    std::expected<PublishResult, std::string> publish_unmetered(std::span<const std::byte> image,
+                                                                const std::string& operation,
+                                                                const std::optional<std::string>& expected_parent,
+                                                                FaultPoint fault);
     std::filesystem::path dir_;
 };
 

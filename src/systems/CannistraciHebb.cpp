@@ -3,6 +3,7 @@
 // Apeiron — Cannistraci-Hebb Implementation
 // ============================================================================
 
+#include "apeiron/core/Metrics.hpp"
 #include "apeiron/core/Workers.hpp"
 #include "apeiron/systems/CannistraciHebb.hpp"
 
@@ -50,6 +51,8 @@ struct Projection {
 /// edge u→v makes u and v neighbors) into sorted distinct neighbor sets.
 Projection build_projection(const core::Graph& graph, core::OpMeter* meter = nullptr,
                             bool evidence_only = false) {
+    core::MetricTimer timer("aprn_projection_build_seconds",
+                            {{"recipe", evidence_only ? "legacy_evidence" : "legacy_all_relations"}});
     const uint32_t n = graph.num_nodes();
     std::vector<std::vector<uint32_t>> sets(n);
     for (uint32_t u = 0; u < n; ++u) {

@@ -975,6 +975,7 @@ std::shared_ptr<const PinnedView> ArenaSession::pin() const {
             data->metadata.push_back(exec_ctx_.get_metadata(node));
         }
     }
+    data->account();
     identity_->pinned = std::make_shared<const PinnedView>(std::move(data));
     return identity_->pinned;
 }

@@ -3,6 +3,7 @@
 // Apeiron — local collection directory (see Collection.hpp)
 // ============================================================================
 
+#include "apeiron/core/Metrics.hpp"
 #include "apeiron/core/Collection.hpp"
 
 #include "apeiron/core/AtomicFile.hpp"
@@ -337,6 +338,26 @@ std::expected<PublishResult, std::string> Collection::publish(std::span<const st
                                                               const std::string& operation,
                                                               const std::optional<std::string>& expected_parent,
                                                               FaultPoint fault) {
+    auto r = publish_unmetered(image, operation, expected_parent, fault);
+    // Operational signal aprn_publish_total: confirmed, uncertain (the commit
+    // may or may not have reached the disk), no_change (the operation was
+    // already published) or rejected.
+    const char* outcome = "rejected";
+    if (r) {
+        switch (r->outcome) {
+        case PublishOutcome::Committed: outcome = "confirmed"; break;
+        case PublishOutcome::CommitUnknown: outcome = "uncertain"; break;
+        case PublishOutcome::NoChange: outcome = "no_change"; break;
+        }
+    }
+    (void)metric_count("aprn_publish_total", {{"outcome", outcome}});
+    return r;
+}
+
+std::expected<PublishResult, std::string> Collection::publish_unmetered(std::span<const std::byte> image,
+                                                                        const std::string& operation,
+                                                                        const std::optional<std::string>& expected_parent,
+                                                                        FaultPoint fault) {
     if (operation.empty()) return std::unexpected("an operation id is required");
     // 1. The writer lock, the expected parent, a sealed image.
     auto lock = DirLock::acquire(dir_);

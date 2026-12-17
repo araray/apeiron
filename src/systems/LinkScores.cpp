@@ -13,6 +13,7 @@
 //
 // ============================================================================
 
+#include "apeiron/core/Metrics.hpp"
 #include "apeiron/core/Workers.hpp"
 #include "apeiron/systems/LinkScores.hpp"
 
@@ -47,6 +48,11 @@ struct Projection {
 
 Projection build(const core::Graph& graph, bool evidence_only, const LinkExclusions* ex,
                  core::OpMeter* meter) {
+    // Operational signal aprn_projection_build_seconds, by recipe: the
+    // evidence-only or every-relation projection, with exclusions or not.
+    std::string recipe = evidence_only ? "evidence" : "all_relations";
+    if (ex && (!ex->nodes.empty() || !ex->edges.empty())) recipe += "_excluding";
+    core::MetricTimer timer("aprn_projection_build_seconds", {{"recipe", recipe}});
     const uint32_t n = graph.num_nodes();
     std::vector<uint8_t> gone;
     std::vector<std::pair<uint32_t, uint32_t>> cut;
