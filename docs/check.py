@@ -50,9 +50,12 @@ def check_references():
             if not svg.findtext("{http://www.w3.org/2000/svg}" + tag):
                 errors.append(f"Missing {tag} in {figure.name}")
 
-    header = (ROOT / "include/apeiron/bindings/apeiron_c.h").read_text(encoding="utf-8")
     api = (DOCS / "reference/c.md").read_text(encoding="utf-8")
-    functions = set(re.findall(r"\b(aprn_\w+)\s*\(", re.sub(r"//.*", "", header)))
+    functions = set()
+    for name in ("apeiron_c.h", "apeiron_v2.h"):
+        header = (ROOT / "include/apeiron/bindings" / name).read_text(encoding="utf-8")
+        header = re.sub(r"/\*.*?\*/", "", re.sub(r"//.*", "", header), flags=re.S)
+        functions |= set(re.findall(r"\b(aprn_\w+)\s*\(", header))
     for function in sorted(functions):
         if f"`{function}(" not in api:
             errors.append(f"Missing C reference entry for {function}")

@@ -148,3 +148,40 @@ aprn_free_string(lines);
 aprn_cql2_close(q);
 return code;
 ```
+
+## Typed results (ABI 2)
+
+[apeiron_v2.h](../../include/apeiron/bindings/apeiron_v2.h) is the typed-result ABI of design edition 1.1 (API-01, API-02). It is additive: the `aprn_*` calls above keep their behaviour, and the `aprn_v2_*` calls sit beside them in the same library. A v2 session opens an arena read-only and runs CQL dialect 2 one statement per call. Every answer is an owned result whose JSON is one [`aprn.result/2.0` envelope](../CQL_USAGE.md#running-dialect-2), the same record the C++ session, `aprn run`, Python and Rust produce.
+
+Text is UTF-8 with an explicit size (`aprn_v2_bytes`); a `NULL` data pointer is allowed only with size 0, and an embedded NUL is refused with its byte offset as the error's `begin`. Out parameters are set before any work. The library allocates and releases all of its own memory. Close and release accept `NULL`. A result does not depend on its session and may outlive it. Calls return `0` OK, `1` DEGRADED, `2` PARTIAL, or a negative error: `-1` invalid input, `-2` unavailable capability, `-3` I/O, `-4` limit, `-5` canceled, `-6` stale or conflicted, `-7` numerical, `-8` internal, `-9` unsupported version. A domain error still comes with its ERROR envelope (code, stage, message, byte range); test the status first, because after an allocation failure the handle may be `NULL`.
+
+| Call | Contract |
+| --- | --- |
+| `aprn_v2_abi_major()` | `2`. |
+| `aprn_v2_open(path, &options, &out, &error)` | Opens a session on the arena at `path`. `options.struct_size` is the caller's `sizeof(aprn_v2_options)` and must reach through `flags` (24 bytes); a struct that ends before `options_json` means an empty options object, and a larger one from a newer header is read up to the known size. `abi_major` other than 2 is `-9`. `flags` 0 opens inspect mode; `APRN_V2_FLAG_EXPERIMENTS` (bit 0) enables transient experiments; any other bit is `-1`. `max_workers` and `max_scratch_bytes` must be 0 (the engine's defaults; other values are `-2`). `options_json` is an object with the optional members `output_dir` (the directory `SAVE` writes and `RESTORE` reads), `operation_prefix`, `embed_cmd`, `embed_model`, `graph_k`, `deadline_ms`, `apply_budget` and `limits` (name → integer, as [`aprn_cql2_set_limit`](#cql-dialect-2)); an unknown, repeated or mistyped member is `-1`, and so are `max_workers` or `max_scratch_bytes` there (they are struct fields). A missing arena is `-3`. On failure `*error`, when `error` is not `NULL`, holds an ERROR envelope with stage `open` and a null context. |
+| `aprn_v2_execute(session, cql, token, &out)` | Runs one statement (a script is a `SYNTAX` error; call once per statement). Branches and named results persist across calls. `*out` is the statement's envelope, also on a domain error; the status is that of its class (`SYNTAX` and validation `-1`, a file `-3`, `CAPABILITY` `-2`, `LIMIT` `-4`, a state conflict such as `NOTHING_TO_UNDO` `-6`, `NUMERICAL` `-7`, `INTERRUPTED` `-5`). In inspect mode `FORK`, `APPLY`, `EXCLUDE`, `UNDO`, `REDO` and `RESTORE` are `CAPABILITY` errors before any work. Calls on one session are serialized. |
+| `aprn_v2_capabilities(session, &out)` | An `aprn.capabilities/1` object: `abi`, `result_schema`, `dialect`, `flags` (`transient_experiments`), `callbacks` (`embed`, `save`), the `statements` this session accepts, the result `variants` they produce (each defined in [the result schema](../../contracts/result.schema.json)) and `session`, the [introspection](#sessions) of its arena (`backend`, `graph_source`, `generation`, …). |
+| `aprn_v2_result_json(result, &out)` | The result's JSON as a read-only span, valid until the result is released. `0`, also for an ERROR envelope; `-1` (and an empty span) for a `NULL` result or out. |
+| `aprn_v2_result_status(result)` | The status the producing call returned; `-1` for `NULL`. |
+| `aprn_v2_cancel_new()` | A cancel token, or `NULL` when out of memory. |
+| `aprn_v2_cancel_request(token)` | From any thread: an execute using this token stops, its statement ending `INTERRUPTED` (`-5`). A token requested before the call stops it before it starts. Later calls without the token are unaffected. |
+| `aprn_v2_cancel_release(token)` | Releases a token; keep it alive until every execute using it has returned. |
+| `aprn_v2_result_release(result)` | Releases a result. |
+| `aprn_v2_close(session)` | Releases a session; wait for its active calls first. Results it produced stay valid. |
+
+The layout of `aprn_v2_options` is fixed: `struct_size` at 0, `abi_major` at 4, `max_scratch_bytes` at 8, `max_workers` at 16, `flags` at 20 and `options_json` at 24, 40 bytes on a 64-bit target. [tests/c_abi_v2_layout.c](../../tests/c_abi_v2_layout.c) checks it as C and links a C caller against the library.
+
+```c
+aprn_v2_options o = {sizeof o, APRN_V2_ABI_MAJOR, 0, 0, APRN_V2_FLAG_EXPERIMENTS,
+                     {(const uint8_t*)"{\"output_dir\":\"out\"}", 20}};
+aprn_v2_session* s = NULL;
+aprn_v2_result* err = NULL;
+if (aprn_v2_open((aprn_v2_bytes){(const uint8_t*)"notes.aprn", 10}, &o, &s, &err) < 0) { /* read err */ }
+aprn_v2_result* r = NULL;
+const char* q = "PATHFIND 0 TO 7";
+int32_t st = aprn_v2_execute(s, (aprn_v2_bytes){(const uint8_t*)q, strlen(q)}, NULL, &r);
+aprn_v2_bytes json;
+aprn_v2_result_json(r, &json);   /* the envelope; status st says how to read it */
+aprn_v2_result_release(r);
+aprn_v2_close(s);
+```
