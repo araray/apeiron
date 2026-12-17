@@ -689,3 +689,35 @@ TEST(LinkScoresCql, APartialScanIsReportedButNeverApplied) {
     EXPECT_EQ(std::get<query::PredictionResult>(full.data).links_inserted, 5u);
     EXPECT_EQ(g.num_edges(), arcs + 10);
 }
+
+// ARC-02: blocks are cut by estimated path counts, so hubs sit in blocks of
+// their own; the result and the max_work cut stay the same for any worker
+// count on a graph whose work is concentrated at a few hubs.
+TEST(LinkScores, HubHeavyGraphsGiveTheSameResultAndCutForAnyWorkerCount) {
+    Graph g = random_graph(800, 1600, 23);
+    for (uint32_t hub : {5u, 300u, 640u})
+        for (uint32_t v = 0; v < 800; v += 3)
+            if (v != hub) g.add_edge(hub, v);
+    for (const auto m : {LinkMethod::Ch3L2, LinkMethod::Ch3L3}) {
+        for (const uint64_t max_work : {kUnlimitedWork, uint64_t{20000}}) {
+            LinkScoreConfig c = cfg_for(m, 30);
+            c.max_work = max_work;
+            c.threads = 1;
+            const auto one = score_links(g, c);
+            if (max_work != kUnlimitedWork) EXPECT_EQ(one.status, PredictStatus::Partial);
+            for (const uint32_t t : {2u, 4u, 8u}) {
+                c.threads = t;
+                const auto many = score_links(g, c);
+                EXPECT_EQ(many.status, one.status);
+                EXPECT_EQ(many.next_source, one.next_source);
+                EXPECT_EQ(many.candidates_evaluated, one.candidates_evaluated);
+                ASSERT_EQ(many.proposals.size(), one.proposals.size());
+                for (std::size_t k = 0; k < one.proposals.size(); ++k) {
+                    EXPECT_EQ(many.proposals[k].source, one.proposals[k].source);
+                    EXPECT_EQ(many.proposals[k].target, one.proposals[k].target);
+                    EXPECT_EQ(many.proposals[k].score, one.proposals[k].score);
+                }
+            }
+        }
+    }
+}

@@ -31,6 +31,7 @@ TEST(Workers, TheLimitIsTheSmallerOfEightAndTheAllowanceWithAFloorOfOne) {
 TEST(Workers, LeasesShareOneBudgetAndTheCallerAlwaysWorks) {
     const uint32_t limit = worker_limit();
     ASSERT_EQ(helpers_in_use(), 0u);
+    const ForegroundScope interactive;  // the whole budget, reserve included
     {
         WorkerLease one(1);
         EXPECT_EQ(one.threads(), 1u);
@@ -52,6 +53,40 @@ TEST(Workers, LeasesShareOneBudgetAndTheCallerAlwaysWorks) {
         WorkerLease b(1000);
         EXPECT_EQ(b.threads(), limit - 1);  // what a left
     }
+    EXPECT_EQ(helpers_in_use(), 0u);
+}
+
+TEST(Workers, BackgroundWorkLeavesTheForegroundLaneFree) {
+    const uint32_t limit = worker_limit();
+    ASSERT_EQ(helpers_in_use(), 0u);
+    EXPECT_FALSE(in_foreground());
+    EXPECT_EQ(foreground_reserve(), limit >= 3 ? 1u : 0u);
+    {
+        // A batch section takes all it may: the reserve stays free.
+        WorkerLease batch(1000);
+        EXPECT_EQ(batch.helpers(), limit - 1 - foreground_reserve());
+        {
+            // An interactive request beside it gets the reserved helper.
+            const ForegroundScope interactive;
+            EXPECT_TRUE(in_foreground());
+            {
+                const ForegroundScope nested;
+                EXPECT_TRUE(in_foreground());
+            }
+            EXPECT_TRUE(in_foreground());
+            WorkerLease request(1000);
+            EXPECT_EQ(request.helpers(), foreground_reserve());
+            // A second background lease still finds nothing.
+        }
+        EXPECT_FALSE(in_foreground());
+        WorkerLease other(1000);
+        EXPECT_EQ(other.helpers(), 0u);
+    }
+    // The scope is per thread: another thread is background.
+    const ForegroundScope here;
+    bool there = true;
+    std::thread([&] { there = in_foreground(); }).join();
+    EXPECT_FALSE(there);
     EXPECT_EQ(helpers_in_use(), 0u);
 }
 
@@ -113,4 +148,25 @@ TEST(Workers, ANestedReduceTakesNoExtraWorkersAndGivesTheSameValue) {
     EXPECT_LE(peak.load(), budget);
     EXPECT_LE(peak_running.load(), worker_limit());
     EXPECT_EQ(helpers_in_use(), 0u);
+}
+
+TEST(Workers, PartitionByWorkGivesHubsBlocksOfTheirOwn) {
+    // Light units fill a block up to the target; a hub stands alone.
+    const std::vector<uint64_t> w = {1, 1, 1, 1, 50, 1, 1, 2, 2, 60, 70, 1};
+    const auto s = partition_by_work(w, 4, 64);
+    EXPECT_EQ(s, (std::vector<uint32_t>{0, 4, 5, 8, 9, 10, 11}));
+    // The units are covered once, ascending from 0, every block non-empty.
+    ASSERT_FALSE(s.empty());
+    EXPECT_EQ(s.front(), 0u);
+    for (std::size_t i = 1; i < s.size(); ++i) EXPECT_LT(s[i - 1], s[i]);
+    EXPECT_LT(s.back(), w.size());
+    // max_units caps a block of light units.
+    const std::vector<uint64_t> flat(10, 1);
+    EXPECT_EQ(partition_by_work(flat, 1000, 4), (std::vector<uint32_t>{0, 4, 8}));
+    // A target of 0 is taken as 1: units of no work share a block.
+    EXPECT_EQ(partition_by_work(std::vector<uint64_t>(10, 0), 0, 64).size(), 1u);
+    EXPECT_TRUE(partition_by_work({}, 4, 64).empty());
+    // One hub at the end, one at the start.
+    EXPECT_EQ(partition_by_work(std::vector<uint64_t>{9, 1, 1}, 5, 64), (std::vector<uint32_t>{0, 1}));
+    EXPECT_EQ(partition_by_work(std::vector<uint64_t>{1, 1, 9}, 5, 64), (std::vector<uint32_t>{0, 2}));
 }
