@@ -12,6 +12,7 @@
 #include "apeiron/ConfigKeys.hpp"
 #include "apeiron/util/Json.hpp"
 #include "apeiron/query/Cql2.hpp"
+#include "apeiron/mcp/McpServer.hpp"
 #include "apeiron/query/Cql2Session.hpp"
 #include "apeiron/core/AtomicFile.hpp"
 #include "apeiron/core/Collection.hpp"
@@ -166,6 +167,8 @@ void print_usage() {
 #endif
       << "  aprn shell  [-f arena.aprn] [flags]   Interactive CQL shell "
          "(persistent session)\n"
+      << "  aprn mcp    -f arena.aprn [flags]     Read-only MCP server on "
+         "stdio (host-bound scope)\n"
       << "  aprn ask   <path> <question...>       Ask in natural language: "
          "spawns the\n"
       << "                                        Python agent (apeiron.agent; "
@@ -5574,6 +5577,85 @@ int cmd_ask(int argc, char *argv[]) {
 /// which rebuilds its executor per invocation. The getline loop here is
 /// deliberately thin: escape routing, history and the NL hook live in
 /// apeiron::ui::Shell (unit-tested in tests/test_shell.cpp).
+/// `aprn mcp` (spec v1.1 Part 18 "Optional MCP surface", S4): a read-only
+/// Model Context Protocol server on stdio over one arena. The host binds
+/// the scope and the budgets on the command line; no tool argument can
+/// widen them. Diagnostics go to stderr; stdout carries only JSON-RPC.
+int cmd_mcp(int argc, char *argv[], const std::string &config_path) {
+  std::string arena_path, embed_cmd, embed_model, graph_name;
+  apeiron::mcp::Bindings b;
+  bool deadline_set = false;
+  const auto usage = [] {
+    std::cerr << "Usage: aprn mcp -f ARENA [--embed-cmd CMD] [--emodel NAME] [--graph NAME]\n"
+                 "                [--scope EXPERIMENT.json] [--forget KEY]... [--experiments DIR]\n"
+                 "                [--max-k N] [--max-tokens N] [--max-alternatives N] [--deadline-ms N]\n";
+    return 2;
+  };
+  try {
+    for (int i = 2; i < argc; ++i) {
+      const std::string arg = argv[i];
+      const auto value = [&]() -> std::string {
+        if (i + 1 >= argc) throw std::invalid_argument(arg + " needs a value");
+        return argv[++i];
+      };
+      const auto count = [&](uint64_t lo, uint64_t hi) -> uint64_t {
+        const std::string v = value();
+        std::size_t pos = 0;
+        if (v.empty() || v[0] == '-' || v[0] == '+') throw std::invalid_argument(arg + " takes a whole number");
+        const unsigned long long n = std::stoull(v, &pos);
+        if (pos != v.size() || n < lo || n > hi)
+          throw std::invalid_argument(arg + " takes a whole number in " + std::to_string(lo) + ".." + std::to_string(hi));
+        return n;
+      };
+      if (arg == "-f" || arg == "--file") arena_path = value();
+      else if (arg == "--embed-cmd") embed_cmd = value();
+      else if (arg == "--emodel") embed_model = value();
+      else if (arg == "--graph") graph_name = value();
+      else if (arg == "--scope") b.scope_file = value();
+      else if (arg == "--forget") b.forget.push_back(value());
+      else if (arg == "--experiments") b.experiments = value();
+      else if (arg == "--max-k") b.max_k = count(1, 10000);
+      else if (arg == "--max-tokens") b.max_tokens = count(1, 10000000);
+      else if (arg == "--max-alternatives") b.max_alternatives = count(1, 64);
+      else if (arg == "--deadline-ms") { b.deadline_ms = count(0, UINT32_MAX); deadline_set = true; }
+      else if (arg == "--config") ++i;
+      else throw std::invalid_argument("unknown option " + arg);
+    }
+  } catch (const std::exception &e) {
+    std::cerr << "Error: " << e.what() << "\n";
+    return usage();
+  }
+  if (arena_path.empty()) return usage();
+  if (b.experiments && !std::filesystem::is_directory(*b.experiments)) {
+    std::cerr << "Error: --experiments " << b.experiments->string() << " is not a directory\n";
+    return 2;
+  }
+  const auto cfg = load_config(config_path);
+  if (!deadline_set) b.deadline_ms = static_cast<uint64_t>(std::max<int64_t>(0, cfg.get<int64_t>("query.deadline_ms", 0)));
+  std::string why;
+  std::optional<apeiron::ArenaSession> session;
+  try {
+    session = apeiron::ArenaSession::open(
+        arena_path, with_graph(session_options_from(cfg, embed_cmd, /*writable=*/false, embed_model), graph_name), why);
+  } catch (const std::exception &e) {
+    why = e.what();
+  }
+  if (!session) {
+    std::cerr << "Error: cannot use arena " << arena_path << ": " << (why.empty() ? "it could not be opened" : why) << "\n";
+    return 3;
+  }
+  apeiron::mcp::Server server(*session, b);
+  if (server.setup_error()) {
+    std::cerr << "Error: " << *server.setup_error() << "\n";
+    return 3;
+  }
+  std::cerr << "aprn mcp: 6 read-only tools on " << arena_path << ", scope "
+            << (b.scope_file ? b.scope_file->string() : std::string("a branch of the baseline"))
+            << (b.forget.empty() ? "" : " with " + std::to_string(b.forget.size()) + " forgotten key(s)")
+            << "; max k " << b.max_k << ", max tokens " << b.max_tokens << "\n";
+  return server.serve(std::cin, std::cout);
+}
+
 int cmd_shell(int argc, char *argv[], const std::string &config_path) {
   // Parse -f <arena> / --embed-cmd <cmd> / --write; --config is handled
   // globally in main().
@@ -6963,6 +7045,9 @@ int main(int argc, char *argv[]) {  if (argc < 2) {
   }
   if (cmd == "shell") {
     return cmd_shell(argc, argv, global_config_path);
+  }
+  if (cmd == "mcp") {
+    return cmd_mcp(argc, argv, global_config_path);
   }
   // T2-10: natural-language ask through the Python agent
   if (cmd == "ask") {

@@ -374,6 +374,7 @@ add_library(apeiron_core_obj OBJECT
     src/systems/Routes.cpp
     src/systems/Proposals.cpp
     src/systems/Families.cpp
+    src/mcp/McpServer.cpp
     src/systems/Packet.cpp
     src/systems/Branches.cpp
     src/systems/Compact.cpp
