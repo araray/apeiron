@@ -15,6 +15,7 @@
 #include "apeiron/systems/CommunityAlign.hpp"
 #include "apeiron/systems/DiagramDistance.hpp"
 #include "apeiron/systems/Explore.hpp"
+#include "apeiron/systems/Packet.hpp"
 #include "apeiron/systems/GraphSpaces.hpp"
 #include "apeiron/systems/Lexical.hpp"
 #include "apeiron/systems/Branches.hpp"
@@ -546,6 +547,7 @@ struct Session::Impl {
         std::string via;                     ///< Text note: how expansion reached it
     };
     std::expected<void, Failure> exec_explore(Exec& x);
+    std::expected<void, Failure> exec_packet(Exec& x);
     /// RET-02 provisional ceilings.
     static constexpr std::size_t kExploreSeeds = 8;
     static constexpr std::size_t kExplorePerSeedStep = 16;
@@ -1008,6 +1010,306 @@ std::expected<void, Failure> Session::Impl::exec_explore(Exec& x) {
         x.trail.push_back("fusion: weighted reciprocal rank fusion of the direct rankings, F = sum w/(60 + rank)");
     }
     return write_hits(x, rows, ranked_count);
+}
+
+std::expected<void, Failure> Session::Impl::exec_packet(Exec& x) {
+    // Spec Part 18 "Evidence packet" (S4, T11): passages for one question
+    // under a hard token cap, chosen by recipe aprn.pack/1 (systems/Packet).
+    if (auto r = pin_view(x, false); !r) return r;
+    auto& ctx = s.executor_context();
+    const uint64_t budget = uint_opt(x, "budget", 0);
+    const uint64_t reserve = uint_opt(x, "reserve", 0);
+    const uint64_t evidence = budget - reserve;
+    const uint32_t depth = static_cast<uint32_t>(uint_opt(x, "depth", 5));
+    const std::string mode = text_opt(x, "mode", "hybrid");
+    const auto tok = text_opt(x, "tokenizer", "estimate") == "bytes" ? systems::PacketTokenizer::Bytes
+                                                                      : systems::PacketTokenizer::Estimate;
+    const bool check_sources = text_opt(x, "sources", "check") == "check";
+    const std::string& question = x.o->text;
+    const auto trim = [](std::string t) {
+        const auto a = t.find_first_not_of(" \t\r\n");
+        const auto b = t.find_last_not_of(" \t\r\n");
+        return a == std::string::npos ? std::string() : t.substr(a, b - a + 1);
+    };
+    std::vector<std::string> facets;
+    const bool explicit_facets = option(x, "facets") != nullptr;
+    if (explicit_facets) {
+        std::stringstream in(text_opt(x, "facets"));
+        for (std::string piece; std::getline(in, piece, '|');) facets.push_back(trim(piece));
+    } else {
+        facets.push_back(question);
+    }
+    const std::optional<std::string> against =
+        option(x, "against") ? std::optional<std::string>(text_opt(x, "against")) : std::nullopt;
+    const std::optional<std::string> task =
+        option(x, "task") ? std::optional<std::string>(text_opt(x, "task")) : std::nullopt;
+
+    // The channels, as SEARCH and EXPLORE have them.
+    std::string dense_unavailable;
+    if (mode != "lexical" && (!ctx.embed_text || ctx.embed_dim == 0))
+        dense_unavailable = ctx.embed_unavailable.empty() ? std::string("no query encoder is configured (pass --embed-cmd)")
+                                                          : "encoder_unavailable: " + ctx.embed_unavailable;
+    if (!dense_unavailable.empty() && mode == "dense")
+        return std::unexpected(fail("UNAVAILABLE", dense_unavailable, x.o->text_span));
+    const auto tie_less = [this](uint32_t a, uint32_t b) { return node_key(a) < node_key(b); };
+    const auto eligible = [&x](uint32_t n) { return n < x.g->num_nodes() && x.masked.count(n) == 0; };
+    const std::size_t window = std::max<std::size_t>(depth, 20);
+    bool degraded = false;
+    // One ranking: the mode's top `window` passages for a text.
+    const auto rank = [&](const std::string& text) -> std::vector<uint32_t> {
+        std::vector<uint32_t> dense, lexical;
+        bool dense_on = mode != "lexical" && dense_unavailable.empty();
+        if (dense_on) {
+            std::vector<float> q(ctx.embed_dim, 0.0f);
+            if (ctx.embed_text(text, q)) {
+                const auto found = s.hnsw().search(q.data(), window + x.masked.size(), std::max<std::size_t>(64, window));
+                for (const auto& r : dense_rows(x, found, window, std::nullopt, nullptr)) dense.push_back(r.node);
+            } else {
+                dense_on = false;
+                degraded = true;
+            }
+        }
+        if (mode == "dense") return dense;
+        std::vector<systems::LexicalHit> lex = lexical_index().search(text, eligible, nullptr);
+        std::stable_sort(lex.begin(), lex.end(), [&](const systems::LexicalHit& a, const systems::LexicalHit& b) {
+            return a.score != b.score ? a.score > b.score : tie_less(a.doc, b.doc);
+        });
+        for (std::size_t i = 0; i < lex.size() && i < window; ++i) lexical.push_back(lex[i].doc);
+        if (mode == "lexical") return lexical;
+        std::vector<systems::FusionChannel> ch;
+        if (dense_on) ch.push_back({"dense", 1.0, dense});
+        ch.push_back({"lexical", 1.0, lexical});
+        std::vector<uint32_t> out;
+        for (const auto& h : systems::reciprocal_rank_fusion(ch, tie_less)) {
+            if (out.size() == window) break;
+            out.push_back(h.doc);
+        }
+        return out;
+    };
+    if (!dense_unavailable.empty() && mode == "hybrid") degraded = true;
+
+    // Rankings: the question (when facets are separate), each facet, the claim.
+    std::map<uint32_t, systems::PacketCandidate> by_node;
+    std::map<uint32_t, uint32_t> best_rank;
+    const auto note = [&](uint32_t n, uint32_t r) {
+        auto& c = by_node[n];
+        if (c.facet_ranks.empty()) c.facet_ranks.assign(facets.size(), 0);
+        auto [it, fresh] = best_rank.emplace(n, r);
+        if (!fresh) it->second = std::min(it->second, r);
+        return &c;
+    };
+    if (explicit_facets) {
+        const auto rq = rank(question);
+        for (uint32_t i = 0; i < rq.size(); ++i) note(rq[i], i + 1)->question_rank = i + 1;
+    }
+    for (std::size_t f = 0; f < facets.size(); ++f) {
+        if (x.control.check() != core::StopReason::None) return std::unexpected(stop_failure(x.control.check(), "PACKET"));
+        const auto rf = rank(facets[f]);
+        for (uint32_t i = 0; i < rf.size(); ++i) {
+            auto* c = note(rf[i], i + 1);
+            c->facet_ranks[f] = i + 1;
+            if (!explicit_facets) c->question_rank = i + 1;
+        }
+    }
+    if (against) {
+        const auto ra = rank(*against);
+        for (uint32_t i = 0; i < ra.size(); ++i) note(ra[i], i + 1)->against_rank = i + 1;
+    }
+    if (degraded) {
+        x.status = "DEGRADED";
+        x.warnings.push_back("DEGRADED: the dense channel is unavailable (" +
+                             (dense_unavailable.empty() ? std::string("the encoder failed on a query text")
+                                                        : dense_unavailable) +
+                             "); ranked by the lexical channel alone");
+    }
+
+    // Candidates in canonical order: best rank, then key.
+    std::vector<uint32_t> order;
+    for (const auto& [n, c] : by_node) order.push_back(n);
+    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+        return best_rank.at(a) != best_rank.at(b) ? best_rank.at(a) < best_rank.at(b) : tie_less(a, b);
+    });
+    std::vector<systems::PacketCandidate> cands;
+    std::vector<std::string> blocks, checks, citations;
+    std::map<std::string, std::string> source_checked;  // source stream → check
+    for (const uint32_t n : order) {
+        if (x.control.check() != core::StopReason::None) return std::unexpected(stop_failure(x.control.check(), "PACKET"));
+        auto c = by_node.at(n);
+        const EntityId e = base->node_entity(n);
+        const std::string text(s.get_text(n));
+        const auto cite = systems::cite(lineage, e, text);
+        std::string check = "unchecked";
+        if (check_sources && cite.status == systems::Citation::Status::Verified && cite.source &&
+            !cite.source->label.empty()) {
+            const std::string skey = cite.source->sha256 + "\n" + cite.source->label;
+            auto it = source_checked.find(skey);
+            if (it == source_checked.end())
+                it = source_checked.emplace(skey, systems::cite(lineage, e, text, true).source_check).first;
+            check = it->second;
+        }
+        c.key = node_key(n);
+        c.family = family_of(n);
+        c.text_digest = core::to_hex(core::Sha256::of(text));
+        c.stale = cite.status == systems::Citation::Status::Stale || check == "changed" || check == "missing";
+        if (cite.status == systems::Citation::Status::Verified && cite.passage && cite.source &&
+            cite.passage->begin < cite.passage->end) {
+            c.stream = cite.source->sha256;
+            c.begin = cite.passage->begin;
+            c.end = cite.passage->end;
+        }
+        blocks.push_back(systems::packet_block(c.key, text, c.stale));
+        c.tokens = std::max<uint64_t>(1, systems::count_tokens(tok, blocks.back()));
+        checks.push_back(check);
+        citations.push_back(systems::citation_status_name(cite.status));
+        cands.push_back(std::move(c));
+    }
+    x.trail.push_back(std::to_string(facets.size()) + " facet" + (facets.size() == 1 ? "" : "s") + (against ? " and a contrary claim" : "") +
+                      ", each ranked by " + mode + " retrieval over the passages this branch can see (top " +
+                      std::to_string(window) + "); " + std::to_string(cands.size()) + " candidates");
+
+    systems::PacketRequest rq;
+    rq.facets = facets.size();
+    rq.depth = depth;
+    rq.against = against.has_value();
+    rq.evidence = evidence;
+    const auto sel = systems::select_packet(cands, rq);
+    std::string segment;
+    for (const auto& p : sel.picks) segment += blocks[p.candidate];
+    const uint64_t segment_tokens = systems::count_tokens(tok, segment);
+    if (segment_tokens > evidence)  // the recipe's invariant
+        return std::unexpected(fail("INTERNAL", "the packet segment counts " + std::to_string(segment_tokens) +
+                                                    " tokens, above the cap " + std::to_string(evidence),
+                                    x.o->span));
+    x.trail.push_back(std::string("selection: recipe ") + std::string(systems::kPacketRecipe) + ", " +
+                      std::to_string(sel.picks.size()) + " passages, " + std::to_string(segment_tokens) + " of " +
+                      std::to_string(evidence) + " evidence tokens (" + std::string(systems::packet_tokenizer_id(tok)) + ")");
+
+    for (const auto& m : sel.missing)
+        x.warnings.push_back((m.reason == "over_budget" ? "OVER_BUDGET: facet " : "NO_EVIDENCE: facet ") +
+                             std::to_string(m.facet) +
+                             (m.reason == "over_budget" ? " is supported, but its passages do not fit the budget"
+                                                        : " has no passage ranking for it"));
+    if (against && !sel.counter_represented) x.warnings.push_back("CONFLICT_UNREPRESENTED: " + sel.counter_reason);
+    if (sel.larger_budget) {
+        if (x.status == "OK") x.status = "PARTIAL";
+        else x.warnings.push_back("PARTIAL: mandatory evidence did not fit");
+    }
+    std::vector<std::string> stale;
+    for (const auto& p : sel.picks)
+        if (cands[p.candidate].stale) stale.push_back(cands[p.candidate].key);
+    if (!stale.empty())
+        x.warnings.push_back("STALE_SOURCE: " + std::to_string(stale.size()) +
+                             " passage(s) in the packet no longer match their source");
+
+    core::FramedDigest fp("aprn/packet-query/1");
+    fp.bytes(question);
+    fp.u64(facets.size());
+    for (const auto& f : facets) fp.bytes(f);
+    fp.bytes(against.value_or(""));
+    fp.u64(against ? 1 : 0);
+
+    JsonWriter w;
+    w.begin_object();
+    w.key("kind"); w.value("packet");
+    w.key("task");
+    if (task) w.value(*task); else w.null_value();
+    w.key("question"); w.value(question);
+    w.key("facets");
+    w.begin_array();
+    for (const auto& f : facets) w.value(f);
+    w.end_array();
+    w.key("against");
+    if (against) w.value(*against); else w.null_value();
+    w.key("fingerprint"); w.value("sha256:" + core::to_hex(fp.finish()));
+    w.key("recipe"); w.value(systems::kPacketRecipe);
+    w.key("tokenizer");
+    w.begin_object();
+    w.key("name"); w.value(systems::packet_tokenizer_name(tok));
+    w.key("id"); w.value(systems::packet_tokenizer_id(tok));
+    w.key("upper_bound"); w.value(tok == systems::PacketTokenizer::Bytes);
+    w.key("recheck"); w.value(tok != systems::PacketTokenizer::Bytes);
+    w.end_object();
+    w.key("budget");
+    w.begin_object();
+    w.key("total"); w.value(budget);
+    w.key("reserve"); w.value(reserve);
+    w.key("evidence"); w.value(evidence);
+    w.key("used"); w.value(segment_tokens);
+    w.key("remaining"); w.value(evidence - segment_tokens);
+    w.end_object();
+    w.key("items");
+    w.begin_array();
+    for (const auto& p : sel.picks) {
+        const auto& c = cands[p.candidate];
+        const uint32_t n = order[p.candidate];
+        w.begin_object();
+        w.key("passage_id"); w.value(c.key);
+        w.key("role"); w.value(systems::packet_role_name(p.role));
+        w.key("facets");
+        w.begin_array();
+        for (const auto f : p.facets) w.value(static_cast<uint64_t>(f));
+        w.end_array();
+        w.key("tokens"); w.value(c.tokens);
+        w.key("family");
+        if (c.family) w.value(*c.family); else w.null_value();
+        w.key("citation"); w.value(citations[p.candidate]);
+        w.key("source_check"); w.value(checks[p.candidate]);
+        w.key("stale"); w.value(c.stale);
+        w.key("citations"); write_hit_citations(w, n);
+        w.key("reasons");
+        w.begin_array();
+        for (const auto& r : p.reasons) w.value(r);
+        w.end_array();
+        w.key("excerpt"); w.value(std::string(s.get_text(n)));
+        w.end_object();
+        x.text << "  " << systems::packet_role_name(p.role) << "  row " << n << "  " << c.key.substr(0, 24) << "  "
+               << c.tokens << " tokens" << (c.stale ? "  STALE" : "") << "  " << (p.reasons.empty() ? "" : p.reasons.front())
+               << "\n";
+    }
+    w.end_array();
+    w.key("segment"); w.value(segment);
+    w.key("missing");
+    w.begin_array();
+    for (const auto& m : sel.missing) {
+        w.begin_object();
+        w.key("facet"); w.value(static_cast<uint64_t>(m.facet));
+        w.key("reason"); w.value(m.reason);
+        w.end_object();
+    }
+    w.end_array();
+    w.key("counter");
+    w.begin_object();
+    w.key("requested"); w.value(against.has_value());
+    w.key("represented"); w.value(sel.counter_represented);
+    w.key("reason");
+    if (against && !sel.counter_represented) w.value(sel.counter_reason); else w.null_value();
+    w.end_object();
+    w.key("omissions");
+    w.begin_array();
+    for (const auto& o : sel.omissions) {
+        w.begin_object();
+        w.key("passage_id"); w.value(cands[o.candidate].key);
+        w.key("reason"); w.value(o.reason);
+        w.key("detail"); w.value(o.detail);
+        w.key("tokens"); w.value(cands[o.candidate].tokens);
+        w.end_object();
+    }
+    w.end_array();
+    w.key("stale");
+    w.begin_array();
+    for (const auto& k : stale) w.value(k);
+    w.end_array();
+    w.key("candidate_count"); w.value(static_cast<uint64_t>(cands.size()));
+    w.key("larger_budget");
+    if (sel.larger_budget) w.value(*sel.larger_budget); else w.null_value();
+    w.key("replay");
+    w.value("replay:" + hex_of("aprn/packet-replay/1", {corpus_key, head_of(x.branch), x.branch, recipe_of(x.c)}));
+    w.end_object();
+    x.result = w.take();
+    x.out.variant = "packet";
+    x.text << "  " << segment_tokens << " of " << evidence << " evidence tokens (" << systems::packet_tokenizer_id(tok)
+           << "), " << sel.omissions.size() << " omitted, " << sel.missing.size() << " facet(s) missing\n";
+    return {};
 }
 
 std::expected<void, Failure> Session::Impl::exec_nearest(Exec& x) {
@@ -2236,6 +2538,7 @@ std::expected<void, Failure> Session::Impl::run_query(Exec& x) {
     case Op::Help: return exec_help(x);
     case Op::Select: return exec_select(x);
     case Op::Explore: return exec_explore(x);
+    case Op::Packet: return exec_packet(x);
     }
     return std::unexpected(fail("UNSUPPORTED", std::string(op_name(x.o->op)) + " is not implemented", x.o->span, "plan"));
 }

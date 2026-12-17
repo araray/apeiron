@@ -113,14 +113,14 @@ bool same_expr(const Expr& a, const Expr& b);
 
 enum class Op : uint8_t {
     Search, Nearest, Explore, Pathfind, Predict, Homology, Community, Mapper,
-    Consistency, Stats, Help, Select
+    Consistency, Stats, Help, Select, Packet
 };
 const char* op_name(Op op) noexcept;
 
 struct Operation {
     Op op = Op::Stats;
     Span span;
-    std::string text;                 ///< SEARCH/EXPLORE text
+    std::string text;                 ///< SEARCH/EXPLORE text, the PACKET question
     Span text_span;
     std::optional<NodeRef> from, to;  ///< NEAREST: from; PATHFIND: from TO to
     std::vector<Option> options;

@@ -124,6 +124,31 @@ std::vector<StatementSpec> build_registry() {
                       "query; passages only the expansion found carry the edges that reached them as witnesses.");
         (void)s;
     }
+    add("PACKET", "PACKET string options [AS name]", "packet", "read",
+        {uint_opt("budget", 1, 10000000, "", "token budget (required); the evidence cap is budget - reserve"),
+         uint_opt("reserve", 0, 10000000, "0",
+                  "tokens the host keeps for instructions, retained context, output and overhead"),
+         typed_opt("facets", OptType::Text,
+                   "required aspects, separated by |; each is retrieved on its own (default: the question)"),
+         typed_opt("against", OptType::Text, "a contrary claim: its best passage is reserved as counterevidence"),
+         typed_opt("task", OptType::Text, "the host's task identifier, recorded in the packet"),
+         uint_opt("depth", 1, 100, "5", "a passage supports a facet when it ranks within this depth for it"),
+         enum_opt("tokenizer",
+                  {{"estimate", true, "ceil(UTF-8 bytes / 3), conservative for prose; the host recounts"},
+                   {"bytes", true, "UTF-8 bytes, a bound for byte-level tokenizers"}},
+                  "estimate", "how tokens are counted"),
+         enum_opt("mode",
+                  {{"dense", true, "the dense channel"},
+                   {"lexical", true, "BM25; needs no encoder"},
+                   {"hybrid", true, "reciprocal rank fusion of both"}},
+                  "hybrid", "retrieval mode"),
+         enum_opt("sources",
+                  {{"check", true, "read each cited source file back; a changed or missing one marks its passages stale"},
+                   {"skip", true, "trust the recorded digests"}},
+                  "check", "source file checks")},
+        "An evidence packet for a question (recipe aprn.pack/1): a facet cover, an optional counterexample and "
+        "context by utility per token, with locators, reasons, omissions and missing facets, never above the "
+        "token cap.");
     add("PATHFIND", "PATHFIND node TO node options [AS name]", "path", "compute",
         {enum_opt("mode",
                   {{"shortest", true, "least total length"},
@@ -624,6 +649,36 @@ std::optional<Diagnostic> validate(const Statement& s, Checked& out) {
             if (!find_spec(up) && !table_fields(o.topic))
                 return diag("UNDEFINED_NAME", "validate", "no help topic " + o.topic, o.topic_span,
                             "a statement keyword or a table");
+        }
+        if (o.op == Op::Packet) {
+            const auto b = out.options.find("budget");
+            if (b == out.options.end())
+                return diag("REQUIRED", "validate", "PACKET needs budget=, the token budget", o.span, "budget=");
+            const uint64_t reserve = out.options.at("reserve").uint;
+            if (reserve >= b->second.uint)
+                return diag("RANGE", "validate",
+                            "reserve = " + std::to_string(reserve) + " leaves no evidence budget out of " +
+                                std::to_string(b->second.uint),
+                            out.options.at("reserve").span, "below budget");
+            for (const char* name : {"facets", "against"}) {
+                const auto f = out.options.find(name);
+                if (f == out.options.end()) continue;
+                std::size_t count = 0, start = 0;
+                const std::string& t = f->second.text;
+                while (true) {
+                    const auto bar = name == std::string("against") ? std::string::npos : t.find('|', start);
+                    const std::string piece = t.substr(start, bar == std::string::npos ? std::string::npos : bar - start);
+                    const bool blank = piece.find_first_not_of(" \t\r\n") == std::string::npos;
+                    if (blank)
+                        return diag("TYPE", "validate", std::string(name) + " has an empty aspect", f->second.span,
+                                    name == std::string("facets") ? "aspects separated by |" : "a non-empty claim");
+                    ++count;
+                    if (bar == std::string::npos || name == std::string("against")) break;
+                    start = bar + 1;
+                }
+                if (count > 32)
+                    return diag("RANGE", "validate", "at most 32 facets", f->second.span, "32 aspects or fewer");
+            }
         }
         if (o.op == Op::Predict) {
             const std::string& u = out.options.at("universe").text;

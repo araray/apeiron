@@ -201,6 +201,42 @@ def semantics(record):
         assert entities == sorted(set(entities))
         for w in r["witnesses"]:
             assert w["roles"] == sorted(set(w["roles"]))
+    elif kind == "packet":
+        b = r["budget"]
+        assert b["evidence"] == b["total"] - b["reserve"]
+        assert b["used"] + b["remaining"] == b["evidence"]
+        items = r["items"]
+        tokens = sum(i["tokens"] for i in items)
+        assert b["used"] <= tokens, "the segment counts more than its blocks"
+        if r["tokenizer"]["name"] == "bytes":
+            assert b["used"] == len(r["segment"].encode("utf-8")) == tokens
+        assert r["tokenizer"]["upper_bound"] == (r["tokenizer"]["name"] == "bytes")
+        assert r["tokenizer"]["recheck"] != r["tokenizer"]["upper_bound"]
+        assert bool(r["segment"]) == bool(items)
+        at = 0
+        for i in items:
+            at = r["segment"].find(i["passage_id"], at)
+            assert at >= 0, "an item missing from the segment, or out of order"
+            assert all(0 <= f < len(r["facets"]) for f in i["facets"])
+            assert i["facets"] == sorted(set(i["facets"]))
+        keys = [i["passage_id"] for i in items]
+        omitted = [o["passage_id"] for o in r["omissions"]]
+        assert len(set(keys)) == len(keys) and len(set(omitted)) == len(omitted)
+        assert not set(keys) & set(omitted)
+        assert r["candidate_count"] == len(keys) + len(omitted)
+        assert r["stale"] == [i["passage_id"] for i in items if i["stale"]]
+        covered = {f for i in items for f in i["facets"]}
+        missing = [m["facet"] for m in r["missing"]]
+        assert missing == sorted(set(missing)) and all(0 <= f < len(r["facets"]) for f in missing)
+        assert not covered & set(missing)
+        c = r["counter"]
+        assert c["requested"] == (r["against"] is not None)
+        assert not c["represented"] or c["requested"]
+        assert (c["reason"] is not None) == (c["requested"] and not c["represented"])
+        assert sum(i["role"] == "counter" for i in items) <= (1 if c["represented"] else 0)
+        assert r["larger_budget"] is None or r["larger_budget"] > b["evidence"]
+        over = any(m["reason"] == "over_budget" for m in r["missing"])
+        assert not over or r["larger_budget"] is not None
     elif kind == "error":
         assert (r["begin"] is None) == (r["end"] is None)
         assert r["begin"] is None or r["begin"] <= r["end"]

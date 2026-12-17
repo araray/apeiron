@@ -260,7 +260,7 @@ std::optional<Diagnostic> lex(std::string_view s, uint32_t max_tokens, std::vect
 
 constexpr std::string_view kOperations[] = {"SEARCH", "NEAREST", "EXPLORE", "PATHFIND", "PREDICT",
                                             "HOMOLOGY", "COMMUNITY", "MAPPER", "CONSISTENCY",
-                                            "STATS", "HELP", "SELECT"};
+                                            "STATS", "HELP", "SELECT", "PACKET"};
 constexpr std::string_view kTables[] = {"nodes", "edges", "clusters", "proposals", "evidence"};
 
 struct Failure {
@@ -452,7 +452,7 @@ private:
             if (cur().type != Tok::T::Name || !is_operation(cur().text))
                 fail("SYNTAX", "EXPLAIN wraps a read: expected an operation, found " + describe(cur()),
                      cur().span, "SEARCH, NEAREST, EXPLORE, PATHFIND, PREDICT, HOMOLOGY, COMMUNITY, "
-                                 "MAPPER, CONSISTENCY, STATS, HELP or SELECT");
+                                 "MAPPER, CONSISTENCY, STATS, HELP, SELECT or PACKET");
             query(s);
         } else if (head == "fork") {
             ++pos_;
@@ -509,7 +509,7 @@ private:
             fail("SYNTAX", "unknown statement '" + cur().text + "'", cur().span,
                  "a statement keyword",
                  "dialect 2 has SEARCH, NEAREST, EXPLORE, PATHFIND, PREDICT, HOMOLOGY, COMMUNITY, "
-                 "MAPPER, CONSISTENCY, STATS, HELP, SELECT, EXPLAIN, FORK, USE, DISCARD, APPLY, "
+                 "MAPPER, CONSISTENCY, STATS, HELP, SELECT, PACKET, EXPLAIN, FORK, USE, DISCARD, APPLY, "
                  "EXCLUDE, COMPARE, SAVE, UNDO and REDO; v1 commands need --dialect 1");
         }
         s.span = Span{begin, last_end()};
@@ -526,9 +526,9 @@ private:
         const Tok head = cur();
         const std::string kw = fold(head.text);
         ++pos_;
-        if (kw == "search" || kw == "explore") {
-            o.op = kw == "search" ? Op::Search : Op::Explore;
-            std::tie(o.text, o.text_span) = string("the query text");
+        if (kw == "search" || kw == "explore" || kw == "packet") {
+            o.op = kw == "search" ? Op::Search : kw == "explore" ? Op::Explore : Op::Packet;
+            std::tie(o.text, o.text_span) = string(o.op == Op::Packet ? "the question" : "the query text");
             o.options = options();
         } else if (kw == "nearest") {
             o.op = Op::Nearest;
@@ -749,6 +749,7 @@ const char* op_name(Op op) noexcept {
         case Op::Stats: return "STATS";
         case Op::Help: return "HELP";
         case Op::Select: return "SELECT";
+        case Op::Packet: return "PACKET";
     }
     return "STATS";
 }
@@ -838,7 +839,8 @@ std::string normalize(const Statement& s) {
         out += op_name(o.op);
         switch (o.op) {
             case Op::Search:
-            case Op::Explore: out += " " + util::json_quote(o.text); break;
+            case Op::Explore:
+            case Op::Packet: out += " " + util::json_quote(o.text); break;
             case Op::Nearest: out += " " + node_text(*o.from); break;
             case Op::Pathfind: out += " " + node_text(*o.from) + " TO " + node_text(*o.to); break;
             case Op::Help: if (!o.topic.empty()) out += " " + o.topic; break;
