@@ -52,7 +52,7 @@ Uses `arena.size_mb` and `arena.entity_capacity`. A warning about `TopologyCompo
 ```text
 aprn ingest FILE|DIR|- [-o PATH] [--dim N] [--mapping FILE] [--text-col NAME]
                        [--ext LIST] [--dry-run] [--partial] [--resume]
-                       [--chunk-size N]
+                       [--checkpoint-every N] [--chunk-size N]
                        [--chunk-overlap N] [--graph-k N]
                        [--embeddings MATRIX | --embed-cmd COMMAND]
                        [--emodel NAME] [--hnsw-params K=V,...]
@@ -69,6 +69,7 @@ aprn ingest FILE|DIR|- [-o PATH] [--dim N] [--mapping FILE] [--text-col NAME]
 | `--dry-run` | off | Validate and summarize without writing |
 | `--partial` | off | Ingest the rows that can be read and record the rest. By default a JSONL line that is not a record with a text field fails the whole ingest before anything is written, naming the line. With `--partial` such rows are skipped, a warning names the first, and the lineage run is marked `"partial": true` with one `rejection` line per row (source, `line N`, stage, reason). Refused with `--embeddings`, whose rows would shift onto the wrong text |
 | `--resume` | off | Continue an interrupted or repeated ingest into an existing arena. The [lineage ledger](../guides/ingestion.md#trace-passages-to-their-sources) is the checkpoint: sources whose revision (text, canonical metadata and any supplied vector) a compatible earlier run recorded are skipped, once per recorded occurrence, and the rest are ingested. A changed chunker or representation profile is refused. When every source is already recorded, the run prints which runs hold them and writes nothing. Refused with `--embeddings`, whose rows would shift |
+| `--checkpoint-every` | off | Publish the run in batches of N sources, in input order, each recorded as its own run in the lineage ledger. The first batch takes the usual route (a staged copy of an existing arena, or the new file). Each later batch is ingested in place under the arena's [write journal](../design/storage.md#write-journal). A failure or Ctrl-C rolls back only the batch in progress and names how many sources are published; the same command with `--resume` continues after them. The finished arena holds the same rows in the same order as one run. Refused with `--embeddings`, whose rows would restart at each batch |
 | `--accept-unknown-lineage` | off | Extend a populated arena whose `.lineage.jsonl` is missing, records no run, or does not match the ledger the arena bound at its last recorded run. Without it such an extension is refused, because the stored vectors' encoder is unknown. The run records its profile, and later runs are checked against it |
 | `--chunk-size` | 512 | Target bytes per chunk |
 | `--chunk-overlap` | 64 | Reuse bytes from the preceding chunk |
