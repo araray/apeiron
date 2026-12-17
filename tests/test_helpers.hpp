@@ -39,6 +39,8 @@ public:
         std::filesystem::remove(path_.string() + ".lineage.jsonl", ec);
         // Writer-lock sidecar a writable session takes (WriterLock.hpp).
         std::filesystem::remove(path_.string() + ".lock", ec);
+        // Projection sidecar a read-only session writes (ProjectionCache.hpp).
+        std::filesystem::remove(path_.string() + ".projection", ec);
     }
 
     TempFile(const TempFile&) = delete;
