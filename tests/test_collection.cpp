@@ -479,3 +479,39 @@ TEST(Collection, EveryPublicationIsCountedByOutcome) {
     EXPECT_EQ(n("uncertain"), 0u);
     apeiron::core::metrics_reset();
 }
+
+// The backup and restore procedure of the operations guide: a named root
+// exported, verified, restored into an empty collection, verified in full,
+// and exported again byte for byte.
+TEST(Collection, TheGuidesBackupAndRestoreRoundTripsByteForByte) {
+    if (apeiron::test::aprn_binary_path().empty()) GTEST_SKIP() << "aprn binary not built";
+    using apeiron::test::run_aprn;
+    TempDir coll, restore;
+    apeiron::test::TempFile file(".aprn"), backup(".aprn"), check(".aprn");
+    fs::remove(backup.path());
+    fs::remove(check.path());
+    {
+        const auto img = image("backup", "a passage worth keeping");
+        std::ofstream o(file.path(), std::ios::binary | std::ios::trunc);
+        o.write(reinterpret_cast<const char*>(img.data()), static_cast<std::streamsize>(img.size()));
+    }
+    const auto q = [](const auto& p) { return "\"" + p.string() + "\""; };
+    ASSERT_EQ(run_aprn("collection init " + q(coll.path)).first, 0);
+    ASSERT_EQ(run_aprn("collection publish " + q(coll.path) + " " + q(file.path()) + " --op first --expect-empty").first, 0);
+    ASSERT_EQ(run_aprn("collection branch " + q(coll.path) + " backup-2026-12").first, 0);
+    ASSERT_EQ(run_aprn("collection export " + q(coll.path) + " --branch backup-2026-12 --out " + q(backup.path())).first, 0);
+    ASSERT_EQ(run_aprn("verify " + q(backup.path()) + " --full").first, 0);
+    fs::remove_all(restore.path);
+    ASSERT_EQ(run_aprn("collection init " + q(restore.path)).first, 0);
+    ASSERT_EQ(run_aprn("collection publish " + q(restore.path) + " " + q(backup.path()) +
+                       " --op restore-2026-12 --expect-empty").first,
+              0);
+    ASSERT_EQ(run_aprn("collection verify " + q(restore.path) + " --full").first, 0);
+    ASSERT_EQ(run_aprn("collection export " + q(restore.path) + " --out " + q(check.path())).first, 0);
+    const auto bytes = [](const fs::path& p) {
+        std::ifstream in(p, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(in)), {});
+    };
+    EXPECT_EQ(bytes(backup.path()), bytes(check.path()));
+    EXPECT_FALSE(bytes(check.path()).empty());
+}
