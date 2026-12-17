@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -653,4 +654,123 @@ TEST(FormatV2Writer, PublishingIsWholeAndNeverReplacesAFile) {
     for (const auto& entry : std::filesystem::directory_iterator(slot2.path().parent_path()))
         EXPECT_EQ(entry.path().string().find(slot2.path().filename().string() + ".tmp"), std::string::npos)
             << entry.path();
+}
+
+// ---- Read interface ---------------------------------------------------------------------
+
+TEST(FormatV2Snapshot, AWrittenFileReopensAloneWithRowsRecordsVectorsAndExactNeighbours) {
+    TempFile slot{".aprn"};
+    std::filesystem::remove(slot.path());
+    auto s = small_snapshot();
+    s.profiles[0].model = "fixture-model";
+    ASSERT_TRUE(v2::write_sealed(slot.path(), s).has_value());
+    auto snap = v2::Snapshot::open(slot.path(), v2::Level::Full);
+    ASSERT_TRUE(snap.has_value()) << snap.error();
+    EXPECT_EQ(snap->rows(), 4u);
+    EXPECT_EQ(snap->verification().checked.size(), 6u);
+    EXPECT_NE(snap->manifest_json().find("\"model\":\"fixture-model\""), std::string_view::npos);
+
+    EXPECT_FALSE(snap->row(0).text.has_value());
+    EXPECT_EQ(snap->row(0).source, v2::kAbsent);
+    EXPECT_EQ(snap->row(1).text, "second");
+    EXPECT_EQ(snap->row(3).text, "third");
+    EXPECT_EQ(snap->row(3).digest, digest_of_byte(9));
+    EXPECT_EQ(snap->row(1).revision, digest_of_byte(3));
+    EXPECT_EQ(snap->source_records(), 3u);
+    EXPECT_EQ(snap->source_record(snap->row(1).source), "{\"n\":3}");
+    EXPECT_EQ(snap->source_record(0), "{\"a\":\"x\",\"b\":1}");
+    EXPECT_THROW((void)snap->row(4), std::out_of_range);
+
+    ASSERT_EQ(snap->profiles().size(), 1u);
+    const auto& p = snap->profiles()[0];
+    EXPECT_EQ(p.id, "fixture");
+    EXPECT_EQ(p.dimension, 2u);
+    EXPECT_EQ(p.metric, "cosine");
+    EXPECT_EQ(p.role, "passage");
+    EXPECT_EQ(p.normalization, "l2");
+    EXPECT_EQ(p.model, "fixture-model");
+    EXPECT_EQ(p.vectors, 3u);
+    EXPECT_TRUE(snap->vector(0, 0).empty());
+    EXPECT_EQ(snap->vector(0, 1), (std::vector<float>{0, 1}));
+    EXPECT_EQ(snap->vector(0, 2), (std::vector<float>{1, 0}));
+    EXPECT_EQ(snap->vector(0, 3), (std::vector<float>{0.6f, 0.8f}));
+
+    const std::vector<float> q{1, 0};
+    const auto nn = snap->exact_top_k(0, q, 3);
+    ASSERT_EQ(nn.size(), 3u);
+    EXPECT_EQ(nn[0].row, 2u);
+    EXPECT_DOUBLE_EQ(nn[0].distance, 0.0);
+    EXPECT_EQ(nn[1].row, 3u);
+    EXPECT_NEAR(nn[1].distance, 0.4, 1e-7);
+    EXPECT_EQ(nn[2].row, 1u);
+    EXPECT_EQ(snap->exact_top_k(0, q, 10).size(), 3u);  // the row without a vector is skipped
+    // Ties go to the lower row.
+    const std::vector<float> diag{1, 1};
+    const auto tie = snap->exact_top_k(0, diag, 2);
+    EXPECT_EQ(tie[0].row, 3u);
+    EXPECT_EQ(tie[1].row, 1u);
+
+    const std::vector<float> a{1, 2}, b{3, -1};
+    EXPECT_DOUBLE_EQ(v2::exact_distance("l2", a, b), 13.0);
+    EXPECT_DOUBLE_EQ(v2::exact_distance("ip", a, b), -1.0);
+    EXPECT_NEAR(v2::exact_distance("cosine", a, b), 1.0 - 1.0 / (std::sqrt(5.0) * std::sqrt(10.0)), 1e-12);
+}
+
+TEST(FormatV2Snapshot, AFileThatDoesNotVerifyDoesNotOpen) {
+    TempFile slot{".aprn"};
+    std::filesystem::remove(slot.path());
+    ASSERT_TRUE(v2::write_sealed(slot.path(), small_snapshot()).has_value());
+    auto bytes = [&] {
+        std::ifstream in(slot.path(), std::ios::binary);
+        return std::vector<char>((std::istreambuf_iterator<char>(in)), {});
+    }();
+    const auto v = v2::verify_file(slot.path(), v2::Level::Lazy);
+    for (const auto& e : v.entries)
+        if (e.section_id == 5) bytes[e.offset] ^= 1;  // a vector byte
+    {
+        std::ofstream out(slot.path(), std::ios::binary | std::ios::trunc);
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    }
+    EXPECT_TRUE(v2::Snapshot::open(slot.path(), v2::Level::Lazy).has_value());  // lazy reads only the manifest
+    const auto full = v2::Snapshot::open(slot.path(), v2::Level::Full);
+    ASSERT_FALSE(full.has_value());
+    EXPECT_NE(full.error().find("section 5 (vectors): checksum mismatch"), std::string::npos) << full.error();
+    EXPECT_FALSE(v2::Snapshot::open(slot.path().string() + ".none").has_value());
+}
+
+TEST(FormatV2Snapshot, EqualDistancesRankByRow) {
+    v2::WriteSnapshot s;
+    v2::WriteProfile p;
+    p.id = "ties";
+    p.dimension = 2;
+    p.metric = "l2";
+    for (uint8_t i = 0; i < 40; ++i) {
+        s.passages.push_back({digest_of_byte(i), digest_of_byte(0), std::string("row"), v2::kAbsent});
+        // Every fourth row is closer; the rest tie in groups.
+        const float x = (i % 4 == 0) ? 0.0f : 1.0f;
+        p.vectors.insert(p.vectors.end(), {x, 0.0f});
+        p.row_map.push_back(39 - i);  // vector rows reversed, so file order is not vector order
+    }
+    // Re-lay the vectors to follow the reversed map.
+    std::vector<float> laid(p.vectors.size());
+    for (std::size_t i = 0; i < 40; ++i) {
+        laid[2 * p.row_map[i]] = p.vectors[2 * i];
+        laid[2 * p.row_map[i] + 1] = p.vectors[2 * i + 1];
+    }
+    p.vectors = laid;
+    s.profiles.push_back(p);
+    TempFile slot{".aprn"};
+    std::filesystem::remove(slot.path());
+    ASSERT_TRUE(v2::write_sealed(slot.path(), s).has_value());
+    auto snap = v2::Snapshot::open(slot.path());
+    ASSERT_TRUE(snap.has_value()) << snap.error();
+    const std::vector<float> q{0, 0};
+    const auto nn = snap->exact_top_k(0, q, 25);
+    ASSERT_EQ(nn.size(), 25u);
+    std::vector<uint64_t> got, want;
+    for (const auto& n : nn) got.push_back(n.row);
+    for (uint64_t r = 0; r < 40; r += 4) want.push_back(r);   // the ten closest, by row
+    for (uint64_t r = 1; want.size() < 25; ++r)
+        if (r % 4 != 0) want.push_back(r);                     // then the tied rest, by row
+    EXPECT_EQ(got, want);
 }
