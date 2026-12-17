@@ -642,8 +642,54 @@ std::vector<Session::Impl::Ranked> Session::Impl::dense_rows(Exec& x, const std:
     return rows;
 }
 
-std::expected<void, Failure> Session::Impl::write_hits(Exec& x, const std::vector<Ranked>& rows,
+std::expected<void, Failure> Session::Impl::write_hits(Exec& x, const std::vector<Ranked>& channel_rows,
                                                        uint64_t candidate_count) {
+    // SEARCH rerank=approved (RET-02 arm D): the same rows, reordered by
+    // fusing the channel order with the order of their approved relations
+    // to one another (an observed relation, or a prediction applied on this
+    // branch; never one left unapplied). A row with none keeps only its
+    // channel rank; each relation found is a witness.
+    std::vector<Ranked> reordered;
+    const bool rerank = x.o && x.o->op == Op::Search && text_opt(x, "rerank", "none") == "approved";
+    if (rerank) {
+        const core::Graph& g = *x.g;
+        const auto tie_less = [this](uint32_t a, uint32_t b) { return node_key(a) < node_key(b); };
+        std::vector<Ranked> rows = channel_rows;
+        std::vector<std::size_t> support(rows.size(), 0);
+        uint64_t relations = 0;
+        for (std::size_t i = 0; i < rows.size(); ++i)
+            for (std::size_t j = i + 1; j < rows.size(); ++j)
+                if (const auto arc = approved_arc(g, rows[i].node, rows[j].node)) {
+                    ++support[i];
+                    ++support[j];
+                    rows[i].witnesses.push_back(*arc);
+                    rows[j].witnesses.push_back(*arc);
+                    ++relations;
+                }
+        systems::FusionChannel channel{"channels", 1.0, {}}, links{"approved_links", 1.0, {}};
+        std::vector<std::size_t> by_links;
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            channel.ranked.push_back(rows[i].node);
+            if (support[i] > 0) by_links.push_back(i);
+        }
+        std::stable_sort(by_links.begin(), by_links.end(),
+                         [&](std::size_t a, std::size_t b) { return support[a] > support[b]; });
+        for (const auto i : by_links) links.ranked.push_back(rows[i].node);
+        std::unordered_map<uint32_t, std::size_t> at;
+        for (std::size_t i = 0; i < rows.size(); ++i) at.emplace(rows[i].node, i);
+        for (const auto& h : systems::reciprocal_rank_fusion({channel, links}, tie_less)) {
+            Ranked r = std::move(rows[at.at(h.doc)]);
+            r.score = h.score;
+            r.score_kind = "approved_rerank(" + r.score_kind + ")";
+            reordered.push_back(std::move(r));
+        }
+        x.trail.push_back("reranked the same " + std::to_string(rows.size()) +
+                          " rows by fusing the channel order with their approved relations to one another (F = sum "
+                          "1/(60 + rank) over the two orders): " + std::to_string(relations) + " relations, " +
+                          std::to_string(by_links.size()) +
+                          " rows with one; predictions not applied on this branch count for nothing");
+    }
+    const std::vector<Ranked>& rows = rerank ? reordered : channel_rows;
     if (x.capture) *x.capture = rows;
     const auto metric = s.hnsw().metric();
     JsonWriter w;
@@ -1053,8 +1099,27 @@ std::expected<void, Failure> Session::Impl::exec_packet(Exec& x) {
     if (!dense_unavailable.empty() && mode == "dense")
         return std::unexpected(fail("UNAVAILABLE", dense_unavailable, x.o->text_span));
     const auto tie_less = [this](uint32_t a, uint32_t b) { return node_key(a) < node_key(b); };
-    const auto eligible = [&x](uint32_t n) { return n < x.g->num_nodes() && x.masked.count(n) == 0; };
-    const std::size_t window = std::max<std::size_t>(depth, 20);
+    // candidates=: a fixed pool (an earlier result's rows, a host's list).
+    // Only its members are ranked; a masked one is dropped, never packed.
+    std::optional<std::set<uint32_t>> pool;
+    if (option(x, "candidates")) {
+        pool.emplace();
+        uint64_t dropped = 0;
+        std::stringstream in(text_opt(x, "candidates"));
+        for (std::string piece; std::getline(in, piece, ',');) {
+            const std::string key = trim(piece);
+            auto n = resolve_text(key, true, option(x, "candidates")->span);
+            if (!n) return std::unexpected(n.error());
+            if (*n >= x.g->num_nodes() || x.masked.count(*n)) ++dropped;
+            else pool->insert(*n);
+        }
+        x.trail.push_back("candidate pool: " + std::to_string(pool->size()) + " fixed passages" +
+                          (dropped ? ", " + std::to_string(dropped) + " not visible on this branch dropped" : std::string()));
+    }
+    const auto eligible = [&x, &pool](uint32_t n) {
+        return n < x.g->num_nodes() && x.masked.count(n) == 0 && (!pool || pool->count(n) > 0);
+    };
+    const std::size_t window = std::max<std::size_t>({depth, 20, pool ? pool->size() : 0});
     bool degraded = false;
     // One ranking: the mode's top `window` passages for a text.
     const auto rank = [&](const std::string& text) -> std::vector<uint32_t> {
@@ -1062,7 +1127,19 @@ std::expected<void, Failure> Session::Impl::exec_packet(Exec& x) {
         bool dense_on = mode != "lexical" && dense_unavailable.empty();
         if (dense_on) {
             std::vector<float> q(ctx.embed_dim, 0.0f);
-            if (ctx.embed_text(text, q)) {
+            const bool encoded = ctx.embed_text(text, q);
+            if (encoded && pool) {
+                // A fixed pool is scored member by member: none is lost past a global window.
+                std::vector<std::pair<double, uint32_t>> scored;
+                for (const uint32_t n : *pool)
+                    if (const float* v = s.get_node_vector(n))
+                        scored.emplace_back(
+                            static_cast<double>(core::simd::distance(q.data(), v, q.size(), s.hnsw().metric())), n);
+                std::sort(scored.begin(), scored.end(), [&](const auto& a, const auto& b) {
+                    return a.first != b.first ? a.first < b.first : tie_less(a.second, b.second);
+                });
+                for (std::size_t i = 0; i < scored.size() && i < window; ++i) dense.push_back(scored[i].second);
+            } else if (encoded) {
                 const auto found = s.hnsw().search(q.data(), window + x.masked.size(), std::max<std::size_t>(64, window));
                 for (const auto& r : dense_rows(x, found, window, std::nullopt, nullptr)) dense.push_back(r.node);
             } else {

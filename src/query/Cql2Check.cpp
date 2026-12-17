@@ -100,7 +100,13 @@ std::vector<StatementSpec> build_registry() {
                   "dense", "retrieval mode"),
          when(uint_opt("ef", 1, 100000, "", "search beam width of the dense index"), "mode", {"dense", "hybrid"}),
          unsupported(typed_opt("filter", OptType::Text, "a host-bound filter by name"),
-                     "this host binds no filters")},
+                     "this host binds no filters"),
+         enum_opt("rerank",
+                  {{"none", true, "the channel order"},
+                   {"approved", true,
+                    "the same k reordered by fusing the channel order with the candidates' approved relations "
+                    "to one another"}},
+                  "none", "fixed-candidate reranking (RET-02 arm D)")},
         "Rank stored passages against the encoded query text.");
     add("NEAREST", "NEAREST node options [AS name]", "hits", "read",
         {uint_opt("k", 1, kMaxK, "5", "neighbours to return, self excluded"),
@@ -146,7 +152,9 @@ std::vector<StatementSpec> build_registry() {
          enum_opt("sources",
                   {{"check", true, "read each cited source file back; a changed or missing one marks its passages stale"},
                    {"skip", true, "trust the recorded digests"}},
-                  "check", "source file checks")},
+                  "check", "source file checks"),
+         typed_opt("candidates", OptType::Text,
+                   "a fixed candidate pool: passage keys, separated by commas; only these are ranked and packed")},
         "An evidence packet for a question (recipe aprn.pack/1): a facet cover, an optional counterexample and "
         "context by utility per token, with locators, reasons, omissions and missing facets, never above the "
         "token cap.");
@@ -701,11 +709,11 @@ std::optional<Diagnostic> validate(const Statement& s, Checked& out) {
                     return diag("RANGE", "validate", "at most 32 facets", f->second.span, "32 aspects or fewer");
             }
         }
-        if (o.op == Op::Rerank) {
-            const auto c = out.options.find("candidates");
-            if (c == out.options.end())
-                return diag("REQUIRED", "validate", "RERANK needs candidates=, the upstream ranked list", o.span,
-                            "candidates=\"passage:<64 hex>,...\"");
+        if (o.op == Op::Rerank && !out.options.count("candidates"))
+            return diag("REQUIRED", "validate", "RERANK needs candidates=, the upstream ranked list", o.span,
+                        "candidates=\"passage:<64 hex>,...\"");
+        if (const auto c = out.options.find("candidates");
+            c != out.options.end() && (o.op == Op::Rerank || o.op == Op::Packet)) {
             std::set<std::string> seen;
             std::size_t start = 0;
             const std::string& t = c->second.text;
