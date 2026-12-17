@@ -7,6 +7,7 @@
 
 #include "apeiron/ArenaSession.hpp"
 #include "apeiron/core/Digest.hpp"
+#include "apeiron/core/GraphReranker.hpp"
 #include "apeiron/core/OpControl.hpp"
 #include "apeiron/core/SimdVec.hpp"
 #include "apeiron/core/Superblock.hpp"
@@ -42,6 +43,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <map>
+#include <numeric>
 #include <set>
 #include <sstream>
 #include <unistd.h>
@@ -533,6 +535,9 @@ struct Session::Impl {
     /// Candidates each fusion channel contributes (at least k).
     static constexpr std::size_t kFusionWindow = 100;
     std::expected<void, Failure> exec_nearest(Exec& x);
+    /// The edge key of an approved relation between two rows (either
+    /// direction), if any: observed, or a prediction applied on the branch.
+    std::optional<std::string> approved_arc(const core::Graph& g, uint32_t a, uint32_t b);
     std::expected<void, Failure> exec_pathfind(Exec& x);
     std::expected<void, Failure> exec_predict(Exec& x);
     std::expected<void, Failure> exec_homology(Exec& x);
@@ -993,7 +998,68 @@ std::expected<void, Failure> Session::Impl::exec_nearest(Exec& x) {
     const std::size_t ef = explicit_opt(x, "ef") ? static_cast<std::size_t>(uint_opt(x, "ef", 0)) : 0;
     const auto found = s.hnsw().search(v, static_cast<std::size_t>(k) + 1 + x.masked.size(), ef);
     x.trail.push_back("dense index search from row " + std::to_string(*n) + ", the row itself excluded");
-    return hits(x, found, static_cast<std::size_t>(k), *n);
+    if (text_opt(x, "rerank", "none") != "approved") return hits(x, found, static_cast<std::size_t>(k), *n);
+    // RET-02 arm D: the same k candidates, reordered. A candidate joined to
+    // the query row by an approved relation (an observed one, or a
+    // prediction applied on this branch; never a prediction left
+    // unapplied) gains the bonus weight × 0.5 in score units, which is the
+    // distance it may give up; ties keep the dense order.
+    uint64_t considered = 0;
+    auto rows = dense_rows(x, found, static_cast<std::size_t>(k), *n, &considered);
+    // The weight is a float setting: take its shortest decimal (0.15, not
+    // 0.150000006) so the bonus is the number the configuration names.
+    double bonus = 0.0;
+    {
+        const float wgt = s.executor_context().graph_rerank_weight;
+        char buf[32];
+        const auto end = std::to_chars(buf, buf + sizeof buf, wgt).ptr;
+        double weight = 0.0;
+        std::from_chars(buf, end, weight);
+        if (std::isfinite(weight) && weight > 0.0)
+            bonus = weight * static_cast<double>(core::GraphRerankConfig{}.linked_bonus);
+    }
+    const core::Graph& g = *x.g;
+    std::vector<double> key(rows.size());
+    uint64_t linked = 0;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        key[i] = rows[i].score;
+        if (const auto arc = approved_arc(g, *n, rows[i].node)) {
+            key[i] += bonus;
+            rows[i].witnesses = {*arc};
+            ++linked;
+        }
+        rows[i].score_kind = "approved_rerank(" + rows[i].score_kind + ")";
+    }
+    std::vector<std::size_t> order(rows.size());
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::stable_sort(order.begin(), order.end(), [&key](std::size_t a, std::size_t b) { return key[a] > key[b]; });
+    std::vector<Ranked> ranked;
+    ranked.reserve(rows.size());
+    for (const auto i : order) {
+        rows[i].score = key[i];
+        ranked.push_back(std::move(rows[i]));
+    }
+    x.trail.push_back("reranked the " + std::to_string(rows.size()) + " nearest by approved relations to row " +
+                      std::to_string(*n) + ": +" + util::json_number(bonus) + " (query.graph_rerank_weight × 0.5) to " +
+                      std::to_string(linked) + " of them; predictions not applied on this branch count for nothing");
+    return write_hits(x, ranked, considered);
+}
+
+std::optional<std::string> Session::Impl::approved_arc(const core::Graph& g, uint32_t a, uint32_t b) {
+    const auto approved = [this](uint32_t u, const core::HalfEdge& e) {
+        return e.type != core::EdgeType::Hallucinated || !has_arc(*base, u, e.target, e.type);
+    };
+    for (const auto& [u, v] : {std::pair{a, b}, std::pair{b, a}}) {
+        if (u >= g.num_nodes()) continue;
+        for (const auto& e : g.neighbors(u)) {
+            if (e.target != v || !approved(u, e)) continue;
+            bool back = false;
+            for (const auto& r : g.neighbors(v))
+                if (r.target == u && r.type == e.type) back = true;
+            return edge_key(u, v, e.type, back);
+        }
+    }
+    return std::nullopt;
 }
 
 void Session::Impl::write_route(JsonWriter& w, const core::Graph& g, const std::vector<uint32_t>& nodes, double cost,

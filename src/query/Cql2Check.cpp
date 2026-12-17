@@ -106,7 +106,7 @@ std::vector<StatementSpec> build_registry() {
          uint_opt("ef", 1, 100000, "", "search beam width"),
          enum_opt("rerank",
                   {{"none", true, "measured distance only"},
-                   {"approved", false, "reranking by approved relations is not implemented yet"}},
+                   {"approved", true, "the same k reordered: a bonus for an approved relation to the row"}},
                   "none", "reranking")},
         "The nearest stored passages to one passage, with measured distances.");
     {
