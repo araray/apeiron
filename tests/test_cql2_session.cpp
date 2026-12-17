@@ -2260,3 +2260,126 @@ TEST_F(Cql2Ring, ACompareListsTheChangedInputsBeforeItsDeltas) {
     for (const auto& c : ch) got.push_back(c["side"].get<std::string>() + " " + c["target"].get<std::string>());
     EXPECT_EQ(got, (std::vector<std::string>{"left passage 7", "right passage 9"})) << last(d).json;
 }
+
+// ---- PRD-01: units, directions and limitations in an explanation -------------------
+
+TEST_F(Cql2Ring, AnExplanationStatesUnitsDirectionsAndLimitations) {
+    Session q(*s_, options());
+    const auto explain = [&](const std::string& stmt) {
+        const auto r = q.run("EXPLAIN " + stmt, false);
+        EXPECT_EQ(last(r).status == "ERROR", false) << stmt << "\n" << last(r).json;
+        return confy::Value::parse(last(r).json)["result"];
+    };
+    const auto fields = [](const confy::Value& e) {
+        std::vector<std::string> out;
+        for (const auto& qv : e["quantities"]) out.push_back(qv["field"].get<std::string>());
+        return out;
+    };
+    const auto has_limit = [](const confy::Value& e, const std::string& part) {
+        for (const auto& l : e["limitations"])
+            if (l.get<std::string>().find(part) != std::string::npos) return true;
+        return false;
+    };
+    auto e = explain("PATHFIND 0 TO 10");
+    EXPECT_EQ(fields(e), (std::vector<std::string>{"cost", "hops"}));
+    EXPECT_NE(e["quantities"][0]["unit"].get<std::string>().find("sum of the relation lengths"), std::string::npos);
+    EXPECT_EQ(e["quantities"][0]["direction"].get<std::string>(), "lower is closer");
+    EXPECT_TRUE(has_limit(e, "approximate nearest-neighbour index"));
+    // The ring's rows have verified passages with evidence families.
+    EXPECT_FALSE(has_limit(e, "no verified source passage"));
+    EXPECT_FALSE(has_limit(e, "no evidence family"));
+    e = explain("PATHFIND 0 TO 10 mode=widest");
+    EXPECT_EQ(e["quantities"][0]["direction"].get<std::string>(), "higher is wider");
+    e = explain("PATHFIND 0 TO 10 mode=hops");
+    EXPECT_EQ(e["quantities"][0]["unit"].get<std::string>(), "relations on the route");
+    e = explain("PATHFIND 0 TO 10 mode=alternatives");
+    EXPECT_EQ(fields(e), (std::vector<std::string>{"routes[].cost", "routes[].hops"}));
+    e = explain("NEAREST 0");
+    EXPECT_EQ(fields(e), (std::vector<std::string>{"rows[].distance", "rows[].score"}));
+    EXPECT_TRUE(has_limit(e, "approximate index"));
+    EXPECT_FALSE(has_limit(e, "nearest-neighbour index"));
+    // An exhaustive or lexical search uses no approximate index.
+    EXPECT_TRUE(has_limit(explain("SEARCH \"station marker\" k=3"), "approximate index"));
+    EXPECT_FALSE(has_limit(explain("SEARCH \"station marker\" k=3 mode=exact"), "approximate index"));
+    EXPECT_FALSE(has_limit(explain("SEARCH \"station marker\" k=3 mode=lexical"), "approximate index"));
+    e = explain("PREDICT max=5");
+    EXPECT_EQ(fields(e), (std::vector<std::string>{"rows[].score"}));
+    EXPECT_NE(e["quantities"][0]["unit"].get<std::string>().find("not a probability"), std::string::npos);
+    EXPECT_TRUE(has_limit(e, "is not a probability"));
+    e = explain("COMMUNITY");
+    EXPECT_EQ(fields(e), (std::vector<std::string>{"modularity"}));
+    e = explain("HOMOLOGY space=vectors");
+    EXPECT_EQ(fields(e), (std::vector<std::string>{"intervals[].birth", "intervals[].death"}));
+    EXPECT_NE(e["quantities"][0]["unit"].get<std::string>().find("Euclidean"), std::string::npos);
+    EXPECT_FALSE(has_limit(e, "nearest-neighbour index"));
+    e = explain("HOMOLOGY space=flag");
+    EXPECT_TRUE(has_limit(e, "nearest-neighbour index"));
+    e = explain("STATS");
+    EXPECT_TRUE(fields(e).empty());
+    EXPECT_FALSE(has_limit(e, "the result is"));
+    // A masked row on the branch, one or several.
+    ok(q, "FORK m FROM base; USE m; EXCLUDE PASSAGE \"7\"");
+    EXPECT_TRUE(has_limit(explain("PATHFIND 0 TO 10"), "1 row is masked"));
+    ok(q, "EXCLUDE PASSAGE \"8\"", false);
+    EXPECT_TRUE(has_limit(explain("PATHFIND 0 TO 10"), "2 rows are masked"));
+    // A partial result says so.
+    auto lo = options();
+    lo.limits.max_rows = 5;
+    Session cut(*s_, lo);
+    const auto r = cut.run("EXPLAIN COMMUNITY", false);
+    ASSERT_EQ(last(r).status, "PARTIAL") << last(r).json;
+    EXPECT_TRUE(has_limit(confy::Value::parse(last(r).json)["result"], "the result is PARTIAL"));
+    expect_contract({last(r).json});
+}
+
+TEST_F(Cql2Ring, MissingProvenanceIsAVisibleLimitation) {
+    const auto reopen_without = [&](const std::filesystem::path& side) {
+        s_.reset();
+        std::filesystem::remove(side);
+        ArenaSession::Options o;
+        o.read_only = true;
+        o.graph_k = 3;
+        s_ = ArenaSession::open(arena_file_.string(), o);
+        ASSERT_TRUE(s_.has_value());
+    };
+    const auto limits = [&](const std::string& stmt) {
+        Session q(*s_, options());
+        const auto r = q.run("EXPLAIN " + stmt, false);
+        const auto v = confy::Value::parse(last(r).json);
+        std::vector<std::string> out;
+        for (const auto& l : v["result"]["limitations"]) out.push_back(l.get<std::string>());
+        expect_contract({last(r).json});
+        return out;
+    };
+    const auto mentions = [](const std::vector<std::string>& ls, const std::string& part) {
+        return std::any_of(ls.begin(), ls.end(), [&](const std::string& l) { return l.find(part) != std::string::npos; });
+    };
+    EXPECT_FALSE(mentions(limits("PATHFIND 0 TO 10"), "no verified source passage"));
+    // Without the lineage no row has a verified source passage: each row
+    // the result names is counted, once.
+    reopen_without(systems::lineage_path(arena_file_.path()));
+    auto l = limits("PATHFIND 0 TO 10");
+    EXPECT_TRUE(mentions(l, "3 rows in the result have no verified source passage")) << ::testing::PrintToString(l);
+    // Rows shared by several routes are counted once.
+    {
+        Session q(*s_, options());
+        const auto r = q.run("EXPLAIN PATHFIND 0 TO 10 mode=alternatives", false);
+        const auto v = confy::Value::parse(last(r).json);
+        std::set<std::string> distinct;
+        std::size_t named = 0;
+        for (const auto& rt : v["result"]["result"]["routes"])
+            for (const auto& n : rt["nodes"]) {
+                distinct.insert(n.get<std::string>());
+                ++named;
+            }
+        ASSERT_GT(named, distinct.size()) << last(r).json;
+        std::vector<std::string> ls;
+        for (const auto& x : v["result"]["limitations"]) ls.push_back(x.get<std::string>());
+        EXPECT_TRUE(mentions(ls, std::to_string(distinct.size()) + " rows in the result")) << ::testing::PrintToString(ls);
+    }
+    l = limits("PATHFIND 0 TO 1");
+    EXPECT_TRUE(mentions(l, "2 rows in the result")) << ::testing::PrintToString(l);
+    l = limits("PATHFIND 0 TO 0");
+    EXPECT_TRUE(mentions(l, "1 row in the result has no verified source passage")) << ::testing::PrintToString(l);
+    EXPECT_FALSE(mentions(limits("STATS"), "no verified source passage"));
+}
