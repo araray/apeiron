@@ -462,7 +462,7 @@ There is no demo fallback: without an arena path the command fails, unlike [`she
 aprn tui [-f PATH | --file PATH] [--embed-cmd COMMAND] [--emodel NAME] [--graph NAME] [--automata] [--write] [--config FILE]
 ```
 
-Reuses an executor until exit. `--automata` steps link-prediction scans on the dashboard's refresh tick (no background thread); `--write` opens a writable session: the inspector can edit nodes in place, and DML statements typed in the command pane run as under [`cql --write`](#cql). With `[ipc] enabled = true` and an arena open, this command also starts the IPC listener for [`aprn-viz --connect`](#live-view-over-ipc); it is the only command that does. See the [dashboard guide](../guides/exploration.md) before combining it with graph operations. Use `quit` in the input or `q` outside it.
+Reuses an executor until exit. Above 4,000 visible nodes the map shows groups with their member counts (communities, or screen cells without them). The selected node and its neighbours are drawn one by one, and `g` expands or folds the selected node's group (spec UX-02). An `:import` relaxes the shown layout rather than starting over. `--automata` steps link-prediction scans on the dashboard's refresh tick (no background thread); `--write` opens a writable session: the inspector can edit nodes in place, and DML statements typed in the command pane run as under [`cql --write`](#cql). With `[ipc] enabled = true` and an arena open, this command also starts the IPC listener for [`aprn-viz --connect`](#live-view-over-ipc); it is the only command that does. See the [dashboard guide](../guides/exploration.md) before combining it with graph operations. Use `quit` in the input or `q` outside it.
 
 ## render
 

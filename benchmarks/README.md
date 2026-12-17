@@ -55,7 +55,7 @@ sequential (`threads=1`) and once with the threaded scan, reporting
 candidates evaluated, proposals emitted, wall time, speedup, and a
 `matches-seq` check (see the determinism section below).
 
-**render** — steady-state Braille rendering on a 120×40-cell canvas
+**render** — steady-state Braille rendering, every node drawn (no visible-node ceiling), on a 120×40-cell canvas
 (240×160 dots) of a 10K-node force layout, 300 frames after a warmup frame
 that computes the layout. Reports ms/frame and fps, and checks the 60 FPS
 target.
