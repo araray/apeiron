@@ -112,6 +112,7 @@ public:
     /// The whole mapping (spec T16 write journal: saved and restored by
     /// byte range); its size is mapped_size().
     [[nodiscard]] void*       mapped_data() noexcept { return mmap_.data(); }
+    [[nodiscard]] const void* mapped_data() const noexcept { return mmap_.data(); }
 
     /// After metadata bytes were written back into the mapping (a
     /// journal rollback): rebuild the entity free list and the component

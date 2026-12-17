@@ -1,0 +1,143 @@
+// include/apeiron/core/ProjectionCache.hpp
+// ============================================================================
+// Apeiron — the S1 projection sidecar (spec v1.1 "Fast opening without a
+// second source of truth", STO-02)
+// ============================================================================
+//
+// A read-only open of an arena without an edge store derives its k-NN graph
+// from HNSW search on first use. The sidecar keeps that disposable
+// projection beside the arena (`<arena>.projection`) so the next open can
+// load it instead of searching every row again. It is never authoritative:
+// a missing, stale or invalid sidecar is a cache miss, and the graph is
+// derived exactly as without one.
+//
+// Key. The sidecar holds the SHA-256 of a framed key
+// ("aprn/projection-key/1") covering the sealed file digest (every byte of
+// the arena file, so any write makes it stale: a mutable legacy file proves
+// its identity by content, never by size or time), the projection recipe,
+// the scope digest (the live rows in order), the representation model, the
+// ANN build digest (index parameters as searched), the effective neighbour
+// width, the tie policy and the graph codec.
+//
+// Codec "csr16/1" (little-endian):
+//
+//   magic "APRNPRJ1" · u32 codec version (1) · u32 record size (16)
+//   key digest [32] · u64 N · u64 arc_count · u32 flags (bit 0 symmetric)
+//   u32 reserved (0) · u64 offset[N+1] · arc records · SHA-256 of all above
+//
+// An arc record is target:u32, affinity:f32, length:f32, edge_ordinal:u32
+// (16 bytes). Offsets are record ordinals with offset[0] = 0 and
+// offset[N] = arc_count. Within a row the records are sorted by target with
+// no repeat. An edge ordinal indexes the projection's evidence table — for a
+// derived k-NN projection, the order in which the derivation inserted the
+// arc, so a loaded graph lists every neighbour in the order a fresh
+// derivation does — and the maximum u32 marks a missing value.
+// ============================================================================
+
+#pragma once
+
+#include "apeiron/core/Digest.hpp"
+#include "apeiron/core/Graph.hpp"
+
+#include <cstdint>
+#include <filesystem>
+#include <limits>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace apeiron::core {
+
+/// The codec name the key records.
+inline constexpr std::string_view kProjectionCodec = "csr16/1";
+/// An edge ordinal that names no evidence.
+inline constexpr uint32_t kMissingOrdinal = std::numeric_limits<uint32_t>::max();
+
+/// Everything a projection depends on (see the banner).
+struct ProjectionKey {
+    Sha256::Digest file{};            ///< Sealed file digest
+    std::string recipe;               ///< How arcs are derived, versioned
+    Sha256::Digest scope{};           ///< Live rows, in order
+    std::optional<std::string> model; ///< Representation profile id; nullopt = undeclared
+    Sha256::Digest ann{};             ///< ANN build digest (parameters as searched)
+    uint32_t k = 0;                   ///< Effective neighbour width
+    std::string tie_policy;           ///< How equal candidates are ordered
+    std::string codec = std::string(kProjectionCodec);
+
+    /// The framed digest of every field above.
+    [[nodiscard]] Sha256::Digest digest() const;
+};
+
+/// One arc record.
+struct ProjectionArc {
+    uint32_t target = 0;
+    float affinity = 0.0f;
+    float length = 0.0f;
+    uint32_t edge_ordinal = kMissingOrdinal;
+};
+
+/// A projection in compressed sparse rows.
+struct CsrProjection {
+    std::vector<uint64_t> offsets;     ///< N + 1 record ordinals
+    std::vector<ProjectionArc> arcs;   ///< Sorted by target within a row
+    bool symmetric = false;
+
+    [[nodiscard]] uint32_t rows() const noexcept {
+        return offsets.empty() ? 0u : static_cast<uint32_t>(offsets.size() - 1);
+    }
+};
+
+/// The visible arcs of one relation type of `graph`, as a projection. Edge
+/// ordinals record each arc's place in the adjacency order (so
+/// into_graph() restores that order); symmetric is set when every arc has a
+/// mirror with the same affinity and length.
+[[nodiscard]] CsrProjection projection_from_graph(const Graph& graph, EdgeType type);
+
+/// Add the projection's arcs to `graph` (which must have rows() nodes) as
+/// directed relations of `type` with conductivity 1, each row in edge
+/// ordinal order (target order when the ordinals are missing).
+void projection_into_graph(const CsrProjection& projection, Graph& graph, EdgeType type);
+
+/// Why `projection` is not a valid projection over `rows` nodes, or nullopt.
+/// Checks the offsets (offset[0] = 0, offset[N] = arc_count, monotone), the
+/// target bounds, the order within each row, finite values (non-negative
+/// length), the edge ordinals (all missing in a row, or a permutation of the
+/// row's record ordinals), the codec's count limits and, when symmetric, the
+/// reverse arcs.
+[[nodiscard]] std::optional<std::string> validate_projection(const CsrProjection& projection,
+                                                             uint32_t rows);
+
+/// What reading a sidecar found.
+enum class SidecarState : uint8_t {
+    Hit,      ///< Valid, and bound to the requested key
+    Missing,  ///< No sidecar file
+    Stale,    ///< Valid, bound to another key
+    Invalid,  ///< Unreadable, truncated, corrupt or not a valid projection
+};
+
+[[nodiscard]] std::string_view sidecar_state_name(SidecarState state) noexcept;
+
+struct SidecarRead {
+    SidecarState state = SidecarState::Missing;
+    std::string reason;          ///< Why it is invalid or stale
+    CsrProjection projection;    ///< Filled on a hit
+};
+
+/// The sidecar path for an arena: `<arena>.projection`.
+[[nodiscard]] std::filesystem::path projection_sidecar_path(const std::filesystem::path& arena);
+
+/// Read and validate the sidecar at `path` against `key` over `rows` nodes.
+/// Every byte is checked before use; nothing but a Hit carries arcs.
+[[nodiscard]] SidecarRead read_projection_sidecar(const std::filesystem::path& path,
+                                                  const Sha256::Digest& key, uint32_t rows);
+
+/// Write `projection` bound to `key` at `path`, atomically: a temporary
+/// file in the same directory, synced, then renamed over `path`. A
+/// projection that does not validate is refused. Returns an error message,
+/// or nullopt on success.
+[[nodiscard]] std::optional<std::string> write_projection_sidecar(
+    const std::filesystem::path& path, const Sha256::Digest& key,
+    const CsrProjection& projection);
+
+} // namespace apeiron::core

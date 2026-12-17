@@ -11,6 +11,7 @@
 #include "apeiron/ArenaSession.hpp"
 #include "apeiron/core/WriteJournal.hpp"
 #include "apeiron/core/EdgeStore.hpp"
+#include "apeiron/core/ProjectionCache.hpp"
 #include "apeiron/core/WriterLock.hpp"
 #include "apeiron/systems/Curation.hpp"
 #include "apeiron/systems/Lineage.hpp"
@@ -23,6 +24,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iomanip>
@@ -36,6 +38,33 @@ namespace apeiron {
 // ---------------------------------------------------------------------------
 // open()
 // ---------------------------------------------------------------------------
+
+namespace {
+
+/// Options::ProjectionCache::Auto follows APRN_PROJECTION_CACHE.
+ArenaSession::Options::ProjectionCache resolve_projection_cache(
+    ArenaSession::Options::ProjectionCache requested) {
+    using Mode = ArenaSession::Options::ProjectionCache;
+    if (requested != Mode::Auto) return requested;
+    const char* env = std::getenv("APRN_PROJECTION_CACHE");
+    const std::string v = env ? env : "";
+    if (v == "off" || v == "0") return Mode::Off;
+    if (v == "read") return Mode::Read;
+    return Mode::ReadWrite;
+}
+
+const char* projection_cache_mode_name(ArenaSession::Options::ProjectionCache mode) {
+    using Mode = ArenaSession::Options::ProjectionCache;
+    switch (mode) {
+    case Mode::Off:       return "off";
+    case Mode::Read:      return "read";
+    case Mode::ReadWrite: return "on";
+    case Mode::Auto:      break;
+    }
+    return "auto";
+}
+
+} // namespace
 
 std::optional<ArenaSession> ArenaSession::open(const std::string& path,
                                                const Options& options) {
@@ -278,6 +307,17 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
         d.index = ix;
         d.vector = get_vec_fn;
         d.k = options.graph_k;
+        // Only a read-only session derives lazily, and only it may reuse a
+        // disposable projection: a writable one commits the derived edges
+        // to the arena's own store instead.
+        if (session.arena_->read_only()) {
+            d.arena = session.arena_.get();
+            d.arena_path = path;
+            d.cache = resolve_projection_cache(options.projection_cache);
+            if (d.cache != Options::ProjectionCache::Off) d.cache_state = "pending";
+        } else {
+            d.cache_detail = "a writable session commits derived edges to the arena's store";
+        }
     }
     if (derive && session.arena_->read_only()) {
         // S1-12: a read-only open derives nothing until something needs
@@ -709,6 +749,7 @@ std::string ArenaSession::introspect_json(std::string_view backend) const {
     w.key("read_only");           w.value(opts_.read_only);
     w.key("graph_source");        w.value(graph_source_name(graph_source_));
     w.key("graph_source_detail"); w.value(graph_source_detail_);
+    w.key("projection_cache");    w.raw(projection_cache_json());
     w.key("generation");          w.value(id.generation);
     w.key("arena");               w.value(exec_ctx_.arena_id);
     w.key("field_revision");      w.value(id.field_revision);
@@ -731,8 +772,54 @@ std::string ArenaSession::introspect_json(std::string_view backend) const {
 void ArenaSession::DeferredGraph::ensure() {
     if (!pending) return;
     pending = false;
-    // Historical path: rebuild the k-NN graph from HNSW search.
     const auto n = static_cast<uint32_t>(index->live.size());
+
+    // The projection sidecar: a matching, valid one replaces the search.
+    std::optional<core::Sha256::Digest> key;
+    std::filesystem::path sidecar;
+    if (cache != Options::ProjectionCache::Off && arena != nullptr) {
+        core::ProjectionKey pk;
+        {
+            core::Sha256 file;
+            file.update(std::span<const std::byte>(
+                static_cast<const std::byte*>(arena->mapped_data()), arena->mapped_size()));
+            pk.file = file.finish();
+        }
+        pk.recipe = "hnsw-knn/1: per live row in row order, search(vector, k); skip self and "
+                    "rows not live; undirected arc, affinity 1/(1+length), length = "
+                    "analysis_length; a repeated pair keeps its first arc";
+        {
+            core::FramedDigest scope("aprn/projection-scope/1");
+            scope.u64(n);
+            for (const EntityId e : index->live) scope.u64(e);
+            pk.scope = scope.finish();
+        }
+        if (const auto run = systems::last_recorded_run(arena_path); run && run->profile)
+            pk.model = run->profile->id;
+        {
+            core::FramedDigest ann("aprn/projection-ann/1");
+            ann.u64(hnsw->node_count()).u64(hnsw->entry_point()).u64(hnsw->current_max_layer());
+            ann.u64(hnsw->dim()).u64(static_cast<uint64_t>(hnsw->metric()));
+            ann.u64(static_cast<uint64_t>(hnsw->selection())).u64(hnsw->ef_search());
+            pk.ann = ann.finish();
+        }
+        pk.k = k;
+        pk.tie_policy = "search result order (distance, then entity id)";
+        key = pk.digest();
+        cache_key = core::to_hex(*key);
+        sidecar = core::projection_sidecar_path(arena_path);
+        auto read = core::read_projection_sidecar(sidecar, *key, n);
+        cache_state = std::string(core::sidecar_state_name(read.state));
+        cache_detail = read.reason;
+        if (read.state == core::SidecarState::Hit) {
+            core::projection_into_graph(read.projection, *graph, core::EdgeType::HNSW);
+            cache_detail = std::to_string(read.projection.arcs.size()) + " arcs loaded from " +
+                           sidecar.filename().string();
+            return;
+        }
+    }
+
+    // Historical path: rebuild the k-NN graph from HNSW search.
     for (uint32_t i = 0; i < n; ++i) {
         const float* vec = vector(index->live[i]);
         if (!vec) continue;
@@ -748,6 +835,30 @@ void ArenaSession::DeferredGraph::ensure() {
             graph->add_edge(i, target, 1.0f / (1.0f + len), len, core::EdgeType::HNSW);
         }
     }
+
+    if (key && cache == Options::ProjectionCache::ReadWrite) {
+        const auto projection = core::projection_from_graph(*graph, core::EdgeType::HNSW);
+        const auto error = core::write_projection_sidecar(sidecar, *key, projection);
+        if (!cache_detail.empty()) cache_detail += "; ";
+        cache_detail += error ? "not written: " + *error
+                              : "derived and written (" + std::to_string(projection.arcs.size()) + " arcs)";
+    } else if (key) {
+        if (!cache_detail.empty()) cache_detail += "; ";
+        cache_detail += "derived; read-only cache, not written";
+    }
+}
+
+std::string ArenaSession::projection_cache_json() const {
+    if (!deferred_) return "null";
+    util::JsonWriter w;
+    w.begin_object();
+    w.key("mode");   w.value(projection_cache_mode_name(deferred_->cache));
+    w.key("state");  w.value(deferred_->cache_state);
+    w.key("detail"); w.value(deferred_->cache_detail);
+    w.key("key");
+    if (deferred_->cache_key.empty()) w.null_value(); else w.value(deferred_->cache_key);
+    w.end_object();
+    return w.take();
 }
 
 SessionIdentity ArenaSession::identity() const {

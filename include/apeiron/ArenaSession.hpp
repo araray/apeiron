@@ -82,6 +82,14 @@ public:
         /// k for the k-NN graph rebuild from HNSW search results.
         uint32_t graph_k = 10;
 
+        /// The projection sidecar (core/ProjectionCache.hpp) a read-only
+        /// session uses for a derived k-NN graph: Auto follows the
+        /// APRN_PROJECTION_CACHE environment variable ("off", "read" or
+        /// "on"; unset means on); Read loads a matching sidecar but never
+        /// writes one; ReadWrite also writes the derived projection.
+        enum class ProjectionCache : uint8_t { Auto, Off, Read, ReadWrite };
+        ProjectionCache projection_cache = ProjectionCache::Auto;
+
         /// Shell command for ExternalEmbeddingProvider (text in on stdin,
         /// floats out on stdout). Empty → StubEmbeddingProvider.
         std::string embed_cmd;
@@ -170,6 +178,10 @@ public:
     [[nodiscard]] const core::HyperArena& arena() const noexcept { return *arena_; }
 
     [[nodiscard]] core::HNSWIndex& hnsw() noexcept { return *hnsw_; }
+    /// The projection sidecar's report as a JSON object ({"mode", "state",
+    /// "detail", "key"}), or "null" when the graph is not derived here.
+    [[nodiscard]] std::string projection_cache_json() const;
+
     /// The k of the k-NN graph this session derives (Options::graph_k).
     [[nodiscard]] uint32_t graph_k() const noexcept { return opts_.graph_k; }
     [[nodiscard]] const core::HNSWIndex& hnsw() const noexcept { return *hnsw_; }
@@ -483,6 +495,15 @@ private:
         const EntityIndex* index = nullptr;
         std::function<const float*(EntityId)> vector;
         uint32_t k = 0;
+
+        // The projection sidecar (read-only sessions; ProjectionCache.hpp).
+        const core::HyperArena* arena = nullptr;
+        std::string arena_path;
+        Options::ProjectionCache cache = Options::ProjectionCache::Off;
+        std::string cache_state = "off";   ///< off, pending, hit, missing, stale, invalid
+        std::string cache_detail;          ///< Why a miss, and what was written
+        std::string cache_key;             ///< Key digest (hex) once computed
+
         /// Derive now if still pending; afterwards a no-op.
         void ensure();
     };

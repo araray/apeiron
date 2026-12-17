@@ -328,6 +328,7 @@ add_library(apeiron_core_obj OBJECT
     src/core/GraphQuality.cpp
     src/core/Graph.cpp
     src/core/Digest.cpp
+    src/core/ProjectionCache.cpp
     src/ConfigKeys.cpp
     src/BuildInfo.cpp
     # T2-01: persisted graph-edge store
@@ -609,6 +610,7 @@ if(BUILD_TESTING)
         tests/test_persistence_panel.cpp
         tests/test_persistence_isolation.cpp
         tests/test_store_states.cpp
+        tests/test_projection_cache.cpp
         tests/test_deleted_hits.cpp
         tests/test_link_bounds.cpp
         tests/test_cql_contract.cpp
