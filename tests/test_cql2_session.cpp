@@ -428,6 +428,23 @@ TEST_F(Cql2Ring, SearchRanksWithTheSessionEncoderInBothModes) {
     EXPECT_FALSE(has(last(m).json, top));
 }
 
+TEST_F(Cql2Ring, RankingsOverTheFixtureEncoderCarryItsBadge) {
+    // The ring was ingested with the deterministic stub: dense, hybrid and
+    // NEAREST rankings say so (spec v1.1, profile mode fixture). A purely
+    // lexical ranking uses no vector and does not.
+    Session q(*s_, options());
+    const auto r = ok(q, "SEARCH \"station marker\" k=3; SEARCH \"station marker\" k=3 mode=hybrid; "
+                         "NEAREST 3 k=2; SEARCH \"station marker\" k=3 mode=lexical");
+    ASSERT_EQ(r.outcomes.size(), 4u);
+    const std::string badge = "\"warnings\":[\"FIXTURE: vectors from the deterministic test encoder StubEmbeddingProvider";
+    for (std::size_t i = 0; i < 3; ++i) {
+        EXPECT_TRUE(has(r.outcomes[i].json, badge)) << r.outcomes[i].json;
+        EXPECT_EQ(r.outcomes[i].status, "OK");  // a badge, not a degradation
+    }
+    EXPECT_FALSE(has(r.outcomes[3].json, "FIXTURE")) << r.outcomes[3].json;
+    expect_contract(jsons(r));
+}
+
 TEST_F(Cql2Ring, NearestLeavesOutItselfAndMaskedRows) {
     Session q(*s_, options());
     auto r = ok(q, "NEAREST 3 k=5", false);
@@ -735,6 +752,16 @@ TEST(Cql2Cli, TheFieldNotesScriptRunsAsJsonLines) {
     EXPECT_TRUE(has(lines[2], "\"kind\":\"hits\""));
     EXPECT_EQ(count(lines[2], "\"rank\":"), 3u);
     EXPECT_TRUE(has(lines[2], "\"citations\":[{\"source\":\"source:"));  // lineage spans
+    // An external encoder built these vectors: no fixture badge.
+    EXPECT_FALSE(has(lines[2], "FIXTURE")) << lines[2];
+    const auto info = apeiron::test::run_aprn("info " + arena);
+    EXPECT_TRUE(has(info.second, "    producer:        ExternalEmbeddingProvider\n")) << info.second;
+    EXPECT_TRUE(has(info.second, "    fixture:         no\n")) << info.second;
+    // A stub query encoder over these real vectors: NEAREST ranks the
+    // stored vectors and carries no badge.
+    std::tie(code, out) = apeiron::test::run_aprn("cql -f " + arena + " 'NEAREST 0 k=2'");
+    ASSERT_EQ(code, 0) << out;
+    EXPECT_FALSE(has(out, "FIXTURE")) << out;
     EXPECT_TRUE(has(lines[7], "\"applied\":[\"pset:"));
     EXPECT_TRUE(has(lines[9], "\"left\":\"rain\",\"right\":\"base\""));
     expect_contract(lines);
@@ -2456,3 +2483,42 @@ TEST_F(Cql2Ring, SearchCountsItsCandidatesByStageAndDisposition) {
     EXPECT_EQ(n("dense", "kept"), 3u);
     core::metrics_reset();
 }
+
+#ifndef _WIN32
+TEST(Cql2Cli, DialectOneSearchesNameTheFixtureEncoder) {
+    if (apeiron::test::aprn_binary_path().empty()) GTEST_SKIP() << "aprn binary not built";
+    ScratchDir dir;
+    const auto text = dir.path() / "n.txt";
+    std::ofstream(text) << "Gulls over the estuary.\n\nA ferry at the estuary pier.\n\nFog on the pier.\n";
+    const std::string arena = (dir.path() / "n.aprn").string();
+    auto [code, out] = apeiron::test::run_aprn("ingest " + text.string() + " -o " + arena);
+    ASSERT_EQ(code, 0) << out;
+    for (const char* stmt : {"'SEARCH \"estuary\" k=2'", "'NEAREST 0 k=2'"}) {
+        std::tie(code, out) = apeiron::test::run_aprn("cql -f " + arena + " " + stmt);
+        ASSERT_EQ(code, 0) << out;
+        EXPECT_TRUE(has(out, "[FIXTURE: vectors from the deterministic test encoder StubEmbeddingProvider")) << out;
+    }
+    // Queried through a real encoder, the stored vectors are still the
+    // fixture's: NEAREST keeps the badge.
+    if (std::system("python3 -c 'pass' >/dev/null 2>&1") == 0) {
+        const std::string enc =
+            std::string(" --embed-cmd \"python3 ") + APEIRON_SOURCE_DIR + "/docs/examples/terms.py\"";
+        std::tie(code, out) = apeiron::test::run_aprn("cql -f " + arena + enc + " 'NEAREST 0 k=2'");
+        ASSERT_EQ(code, 0) << out;
+        EXPECT_TRUE(has(out, "[FIXTURE:")) << out;
+    }
+    // info shows the recorded profile and its fixture flag.
+    std::tie(code, out) = apeiron::test::run_aprn("info " + arena);
+    ASSERT_EQ(code, 0) << out;
+    EXPECT_TRUE(has(out, "    producer:        StubEmbeddingProvider\n")) << out;
+    EXPECT_TRUE(has(out, "    fixture:         yes")) << out;
+    // Without the lineage companion the stored vectors are unknown: the
+    // stub query encoder decides, and info says the profile is unknown.
+    std::filesystem::remove(arena + ".lineage.jsonl");
+    std::tie(code, out) = apeiron::test::run_aprn("cql -f " + arena + " 'SEARCH \"estuary\" k=2'");
+    ASSERT_EQ(code, 0) << out;
+    EXPECT_TRUE(has(out, "[FIXTURE:")) << out;
+    std::tie(code, out) = apeiron::test::run_aprn("info " + arena);
+    EXPECT_TRUE(has(out, "  Profile:         unknown (no lineage companion)")) << out;
+}
+#endif
