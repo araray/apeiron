@@ -538,14 +538,14 @@ Migrates a format 1 arena to a format 2 sealed snapshot without guessing (spec P
 - the profile and its model evidence: the recorded model, or `legacy_unknown`;
 - the fields format 2 cannot hold yet, with counts.
 
-`--dry-run` builds and verifies the image in memory and writes nothing. Otherwise NEW is written ([as `export --format v2`](#export)) and then reopened on its own, with no sidecar, and verified in full. It is compared with OLD row by row using the stable key, which is the source entity in each row's evidence:
+`--dry-run` builds and verifies the image in memory and writes nothing. Otherwise the image is written ([as `export --format v2`](#export)) under the staging name `NEW.migrating`. It is then reopened on its own, with no sidecar, and verified in full. It is compared with OLD row by row using the stable key, which is the source entity in each row's evidence:
 
 - every live row appears exactly once;
 - the raw text digest matches (a row recovered with `--recover` is checked against the ledger's digest instead);
 - the vector bytes match;
 - the exact top-10 neighbours of up to 64 evenly sampled rows match under the profile's metric.
 
-Any difference removes NEW and lists the first problems. `--check-source` and `--recover` work [as in the export](#export). `--json` prints `aprn.migrate/1`. Exit status: 0 when clean, 2 when the comparison failed, 1 on usage errors or a failed export.
+Only a clean comparison gives the image the name NEW, and that step refuses to replace a NEW that appeared meanwhile. Any difference removes the staging file and lists the first problems. So a process that dies before the comparison finishes leaves `NEW.migrating` and never an unchecked NEW. The next run refuses until that file is removed. `--check-source` and `--recover` work [as in the export](#export). `--json` prints `aprn.migrate/1`. Exit status: 0 when clean, 2 when the comparison failed, 1 on usage errors or a failed export.
 
 ## collection
 
