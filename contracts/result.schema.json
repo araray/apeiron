@@ -1544,6 +1544,7 @@
         "edges",
         "paths",
         "source_coverage",
+        "ranks",
         "conditional",
         "conditional_reason"
       ],
@@ -1670,6 +1671,141 @@
                 },
                 "right": {
                   "$ref": "#/$defs/coverage"
+                }
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ranks": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "reference",
+                "query",
+                "score_kind",
+                "left_status",
+                "right_status",
+                "rows",
+                "both",
+                "moved",
+                "left_only",
+                "right_only"
+              ],
+              "properties": {
+                "reference": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "query": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "score_kind": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "left_status": {
+                  "enum": [
+                    "OK",
+                    "DEGRADED",
+                    "PARTIAL"
+                  ]
+                },
+                "right_status": {
+                  "enum": [
+                    "OK",
+                    "DEGRADED",
+                    "PARTIAL"
+                  ]
+                },
+                "rows": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "passage_id",
+                      "left_rank",
+                      "right_rank",
+                      "left_score",
+                      "right_score"
+                    ],
+                    "properties": {
+                      "passage_id": {
+                        "$ref": "#/$defs/key"
+                      },
+                      "left_rank": {
+                        "anyOf": [
+                          {
+                            "type": "integer",
+                            "minimum": 1
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "right_rank": {
+                        "anyOf": [
+                          {
+                            "type": "integer",
+                            "minimum": 1
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "left_score": {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "right_score": {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    }
+                  }
+                },
+                "both": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "moved": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "left_only": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "right_only": {
+                  "type": "integer",
+                  "minimum": 0
                 }
               }
             },

@@ -28,6 +28,7 @@
 #include "apeiron/util/Json.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <expected>
@@ -158,6 +159,7 @@ struct Stored {
     std::optional<std::pair<uint32_t, uint32_t>> endpoints;  ///< path: requested rows
     std::vector<uint32_t> labels;                            ///< communities, per node
     std::shared_ptr<const systems::MapperResult> mapper;
+    std::shared_ptr<const Checked> query;  ///< hits: the statement, for COMPARE measures=ranks
 };
 
 // ---- Three-valued SELECT logic ---------------------------------------------------------
@@ -422,6 +424,7 @@ struct Session::Impl {
 
     // ---- Execution --------------------------------------------------------------------
 
+    struct Ranked;
     struct Exec {
         explicit Exec(const Checked& checked) : c(checked) {}
         const Checked& c;
@@ -437,6 +440,7 @@ struct Session::Impl {
         Stored out;
         std::string result;            ///< The result object
         std::ostringstream text;
+        std::vector<Ranked>* capture = nullptr;  ///< Receives the hit rows (COMPARE replays)
     };
 
     const Resolved* option(const Exec& x, const std::string& name) const {
@@ -586,6 +590,7 @@ std::vector<Session::Impl::Ranked> Session::Impl::dense_rows(Exec& x, const std:
 
 std::expected<void, Failure> Session::Impl::write_hits(Exec& x, const std::vector<Ranked>& rows,
                                                        uint64_t candidate_count) {
+    if (x.capture) *x.capture = rows;
     const auto metric = s.hnsw().metric();
     JsonWriter w;
     w.begin_object();
@@ -2052,9 +2057,39 @@ std::expected<void, Failure> Session::Impl::run_branch_op(Exec& x) {
         co.edges = std::find(measures.begin(), measures.end(), "edges") != measures.end();
         co.paths = std::find(measures.begin(), measures.end(), "paths") != measures.end();
         co.coverage = std::find(measures.begin(), measures.end(), "source_coverage") != measures.end();
+        const bool ranks = std::find(measures.begin(), measures.end(), "ranks") != measures.end();
         co.route.control = x.control;
         std::optional<std::pair<uint32_t, uint32_t>> ref;
-        if (const auto* r = option(x, "reference"); r && r->explicit_value) {
+        // ranks: the reference query, replayed on each branch.
+        struct RankSide {
+            std::vector<Ranked> rows;
+            std::string status = "OK";
+        };
+        std::shared_ptr<const Checked> rank_query;
+        std::string rank_ref;
+        std::array<RankSide, 2> rank_side;  // [0] COMPARE's left (st.name), [1] its right (st.other)
+        if (const auto* r = option(x, "reference"); r && r->explicit_value && ranks) {
+            const auto it = named.find(r->text);
+            if (it == named.end() || !it->second->query)
+                return std::unexpected(fail("UNDEFINED_NAME", "no hits result named " + r->text, r->span));
+            rank_query = it->second->query;
+            rank_ref = r->text;
+            const std::array<std::string, 2> sides{st.name, st.other};
+            for (std::size_t i = 0; i < 2; ++i) {
+                Exec y(*rank_query);
+                y.o = &*rank_query->statement.operation;
+                y.branch = sides[i];
+                y.control = x.control;
+                y.capture = &rank_side[i].rows;
+                if (auto rr = run_query(y); !rr) {
+                    Failure f = rr.error();
+                    f.message = "replaying " + r->text + " on " + sides[i] + ": " + f.message;
+                    return std::unexpected(f);
+                }
+                rank_side[i].status = y.status;
+                for (auto& wmsg : y.warnings) x.warnings.push_back(sides[i] + ": " + wmsg);
+            }
+        } else if (const auto* r = option(x, "reference"); r && r->explicit_value) {
             const auto it = named.find(r->text);
             if (it == named.end() || !it->second->endpoints)
                 return std::unexpected(fail("UNDEFINED_NAME", "no path result named " + r->text, r->span));
@@ -2169,15 +2204,93 @@ std::expected<void, Failure> Session::Impl::run_branch_op(Exec& x) {
         } else {
             w.null_value();
         }
-        w.key("conditional"); w.value(r->conditional);
+        // ranks (Part 16 comparison contract): join by passage identity,
+        // the same query on both sides, null for a missing rank.
+        bool conditional = r->conditional;
+        std::string conditional_reason = r->conditional_reason;
+        std::size_t both = 0, left_only = 0, right_only = 0, moved = 0;
+        w.key("ranks");
+        if (ranks && rank_query) {
+            for (const auto& side : rank_side)
+                if (side.status != "OK" && !conditional) {
+                    conditional = true;
+                    conditional_reason = "a side of the rank comparison is " + side.status;
+                }
+            std::map<std::string, std::array<std::optional<std::size_t>, 2>> by_key;
+            std::map<std::string, std::array<std::optional<double>, 2>> scores;
+            for (std::size_t i = 0; i < 2; ++i)
+                for (std::size_t k = 0; k < rank_side[i].rows.size(); ++k) {
+                    const auto key = node_key(rank_side[i].rows[k].node);
+                    by_key[key][i] = k + 1;
+                    scores[key][i] = rank_side[i].rows[k].score;
+                }
+            std::vector<std::string> order;
+            for (const auto& [key, rk] : by_key) order.push_back(key);
+            // Left rank first, then right-only passages by right rank.
+            std::sort(order.begin(), order.end(), [&](const std::string& a, const std::string& b) {
+                const auto& ra = by_key.at(a);
+                const auto& rb = by_key.at(b);
+                const auto ka = std::pair{ra[0] ? 0 : 1, ra[0] ? *ra[0] : *ra[1]};
+                const auto kb = std::pair{rb[0] ? 0 : 1, rb[0] ? *rb[0] : *rb[1]};
+                return ka != kb ? ka < kb : a < b;
+            });
+            w.begin_object();
+            w.key("reference"); w.value(rank_ref);
+            Statement replayed = rank_query->statement;
+            replayed.alias.clear();  // the reference names it already
+            w.key("query"); w.value(normalize(replayed));
+            w.key("score_kind");
+            const auto& any = rank_side[0].rows.empty() ? rank_side[1].rows : rank_side[0].rows;
+            if (any.empty()) w.null_value();
+            else w.value(any.front().score_kind);
+            w.key("left_status"); w.value(rank_side[0].status);
+            w.key("right_status"); w.value(rank_side[1].status);
+            w.key("rows");
+            w.begin_array();
+            for (const auto& key : order) {
+                const auto& rk = by_key.at(key);
+                const auto& sc = scores.at(key);
+                if (rk[0] && rk[1]) {
+                    ++both;
+                    if (*rk[0] != *rk[1]) ++moved;
+                } else if (rk[0]) {
+                    ++left_only;
+                } else {
+                    ++right_only;
+                }
+                w.begin_object();
+                w.key("passage_id"); w.value(key);
+                w.key("left_rank");
+                if (rk[0]) w.value(static_cast<uint64_t>(*rk[0])); else w.null_value();
+                w.key("right_rank");
+                if (rk[1]) w.value(static_cast<uint64_t>(*rk[1])); else w.null_value();
+                w.key("left_score");
+                if (sc[0]) w.value(*sc[0]); else w.null_value();
+                w.key("right_score");
+                if (sc[1]) w.value(*sc[1]); else w.null_value();
+                w.end_object();
+            }
+            w.end_array();
+            w.key("both"); w.value(static_cast<uint64_t>(both));
+            w.key("moved"); w.value(static_cast<uint64_t>(moved));
+            w.key("left_only"); w.value(static_cast<uint64_t>(left_only));
+            w.key("right_only"); w.value(static_cast<uint64_t>(right_only));
+            w.end_object();
+        } else {
+            w.null_value();
+        }
+        w.key("conditional"); w.value(conditional);
         w.key("conditional_reason");
-        if (r->conditional) w.value(r->conditional_reason.empty() ? std::string("conditional") : r->conditional_reason);
+        if (conditional) w.value(conditional_reason.empty() ? std::string("conditional") : conditional_reason);
         else w.null_value();
         x.text << "  " << r->right << " against " << r->left << ": " << r->added.size() << " relations added, "
                << r->removed.size() << " removed";
         if (co.paths && ref) x.text << "; route " << (r->path_changed ? "changed" : "unchanged");
+        if (ranks && rank_query)
+            x.text << "; " << rank_ref << " hits: " << both << " on both (" << moved << " moved), " << left_only
+                   << " only on " << r->right << ", " << right_only << " only on " << r->left;
         x.text << "\n";
-        if (r->conditional) x.warnings.push_back("CONDITIONAL: " + (r->conditional_reason.empty() ? std::string("conditional") : r->conditional_reason));
+        if (conditional) x.warnings.push_back("CONDITIONAL: " + (conditional_reason.empty() ? std::string("conditional") : conditional_reason));
         break;
     }
     case Kind::Save: {
@@ -2332,6 +2445,7 @@ Outcome Session::Impl::execute(const Checked& c, std::size_t index) {
         stored->branch = x.branch;
         stored->head = head_of(x.branch);
         stored->envelope = out.json;
+        if (st.kind == Kind::Query && c.result_kind == "hits") stored->query = std::make_shared<const Checked>(c);
         if (st.kind == Kind::Query) latest[{x.branch, c.result_kind}] = stored;
         if (!st.alias.empty()) named.emplace(st.alias, std::move(stored));
     }

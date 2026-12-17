@@ -227,12 +227,13 @@ std::vector<StatementSpec> build_registry() {
         m.values = {{"edges", true, ""},
                     {"paths", true, ""},
                     {"source_coverage", true, ""},
-                    {"ranks", false, "rank comparison is not implemented yet"},
+                    {"ranks", true, ""},
                     {"communities", false, "community comparison is not implemented yet"},
                     {"topology", false, "topology comparison is not implemented yet"}};
         m.default_value = "edges";
         m.doc = "comma-separated measures";
-        OptionSpec ref = typed_opt("reference", OptType::ResultRef, "a named path result");
+        OptionSpec ref = typed_opt("reference", OptType::ResultRef,
+                                   "a named path result (paths, source_coverage) or hits result (ranks)");
         ref.result_kind = "path";
         add("COMPARE", "COMPARE name WITH name options", "comparison", "read", {m, ref},
             "Compare two branches.");
@@ -669,7 +670,15 @@ std::optional<Diagnostic> validate(const Statement& s, Checked& out) {
         const auto ref = out.options.find("reference");
         if (needs && ref == out.options.end())
             return diag("REQUIRED", "validate", "paths, ranks and source_coverage need reference=", s.span,
-                        "reference=<named path result>");
+                        "reference=<named path or hits result>");
+        const bool wants_path = std::any_of(m.begin(), m.end(),
+                                            [](const std::string& x) { return x == "paths" || x == "source_coverage"; });
+        const bool wants_hits = std::find(m.begin(), m.end(), "ranks") != m.end();
+        if (wants_path && wants_hits)
+            return diag("WRONG_MODE", "validate",
+                        "ranks need a hits reference and paths or source_coverage a path reference; compare them "
+                        "in two statements",
+                        out.options.at("measures").span, "measures=\"ranks\" or measures=\"paths\"");
         if (!needs && !unsupported_measure && ref != out.options.end())
             return diag("WRONG_MODE", "validate", "reference applies only with paths, ranks or source_coverage",
                         ref->second.span, "measures including paths");
@@ -820,13 +829,15 @@ CheckResult check(std::string_view text, bool script_mode, const Environment& en
                         if (ev.name == x && !ev.supported)
                             return fail(diag("UNSUPPORTED", "plan", "measures " + x + ": " + ev.note, m.span));
                 if (const auto ref = c.options.find("reference"); ref != c.options.end()) {
+                    const bool ranks = std::find(m.list.begin(), m.list.end(), "ranks") != m.list.end();
+                    const std::string want = ranks ? "hits" : "path";
                     const auto r = env.results.find(ref->second.text);
                     if (r == env.results.end())
                         return fail(diag("UNDEFINED_NAME", "plan", "no result named " + ref->second.text,
-                                         ref->second.span, "a path result"));
-                    if (r->second != "path")
+                                         ref->second.span, "a " + want + " result"));
+                    if (r->second != want)
                         return fail(diag("TYPE", "plan", ref->second.text + " is a " + r->second +
-                                                             " result, not path", ref->second.span, "path"));
+                                                             " result, not " + want, ref->second.span, want));
                 }
                 break;
             }

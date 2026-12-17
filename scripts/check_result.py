@@ -124,10 +124,28 @@ def semantics(record):
             assert r["active"] == r["branch"] or r["action"] == "fork"
     elif kind == "comparison":
         for m in r["measures"]:
-            assert m in ("edges", "paths", "source_coverage")
+            assert m in ("edges", "paths", "source_coverage", "ranks")
         assert (r["edges"] is not None) == ("edges" in r["measures"])
         assert (r["paths"] is not None) == ("paths" in r["measures"])
         assert (r["source_coverage"] is not None) == ("source_coverage" in r["measures"])
+        assert (r["ranks"] is not None) == ("ranks" in r["measures"])
+        if r["ranks"] is not None:
+            k = r["ranks"]
+            rows = k["rows"]
+            assert len({row["passage_id"] for row in rows}) == len(rows)
+            for row in rows:
+                assert row["left_rank"] is not None or row["right_rank"] is not None
+                assert (row["left_rank"] is None) == (row["left_score"] is None)
+                assert (row["right_rank"] is None) == (row["right_score"] is None)
+            for side in ("left_rank", "right_rank"):
+                ranks = sorted(row[side] for row in rows if row[side] is not None)
+                assert ranks == list(range(1, len(ranks) + 1))
+            assert k["both"] == sum(1 for row in rows if row["left_rank"] and row["right_rank"])
+            assert k["left_only"] == sum(1 for row in rows if row["right_rank"] is None)
+            assert k["right_only"] == sum(1 for row in rows if row["left_rank"] is None)
+            assert k["moved"] <= k["both"]
+            if k["left_status"] != "OK" or k["right_status"] != "OK":
+                assert r["conditional"]
         if r["paths"] is not None:
             for side in (r["paths"]["left"], r["paths"]["right"]):
                 assert side["hops"] == max(0, len(side["nodes"]) - 1)
