@@ -552,7 +552,7 @@ Any difference removes NEW and lists the first problems. `--check-source` and `-
 ```text
 aprn collection init DIR
 aprn collection publish DIR FILE --op ID [--expect GEN | --expect-empty]
-aprn collection status DIR [--json]
+aprn collection status DIR [--op ID] [--json]
 aprn collection verify DIR [--full] [--generation GEN]
 aprn collection export DIR --out FILE [--generation GEN | --branch NAME]
 aprn collection branch DIR NAME [GEN]
@@ -565,7 +565,7 @@ A [local collection](../design/storage.md#local-collections) holds a chain of fo
 | --- | --- |
 | `init` | Creates an empty collection, refusing a non-empty directory. |
 | `publish` | Adds a sealed format 2 file as the next generation under the operation id `--op`. `--expect` names the generation the file was built on; `--expect-empty` says the collection should be empty. A mismatch is refused. Reusing an operation id with the same content prints `no_change`; with different content it is a conflict. If the final directory sync fails, the result is `commit_unknown`: check `status` (the operation is resolved against the visible root) before retrying. |
-| `status` | Shows the chain (newest first), the recovery point (the descriptor `CURRENT` replaced) and the branches. `--json` prints `aprn.collection-status/1`. |
+| `status` | Shows the chain (newest first), the recovery point (the descriptor `CURRENT` replaced), the branches and the reader leases. Each lease shows its generation, the process that took it and whether a live reader still holds it; a stale one stays until `gc` removes it. `--op ID` resolves an operation against the verified visible root: published (as which generation) or not, so an uncertain publication can be settled before a retry. `--json` prints `aprn.collection-status/1`, with `leases` and, given `--op`, `operation`. |
 | `verify` | Assembles a generation (`CURRENT` by default) from its objects and verifies it. A failure names the object, its digest and its path, and points at the recovery point. |
 | `export` | Writes a generation as one sealed file, byte for byte the file that was published (with the collection's ordinal), and never over an existing file. |
 | `branch` | Names a generation (`CURRENT` by default). |
