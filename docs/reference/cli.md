@@ -15,6 +15,7 @@ Use `./build/bin/aprn` from the project root or put `build/bin` on `PATH`. Run `
 | `compact SRC DST` | Writes DST only | A new dense arena and an old-to-new map; SRC unchanged |
 | `verify FILE` | Read | A format 2 snapshot verified, lazily or in full |
 | `migrate OLD --out NEW` | Writes NEW only | A format 2 file compared row by row with OLD; OLD unchanged |
+| `collection SUB DIR` | Writes DIR (`init`, `publish`, `branch`, `gc`) | A local collection of format 2 generations |
 | `query PATH MATRIX` | Read | IDs and distances per query row; `--json` for NDJSON |
 | `recall PATH` | Read | Index recall@k against exact search, per beam |
 | `graph info PATH` / `graph build PATH` | Read / Write | The stored graph's source and counts; a derived k-NN graph committed on request |
@@ -398,6 +399,32 @@ Migrates a format 1 arena to a format 2 sealed snapshot without guessing (spec P
 - the exact top-10 neighbours of up to 64 evenly sampled rows match under the profile's metric.
 
 Any difference removes NEW and lists the first problems. `--check-source` and `--recover` work [as in the export](#export). `--json` prints `aprn.migrate/1`. Exit status: 0 when clean, 2 when the comparison failed, 1 on usage errors or a failed export.
+
+## collection
+
+```text
+aprn collection init DIR
+aprn collection publish DIR FILE --op ID [--expect GEN | --expect-empty]
+aprn collection status DIR [--json]
+aprn collection verify DIR [--full] [--generation GEN]
+aprn collection export DIR --out FILE [--generation GEN | --branch NAME]
+aprn collection branch DIR NAME [GEN]
+aprn collection gc DIR [--retain N]
+```
+
+A [local collection](../design/storage.md#local-collections) holds a chain of format 2 generations. Generations share content-addressed objects, and a single checksummed `CURRENT` descriptor selects the visible one.
+
+| Subcommand | What it does |
+| --- | --- |
+| `init` | Creates an empty collection, refusing a non-empty directory. |
+| `publish` | Adds a sealed format 2 file as the next generation under the operation id `--op`. `--expect` names the generation the file was built on; `--expect-empty` says the collection should be empty. A mismatch is refused. Reusing an operation id with the same content prints `no_change`; with different content it is a conflict. If the final directory sync fails, the result is `commit_unknown`: check `status` (the operation is resolved against the visible root) before retrying. |
+| `status` | Shows the chain (newest first), the recovery point (the descriptor `CURRENT` replaced) and the branches. `--json` prints `aprn.collection-status/1`. |
+| `verify` | Assembles a generation (`CURRENT` by default) from its objects and verifies it. A failure names the object, its digest and its path, and points at the recovery point. |
+| `export` | Writes a generation as one sealed file, byte for byte the file that was published (with the collection's ordinal), and never over an existing file. |
+| `branch` | Names a generation (`CURRENT` by default). |
+| `gc` | Offline and exclusive. Keeps the newest `--retain` generations of the chain (default 2), the recovery point, every branch, and every generation a live reader lease pins. Removes everything else: unreferenced objects, stale leases and staging leftovers. |
+
+Exit status: 0 on success; 2 when verification fails, `CURRENT` does not verify, a publication conflicts or its commit is unknown; 1 on usage and other errors.
 
 ## compact
 

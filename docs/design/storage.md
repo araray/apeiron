@@ -290,6 +290,55 @@ This is the S3 step "compare recovered rows against source truth". `--check-sour
 
 A written migration reopens the new file alone, verifies it in full, and compares it with the old arena by stable key: one row per live entity, raw text digest, vector bytes, and exact top-k of sampled rows. Any difference removes the new file; the old one is never touched. The tests forge valid images (changed text, swapped vectors, a dropped or duplicated row, a foreign entity) between writing and checking, so the comparison, not the verifier, has to catch them.
 
+## Local collections
+
+A collection directory is the second physical form of spec Part 05 ([Collection](../../include/apeiron/core/Collection.hpp), STO-03, local Linux publication).
+
+**Layout:**
+
+| Path | Contents |
+| --- | --- |
+| `objects/<sha256>` | Immutable content-addressed bytes |
+| `generations/<sha256>` | Immutable canonical manifests (`aprn.generation/1`), named by their digest |
+| `CURRENT` | The visible generation: `aprn.current/1`, with generation id, predecessor, ordinal and operation id, plus a checksum over the rest |
+| `CURRENT.prev` | The descriptor that `CURRENT` replaced: the recovery point |
+| `refs/<name>` | Named branches |
+| `leases/` | Reader pins |
+| `staging/` | Private files before publication |
+| `collection.lock` | The single writer's lock |
+
+A generation is one sealed format 2 image cut into objects: its header, its directory and each section. Generations that share a section share its object, so a revision that only changes evidence writes three objects (header, directory, evidence). Assembling a generation gives the sealed file back byte for byte, and it reads through the same `Snapshot` interface as a file.
+
+**Publication** follows STO-03's steps:
+
+1. Take the writer lock, recheck the expected parent, and refuse when free space is short.
+2. Write each object under a unique name, synchronize it, and publish it under its digest. An object already present is digest-checked, and rewritten if it fails.
+3. Write and read back the manifest.
+4. Keep the old descriptor as `CURRENT.prev`.
+5. Write a synchronized temporary `CURRENT`, rename it over `CURRENT`, and synchronize the directory.
+
+Only then is the publication `committed`. A failed final sync returns `commit_unknown`, which `resolve(operation)` settles against the verified visible root. A repeated operation id with the same content (the image with its generation field zeroed) is `no_change`; with different content it is a conflict. The image's generation field is rewritten to the collection's ordinal and its header resealed.
+
+**Failure boundaries** are tested at each point (`FaultPoint`):
+
+| Boundary | Behaviour on reopen |
+| --- | --- |
+| After the objects, after the manifest, or after the temporary `CURRENT` | The previous generation stays selected; the leftovers are unreferenced and `gc` removes them. |
+| After the rename, before the directory sync | `commit_unknown`; `resolve` finds the operation and a retry is `no_change`. |
+| Invalid `CURRENT` | Nothing is guessed from file names: `current()` fails, the recovery point stays readable, and publication and collection refuse to run. |
+| Invalid or missing object | The error names the generation, the piece, the object digest and its path. Republishing the content repairs a damaged object. |
+
+A forged manifest is caught by its name (manifests are content-addressed), by the ordinal its header holds, and in a full check by the recorded file digest.
+
+**Garbage collection** is offline and exclusive. It keeps:
+
+- the newest `retain` generations of the chain;
+- the recovery point;
+- every branch;
+- every generation whose lease file a live reader holds locked. A `Lease` takes a shared advisory lock. A lease nobody holds is stale and is removed; wall-clock age never counts.
+
+Objects referenced only by removed generations go with them.
+
 ## Compatibility checks
 
 When changing the format, review [layout tests](../../tests/test_superblock.cpp), [session reopen tests](../../tests/test_arena_session.cpp), [topology tests](../../tests/test_topology_persistence.cpp) and the [Python offset reader](../../bindings/python/apeiron_native/ctypes_api/_layout.py) together. Test fresh files and a preserved prior-version fixture. Verify read-only reopen, exact vector bytes, snippets and ID translation before changing the format version or offsets.
