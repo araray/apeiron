@@ -30,4 +30,10 @@ enum class PublishMode : unsigned char { Replace, NoReplace };
                                                             std::span<const std::byte> bytes,
                                                             PublishMode mode = PublishMode::Replace);
 
+/// Give the complete, synced file `staged` the name `path`, refusing an
+/// existing `path` atomically; `staged` is gone afterwards either way
+/// (removed on refusal). nullopt on success, else why.
+[[nodiscard]] std::optional<std::string> adopt_no_replace(const std::filesystem::path& staged,
+                                                          const std::filesystem::path& path);
+
 } // namespace apeiron::core

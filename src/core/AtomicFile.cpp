@@ -96,4 +96,29 @@ std::optional<std::string> publish_atomically(const std::filesystem::path& path,
     return std::nullopt;
 }
 
+std::optional<std::string> adopt_no_replace(const std::filesystem::path& staged, const std::filesystem::path& path) {
+    std::error_code ec;
+#ifndef _WIN32
+    const int rc = ::link(staged.c_str(), path.c_str());
+    const int err = errno;
+    std::filesystem::remove(staged, ec);
+    if (rc != 0)
+        return err == EEXIST ? path.string() + " already exists" : "cannot publish " + path.string() + ": " + std::strerror(err);
+    fsync_parent(path);
+    return std::nullopt;
+#else
+    if (std::filesystem::exists(path, ec)) {
+        std::filesystem::remove(staged, ec);
+        return path.string() + " already exists";
+    }
+    std::filesystem::rename(staged, path, ec);
+    if (ec) {
+        std::error_code ignored;
+        std::filesystem::remove(staged, ignored);
+        return "cannot publish " + path.string() + ": " + ec.message();
+    }
+    return std::nullopt;
+#endif
+}
+
 } // namespace apeiron::core

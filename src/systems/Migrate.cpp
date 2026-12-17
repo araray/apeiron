@@ -5,6 +5,8 @@
 
 #include "apeiron/systems/Migrate.hpp"
 
+#include "apeiron/core/AtomicFile.hpp"
+
 #include "apeiron/ArenaSession.hpp"
 #include "apeiron/core/FormatV2.hpp"
 #include "apeiron/systems/Lineage.hpp"
@@ -76,7 +78,15 @@ std::expected<MigrateReport, std::string> migrate_v2(const std::filesystem::path
     eo.check_source = options.check_source;
     eo.recover = options.recover;
     eo.dry_run = options.dry_run;
-    auto exported = export_v2(source, destination, eo);
+    // T06 (STO-01/02/03): the image is written and compared under a staging
+    // name and takes the destination's name only once the comparison passed.
+    // A crash before that leaves no file at the destination (only the
+    // staging file), so an unchecked image is never mistaken for a migration.
+    const std::filesystem::path staged = std::filesystem::path(destination.string() + ".migrating");
+    if (!options.dry_run && std::filesystem::exists(staged, ec))
+        return std::unexpected(staged.string() + " exists: an earlier migration to " + destination.string() +
+                               " was interrupted; remove it and run again");
+    auto exported = export_v2(source, options.dry_run ? destination : staged, eo);
     if (!exported) return std::unexpected(exported.error());
     report.exported = *exported;
     const auto& x = report.exported;
@@ -93,12 +103,12 @@ std::expected<MigrateReport, std::string> migrate_v2(const std::filesystem::path
 
     // ---- 3. Reopen alone and compare -----------------------------------------------------
     report.compared = true;
-    if (options.after_write) options.after_write(destination);
+    if (options.after_write) options.after_write(staged);
     const auto fail = [&]() -> std::expected<MigrateReport, std::string> {
-        std::filesystem::remove(destination, ec);
+        std::filesystem::remove(staged, ec);
         return report;
     };
-    auto snap = core::v2::Snapshot::open(destination, core::v2::Level::Full);
+    auto snap = core::v2::Snapshot::open(staged, core::v2::Level::Full);
     if (!snap) {
         problem(report, "the written file does not reopen: " + snap.error());
         return fail();
@@ -177,6 +187,11 @@ std::expected<MigrateReport, std::string> migrate_v2(const std::filesystem::path
         }
     }
     if (!report.ok()) return fail();
+    snap = std::unexpected(std::string("closed"));  // close the staged file before it takes its name
+    if (auto why = core::adopt_no_replace(staged, destination)) {
+        problem(report, "the checked image could not take its name: " + *why);
+        return report;
+    }
     return report;
 }
 
