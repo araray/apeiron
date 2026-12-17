@@ -44,6 +44,14 @@ extern "C" {
 /// Return the Apeiron version string (e.g., "0.8.0").
 const char* aprn_version(void);
 
+/// The C ABI version (spec v1.1 API-02). A client built against another
+/// major must not use this library; a newer minor only adds symbols.
+#define APRN_ABI_MAJOR 1
+#define APRN_ABI_MINOR 1
+
+/// The library's ABI version: (major << 16) | minor.
+uint32_t aprn_abi_version(void);
+
 // ============================================================================
 // Error Handling
 // ============================================================================
@@ -362,6 +370,13 @@ char* aprn_cql_execute_effects(const char* query,
 /// an empty arena or a missing index.
 aprn_session_t* aprn_session_open(const char* path, int read_only, uint32_t graph_k);
 
+/// As aprn_session_open, with an encoder for SEARCH and LOAD: embed_cmd is
+/// a shell command (text on stdin, floats on stdout, as `aprn --embed-cmd`)
+/// and embed_model the declared model name; NULL or "" for none (SEARCH
+/// is then unavailable). ABI 1.1.
+aprn_session_t* aprn_session_open_ex(const char* path, int read_only, uint32_t graph_k,
+                                     const char* embed_cmd, const char* embed_model);
+
 /// Close a session (NULL is accepted). The handle is invalid afterwards.
 void aprn_session_close(aprn_session_t* session);
 
@@ -409,7 +424,60 @@ int aprn_session_cql_status(aprn_session_t* session, const char* query, size_t q
 /// capabilities. Free with aprn_free_string; NULL for a NULL session.
 char* aprn_session_introspect(aprn_session_t* session);
 
-/// Free a string returned by aprn_cql_execute or aprn_session_*.
+// ============================================================================
+// CQL dialect 2 (spec v1.1 Part 15, API-01; ABI 1.1)
+// ============================================================================
+
+/// A dialect 2 session: the branches over the session's baseline, the named
+/// results and the latest result per kind, kept across aprn_cql2_run calls.
+/// It shares ownership of its arena session, so closing the session handle
+/// first is allowed. One call at a time per handle, except aprn_cql2_cancel.
+typedef struct aprn_cql2_t aprn_cql2_t;
+
+/// Open a dialect 2 session over `session`. abi_major must be the
+/// APRN_ABI_MAJOR the caller was built with (else APRN_E_UNSUPPORTED_VERSION).
+/// output_dir grants SAVE a directory (NULL: SAVE is refused at check).
+/// operation_prefix fixes the operation ids `<prefix>.<n>` (NULL: derived
+/// from the arena and the start time). *out is NULL on failure. Returns
+/// APRN_OK or a negative status with aprn_last_error set.
+int aprn_cql2_open(aprn_session_t* session, uint32_t abi_major, const char* output_dir,
+                   const char* operation_prefix, aprn_cql2_t** out);
+
+/// Close a dialect 2 session (NULL is accepted). Strings it returned stay
+/// valid until freed.
+void aprn_cql2_close(aprn_cql2_t* cql2);
+
+/// Check `text` (text_len bytes of UTF-8; script != 0 for a script), then
+/// run it until the first error. *out receives the result envelopes, one
+/// aprn.result/2.0 JSON object per line, also on failure. Returns the
+/// spec UX-01 exit class (0; 2 input; 3 file; 4 capability; 5 limit or an
+/// unaccepted PARTIAL; 6 state conflict; 7 numerical; 130 interrupted),
+/// or APRN_E_INVALID_INPUT with *out NULL for a NULL handle or out, a NULL
+/// text with nonzero length, or an embedded NUL. Free *out with
+/// aprn_free_string.
+int aprn_cql2_run(aprn_cql2_t* cql2, const char* text, size_t text_len, int script, char** out);
+
+/// Set one limit for later submissions, by its `query.*` configuration
+/// name: max_rows, max_results, max_statement_bytes, max_tokens,
+/// max_ast_depth, max_statements or deadline_ms. 0 means none, as in the
+/// configuration. Returns APRN_OK, or APRN_E_INVALID_INPUT for a NULL
+/// handle or name, an unknown name, or a value its field cannot hold.
+int aprn_cql2_set_limit(aprn_cql2_t* cql2, const char* name, uint64_t value);
+
+/// Ask the running aprn_cql2_run on this handle to stop (any thread). The
+/// running statement ends INTERRUPTED; later runs are not affected. No
+/// effect when nothing runs.
+void aprn_cql2_cancel(aprn_cql2_t* cql2);
+
+/// The envelope of a named result, or NULL when there is none. Free with
+/// aprn_free_string.
+char* aprn_cql2_result(aprn_cql2_t* cql2, const char* name);
+
+/// {"active","branches":[...],"results":{name:kind}}. Free with
+/// aprn_free_string; NULL for a NULL handle.
+char* aprn_cql2_environment(aprn_cql2_t* cql2);
+
+/// Free a string returned by aprn_cql_execute, aprn_session_* or aprn_cql2_*.
 void aprn_free_string(char* str);
 
 #ifdef __cplusplus

@@ -197,6 +197,7 @@ int exit_code_for(std::string_view code) noexcept {
 struct Session::Impl {
     ArenaSession& s;
     SessionOptions opt;
+    std::stop_token run_stop;                  ///< This run's token, when the caller gave one
     std::unique_ptr<systems::Experiment> exp;
     std::shared_ptr<const core::Graph> base;   ///< The baseline's graph (node numbering)
     std::string arena_hex;
@@ -1898,13 +1899,18 @@ Outcome Session::Impl::execute(const Checked& c, std::size_t index) {
     const std::string at = opt.clock();
     Exec x(c);
     x.branch = exp->active();
-    x.control = core::OpControl::with_deadline_ms(opt.deadline_ms, opt.stop);
+    x.control = core::OpControl::with_deadline_ms(opt.deadline_ms,
+                                                  run_stop.stop_possible() ? run_stop : opt.stop);
     const Statement& st = c.statement;
     const bool query = st.kind == Kind::Query || st.kind == Kind::Explain;
     if (query) x.o = &*st.operation;
     std::expected<void, Failure> r;
     try {
-        r = query ? run_query(x) : run_branch_op(x);
+        // A stop that arrived before this statement began: it does not run.
+        if (x.control.stop.stop_requested())
+            r = std::unexpected(fail("INTERRUPTED", "cancelled before the statement started"));
+        else
+            r = query ? run_query(x) : run_branch_op(x);
     } catch (const std::exception& e) {
         r = std::unexpected(fail("NUMERICAL", std::string("internal failure: ") + e.what()));
     }
@@ -1997,6 +2003,10 @@ Session::~Session() = default;
 
 const systems::Experiment& Session::experiment() const { return *impl_->exp; }
 
+const Limits& Session::limits() const { return impl_->opt.limits; }
+void Session::set_limits(const Limits& limits) { impl_->opt.limits = limits; }
+void Session::set_deadline_ms(uint64_t ms) { impl_->opt.deadline_ms = ms; }
+
 Environment Session::environment() const {
     Environment env;
     env.active = impl_->exp->active();
@@ -2010,6 +2020,15 @@ Environment Session::environment() const {
 std::string Session::result_json(std::string_view name) const {
     const auto it = impl_->named.find(name);
     return it == impl_->named.end() ? std::string() : it->second->envelope;
+}
+
+RunReport Session::run(std::string_view text, bool script_mode, std::stop_token stop) {
+    impl_->run_stop = std::move(stop);
+    struct Reset {
+        Impl& i;
+        ~Reset() { i.run_stop = {}; }
+    } reset{*impl_};
+    return run(text, script_mode);
 }
 
 RunReport Session::run(std::string_view text, bool script_mode) {

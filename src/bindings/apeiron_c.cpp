@@ -9,12 +9,18 @@
 
 #include "apeiron/bindings/apeiron_c.h"
 #include "apeiron/Apeiron.hpp"
+#include "apeiron/query/Cql2Session.hpp"
+#include "apeiron/systems/Branches.hpp"
+#include "apeiron/util/Json.hpp"
 
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <stop_token>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -83,7 +89,16 @@ struct aprn_graph_t {
 };
 
 struct aprn_session_t {
-    std::unique_ptr<apeiron::ArenaSession> session;
+    // Shared: a dialect 2 session keeps its arena session alive.
+    std::shared_ptr<apeiron::ArenaSession> session;
+};
+
+struct aprn_cql2_t {
+    std::shared_ptr<apeiron::ArenaSession> arena;
+    std::unique_ptr<apeiron::query::cql2::Session> cql;
+    std::mutex run_mutex;    ///< One run at a time
+    std::mutex stop_mutex;   ///< Guards `stop` for aprn_cql2_cancel
+    std::optional<std::stop_source> stop;
 };
 
 struct aprn_pipeline_t {
@@ -656,6 +671,11 @@ char* aprn_cql_execute_effects(const char* query,
 }
 
 aprn_session_t* aprn_session_open(const char* path, int read_only, uint32_t graph_k) {
+    return aprn_session_open_ex(path, read_only, graph_k, nullptr, nullptr);
+}
+
+aprn_session_t* aprn_session_open_ex(const char* path, int read_only, uint32_t graph_k,
+                                     const char* embed_cmd, const char* embed_model) {
     clear_error();
     if (!path) {
         set_error("NULL path");
@@ -665,6 +685,8 @@ aprn_session_t* aprn_session_open(const char* path, int read_only, uint32_t grap
         apeiron::ArenaSession::Options opts;
         opts.read_only = read_only != 0;
         if (graph_k != 0) opts.graph_k = graph_k;
+        if (embed_cmd != nullptr) opts.embed_cmd = embed_cmd;
+        if (embed_model != nullptr) opts.embed_model = embed_model;
         auto opened = apeiron::ArenaSession::open(path, opts);
         if (!opened) {
             set_error(std::string("cannot open a session on ") + path +
@@ -672,7 +694,7 @@ aprn_session_t* aprn_session_open(const char* path, int read_only, uint32_t grap
             return nullptr;
         }
         auto* handle = new aprn_session_t;
-        handle->session = std::make_unique<apeiron::ArenaSession>(std::move(*opened));
+        handle->session = std::make_shared<apeiron::ArenaSession>(std::move(*opened));
         return handle;
     } catch (const std::exception& e) {
         set_error(e.what());
@@ -779,6 +801,194 @@ char* aprn_session_introspect(aprn_session_t* session) {
     }
     try {
         return dup_c_string(session->session->introspect_json("c"));
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return nullptr;
+    }
+}
+
+uint32_t aprn_abi_version(void) {
+    return (static_cast<uint32_t>(APRN_ABI_MAJOR) << 16) | static_cast<uint32_t>(APRN_ABI_MINOR);
+}
+
+int aprn_cql2_open(aprn_session_t* session, uint32_t abi_major, const char* output_dir,
+                   const char* operation_prefix, aprn_cql2_t** out) {
+    clear_error();
+    if (out != nullptr) *out = nullptr;
+    if (out == nullptr) {
+        set_error("NULL out");
+        return APRN_E_INVALID_INPUT;
+    }
+    if (abi_major != APRN_ABI_MAJOR) {
+        set_error("ABI major " + std::to_string(abi_major) + " requested; this library is " +
+                  std::to_string(APRN_ABI_MAJOR) + "." + std::to_string(APRN_ABI_MINOR));
+        return APRN_E_UNSUPPORTED_VERSION;
+    }
+    if (!session || !session->session) {
+        set_error("NULL session");
+        return APRN_E_INVALID_INPUT;
+    }
+    try {
+        apeiron::query::cql2::SessionOptions so;
+        if (output_dir != nullptr && *output_dir != '\0') so.save_root = std::filesystem::path(output_dir);
+        if (operation_prefix != nullptr) so.operation_prefix = operation_prefix;
+        auto handle = std::make_unique<aprn_cql2_t>();
+        handle->arena = session->session;
+        handle->cql = std::make_unique<apeiron::query::cql2::Session>(*handle->arena, std::move(so));
+        *out = handle.release();
+        return APRN_OK;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return APRN_E_INTERNAL;
+    }
+}
+
+void aprn_cql2_close(aprn_cql2_t* cql2) {
+    delete cql2;
+}
+
+int aprn_cql2_run(aprn_cql2_t* cql2, const char* text, size_t text_len, int script, char** out) {
+    clear_error();
+    if (out != nullptr) *out = nullptr;
+    if (out == nullptr) {
+        set_error("NULL out");
+        return APRN_E_INVALID_INPUT;
+    }
+    if (!cql2 || !cql2->cql) {
+        set_error("NULL cql2 session");
+        return APRN_E_INVALID_INPUT;
+    }
+    if (text == nullptr && text_len != 0) {
+        set_error("NULL text with a nonzero length");
+        return APRN_E_INVALID_INPUT;
+    }
+    const std::string_view body(text == nullptr ? "" : text, text_len);
+    if (body.find('\0') != std::string_view::npos) {
+        set_error("embedded NUL in text");
+        return APRN_E_INVALID_INPUT;
+    }
+    try {
+        std::lock_guard run_lock(cql2->run_mutex);
+        std::stop_token token;
+        {
+            std::lock_guard lock(cql2->stop_mutex);
+            cql2->stop.emplace();
+            token = cql2->stop->get_token();
+        }
+        auto report = cql2->cql->run(body, script != 0, token);
+        {
+            std::lock_guard lock(cql2->stop_mutex);
+            cql2->stop.reset();
+        }
+        std::string lines;
+        int code = 0;
+        bool partial = false;
+        for (const auto& o : report.outcomes) {
+            lines += o.json;
+            lines += '\n';
+            if (o.status == "ERROR" && code == 0) code = o.exit_code;
+            if (o.status == "PARTIAL") partial = true;
+        }
+        if (code == 0 && partial) code = 5;
+        *out = dup_c_string(lines);
+        if (*out == nullptr) {
+            set_error("out of memory");
+            return APRN_E_INTERNAL;
+        }
+        return code;
+    } catch (const std::exception& e) {
+        std::lock_guard lock(cql2->stop_mutex);
+        cql2->stop.reset();
+        set_error(e.what());
+        return APRN_E_INTERNAL;
+    }
+}
+
+int aprn_cql2_set_limit(aprn_cql2_t* cql2, const char* name, uint64_t value) {
+    clear_error();
+    if (!cql2 || !cql2->cql || !name) {
+        set_error("NULL cql2 session or name");
+        return APRN_E_INVALID_INPUT;
+    }
+    std::lock_guard run_lock(cql2->run_mutex);
+    const std::string_view n(name);
+    if (n == "deadline_ms") {
+        cql2->cql->set_deadline_ms(value);
+        return APRN_OK;
+    }
+    auto l = cql2->cql->limits();
+    // 0 means none, as in the [query] configuration.
+    const auto narrow = [&](uint32_t& field) {
+        if (value > UINT32_MAX) {
+            set_error(std::string(n) + " = " + std::to_string(value) + " exceeds " + std::to_string(UINT32_MAX));
+            return false;
+        }
+        field = value == 0 ? UINT32_MAX : static_cast<uint32_t>(value);
+        return true;
+    };
+    bool ok = true;
+    if (n == "max_rows") l.max_rows = value == 0 ? UINT64_MAX : value;
+    else if (n == "max_results") l.max_results = value == 0 ? UINT64_MAX : value;
+    else if (n == "max_statement_bytes") ok = narrow(l.max_statement_bytes);
+    else if (n == "max_tokens") ok = narrow(l.max_tokens);
+    else if (n == "max_ast_depth") ok = narrow(l.max_ast_depth);
+    else if (n == "max_statements") ok = narrow(l.max_statements);
+    else {
+        set_error("unknown limit " + std::string(n));
+        return APRN_E_INVALID_INPUT;
+    }
+    if (!ok) return APRN_E_INVALID_INPUT;
+    cql2->cql->set_limits(l);
+    return APRN_OK;
+}
+
+void aprn_cql2_cancel(aprn_cql2_t* cql2) {
+    if (!cql2) return;
+    std::lock_guard lock(cql2->stop_mutex);
+    if (cql2->stop) cql2->stop->request_stop();
+}
+
+char* aprn_cql2_result(aprn_cql2_t* cql2, const char* name) {
+    clear_error();
+    if (!cql2 || !cql2->cql || !name) {
+        set_error("NULL cql2 session or name");
+        return nullptr;
+    }
+    std::lock_guard run_lock(cql2->run_mutex);
+    const std::string j = cql2->cql->result_json(name);
+    if (j.empty()) {
+        set_error(std::string("no named result ") + name);
+        return nullptr;
+    }
+    return dup_c_string(j);
+}
+
+char* aprn_cql2_environment(aprn_cql2_t* cql2) {
+    clear_error();
+    if (!cql2 || !cql2->cql) {
+        set_error("NULL cql2 session");
+        return nullptr;
+    }
+    try {
+        std::lock_guard run_lock(cql2->run_mutex);
+        const auto env = cql2->cql->environment();
+        apeiron::util::JsonWriter w;
+        w.begin_object();
+        w.key("active");
+        w.value(env.active);
+        w.key("branches");
+        w.begin_array();
+        for (const auto& b : env.branches) w.value(b);
+        w.end_array();
+        w.key("results");
+        w.begin_object();
+        for (const auto& [n, k] : env.results) {
+            w.key(n);
+            w.value(k);
+        }
+        w.end_object();
+        w.end_object();
+        return dup_c_string(w.str());
     } catch (const std::exception& e) {
         set_error(e.what());
         return nullptr;

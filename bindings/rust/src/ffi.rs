@@ -44,6 +44,12 @@ pub struct aprn_graph_t {
     _opaque: [u8; 0],
 }
 
+/// Opaque handle to a CQL dialect 2 session. Mirrors `aprn_cql2_t`.
+#[repr(C)]
+pub struct aprn_cql2_t {
+    _private: [u8; 0],
+}
+
 /// Opaque handle to an arena session. Mirrors `aprn_session_t`.
 #[repr(C)]
 pub struct aprn_session_t {
@@ -303,6 +309,43 @@ extern "C" {
 
     /// A status code's name ("ok", "limit", ...); static storage.
     pub fn aprn_status_name(status: c_int) -> *const c_char;
+
+    /// -- ABI version and CQL dialect 2 (ABI 1.1) ---------------------------
+
+    /// `(major << 16) | minor` of the library's C ABI.
+    pub fn aprn_abi_version() -> u32;
+
+    /// As `aprn_session_open`, with an encoder command and model (NULL or
+    /// "" for none).
+    pub fn aprn_session_open_ex(path: *const c_char, read_only: c_int, graph_k: u32,
+                                embed_cmd: *const c_char, embed_model: *const c_char)
+                                -> *mut aprn_session_t;
+
+    /// Open a dialect 2 session (shares the arena session). Returns 0 or a
+    /// negative status (-9 for another ABI major); `*out` NULL on failure.
+    pub fn aprn_cql2_open(session: *mut aprn_session_t, abi_major: u32,
+                          output_dir: *const c_char, operation_prefix: *const c_char,
+                          out: *mut *mut aprn_cql2_t) -> c_int;
+
+    /// Close a dialect 2 session (NULL is allowed).
+    pub fn aprn_cql2_close(cql2: *mut aprn_cql2_t);
+
+    /// Check and run a submission: the UX-01 exit class, or -1 for invalid
+    /// arguments. `*out` gets one envelope per line.
+    pub fn aprn_cql2_run(cql2: *mut aprn_cql2_t, text: *const c_char, text_len: usize,
+                         script: c_int, out: *mut *mut c_char) -> c_int;
+
+    /// Set a `[query]` limit by name for later submissions (0 is none).
+    pub fn aprn_cql2_set_limit(cql2: *mut aprn_cql2_t, name: *const c_char, value: u64) -> c_int;
+
+    /// Stop the running submission on this handle (any thread).
+    pub fn aprn_cql2_cancel(cql2: *mut aprn_cql2_t);
+
+    /// A named result's envelope, or NULL.
+    pub fn aprn_cql2_result(cql2: *mut aprn_cql2_t, name: *const c_char) -> *mut c_char;
+
+    /// The session's branches and named results as JSON.
+    pub fn aprn_cql2_environment(cql2: *mut aprn_cql2_t) -> *mut c_char;
 
     /// Free a string returned by `aprn_cql_execute` (NULL is allowed).
     /// Mirrors `aprn_free_string` (apeiron_c.h:312).

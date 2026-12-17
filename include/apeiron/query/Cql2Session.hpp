@@ -114,12 +114,21 @@ public:
 
     /// Check the whole submission, then run it statement by statement.
     RunReport run(std::string_view text, bool script_mode);
+    /// The same with a stop token for this run only, used in place of
+    /// SessionOptions::stop (so a cancelled run leaves later runs free).
+    RunReport run(std::string_view text, bool script_mode, std::stop_token stop);
 
     /// What the checker needs to know about this session: the active
     /// branch, the branches, the live named results and the destination.
     [[nodiscard]] Environment environment() const;
 
     [[nodiscard]] const systems::Experiment& experiment() const;
+
+    /// The limits later submissions are checked and run under.
+    [[nodiscard]] const Limits& limits() const;
+    void set_limits(const Limits& limits);
+    /// The per-statement deadline in milliseconds (0: none).
+    void set_deadline_ms(uint64_t ms);
 
     /// The envelope of a named result (empty when there is none).
     [[nodiscard]] std::string result_json(std::string_view name) const;

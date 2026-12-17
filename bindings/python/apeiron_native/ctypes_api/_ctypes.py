@@ -197,6 +197,10 @@ def _bind_prototypes(lib: ctypes.CDLL) -> None:
     lib.aprn_session_open.argtypes = [ctypes.c_char_p, ctypes.c_int,
                                       ctypes.c_uint32]
     lib.aprn_session_open.restype = ptr
+    if hasattr(lib, "aprn_session_open_ex"):
+        lib.aprn_session_open_ex.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_uint32,
+                                             ctypes.c_char_p, ctypes.c_char_p]
+        lib.aprn_session_open_ex.restype = ptr
     lib.aprn_session_close.argtypes = [ptr]
     lib.aprn_session_close.restype = None
     lib.aprn_session_cql.argtypes = [ptr, ctypes.c_char_p, ctypes.c_uint32,
@@ -210,6 +214,29 @@ def _bind_prototypes(lib: ctypes.CDLL) -> None:
                                             ctypes.c_uint32, ctypes.c_int,
                                             ctypes.POINTER(ctypes.c_void_p)]
     lib.aprn_session_cql_status.restype = ctypes.c_int
+
+    # CQL dialect 2 (ABI 1.1). A library older than 1.1 lacks these; the
+    # cql2 module reports that on first use instead of failing the import.
+    if hasattr(lib, "aprn_abi_version"):
+        lib.aprn_abi_version.argtypes = []
+        lib.aprn_abi_version.restype = ctypes.c_uint32
+    if hasattr(lib, "aprn_cql2_open"):
+        lib.aprn_cql2_open.argtypes = [ptr, ctypes.c_uint32, ctypes.c_char_p,
+                                       ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
+        lib.aprn_cql2_open.restype = ctypes.c_int
+        lib.aprn_cql2_close.argtypes = [ptr]
+        lib.aprn_cql2_close.restype = None
+        lib.aprn_cql2_run.argtypes = [ptr, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_int,
+                                      ctypes.POINTER(ctypes.c_void_p)]
+        lib.aprn_cql2_run.restype = ctypes.c_int
+        lib.aprn_cql2_set_limit.argtypes = [ptr, ctypes.c_char_p, ctypes.c_uint64]
+        lib.aprn_cql2_set_limit.restype = ctypes.c_int
+        lib.aprn_cql2_cancel.argtypes = [ptr]
+        lib.aprn_cql2_cancel.restype = None
+        lib.aprn_cql2_result.argtypes = [ptr, ctypes.c_char_p]
+        lib.aprn_cql2_result.restype = ptr
+        lib.aprn_cql2_environment.argtypes = [ptr]
+        lib.aprn_cql2_environment.restype = ptr
 
     lib._aprn_search_result = _SearchResult
 
@@ -834,11 +861,24 @@ class Session:
     """
 
     def __init__(self, path, *, read_only: bool = True, graph_k: int = 0,
-                 effects=None):
+                 effects=None, embed_cmd: str | None = None,
+                 embed_model: str | None = None):
         self._mask = 0x0F if effects is None else effect_mask(effects)
         self.path = str(path)
-        self._handle = _lib().aprn_session_open(
-            self.path.encode("utf-8"), 1 if read_only else 0, int(graph_k))
+        lib = _lib()
+        if embed_cmd or embed_model:
+            # An encoder for SEARCH: the shell command `aprn --embed-cmd`
+            # takes (ABI 1.1).
+            if not hasattr(lib, "aprn_session_open_ex"):
+                raise ApeironError("this libapeiron has no aprn_session_open_ex (ABI 1.1)",
+                                   api="aprn_session_open_ex")
+            self._handle = lib.aprn_session_open_ex(
+                self.path.encode("utf-8"), 1 if read_only else 0, int(graph_k),
+                None if embed_cmd is None else embed_cmd.encode("utf-8"),
+                None if embed_model is None else embed_model.encode("utf-8"))
+        else:
+            self._handle = lib.aprn_session_open(
+                self.path.encode("utf-8"), 1 if read_only else 0, int(graph_k))
         if self._handle is None:
             raise _fail("aprn_session_open", self.path)
 

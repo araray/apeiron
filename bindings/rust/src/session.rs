@@ -36,6 +36,29 @@ impl Session {
         Ok(Session { handle })
     }
 
+    /// Open a session with an encoder for SEARCH: `embed_cmd` is the shell
+    /// command `aprn --embed-cmd` takes; `embed_model` the declared model
+    /// (empty for none).
+    pub fn open_with_encoder<P: AsRef<Path>>(path: P, read_only: bool, graph_k: u32,
+                                             embed_cmd: &str, embed_model: &str)
+                                             -> Result<Session> {
+        let c_path = CString::new(path.as_ref().to_string_lossy().as_bytes())?;
+        let c_cmd = CString::new(embed_cmd)?;
+        let c_model = CString::new(embed_model)?;
+        let handle = unsafe {
+            ffi::aprn_session_open_ex(c_path.as_ptr(), i32::from(read_only), graph_k,
+                                      c_cmd.as_ptr(), c_model.as_ptr())
+        };
+        if handle.is_null() {
+            return Err(Error::last_api());
+        }
+        Ok(Session { handle })
+    }
+
+    pub(crate) fn raw(&self) -> *mut ffi::aprn_session_t {
+        self.handle
+    }
+
     /// One CQL statement limited to `permitted` effects: the text reply,
     /// starting with "Error: " when the statement failed or was refused.
     pub fn cql(&self, query: &str, permitted: Effects) -> Result<String> {
@@ -84,7 +107,7 @@ impl Drop for Session {
 }
 
 /// Copy and free a string the C side allocated; NULL is the last error.
-fn take_string(out: *mut std::ffi::c_char) -> Result<String> {
+pub(crate) fn take_string(out: *mut std::ffi::c_char) -> Result<String> {
     let result = if out.is_null() {
         Err(Error::last_api())
     } else {

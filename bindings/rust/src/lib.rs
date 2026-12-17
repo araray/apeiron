@@ -64,6 +64,9 @@ pub mod arena;
 /// CQL execution: [`cql::execute`] frees the engine's result string on
 /// all paths.
 pub mod cql;
+/// CQL dialect 2 ([`cql2::Cql2Session`]): branches, named results and
+/// `aprn.result/2.0` envelopes across calls.
+pub mod cql2;
 /// Error type ([`error::Error`]) and [`error::Result`] alias.
 pub mod error;
 /// Raw, hand-written FFI declarations mirroring
@@ -105,6 +108,7 @@ pub fn version() -> String {
 pub mod prelude {
     pub use crate::arena::Arena;
     pub use crate::cql;
+    pub use crate::cql2::{Cql2Session, Run};
     pub use crate::error::{Error, Result};
     pub use crate::graph::Graph;
     pub use crate::hnsw::{Hnsw, SearchResult};

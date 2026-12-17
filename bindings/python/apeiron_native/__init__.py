@@ -38,6 +38,7 @@ Public surface
 ``SchemaDiscoverer`` …      schema analysis + TOML emit
 ``ArenaSession``            one-shot facade over an existing .aprn
 ``Arena``, ``Hnsw``, ``Pipeline``, ``cql``  ctypes layer (re-exported)
+``cql2``                    CQL dialect 2: ``Cql2Session``, frozen results
 ``Superblock``, views, ``load_library`` …  ctypes layer (re-exported)
 =========================  ==============================================
 """
@@ -61,6 +62,7 @@ from .ctypes_api import (
     version,
 )
 from . import embed_server
+from . import cql2
 
 # Pre-load libapeiron.so into the global symbol namespace BEFORE the
 # extension import (see ensure_loaded_globally's docstring).  A failure
@@ -129,6 +131,7 @@ __all__ = [
     "VectorBlockView",
     "cql",
     "embed_server",
+    "cql2",
     "last_error",
     "library_path",
     "load_library",
