@@ -9,6 +9,7 @@
 // ============================================================================
 
 #include "apeiron/core/Metrics.hpp"
+#include "apeiron/core/Trace.hpp"
 #include "apeiron/BuildInfo.hpp"
 #include "apeiron/ConfigKeys.hpp"
 #include "apeiron/util/Json.hpp"
@@ -90,16 +91,32 @@ std::string find_config_path(const std::string& explicit_path = {}) {
 // Operational signals: with observability.metrics_path set, the process's
 // metrics are appended there as JSON Lines when it exits (once, however
 // many times the configuration is loaded).
+// observability.trace_path sends each finished trace span there as it
+// ends; both files rotate under log_max_bytes and log_retain.
 std::string g_metrics_path;
+apeiron::core::LogRotation g_rotation;
 void arm_metrics_sink(const confy::Config &cfg) {
-  if (!cfg.contains("observability.metrics_path")) return;
-  const auto &v = cfg.get("observability.metrics_path");
-  if (!v.is_string() || v.get<std::string>().empty()) return;
+  const auto text = [&](const char *key) -> std::string {
+    if (!cfg.contains(key)) return {};
+    const auto &v = cfg.get(key);
+    return v.is_string() ? v.get<std::string>() : std::string{};
+  };
+  const auto number = [&](const char *key, int64_t fallback) -> int64_t {
+    if (!cfg.contains(key)) return fallback;
+    const auto &v = cfg.get(key);
+    return v.is_number_integer() ? v.get<int64_t>() : fallback;
+  };
+  g_rotation.max_bytes = static_cast<uint64_t>(std::max<int64_t>(0, number("observability.log_max_bytes", 10485760)));
+  g_rotation.retain = static_cast<uint32_t>(std::clamp<int64_t>(number("observability.log_retain", 3), 0, 1000));
+  if (const std::string trace = text("observability.trace_path"); !trace.empty())
+    apeiron::core::set_trace_sink(trace, g_rotation);
+  const std::string metrics = text("observability.metrics_path");
+  if (metrics.empty()) return;
   const bool first = g_metrics_path.empty();
-  g_metrics_path = v.get<std::string>();
+  g_metrics_path = metrics;
   if (first)
     std::atexit([] {
-      if (!apeiron::core::write_metrics_jsonl(g_metrics_path))
+      if (!apeiron::core::append_rotated(g_metrics_path, apeiron::core::metrics_jsonl(), g_rotation))
         std::fprintf(stderr, "warning: cannot append metrics to %s\n", g_metrics_path.c_str());
     });
 }
@@ -126,7 +143,7 @@ confy::Config load_config(const std::string& config_path = {}) {
       // T2-16: plugin autoload (both keys empty = no autoload)
       {"plugins", {{"directory", ""}, {"libraries", confy::Value::array()}}},
       // Operational signals: a JSON Lines file appended at exit ("" = off).
-      {"observability", {{"metrics_path", ""}}},
+      {"observability", {{"metrics_path", ""}, {"trace_path", ""}, {"log_max_bytes", 10485760}, {"log_retain", 3}}},
   };
 
   // Wire the TOML file if it exists

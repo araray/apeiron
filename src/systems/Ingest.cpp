@@ -3,6 +3,7 @@
 // Apeiron — Ingestion Pipeline Implementation (Phase 5)
 // ============================================================================
 
+#include "apeiron/core/Trace.hpp"
 #include "apeiron/core/Workers.hpp"
 #include "apeiron/systems/Ingest.hpp"
 #include "apeiron/core/Digest.hpp"
@@ -14,6 +15,7 @@
 #include <confy/Config.hpp>
 
 #include <algorithm>
+#include <optional>
 #include <array>
 #include <atomic>
 #include <cctype>
@@ -2060,6 +2062,19 @@ IngestPipeline::ingest_documents(const std::vector<std::string>& documents) {
 std::expected<IngestResult, std::string>
 IngestPipeline::ingest_structured(
     const std::vector<StructuredDocument>& documents) {
+    // Trace: the run is the root of its extraction, embedding and graph
+    // build spans. Only counts are recorded, never text or paths.
+    core::TraceSpan run_span(core::TraceStage::Ingest);
+    run_span.count("documents", documents.size());
+    auto r = ingest_structured_traced(documents, run_span);
+    run_span.status(r ? "ok" : "error");
+    if (r) run_span.count("entities", r->entities_stored);
+    return r;
+}
+
+std::expected<IngestResult, std::string> IngestPipeline::ingest_structured_traced(
+    const std::vector<StructuredDocument>& documents, core::TraceSpan& run_span) {
+    (void)run_span;
     if (!embedder_) {
         return std::unexpected("No embedding provider configured");
     }
@@ -2357,6 +2372,8 @@ IngestPipeline::ingest_structured(
     result.embedding_provider = std::string(embedder_->name());
     const uint32_t threads = effective_ingest_threads(config_.threads);
 
+    std::optional<core::TraceSpan> stage_span;
+    stage_span.emplace(core::TraceStage::Extraction);
     // Step 1: Chunk all documents. Chunking is pure CPU work over
     // independent documents, so with threads > 1 the documents are
     // chunked in parallel and the per-document results are flattened
@@ -2417,6 +2434,8 @@ IngestPipeline::ingest_structured(
         }
     }
 
+    stage_span->count("chunks", total_chunks);
+    stage_span.reset();
     // Step 1b: Preflight (review 7fea3c6 finding 01, spec STO-01). Every
     // reservation this run makes in the entity table and the blob heap is
     // checked before the first write, so a run that cannot fit is refused
@@ -2452,6 +2471,7 @@ IngestPipeline::ingest_structured(
         }
     }
 
+    stage_span.emplace(core::TraceStage::Embedding);
     // Step 2: Embed all chunks and store vectors CONTIGUOUSLY in the blob heap.
     // This ensures entity i's vector is at vec_blob_base_ + i * (dim * sizeof(float)).
     //
@@ -2540,6 +2560,7 @@ IngestPipeline::ingest_structured(
     }
 
     // Last stop point before anything publishes.
+    stage_span.reset();
     if (auto s = stopped("before the text table")) return std::unexpected(*s);
 
     // Step 3: Store all text chunks AFTER the vector block.
@@ -2670,6 +2691,7 @@ IngestPipeline::ingest_structured(
     }
 
     // Step 5: Build HNSW index
+    stage_span.emplace(core::TraceStage::GraphBuild);
     auto get_vec = vector_accessor();
 
     hnsw_ = std::make_unique<core::HNSWIndex>(
@@ -2711,6 +2733,7 @@ IngestPipeline::ingest_structured(
         result.graph_edges = graph_.num_edges() / 2;  // undirected
     }
 
+    stage_span.reset();
     // Step 7 (re-ingest merge): repack the canonical vector block, merge
     // the text table and rebuild the graph around the surviving old
     // edges + k-NN edges for the new ids — the run's published

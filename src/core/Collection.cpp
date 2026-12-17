@@ -4,6 +4,7 @@
 // ============================================================================
 
 #include "apeiron/core/Metrics.hpp"
+#include "apeiron/core/Trace.hpp"
 #include "apeiron/core/Collection.hpp"
 
 #include "apeiron/core/AtomicFile.hpp"
@@ -338,6 +339,8 @@ std::expected<PublishResult, std::string> Collection::publish(std::span<const st
                                                               const std::string& operation,
                                                               const std::optional<std::string>& expected_parent,
                                                               FaultPoint fault) {
+    TraceSpan span(TraceStage::Publication);
+    span.count("bytes", image.size());
     auto r = publish_unmetered(image, operation, expected_parent, fault);
     // Operational signal aprn_publish_total: confirmed, uncertain (the commit
     // may or may not have reached the disk), no_change (the operation was
@@ -351,6 +354,7 @@ std::expected<PublishResult, std::string> Collection::publish(std::span<const st
         }
     }
     (void)metric_count("aprn_publish_total", {{"outcome", outcome}});
+    span.status(outcome);
     return r;
 }
 

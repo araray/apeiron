@@ -14,6 +14,7 @@
 // ============================================================================
 
 #include "apeiron/core/Metrics.hpp"
+#include "apeiron/core/Trace.hpp"
 #include "apeiron/core/Workers.hpp"
 #include "apeiron/systems/LinkScores.hpp"
 
@@ -53,6 +54,8 @@ Projection build(const core::Graph& graph, bool evidence_only, const LinkExclusi
     std::string recipe = evidence_only ? "evidence" : "all_relations";
     if (ex && (!ex->nodes.empty() || !ex->edges.empty())) recipe += "_excluding";
     core::MetricTimer timer("aprn_projection_build_seconds", {{"recipe", recipe}});
+    core::TraceSpan span(core::TraceStage::GraphBuild);
+    span.count("nodes", graph.num_nodes());
     const uint32_t n = graph.num_nodes();
     std::vector<uint8_t> gone;
     std::vector<std::pair<uint32_t, uint32_t>> cut;
@@ -349,6 +352,8 @@ const char* link_universe_name(LinkUniverse u) noexcept {
 }
 
 LinkScoreResult score_links(const core::Graph& graph, const LinkScoreConfig& cfg) {
+    core::TraceSpan scoring(core::TraceStage::Scoring);
+    scoring.count("nodes", graph.num_nodes());
     LinkScoreResult result;
     result.method = cfg.method;
     result.universe = cfg.universe;

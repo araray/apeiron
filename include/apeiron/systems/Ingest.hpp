@@ -41,6 +41,7 @@
 #include "apeiron/core/HNSWIndex.hpp"
 #include "apeiron/core/HyperArena.hpp"
 #include "apeiron/core/OpControl.hpp"
+#include "apeiron/core/Trace.hpp"
 #include "apeiron/core/Types.hpp"
 #include "apeiron/systems/Lineage.hpp"
 
@@ -752,6 +753,7 @@ public:
     void set_progress_callback(ProgressCallback cb) { progress_cb_ = std::move(cb); }
 
 private:
+    std::expected<IngestResult, std::string> ingest_structured_traced(const std::vector<StructuredDocument>& documents, core::TraceSpan& run_span);
     core::HyperArena& arena_;
     std::unique_ptr<EmbeddingProvider> embedder_;
     IngestConfig config_;

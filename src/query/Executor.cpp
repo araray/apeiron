@@ -4,6 +4,7 @@
 // ============================================================================
 
 #include "apeiron/core/Metrics.hpp"
+#include "apeiron/core/Trace.hpp"
 #include "apeiron/query/Executor.hpp"
 #include "apeiron/query/Lexer.hpp"
 #include "apeiron/query/Parser.hpp"
@@ -1636,11 +1637,13 @@ QueryResult Executor::execute(const Statement& stmt) {
     const uint64_t generation = ctx_.generation ? ctx_.generation() : 0;
     const uint64_t operation = ++operations_;
     const auto t0 = std::chrono::steady_clock::now();
+    core::TraceSpan span(core::TraceStage::Statement);
     QueryResult result = execute_admitted(stmt);
     result.generation = generation;
     result.arena = ctx_.arena_id;
     if (result.success) cap_returned_rows(result);
     classify(result, operation);
+    span.status(status_name(result.status));  // final: classify sets it
     // Operational signal aprn_query_seconds: the statement's first keyword.
     std::string op = dump_ast(stmt);
     op = op.substr(0, op.find(' '));

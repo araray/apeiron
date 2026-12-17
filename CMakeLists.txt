@@ -321,6 +321,7 @@ add_library(apeiron_core_obj OBJECT
     src/core/Superblock.cpp
     src/core/Workers.cpp
     src/core/Metrics.cpp
+    src/core/Trace.cpp
     src/core/HyperArena.cpp
     src/core/EntityManager.cpp
     src/core/ComponentRegistry.cpp

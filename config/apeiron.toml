@@ -91,6 +91,12 @@ libraries = []                # Explicit .so paths, loaded before the folder sca
 # Operational signals (query time, proposal decisions, flow failures,
 # topology stops ...) appended as JSON Lines when `aprn` exits. "" = off.
 metrics_path = ""
+# Trace spans (statement, validation, index search, filtering, fusion,
+# formatting, scoring, graph build, extraction, embedding, publication),
+# one JSON line per finished span. Counts and identifiers only. "" = off.
+trace_path = ""
+log_max_bytes = 10485760      # Rotate a log past this size (0 = never)
+log_retain = 3                # Rotated files kept: path.1 … path.N
 
 [ipc]
 # Engine side of the aprn-viz live view. Read by `aprn tui -f ARENA` only;

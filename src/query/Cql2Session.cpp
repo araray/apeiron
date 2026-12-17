@@ -4,6 +4,7 @@
 // ============================================================================
 
 #include "apeiron/core/Metrics.hpp"
+#include "apeiron/core/Trace.hpp"
 #include "apeiron/query/Cql2Session.hpp"
 
 #include "apeiron/ArenaSession.hpp"
@@ -773,6 +774,7 @@ std::vector<Session::Impl::Ranked> Session::Impl::dense_rows(Exec& x, const std:
     // Operational signal aprn_candidates_total, stage "dense": where the
     // index's candidates went.
     uint64_t gone = 0, masked = 0, repeated = 0, over = 0;
+    core::TraceSpan filter_span(core::TraceStage::Filtering);
     for (const auto& r : found) {
         const auto it = node_of.find(r.entity_id);
         if (it == node_of.end()) {
@@ -811,12 +813,17 @@ std::vector<Session::Impl::Ranked> Session::Impl::dense_rows(Exec& x, const std:
     }
     count_candidates("dense", {{"retrieved", found.size()}, {"deleted", gone}, {"masked", masked},
                                {"duplicate", repeated}, {"over_limit", over}, {"kept", rows.size()}});
+    filter_span.count("retrieved", found.size());
+    filter_span.count("masked", masked);
+    filter_span.count("kept", rows.size());
     if (considered) *considered = seen_rows;
     return rows;
 }
 
 std::expected<void, Failure> Session::Impl::write_hits(Exec& x, const std::vector<Ranked>& channel_rows,
                                                        uint64_t candidate_count) {
+    core::TraceSpan formatting(core::TraceStage::Formatting);
+    formatting.count("rows", channel_rows.size());
     // aprn_candidates_total, stage "result": returned, and cut by k.
     count_candidates("result", {{"returned", channel_rows.size()},
                                 {"cut", candidate_count > channel_rows.size() ? candidate_count - channel_rows.size() : 0}});
@@ -951,6 +958,7 @@ std::expected<void, Failure> Session::Impl::exec_search(Exec& x) {
     if (mode == "dense" || mode == "exact") {
         const std::size_t fetch = static_cast<std::size_t>(k) + x.masked.size();
         std::vector<core::SearchResult> found;
+        core::TraceSpan search_span(core::TraceStage::IndexSearch);
         if (mode == "exact") {
             found = s.hnsw().exact_search(q.data(), fetch);
             x.trail.push_back("exact scan of every stored vector (" + std::string(metric_name(s.hnsw().metric())) + ")");
@@ -959,13 +967,18 @@ std::expected<void, Failure> Session::Impl::exec_search(Exec& x) {
             found = s.hnsw().search(q.data(), fetch, ef);
             x.trail.push_back("dense index search, beam " + std::to_string(ef ? ef : s.hnsw().ef_search()));
         }
+        search_span.count("candidates", found.size());
+        search_span.end();
         return hits(x, found, static_cast<std::size_t>(k), std::nullopt);
     }
 
     // The lexical channel: BM25 over the passages this branch can see.
     const auto eligible = [&x](uint32_t n) { return x.masked.count(n) == 0; };
     systems::LexicalStats st;
+    core::TraceSpan lexical_span(core::TraceStage::IndexSearch);
     const auto lex = lexical_index().search(x.o->text, eligible, &st);
+    lexical_span.count("candidates", lex.size());
+    lexical_span.end();
     count_candidates("lexical", {{"retrieved", lex.size()}});
     x.trail.push_back("lexical channel: analyzer " + std::string(systems::kLexicalAnalyzer) + ", BM25 k1=" +
                       util::json_number(systems::kBm25K1) + " b=" + util::json_number(systems::kBm25B) +
@@ -995,7 +1008,10 @@ std::expected<void, Failure> Session::Impl::exec_search(Exec& x) {
     std::vector<Ranked> dense;
     if (dense_unavailable.empty()) {
         const std::size_t ef = explicit_opt(x, "ef") ? static_cast<std::size_t>(uint_opt(x, "ef", 0)) : 0;
+        core::TraceSpan dense_span(core::TraceStage::IndexSearch);
         const auto found = s.hnsw().search(q.data(), window + x.masked.size(), std::max(ef, window));
+        dense_span.count("candidates", found.size());
+        dense_span.end();
         dense = dense_rows(x, found, window, std::nullopt, nullptr);
         systems::FusionChannel c{"dense", 1.0, {}};
         for (const auto& r : dense) c.ranked.push_back(r.node);
@@ -1016,7 +1032,11 @@ std::expected<void, Failure> Session::Impl::exec_search(Exec& x) {
         for (std::size_t i = 0; i < ordered.size() && i < window; ++i) c.ranked.push_back(ordered[i].doc);
         channels.push_back(std::move(c));
     }
+    core::TraceSpan fusion_span(core::TraceStage::Fusion);
     const auto fused = systems::reciprocal_rank_fusion(channels, tie_less);
+    fusion_span.count("channels", channels.size());
+    fusion_span.count("candidates", fused.size());
+    fusion_span.end();
     std::string recipe = "fusion: weighted reciprocal rank fusion, F = sum w/(60 + rank), channels";
     for (const auto& c : channels) recipe += " " + c.name + " (weight " + util::json_number(c.weight) + ")";
     x.trail.push_back(recipe + ", at most " + std::to_string(window) + " candidates per channel");
@@ -4568,7 +4588,11 @@ RunReport Session::run(std::string_view text, bool script_mode, std::stop_token 
 
 RunReport Session::run(std::string_view text, bool script_mode) {
     RunReport rep;
+    core::TraceSpan validation(core::TraceStage::Validation);
     const auto checked = check(text, script_mode, environment(), impl_->opt.limits);
+    validation.count("statements", checked.statements.size());
+    validation.status(checked.error ? "error" : "ok");
+    validation.end();
     if (checked.error) {
         const Diagnostic& d = *checked.error;
         Outcome o;
@@ -4598,9 +4622,12 @@ RunReport Session::run(std::string_view text, bool script_mode) {
         if (st.kind == Kind::Explain) op = "explain_" + op;
         for (char& ch : op) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
         const auto t0 = std::chrono::steady_clock::now();
+        core::TraceSpan span(core::TraceStage::Statement);
         auto o = impl_->execute(checked.statements[i], i);
         std::string status = o.status;
         for (char& ch : status) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        span.status(status);
+        span.end();
         (void)core::metric_observe("aprn_query_seconds", {{"operation", op}, {"mode", "cql2"}, {"status", status}},
                                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         const bool failed = o.status == "ERROR";
