@@ -643,8 +643,8 @@ TEST_F(Cql2Ring, AStoppedStatementIsInterrupted) {
     o.stop = stop.get_token();
     Session q(*s_, o);
     const auto r = q.run("STATS; COMMUNITY", true);
-    ASSERT_EQ(r.outcomes.size(), 2u);
-    EXPECT_EQ(r.outcomes[0].status, "OK");  // nothing to stop in a count
+    // A requested stop: no statement starts, the first is INTERRUPTED.
+    ASSERT_EQ(r.outcomes.size(), 1u);
     EXPECT_EQ(last(r).code, "INTERRUPTED");
     EXPECT_EQ(last(r).exit_code, 130);
 }
@@ -723,3 +723,187 @@ TEST(Cql2Cli, TheFieldNotesScriptRunsAsJsonLines) {
     EXPECT_EQ(code, 0);
 }
 #endif
+
+// ---- Per-run stop and the C ABI (T10: API parity, result lifetimes) ----------------------
+
+TEST_F(Cql2Ring, ARunStopTokenStopsThatRunOnly) {
+    Session q(*s_, options());
+    std::stop_source stop;
+    stop.request_stop();
+    auto r = q.run("STATS; FORK a FROM base", true, stop.get_token());
+    ASSERT_EQ(r.outcomes.size(), 1u);
+    EXPECT_EQ(last(r).code, "INTERRUPTED");
+    EXPECT_EQ(last(r).exit_code, 130);
+    EXPECT_EQ(q.experiment().branches().size(), 1u);  // FORK never ran
+    r = ok(q, "STATS; FORK a FROM base");             // the next run is free
+    EXPECT_EQ(q.experiment().branches().size(), 2u);
+}
+
+#include "apeiron/bindings/apeiron_c.h"
+
+#include <atomic>
+#include <regex>
+#include <thread>
+
+namespace {
+
+std::string take(char* s) {
+    std::string out = s ? s : "";
+    aprn_free_string(s);
+    return out;
+}
+
+/// Records without the evaluation time, which only the C++ test fixes.
+std::string without_at(const std::string& lines) {
+    static const std::regex at(R"("at":"[^"]*")");
+    return std::regex_replace(lines, at, "\"at\":\"-\"");
+}
+
+}  // namespace
+
+TEST_F(Cql2Ring, TheCAbiReportsItsVersionAndRefusesAnotherMajor) {
+    EXPECT_EQ(aprn_abi_version(), (uint32_t{APRN_ABI_MAJOR} << 16) | APRN_ABI_MINOR);
+    aprn_session_t* s = aprn_session_open(arena_file_.string().c_str(), 1, 3);
+    ASSERT_NE(s, nullptr);
+    aprn_cql2_t* q = reinterpret_cast<aprn_cql2_t*>(0x1);
+    EXPECT_EQ(aprn_cql2_open(s, APRN_ABI_MAJOR + 1, nullptr, nullptr, &q), APRN_E_UNSUPPORTED_VERSION);
+    EXPECT_EQ(q, nullptr);
+    EXPECT_NE(std::string(aprn_last_error()).find("ABI major 2"), std::string::npos);
+    EXPECT_EQ(aprn_cql2_open(s, APRN_ABI_MAJOR, nullptr, nullptr, nullptr), APRN_E_INVALID_INPUT);
+    EXPECT_EQ(aprn_cql2_open(nullptr, APRN_ABI_MAJOR, nullptr, nullptr, &q), APRN_E_INVALID_INPUT);
+    aprn_session_close(s);
+}
+
+TEST_F(Cql2Ring, TheCAbiRunsTheSameRecordsAsTheCppSession) {
+    const std::string script =
+        "STATS; PATHFIND 0 TO 10 AS r; PREDICT max=10 AS p; FORK b FROM base; USE b; APPLY p max=1; "
+        "EXPLAIN PATHFIND 0 TO 10; COMPARE b WITH base measures=\"edges,paths\" reference=r; "
+        "SELECT * FROM edges WHERE disposition = \"overlay\"; HOMOLOGY sample=8; UNDO; UNDO";
+    Session cpp(*s_, options());
+    const auto expect = cpp.run(script, true);
+    std::string want;
+    for (const auto& o : expect.outcomes) want += o.json + "\n";
+
+    aprn_session_t* s = aprn_session_open(arena_file_.string().c_str(), 1, 3);
+    ASSERT_NE(s, nullptr);
+    aprn_cql2_t* q = nullptr;
+    ASSERT_EQ(aprn_cql2_open(s, APRN_ABI_MAJOR, nullptr, "t", &q), APRN_OK);
+    char* out = nullptr;
+    const int code = aprn_cql2_run(q, script.data(), script.size(), 1, &out);
+    const std::string got = take(out);
+    EXPECT_EQ(code, 6);  // the second UNDO: NOTHING_TO_UNDO
+    EXPECT_EQ(count(got, "\n"), 12u);
+    EXPECT_EQ(without_at(got), without_at(want));
+    // Branches and named results persist across calls.
+    const std::string more = "USE b; SELECT * FROM edges WHERE disposition = \"overlay\"";
+    EXPECT_EQ(aprn_cql2_run(q, more.data(), more.size(), 1, &out), 0);
+    EXPECT_TRUE(has(take(out), "\"total\":0"));  // both APPLY steps were undone
+    const std::string env = take(aprn_cql2_environment(q));
+    EXPECT_EQ(env, R"({"active":"b","branches":["b","base"],"results":{"p":"proposals","r":"path"}})");
+    aprn_cql2_close(q);
+    aprn_session_close(s);
+}
+
+TEST_F(Cql2Ring, CResultsAndSessionsOutliveTheHandlesTheyCameFrom) {
+    aprn_session_t* s = aprn_session_open(arena_file_.string().c_str(), 1, 3);
+    ASSERT_NE(s, nullptr);
+    aprn_cql2_t* q = nullptr;
+    ASSERT_EQ(aprn_cql2_open(s, APRN_ABI_MAJOR, nullptr, "t", &q), APRN_OK);
+    aprn_session_close(s);  // the dialect 2 session keeps the arena session
+    char* out = nullptr;
+    const std::string text = "PATHFIND 0 TO 10 AS r";
+    ASSERT_EQ(aprn_cql2_run(q, text.data(), text.size(), 0, &out), 0);
+    const std::string first = take(out);
+    char* named = aprn_cql2_result(q, "r");
+    ASSERT_NE(named, nullptr);
+    EXPECT_EQ(std::string(named) + "\n", first);
+    EXPECT_EQ(aprn_cql2_result(q, "missing"), nullptr);
+    aprn_cql2_close(q);
+    // An owned result survives its session.
+    EXPECT_TRUE(std::string(named).starts_with("{\"schema\":\"aprn.result/2.0\""));
+    aprn_free_string(named);
+}
+
+TEST_F(Cql2Ring, CBadArgumentsAllocateNothing) {
+    aprn_session_t* s = aprn_session_open(arena_file_.string().c_str(), 1, 3);
+    aprn_cql2_t* q = nullptr;
+    ASSERT_EQ(aprn_cql2_open(s, APRN_ABI_MAJOR, nullptr, nullptr, &q), APRN_OK);
+    char* out = reinterpret_cast<char*>(0x1);
+    EXPECT_EQ(aprn_cql2_run(nullptr, "STATS", 5, 0, &out), APRN_E_INVALID_INPUT);
+    EXPECT_EQ(out, nullptr);
+    EXPECT_EQ(aprn_cql2_run(q, "STATS", 5, 0, nullptr), APRN_E_INVALID_INPUT);
+    out = reinterpret_cast<char*>(0x1);
+    EXPECT_EQ(aprn_cql2_run(q, nullptr, 3, 0, &out), APRN_E_INVALID_INPUT);
+    EXPECT_EQ(out, nullptr);
+    const char nul[] = {'S', 'T', 'A', 'T', 'S', '\0', 'x'};
+    EXPECT_EQ(aprn_cql2_run(q, nul, sizeof(nul), 0, &out), APRN_E_INVALID_INPUT);
+    EXPECT_EQ(out, nullptr);
+    // Byte ranges count bytes of the UTF-8 submission, not characters.
+    const std::string multi = "SEARCH \"\xC3\xA9t\xC3\xA9\" k=-1";
+    EXPECT_EQ(aprn_cql2_run(q, multi.data(), multi.size(), 0, &out), 2);
+    EXPECT_TRUE(has(take(out), "\"begin\":17,\"end\":19")) << multi;
+    aprn_cql2_cancel(nullptr);
+    aprn_cql2_cancel(q);  // nothing runs: no effect on the next run
+    EXPECT_EQ(aprn_cql2_run(q, "STATS", 5, 0, &out), 0);
+    take(out);
+    aprn_cql2_close(nullptr);
+    aprn_cql2_close(q);
+    aprn_session_close(s);
+}
+
+TEST_F(Cql2Ring, ACancelFromAnotherThreadStopsOnlyTheRunningSubmission) {
+    aprn_session_t* s = aprn_session_open(arena_file_.string().c_str(), 1, 3);
+    aprn_cql2_t* q = nullptr;
+    ASSERT_EQ(aprn_cql2_open(s, APRN_ABI_MAJOR, nullptr, nullptr, &q), APRN_OK);
+    std::string script;
+    for (int i = 0; i < 4000; ++i) script += "HOMOLOGY max_dim=0;";
+    std::atomic<bool> done{false};
+    int code = -1;
+    char* out = nullptr;
+    std::thread runner([&] {
+        code = aprn_cql2_run(q, script.data(), script.size(), 1, &out);
+        done = true;
+    });
+    while (!done) {
+        aprn_cql2_cancel(q);
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    runner.join();
+    const std::string got = take(out);
+    EXPECT_EQ(code, 130);
+    EXPECT_LT(count(got, "\n"), 4000u);
+    EXPECT_TRUE(has(got.substr(got.rfind("{\"schema\"")), "\"code\":\"INTERRUPTED\""));
+    EXPECT_EQ(aprn_cql2_run(q, "STATS", 5, 0, &out), 0);
+    take(out);
+    aprn_cql2_close(q);
+    aprn_session_close(s);
+}
+
+TEST_F(Cql2Ring, CLimitsApplyToLaterSubmissionsAndPartialIsExitFive) {
+    aprn_session_t* s = aprn_session_open(arena_file_.string().c_str(), 1, 3);
+    aprn_cql2_t* q = nullptr;
+    ASSERT_EQ(aprn_cql2_open(s, APRN_ABI_MAJOR, nullptr, nullptr, &q), APRN_OK);
+    char* out = nullptr;
+    EXPECT_EQ(aprn_cql2_run(q, "COMMUNITY", 9, 0, &out), 0);
+    take(out);
+    ASSERT_EQ(aprn_cql2_set_limit(q, "max_rows", 5), APRN_OK);
+    EXPECT_EQ(aprn_cql2_run(q, "COMMUNITY", 9, 0, &out), 5);  // PARTIAL
+    const std::string partial = take(out);
+    EXPECT_TRUE(has(partial, "\"status\":\"PARTIAL\""));
+    EXPECT_TRUE(has(partial, "ROWS_CUT: 5 of 20"));
+    EXPECT_EQ(aprn_cql2_run(q, "SELECT * FROM nodes LIMIT 6", 27, 0, &out), 5);  // LIMIT error at check
+    EXPECT_TRUE(has(take(out), "\"code\":\"LIMIT\""));
+    ASSERT_EQ(aprn_cql2_set_limit(q, "max_rows", 0), APRN_OK);  // none
+    EXPECT_EQ(aprn_cql2_run(q, "COMMUNITY", 9, 0, &out), 0);
+    take(out);
+    ASSERT_EQ(aprn_cql2_set_limit(q, "max_results", 1), APRN_OK);
+    const std::string two = "STATS AS a; STATS AS b";
+    EXPECT_EQ(aprn_cql2_run(q, two.data(), two.size(), 1, &out), 5);
+    take(out);
+    EXPECT_EQ(aprn_cql2_set_limit(q, "max_tokens", uint64_t{1} << 33), APRN_E_INVALID_INPUT);
+    EXPECT_EQ(aprn_cql2_set_limit(q, "max_widgets", 3), APRN_E_INVALID_INPUT);
+    EXPECT_EQ(aprn_cql2_set_limit(q, nullptr, 3), APRN_E_INVALID_INPUT);
+    EXPECT_EQ(aprn_cql2_set_limit(q, "deadline_ms", 5000), APRN_OK);
+    aprn_cql2_close(q);
+    aprn_session_close(s);
+}
