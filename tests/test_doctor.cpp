@@ -126,6 +126,19 @@ TEST(Doctor, ReadsAnArenaWithoutWritingIt)
     EXPECT_TRUE(has(out, "\"provenance_log\":false"));
     EXPECT_EQ(slurp(arena.path()), before);  // byte-for-byte unchanged
 
+    EXPECT_TRUE(has(out, "\"write_journal\":\"none\"")) << out;
+
+    // An interrupted write (spec T16): reported, never applied by a reader.
+    { std::ofstream(path + ".journal") << "APRNJRN1"; }
+    auto [jrc, jout] = test::run_aprn("doctor \"" + path + "\" --json");
+    EXPECT_EQ(jrc, 1);
+    EXPECT_TRUE(has(jout, "\"write_journal\":\"unfinished\"")) << jout;
+    EXPECT_TRUE(has(jout, "unfinished write")) << jout;
+    auto [trc, text] = test::run_aprn("doctor \"" + path + "\"");
+    EXPECT_TRUE(has(text, "Write journal: an interrupted write left")) << text;
+    EXPECT_EQ(slurp(arena.path()), before);
+    std::filesystem::remove(path + ".journal");
+
     auto [mrc, missing] = test::run_aprn("doctor \"" + path + ".absent\" --json");
     EXPECT_EQ(mrc, 1);
     EXPECT_TRUE(has(missing, "\"error\":\"arena not found\"")) << missing;

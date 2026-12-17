@@ -671,6 +671,7 @@ if(BUILD_TESTING)
         tests/test_branches.cpp
         tests/test_cql2.cpp
         tests/test_cql2_session.cpp
+        tests/test_write_journal.cpp
         # T2-09: shell REPL (escape routing, history, NL hook, completion)
         tests/test_shell.cpp
         # T2-12: JSON output / export / info introspection tests
