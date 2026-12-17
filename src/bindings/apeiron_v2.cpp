@@ -349,6 +349,9 @@ int32_t aprn_v2_capabilities(aprn_v2_session* session, aprn_v2_result** out) {
             if (!session->save && (kw == "SAVE" || kw == "RESTORE")) continue;
             w.value(kw);
             variants.insert(s.at("result").get<std::string>());
+            // A statement whose mode changes the variant: PATHFIND
+            // mode=alternatives answers with routes.
+            if (kw == "PATHFIND") variants.insert("routes");
         }
         w.end_array();
         w.key("variants");

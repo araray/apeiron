@@ -67,6 +67,9 @@ pub mod cql;
 /// CQL dialect 2 ([`cql2::Cql2Session`]): branches, named results and
 /// `aprn.result/2.0` envelopes across calls.
 pub mod cql2;
+/// The typed-result C ABI ([`abi2::Abi2Session`], `aprn_v2_*`): one
+/// statement per call, its status and `aprn.result/2.0` envelope.
+pub mod abi2;
 /// Error type ([`error::Error`]) and [`error::Result`] alias.
 pub mod error;
 /// Raw, hand-written FFI declarations mirroring

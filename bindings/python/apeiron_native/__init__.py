@@ -63,6 +63,7 @@ from .ctypes_api import (
 )
 from . import embed_server
 from . import cql2
+from . import abi2
 
 # Pre-load libapeiron.so into the global symbol namespace BEFORE the
 # extension import (see ensure_loaded_globally's docstring).  A failure

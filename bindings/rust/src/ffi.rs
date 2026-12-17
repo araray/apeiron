@@ -50,6 +50,53 @@ pub struct aprn_cql2_t {
     _private: [u8; 0],
 }
 
+/// Opaque handle to a typed-result ABI session. Mirrors `aprn_v2_session`.
+#[repr(C)]
+pub struct aprn_v2_session {
+    _private: [u8; 0],
+}
+
+/// Opaque handle to a typed result. Mirrors `aprn_v2_result`.
+#[repr(C)]
+pub struct aprn_v2_result {
+    _private: [u8; 0],
+}
+
+/// Opaque cancel token. Mirrors `aprn_v2_cancel`.
+#[repr(C)]
+pub struct aprn_v2_cancel {
+    _private: [u8; 0],
+}
+
+/// UTF-8 bytes with an explicit size. Mirrors `aprn_v2_bytes`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct aprn_v2_bytes {
+    /// The bytes (NULL only with size 0).
+    pub data: *const u8,
+    /// Their count.
+    pub size: usize,
+}
+
+/// Open options. Mirrors `aprn_v2_options` (struct_size 0, abi_major 4,
+/// max_scratch_bytes 8, max_workers 16, flags 20, options_json 24).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct aprn_v2_options {
+    /// `size_of::<aprn_v2_options>()` as the caller compiled it.
+    pub struct_size: u32,
+    /// 2.
+    pub abi_major: u32,
+    /// 0: the engine's default.
+    pub max_scratch_bytes: u64,
+    /// 0: the engine's default.
+    pub max_workers: u32,
+    /// Bit 0: transient experiments.
+    pub flags: u32,
+    /// The options object as JSON (empty: `{}`).
+    pub options_json: aprn_v2_bytes,
+}
+
 /// Opaque handle to an arena session. Mirrors `aprn_session_t`.
 #[repr(C)]
 pub struct aprn_session_t {
@@ -350,6 +397,37 @@ extern "C" {
 
     /// The session's branches and named results as JSON.
     pub fn aprn_cql2_environment(cql2: *mut aprn_cql2_t) -> *mut c_char;
+
+    /// The typed-result ABI major (2).
+    pub fn aprn_v2_abi_major() -> u32;
+
+    /// Open a typed-result session; `*error` gets an ERROR envelope on failure.
+    pub fn aprn_v2_open(path: aprn_v2_bytes, options: *const aprn_v2_options,
+                        out: *mut *mut aprn_v2_session, error: *mut *mut aprn_v2_result) -> i32;
+
+    /// Run one statement; `*out` is its envelope.
+    pub fn aprn_v2_execute(session: *mut aprn_v2_session, cql: aprn_v2_bytes,
+                           token: *const aprn_v2_cancel, out: *mut *mut aprn_v2_result) -> i32;
+
+    /// The session's capabilities (aprn.capabilities/1).
+    pub fn aprn_v2_capabilities(session: *mut aprn_v2_session, out: *mut *mut aprn_v2_result) -> i32;
+
+    /// The result's JSON, valid until the result is released.
+    pub fn aprn_v2_result_json(result: *const aprn_v2_result, out: *mut aprn_v2_bytes) -> i32;
+
+    /// The status of the call that produced the result.
+    pub fn aprn_v2_result_status(result: *const aprn_v2_result) -> i32;
+
+    /// A new cancel token, or NULL.
+    pub fn aprn_v2_cancel_new() -> *mut aprn_v2_cancel;
+    /// Request cancellation (any thread).
+    pub fn aprn_v2_cancel_request(token: *mut aprn_v2_cancel);
+    /// Release a token (NULL is allowed).
+    pub fn aprn_v2_cancel_release(token: *mut aprn_v2_cancel);
+    /// Release a result (NULL is allowed).
+    pub fn aprn_v2_result_release(result: *mut aprn_v2_result);
+    /// Close a session (NULL is allowed).
+    pub fn aprn_v2_close(session: *mut aprn_v2_session);
 
     /// Free a string returned by `aprn_cql_execute` (NULL is allowed).
     /// Mirrors `aprn_free_string` (apeiron_c.h:312).

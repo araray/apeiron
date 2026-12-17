@@ -81,6 +81,7 @@
 
 #include "apeiron/ArenaSession.hpp"
 #include "apeiron/bindings/apeiron_c.h"
+#include "apeiron/bindings/apeiron_v2.h"
 #include "apeiron/core/ComponentRegistry.hpp"
 #include "apeiron/core/Graph.hpp"
 #include "apeiron/core/HNSWIndex.hpp"
@@ -452,6 +453,64 @@ struct PySession {
 // ---------------------------------------------------------------------------
 // Module
 // ---------------------------------------------------------------------------
+
+// ---- The typed-result C ABI (aprn_v2_*) -----------------------------------------------
+
+/// An aprn_v2 session; the open status and error envelope are kept for the
+/// Python wrapper (apeiron_native.abi2.NativeAbi2Session) to raise.
+class PyAbi2 {
+public:
+    PyAbi2(const std::string& path, uint32_t flags, const std::string& options_json) {
+        aprn_v2_options o{};
+        o.struct_size = sizeof o;
+        o.abi_major = APRN_V2_ABI_MAJOR;
+        o.flags = flags;
+        o.options_json = {reinterpret_cast<const uint8_t*>(options_json.data()), options_json.size()};
+        aprn_v2_result* err = nullptr;
+        open_status = aprn_v2_open({reinterpret_cast<const uint8_t*>(path.data()), path.size()}, &o, &s_, &err);
+        open_error = take(err);
+    }
+    ~PyAbi2() { close(); }
+    PyAbi2(const PyAbi2&) = delete;
+    PyAbi2& operator=(const PyAbi2&) = delete;
+
+    std::pair<int32_t, std::string> execute(const std::string& statement) {
+        if (s_ == nullptr) throw std::runtime_error("the session is closed");
+        aprn_v2_result* r = nullptr;
+        int32_t st = 0;
+        {
+            nb::gil_scoped_release release;
+            st = aprn_v2_execute(s_, {reinterpret_cast<const uint8_t*>(statement.data()), statement.size()},
+                                 nullptr, &r);
+        }
+        return {st, take(r)};
+    }
+
+    std::pair<int32_t, std::string> capabilities() {
+        if (s_ == nullptr) throw std::runtime_error("the session is closed");
+        aprn_v2_result* r = nullptr;
+        const int32_t st = aprn_v2_capabilities(s_, &r);
+        return {st, take(r)};
+    }
+
+    void close() {
+        aprn_v2_close(s_);
+        s_ = nullptr;
+    }
+
+    int32_t open_status = 0;
+    std::string open_error;
+
+private:
+    static std::string take(aprn_v2_result* r) {
+        std::string out;
+        aprn_v2_bytes b{};
+        if (r != nullptr && aprn_v2_result_json(r, &b) == 0) out.assign(reinterpret_cast<const char*>(b.data), b.size);
+        aprn_v2_result_release(r);
+        return out;
+    }
+    aprn_v2_session* s_ = nullptr;
+};
 
 NB_MODULE(_native, m) {
     m.doc() =
@@ -1884,4 +1943,15 @@ NB_MODULE(_native, m) {
             return s.layout == 0 ? nb::str("entity-indexed")
                                  : nb::str("slot-indexed");
         });
+
+    nb::class_<PyAbi2>(m, "Abi2",
+        "A session of the typed-result C ABI (aprn_v2_*); see apeiron_native.abi2")
+        .def(nb::init<const std::string&, uint32_t, const std::string&>(),
+             nb::arg("path"), nb::arg("flags"), nb::arg("options_json"))
+        .def_ro("open_status", &PyAbi2::open_status)
+        .def_ro("open_error", &PyAbi2::open_error)
+        .def("execute", &PyAbi2::execute, nb::arg("statement"),
+             "Run one statement: (status, envelope)")
+        .def("capabilities", &PyAbi2::capabilities, "(status, aprn.capabilities/1 JSON)")
+        .def("close", &PyAbi2::close);
 }
