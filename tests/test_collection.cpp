@@ -292,6 +292,19 @@ TEST(Collection, CollectionKeepsTheChainTheRecoveryPointBranchesAndLeasedGenerat
         std::ofstream stale(dir.path / "leases" / (g1->current.generation + ".1.999"));
     }
 
+    // The leases as status reports them: the live one held, by this
+    // process; the stale one not. Probing removes nothing.
+    auto leases = c->leases();
+    ASSERT_EQ(leases.size(), 2u);
+    const auto& stale = leases[0].pid == std::optional<uint64_t>(1) ? leases[0] : leases[1];
+    const auto& live = &stale == &leases[0] ? leases[1] : leases[0];
+    EXPECT_EQ(stale.generation, g1->current.generation);
+    EXPECT_FALSE(stale.held);
+    EXPECT_EQ(live.generation, g1->current.generation);
+    EXPECT_TRUE(live.held);
+    EXPECT_EQ(live.pid, std::optional<uint64_t>(static_cast<uint64_t>(::getpid())));
+    EXPECT_EQ(c->leases().size(), 2u);
+
     // retain 1: g4 (current), g3 (CURRENT.prev), g2 (branch), g1 (live lease).
     auto gc = c->collect(1);
     ASSERT_TRUE(gc.has_value()) << gc.error();
@@ -417,6 +430,22 @@ TEST(Collection, TheCollectionCommand) {
     EXPECT_EQ(code, 0);
     EXPECT_NE(text.find("\"schema\":\"aprn.collection-status/1\""), std::string::npos) << text;
     EXPECT_NE(text.find("\"branches\":{\"main\":"), std::string::npos) << text;
+    EXPECT_NE(text.find("\"leases\":[]"), std::string::npos) << text;
+    // Settling an uncertain publication: is the operation visible?
+    std::tie(code, text) = run_aprn("collection status " + D + " --op first");
+    EXPECT_EQ(code, 0);
+    EXPECT_NE(text.find("Operation first: published as generation 1 "), std::string::npos) << text;
+    std::tie(code, text) = run_aprn("collection status " + D + " --op never --json");
+    EXPECT_NE(text.find("\"operation\":{\"id\":\"never\",\"published\":false}"), std::string::npos) << text;
+    std::tie(code, text) = run_aprn("collection status " + D + " --op never");
+    EXPECT_NE(text.find("Operation never: not published; retrying is safe"), std::string::npos) << text;
+    // A lease left by a reader that is gone: listed as stale, kept until gc.
+    { std::ofstream(dir.path / "leases" / "feed.4242.0"); }
+    std::tie(code, text) = run_aprn("collection status " + D);
+    EXPECT_NE(text.find("Lease feed (pid 4242): stale; gc removes it"), std::string::npos) << text;
+    std::tie(code, text) = run_aprn("collection status " + D + " --json");
+    EXPECT_NE(text.find("\"leases\":[{\"generation\":\"feed\",\"pid\":4242,\"held\":false}]"),
+              std::string::npos) << text;
     std::tie(code, text) = run_aprn("collection export " + D + " --branch main --out \"" + out.string() + "\"");
     EXPECT_EQ(code, 0) << text;
     EXPECT_EQ(run_aprn("verify \"" + out.string() + "\" --full").first, 0);
