@@ -433,7 +433,7 @@ TEST(Cql2, BranchStatementsTrackTheScript) {
     EXPECT_EQ(fails("FORK a FROM base; USE a; DISCARD a; UNDO", true).code, "IMMUTABLE_BASELINE");
     ok("FORK a FROM base; USE a; UNDO; REDO; FORK b FROM a; COMPARE a WITH b", true);
     EXPECT_EQ(fails("COMPARE a WITH base").code, "UNDEFINED_NAME");
-    EXPECT_EQ(fails("FORK a FROM base; COMPARE a WITH base measures=communities", true).code, "UNSUPPORTED");
+    EXPECT_EQ(fails("FORK a FROM base; COMPARE a WITH base measures=topology", true).code, "UNSUPPORTED");
     EXPECT_EQ(fails("FORK a FROM base; COMPARE a WITH base measures=\"edges,edges\"", true).code, "RANGE");
     EXPECT_EQ(fails("FORK a FROM base; COMPARE a WITH base measures=paths", true).code, "REQUIRED");
     EXPECT_EQ(fails("STATS AS s; FORK a FROM base; COMPARE a WITH base reference=s", true).code, "WRONG_MODE");

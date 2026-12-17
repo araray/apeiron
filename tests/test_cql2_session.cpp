@@ -1184,3 +1184,30 @@ TEST_F(Cql2Ring, ADegradedReplayMakesTheRankComparisonConditional) {
     EXPECT_TRUE(has(j, "c: DEGRADED: the dense channel is unavailable")) << j;
     expect_contract(jsons(r));
 }
+
+// ---- COMPARE measures=communities (Part 16 comparison contract) ------------------
+
+TEST_F(Cql2Ring, CompareCommunitiesAlignsPartitionsAndReportsCoverage) {
+    Session q(*s_, options());
+    auto r = ok(q, "SEARCH \"station marker 2\" k=1 mode=lexical", false);
+    const std::string gone = field(last(r).json, "passage_id");
+    r = ok(q, "FORK c FROM base; COMPARE c WITH base measures=\"communities\"; FORK b FROM base; USE b; "
+              "EXCLUDE PASSAGE \"" + gone + "\"; COMPARE b WITH base measures=\"edges,communities\"; COMMUNITY");
+    const std::string same = r.outcomes[1].json;
+    EXPECT_TRUE(has(same, "\"method\":\"louvain\",\"seed\":42")) << same;
+    EXPECT_TRUE(has(same, "\"shared\":20,\"moved\":0,\"adjusted_rand\":1,")) << same;
+    EXPECT_EQ(count(same, "\"left\":\"passage:"), count(same, "\"right\":\"passage:")) << same;
+    EXPECT_FALSE(has(same, "\"left\":null")) << same;
+    // The masked passage leaves the left side's coverage; nothing is shared with it.
+    const std::string masked = r.outcomes[5].json;
+    EXPECT_TRUE(has(masked, "\"covered\":19,")) << masked;
+    EXPECT_TRUE(has(masked, "\"covered\":20,")) << masked;
+    EXPECT_TRUE(has(masked, "\"shared\":19,")) << masked;
+    EXPECT_FALSE(has(masked, "\"edges\":null")) << masked;
+    // The same count COMMUNITY reports on the branch.
+    const std::string comm = r.outcomes[6].json;
+    const std::string n = comm.substr(comm.find("\"count\":") + 8, comm.find(',', comm.find("\"count\":")) - comm.find("\"count\":") - 8);
+    EXPECT_TRUE(has(masked, "\"left\":{\"count\":" + n + ",")) << masked << "\n" << comm;
+    EXPECT_TRUE(has(r.outcomes[5].text, "shared passages moved")) << r.outcomes[5].text;
+    expect_contract(jsons(r));
+}
