@@ -184,6 +184,11 @@ struct ParseResult {
 [[nodiscard]] std::string normalize(const Statement& s);
 [[nodiscard]] std::string normalize(const Script& s);
 
+/// EXP-02: where each chunk of an explanation's result begins when it is
+/// cut into chunks of at most `budget` bytes, never inside a UTF-8
+/// sequence (a chunk is at least one whole character). Empty text: {0}.
+[[nodiscard]] std::vector<std::size_t> explain_chunk_starts(std::string_view text, uint64_t budget);
+
 // ---- Registry --------------------------------------------------------------------
 
 enum class OptType : uint8_t {
@@ -270,6 +275,8 @@ struct Resolved {
 struct Checked {
     Statement statement;
     std::map<std::string, Resolved> options;  ///< Every applicable option, defaults filled
+    /// EXPLAIN's own options (budget, after), apart from the operation's.
+    std::map<std::string, Resolved> explain_options;
     std::string result_kind;                  ///< What it yields (EXPLAIN: "explain")
     std::string effect;
 };

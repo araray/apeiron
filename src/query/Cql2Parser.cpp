@@ -449,6 +449,7 @@ private:
         if (head == "explain") {
             ++pos_;
             s.kind = Kind::Explain;
+            s.options = options();  // EXPLAIN's own: budget, after
             if (cur().type != Tok::T::Name || !is_operation(cur().text))
                 fail("SYNTAX", "EXPLAIN wraps a read: expected an operation, found " + describe(cur()),
                      cur().span, "SEARCH, NEAREST, EXPLORE, PATHFIND, PREDICT, HOMOLOGY, COMMUNITY, "
@@ -858,7 +859,12 @@ std::string normalize(const Statement& s) {
     };
     switch (s.kind) {
         case Kind::Query: query(); break;
-        case Kind::Explain: out = "EXPLAIN "; query(); break;
+        case Kind::Explain:
+            out = "EXPLAIN";
+            options_text(out, s.options);
+            out += " ";
+            query();
+            break;
         case Kind::Fork: out = "FORK " + s.name + " FROM " + s.other; break;
         case Kind::Use: out = "USE " + s.name; break;
         case Kind::Discard: out = "DISCARD " + s.name; break;
@@ -875,6 +881,28 @@ std::string normalize(const Statement& s) {
         case Kind::Restore: out = "RESTORE " + s.name + " FROM " + util::json_quote(s.text); break;
         case Kind::Undo: out = "UNDO"; break;
         case Kind::Redo: out = "REDO"; break;
+    }
+    return out;
+}
+
+std::vector<std::size_t> explain_chunk_starts(std::string_view text, uint64_t budget) {
+    std::vector<std::size_t> out{0};
+    if (budget == 0) return out;
+    std::size_t at = 0;
+    while (true) {
+        std::size_t end = at + std::min<uint64_t>(budget, text.size() - at);
+        if (end >= text.size()) break;
+        // Back off continuation bytes; a lead byte wider than the budget
+        // still makes progress by taking its whole sequence.
+        std::size_t cut = end;
+        while (cut > at && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) --cut;
+        if (cut == at) {
+            cut = at + 1;
+            while (cut < text.size() && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) ++cut;
+        }
+        at = cut;
+        if (at >= text.size()) break;
+        out.push_back(at);
     }
     return out;
 }

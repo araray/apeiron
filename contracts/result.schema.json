@@ -1437,8 +1437,76 @@
             },
             {
               "$ref": "#/$defs/reranked"
+            },
+            {
+              "type": "null"
             }
           ]
+        },
+        "chunk": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "result_kind",
+            "bytes",
+            "digest",
+            "budget",
+            "index",
+            "count",
+            "begin",
+            "end",
+            "text",
+            "next"
+          ],
+          "properties": {
+            "result_kind": {
+              "type": "string",
+              "minLength": 1
+            },
+            "bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "digest": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            },
+            "budget": {
+              "type": "integer",
+              "minimum": 64
+            },
+            "index": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "count": {
+              "type": "integer",
+              "minimum": 2
+            },
+            "begin": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "end": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "text": {
+              "type": "string",
+              "minLength": 1
+            },
+            "next": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^cursor:[0-9a-f]{64}$"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
         }
       }
     },

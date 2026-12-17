@@ -47,10 +47,23 @@ def semantics(record):
     r = record["result"]
     kind = r["kind"]
     if kind == "explain":
-        inner = dict(record)
-        inner["result"] = r["result"]
-        semantics(inner)
         assert r["trail"], "an explanation has a trail"
+        if "chunk" in r:
+            # EXP-02: a chunk of a result over its budget, never the result itself.
+            ch = r["chunk"]
+            assert r["result"] is None
+            assert 0 <= ch["index"] < ch["count"] and ch["begin"] < ch["end"] <= ch["bytes"]
+            assert len(ch["text"].encode("utf-8")) == ch["end"] - ch["begin"]
+            assert ch["end"] - ch["begin"] <= ch["budget"]
+            assert ch["bytes"] > ch["budget"]
+            assert (ch["next"] is None) == (ch["index"] == ch["count"] - 1)
+            assert (ch["index"] == 0) == (ch["begin"] == 0)
+            assert (ch["end"] == ch["bytes"]) == (ch["next"] is None)
+            assert any(w.startswith("CHUNKED:") for w in record["warnings"])
+        else:
+            inner = dict(record)
+            inner["result"] = r["result"]
+            semantics(inner)
     elif kind == "hits":
         assert r["candidate_count"] >= len(r["rows"])
         assert len(set(row["passage_id"] for row in r["rows"])) == len(r["rows"])

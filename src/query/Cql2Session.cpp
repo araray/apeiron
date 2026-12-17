@@ -3845,6 +3845,65 @@ Outcome Session::Impl::execute(const Checked& c, std::size_t index) {
     }
     std::string result = x.result;
     if (st.kind == Kind::Explain) {
+        // EXP-02: a result over the budget comes in chunks. The chunks are
+        // byte ranges of the complete result text, cut only between UTF-8
+        // characters; each names the next by a cursor bound to this
+        // explanation (the statement without its cursor, budget included,
+        // the corpus, the branch and its head, the view and the result's
+        // digest). Plan, trail and warnings are never cut. Chunk 0 has no
+        // cursor: it is the statement without after=.
+        const auto budget_it = c.explain_options.find("budget");
+        struct Chunk {
+            std::size_t index = 0, count = 1, begin = 0, end = 0;
+            std::string digest;
+            std::optional<std::string> next;
+        };
+        std::optional<Chunk> chunk;
+        if (budget_it != c.explain_options.end() && result.size() > budget_it->second.uint) {
+            const uint64_t budget = budget_it->second.uint;
+            Statement plain = st;
+            plain.options.erase(std::remove_if(plain.options.begin(), plain.options.end(),
+                                               [](const Option& o) { return o.name == "after"; }),
+                                plain.options.end());
+            const std::string identity = normalize(plain);
+            const std::string digest = sha256_hex(result);
+            const auto starts = explain_chunk_starts(result, budget);
+            const auto token = [&](std::size_t k) {
+                return "cursor:" + hex_of("aprn/explain-cursor/1", {identity, corpus_key, head_of(x.branch), x.branch,
+                                                                    x.view, digest, std::to_string(k)});
+            };
+            Chunk ch;
+            ch.count = starts.size();
+            ch.digest = digest;
+            if (const auto after = c.explain_options.find("after"); after != c.explain_options.end()) {
+                bool found = false;
+                for (std::size_t k = 1; k < starts.size() && !found; ++k)
+                    if (token(k) == after->second.text) {
+                        ch.index = k;
+                        found = true;
+                    }
+                if (!found) {
+                    const Failure f = fail("STALE",
+                                           "this cursor does not continue this explanation here: the snapshot, the "
+                                           "branch, the result or the budget is not the one it was given for",
+                                           after->second.span);
+                    out.status = "ERROR";
+                    out.kind = "error";
+                    out.code = f.code;
+                    out.exit_code = exit_code_for(f.code);
+                    out.json = envelope(out.operation_id, "ERROR", context, x.warnings, error_json(f));
+                    out.text = "error[" + f.code + "] " + f.stage + ": " + f.message;
+                    return out;
+                }
+            }
+            ch.begin = starts[ch.index];
+            ch.end = ch.index + 1 < starts.size() ? starts[ch.index + 1] : result.size();
+            if (ch.index + 1 < starts.size()) ch.next = token(ch.index + 1);
+            x.warnings.push_back("CHUNKED: the result is " + std::to_string(result.size()) + " bytes, over budget=" +
+                                 std::to_string(budget) + "; chunk " + std::to_string(ch.index + 1) + " of " +
+                                 std::to_string(ch.count) + (ch.next ? ", continue with after=\"" + *ch.next + "\"" : ""));
+            chunk = ch;
+        }
         JsonWriter w;
         w.begin_object();
         w.key("kind"); w.value("explain");
@@ -3878,7 +3937,26 @@ Outcome Session::Impl::execute(const Checked& c, std::size_t index) {
         if (x.trail.empty()) x.trail.push_back("no decisions beyond the statement itself");
         for (const auto& t : x.trail) w.value(t);
         w.end_array();
-        w.key("result"); w.raw(result);
+        if (chunk) {
+            w.key("result"); w.null_value();
+            w.key("chunk");
+            w.begin_object();
+            w.key("result_kind"); w.value(x.out.variant);
+            w.key("bytes"); w.value(static_cast<uint64_t>(result.size()));
+            w.key("digest"); w.value("sha256:" + chunk->digest);
+            w.key("budget"); w.value(budget_it->second.uint);
+            w.key("index"); w.value(static_cast<uint64_t>(chunk->index));
+            w.key("count"); w.value(static_cast<uint64_t>(chunk->count));
+            w.key("begin"); w.value(static_cast<uint64_t>(chunk->begin));
+            w.key("end"); w.value(static_cast<uint64_t>(chunk->end));
+            w.key("text"); w.value(result.substr(chunk->begin, chunk->end - chunk->begin));
+            w.key("next");
+            if (chunk->next) w.value(*chunk->next);
+            else w.null_value();
+            w.end_object();
+        } else {
+            w.key("result"); w.raw(result);
+        }
         w.end_object();
         result = w.take();
         std::ostringstream t;

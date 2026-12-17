@@ -261,8 +261,11 @@ std::vector<StatementSpec> build_registry() {
     add("HELP", "HELP [name]", "help", "read", {}, "This registry, or one statement of it.");
     add("SELECT", "SELECT * FROM table [WHERE expr] [LIMIT uint] [AS name]", "table", "read", {},
         "Rows of nodes, edges, clusters, proposals or evidence.");
-    add("EXPLAIN", "EXPLAIN query", "explain", "read", {},
-        "Run a read and return its plan and decision trail; never wraps a write.");
+    add("EXPLAIN", "EXPLAIN [budget=N [after=cursor]] query", "explain", "read",
+        {uint_opt("budget", 64, 10000000, "", "most bytes of the result per chunk (EXP-02); the plan, trail and warnings are never cut"),
+         typed_opt("after", OptType::Text, "continue after this chunk: the cursor a chunk gave as next")},
+        "Run a read and return its plan and decision trail; never wraps a write. Over its budget, the result comes in "
+        "chunks with a cursor bound to the same snapshot.");
     add("FORK", "FORK name FROM name", "branch", "branch", {}, "A new branch at another's head.");
     add("USE", "USE name", "branch", "session", {}, "Make a branch active.");
     add("DISCARD", "DISCARD name", "branch", "branch", {}, "Drop a branch; base is permanent.");
@@ -665,6 +668,24 @@ std::optional<Diagnostic> validate(const Statement& s, Checked& out) {
     out.effect = spec.effect;
     const std::vector<Option>& given = s.operation ? s.operation->options : s.options;
     if (auto e = resolve_options(spec, given, out.options)) return e;
+    out.explain_options.clear();
+    if (s.kind == Kind::Explain) {
+        if (auto e = resolve_options(*find_spec("EXPLAIN"), s.options, out.explain_options)) return e;
+        const auto after = out.explain_options.find("after");
+        if (after != out.explain_options.end()) {
+            if (!out.explain_options.count("budget"))
+                return diag("WRONG_MODE", "validate", "after continues a chunked explanation: give its budget too",
+                            after->second.span, "budget=N after=\"cursor:...\"");
+            const std::string& t = after->second.text;
+            const bool hex = t.size() == 7 + 64 && t.rfind("cursor:", 0) == 0 &&
+                             std::all_of(t.begin() + 7, t.end(), [](char c) {
+                                 return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+                             });
+            if (!hex)
+                return diag("TYPE", "validate", "after takes a cursor an explanation gave", after->second.span,
+                            "\"cursor:<64 hex>\"");
+        }
+    }
     if (s.operation) {
         const Operation& o = *s.operation;
         if (o.op == Op::Select) {
