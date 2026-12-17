@@ -282,6 +282,9 @@ public:
     view(std::string_view name, bool baseline_only = false) const;
     /// Entities masked in a branch (for retrieval filters).
     [[nodiscard]] BranchResult<std::vector<EntityId>> masked(std::string_view name) const;
+    /// The operations in a branch's view, inherited ones first, up to its
+    /// head (what its view replays).
+    [[nodiscard]] BranchResult<std::vector<BranchOp>> operations(std::string_view name) const;
 
     /// Write the experiment record of a branch to a new file (EXP-01).
     [[nodiscard]] BranchResult<SaveReport> save(std::string_view name,

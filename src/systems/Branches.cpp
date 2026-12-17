@@ -902,6 +902,14 @@ BranchResult<std::vector<EntityId>> Experiment::masked(std::string_view name) co
     return out;
 }
 
+BranchResult<std::vector<BranchOp>> Experiment::operations(std::string_view name) const {
+    const Branch* b = find(name);
+    if (!b) return std::unexpected(err("unknown_branch", "no branch '" + std::string(name) + "'"));
+    std::vector<BranchOp> out;
+    for (const auto* op : view_ops(*b)) out.push_back(*op);
+    return out;
+}
+
 // ---- Compare --------------------------------------------------------------------------------
 
 namespace {

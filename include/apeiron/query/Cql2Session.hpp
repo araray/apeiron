@@ -106,6 +106,65 @@ struct RunReport {
     std::size_t statements = 0;     ///< In the submission
 };
 
+/// One operation of the inspected branch (its edit scope).
+struct InspectStep {
+    std::string op_id;
+    std::string kind;      ///< "apply" or "exclude"
+    std::string summary;   ///< One line, e.g. "EXCLUDE PASSAGE 3 (mask): 1 row, 4 relations hidden"
+    bool touches = false;  ///< It changed a relation of the passage or masked it
+};
+
+/// A relation of the passage that differs from the baseline.
+struct InspectWitness {
+    std::string change;     ///< "added" (an applied prediction), "hidden" or "masked_neighbour"
+    uint32_t other_row = 0;
+    std::string other_id;   ///< passage key
+    std::string relation;   ///< relation name (inferred, original, ...)
+    std::string op_id;      ///< The operation behind it
+    std::string proposal;   ///< added: the proposal id
+    double score = 0.0;     ///< added: the proposal score
+    std::vector<std::string> roots;  ///< added: the roots behind it
+};
+
+/// A shortest route from the pinned passage, on one side.
+struct InspectRoute {
+    std::string status;     ///< "found", "identical" or "no_path"
+    std::vector<uint32_t> rows;
+    std::vector<std::string> ids;
+    double cost = 0.0;
+    uint32_t inferred_steps = 0;
+};
+
+/// What an inspector shows for one passage on the active branch (spec
+/// Part 17, S2 deliverable 18): the branch's edit scope, the passage's
+/// changed relations as witnesses, its exclusion, and — with a pinned
+/// passage — the route rationale on the baseline and on the branch.
+/// Every client renders it through render_inspection, so the terminal and
+/// the viewer show the same lines.
+struct Inspection {
+    bool ok = false;
+    std::string code;       ///< Error code when !ok (UNKNOWN_NODE, ...)
+    std::string message;
+    std::string branch, head;
+    uint32_t row = 0;
+    std::string passage_id;
+    std::string excerpt;    ///< At most 80 bytes of the passage text
+    bool masked = false;
+    std::string masked_by;  ///< op id
+    std::vector<InspectStep> scope;
+    std::vector<InspectWitness> witnesses;
+    std::optional<uint32_t> pinned_row;
+    std::string pinned_id;
+    std::optional<InspectRoute> before, after;
+    bool rationale_changed = false;
+};
+
+/// The plain-text lines of an inspection, one fact per line, for every
+/// client (and for screen readers).
+[[nodiscard]] std::vector<std::string> render_inspection(const Inspection& in);
+/// The inspection as one JSON object (aprn.inspect/1).
+[[nodiscard]] std::string inspection_json(const Inspection& in);
+
 /// Process exit code for an error code (spec UX-01): 2 syntax or input,
 /// 3 file, 4 capability, 5 limit, 6 stale or conflicting state, 7
 /// numerical, 130 interrupted.
@@ -141,6 +200,11 @@ public:
 
     /// The envelope of a named result (empty when there is none).
     [[nodiscard]] std::string result_json(std::string_view name) const;
+
+    /// Inspect one passage (a row number or a quoted-style key, given
+    /// without quotes) on the active branch; with `pinned`, also the
+    /// shortest route from it on the baseline and on the branch.
+    [[nodiscard]] Inspection inspect(std::string_view passage, std::string_view pinned = {});
 
     struct Impl;
 

@@ -437,6 +437,7 @@ struct Session::Impl {
         const Checked& c;
         const Operation* o = nullptr;  ///< Query and Explain
         std::string branch;
+        std::string operation_id;  ///< Of this statement; also names its branch operation
         std::string view = "current";
         std::shared_ptr<const core::Graph> g;
         std::set<uint32_t> masked;
@@ -2272,6 +2273,7 @@ std::expected<void, Failure> Session::Impl::run_branch_op(Exec& x) {
         systems::ApplyOptions ao;
         ao.max = static_cast<uint32_t>(uint_opt(x, "max", 1));
         ao.budget = opt.apply_budget;
+        ao.op_id = x.operation_id;
         if (const auto* e = option(x, "edge"); e && e->explicit_value) {
             const auto pr = row_pair(e->text);
             const uint32_t n = base->num_nodes();
@@ -2308,6 +2310,7 @@ std::expected<void, Failure> Session::Impl::run_branch_op(Exec& x) {
         systems::ExcludeOptions eo;
         eo.mode = text_opt(x, "mode", "mask") == "recompute" ? systems::ExcludeMode::Recompute : systems::ExcludeMode::Mask;
         eo.max_work = uint_opt(x, "max_work", 0);
+        eo.op_id = x.operation_id;
         std::string target = st.text;
         // Translate dialect 2 references to the engine's: rows to entity ids,
         // keys to what the experiment names.
@@ -2885,6 +2888,7 @@ Outcome Session::Impl::execute(const Checked& c, std::size_t index) {
     out.operation_id = next_op();
     const std::string at = opt.clock();
     Exec x(c);
+    x.operation_id = out.operation_id;
     x.branch = exp->active();
     x.control = core::OpControl::with_deadline_ms(opt.deadline_ms,
                                                   run_stop.stop_possible() ? run_stop : opt.stop);
@@ -3014,6 +3018,293 @@ Environment Session::environment() const {
 std::string Session::result_json(std::string_view name) const {
     const auto it = impl_->named.find(name);
     return it == impl_->named.end() ? std::string() : it->second->envelope;
+}
+
+Inspection Session::inspect(std::string_view passage, std::string_view pinned) {
+    auto& im = *impl_;
+    Inspection in;
+    const auto resolve = [&](std::string_view text) {
+        const std::string t(text);
+        const bool row = !t.empty() && std::all_of(t.begin(), t.end(), [](char c) { return c >= '0' && c <= '9'; });
+        return im.resolve_text(t, !row, std::nullopt);
+    };
+    const auto refuse = [&](const std::string& code, const std::string& message) {
+        in.ok = false;
+        in.code = code;
+        in.message = message;
+        return in;
+    };
+    const auto row = resolve(passage);
+    if (!row) return refuse(row.error().code, row.error().message);
+    in.row = *row;
+    in.passage_id = im.node_key(in.row);
+    std::string text(im.s.get_text(in.row));
+    if (text.size() > 80) text = text.substr(0, 77) + "...";
+    in.excerpt = text;
+    in.branch = im.exp->active();
+    if (auto h = im.exp->head(in.branch)) in.head = *h;
+    auto ops = im.exp->operations(in.branch);
+    if (!ops) return refuse("UNKNOWN_BRANCH", ops.error().message);
+    const core::Graph& g0 = *im.base;
+    // Overlay links later hidden by an exclusion, by proposal id.
+    std::map<std::string, std::string> hidden_overlay;
+    for (const auto& op : *ops)
+        for (const auto& id : op.overlay_hidden) hidden_overlay.emplace(id, op.op_id);
+    for (const auto& op : *ops) {
+        InspectStep st;
+        st.op_id = op.op_id;
+        if (op.kind == systems::BranchOp::Kind::Apply) {
+            st.kind = "apply";
+            st.summary = "APPLY " + op.source + ": " + std::to_string(op.added.size()) + " relation(s) added";
+            for (const auto& l : op.added) {
+                if (l.u != in.row && l.v != in.row) continue;
+                st.touches = true;
+                InspectWitness w;
+                w.change = "added";
+                w.other_row = l.u == in.row ? l.v : l.u;
+                w.other_id = im.node_key(w.other_row);
+                w.relation = relation_name(core::EdgeType::Hallucinated);
+                w.op_id = op.op_id;
+                w.proposal = l.proposal;
+                w.score = l.score;
+                w.roots = l.roots;
+                in.witnesses.push_back(std::move(w));
+                if (const auto it = hidden_overlay.find(l.proposal); it != hidden_overlay.end()) {
+                    InspectWitness h = in.witnesses.back();
+                    h.change = "hidden";
+                    h.op_id = it->second;
+                    in.witnesses.push_back(std::move(h));
+                }
+            }
+        } else {
+            st.kind = "exclude";
+            std::string kind_name = systems::exclude_kind_name(op.exclude_kind);
+            for (auto& c : kind_name) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            // A relation is held once per direction: count each pair once.
+            std::set<std::tuple<uint32_t, uint32_t, core::EdgeType>> relations;
+            for (const auto& r : op.removed) relations.insert({std::min(r.u, r.v), std::max(r.u, r.v), r.type});
+            st.summary = "EXCLUDE " + kind_name + " " + op.target + " (" + systems::exclude_mode_name(op.mode) +
+                         "): " + std::to_string(op.rows_masked.size()) + " row(s) masked, " +
+                         std::to_string(relations.size()) + " relation(s) and " +
+                         std::to_string(op.overlay_hidden.size()) + " applied prediction(s) hidden";
+            const std::set<uint32_t> masked(op.rows_masked.begin(), op.rows_masked.end());
+            if (masked.count(in.row)) {
+                st.touches = true;
+                if (!in.masked) {
+                    in.masked = true;
+                    in.masked_by = op.op_id;
+                }
+            }
+            std::set<std::pair<uint32_t, std::string>> listed;
+            for (const auto& r : op.removed) {
+                if (r.u != in.row && r.v != in.row) continue;
+                st.touches = true;
+                const uint32_t other = r.u == in.row ? r.v : r.u;
+                // Hidden because the other end is masked: said once, below.
+                if (masked.count(other) && !masked.count(in.row)) continue;
+                if (!listed.insert({other, relation_name(r.type)}).second) continue;
+                InspectWitness w;
+                w.change = "hidden";
+                w.other_row = r.u == in.row ? r.v : r.u;
+                w.other_id = im.node_key(w.other_row);
+                w.relation = relation_name(r.type);
+                w.op_id = op.op_id;
+                in.witnesses.push_back(std::move(w));
+            }
+            if (!masked.count(in.row) && in.row < g0.num_nodes()) {
+                std::set<uint32_t> seen;
+                for (const auto& e : g0.neighbors(in.row)) {
+                    if (!masked.count(e.target) || !seen.insert(e.target).second) continue;
+                    st.touches = true;
+                    InspectWitness w;
+                    w.change = "masked_neighbour";
+                    w.other_row = e.target;
+                    w.other_id = im.node_key(e.target);
+                    w.relation = relation_name(e.type);
+                    w.op_id = op.op_id;
+                    in.witnesses.push_back(std::move(w));
+                }
+            }
+        }
+        in.scope.push_back(std::move(st));
+    }
+    if (!pinned.empty()) {
+        const auto pin = resolve(pinned);
+        if (!pin) return refuse(pin.error().code, pin.error().message);
+        in.pinned_row = *pin;
+        in.pinned_id = im.node_key(*pin);
+        const auto route_on = [&](bool baseline) -> std::optional<InspectRoute> {
+            auto v = im.exp->view(in.branch, baseline);
+            if (!v) return std::nullopt;
+            systems::RouteConfig cfg;
+            cfg.mode = systems::RouteMode::Shortest;
+            const auto r = systems::find_routes(**v, *pin, in.row, cfg);
+            InspectRoute out;
+            if (r.status == systems::PathStatus::NoPath || r.routes.empty()) {
+                out.status = r.status == systems::PathStatus::NoPath || r.status == systems::PathStatus::Found
+                                 ? "no_path"
+                                 : std::string(systems::path_status_name(r.status));
+                return out;
+            }
+            out.status = r.status == systems::PathStatus::Identical ? "identical" : "found";
+            const auto& rt = r.routes.front();
+            out.rows = rt.nodes;
+            for (const auto n : rt.nodes) out.ids.push_back(im.node_key(n));
+            out.cost = rt.cost;
+            out.inferred_steps = rt.inferred;
+            return out;
+        };
+        in.before = route_on(true);
+        in.after = route_on(false);
+        in.rationale_changed = !in.before || !in.after || in.before->status != in.after->status ||
+                               in.before->rows != in.after->rows || in.before->cost != in.after->cost;
+    }
+    in.ok = true;
+    return in;
+}
+
+std::vector<std::string> render_inspection(const Inspection& in) {
+    std::vector<std::string> out;
+    if (!in.ok) {
+        out.push_back("error[" + in.code + "] " + in.message);
+        return out;
+    }
+    const auto num = [](double v) { return util::json_number(v); };
+    out.push_back("passage row " + std::to_string(in.row) + " " + in.passage_id);
+    out.push_back("  text: " + in.excerpt);
+    out.push_back("branch " + in.branch + " at " + (in.head.size() > 12 ? in.head.substr(0, 12) : in.head) + ", " +
+                  std::to_string(in.scope.size()) + " operation(s) in scope");
+    for (const auto& st : in.scope)
+        out.push_back(std::string("  ") + (st.touches ? "* " : "- ") + st.op_id + " " + st.summary);
+    if (in.masked) out.push_back("excluded: masked by " + in.masked_by + "; it takes part in no result on this branch");
+    if (in.witnesses.empty()) {
+        out.push_back("witnesses: none changed from the baseline");
+    } else {
+        out.push_back("witnesses: " + std::to_string(in.witnesses.size()) + " changed from the baseline");
+        for (const auto& w : in.witnesses) {
+            std::string line = "  " + w.change + " " + w.relation + " to row " + std::to_string(w.other_row) + " " +
+                               w.other_id + " by " + w.op_id;
+            if (w.change == "added" || (!w.proposal.empty() && w.change == "hidden")) {
+                line += " (proposal " + w.proposal + ", score " + num(w.score);
+                if (!w.roots.empty()) {
+                    line += ", roots";
+                    for (const auto& r : w.roots) line += " " + r;
+                }
+                line += ")";
+            }
+            out.push_back(line);
+        }
+    }
+    if (in.pinned_row) {
+        const auto side = [&](const char* label, const std::optional<InspectRoute>& r) {
+            std::string line = std::string("  ") + label + ": ";
+            if (!r) return line + "unavailable";
+            if (r->status != "found" && r->status != "identical") return line + r->status;
+            for (std::size_t i = 0; i < r->rows.size(); ++i) line += (i ? " -> " : "") + std::to_string(r->rows[i]);
+            line += "  cost " + num(r->cost);
+            if (r->inferred_steps) line += ", " + std::to_string(r->inferred_steps) + " inferred step(s)";
+            return line;
+        };
+        out.push_back("rationale from pinned row " + std::to_string(*in.pinned_row) + " " + in.pinned_id + ": " +
+                      (in.rationale_changed ? "changed" : "unchanged"));
+        out.push_back(side("baseline", in.before));
+        out.push_back(side("branch  ", in.after));
+    }
+    return out;
+}
+
+std::string inspection_json(const Inspection& in) {
+    JsonWriter w;
+    w.begin_object();
+    w.key("schema"); w.value("aprn.inspect/1");
+    w.key("ok"); w.value(in.ok);
+    if (!in.ok) {
+        w.key("code"); w.value(in.code);
+        w.key("message"); w.value(in.message);
+        w.end_object();
+        return w.take();
+    }
+    w.key("branch"); w.value(in.branch);
+    w.key("head"); w.value(in.head);
+    w.key("row"); w.value(in.row);
+    w.key("passage_id"); w.value(in.passage_id);
+    w.key("excerpt"); w.value(in.excerpt);
+    w.key("masked"); w.value(in.masked);
+    w.key("masked_by");
+    if (in.masked) w.value(in.masked_by);
+    else w.null_value();
+    w.key("scope");
+    w.begin_array();
+    for (const auto& st : in.scope) {
+        w.begin_object();
+        w.key("op_id"); w.value(st.op_id);
+        w.key("kind"); w.value(st.kind);
+        w.key("summary"); w.value(st.summary);
+        w.key("touches"); w.value(st.touches);
+        w.end_object();
+    }
+    w.end_array();
+    w.key("witnesses");
+    w.begin_array();
+    for (const auto& x : in.witnesses) {
+        w.begin_object();
+        w.key("change"); w.value(x.change);
+        w.key("other_row"); w.value(x.other_row);
+        w.key("other_id"); w.value(x.other_id);
+        w.key("relation"); w.value(x.relation);
+        w.key("op_id"); w.value(x.op_id);
+        w.key("proposal");
+        if (x.proposal.empty()) w.null_value();
+        else w.value(x.proposal);
+        w.key("score");
+        if (x.proposal.empty()) w.null_value();
+        else w.value(x.score);
+        w.key("roots");
+        w.begin_array();
+        for (const auto& r : x.roots) w.value(r);
+        w.end_array();
+        w.end_object();
+    }
+    w.end_array();
+    const auto route = [&w](const std::optional<InspectRoute>& r) {
+        if (!r) {
+            w.null_value();
+            return;
+        }
+        w.begin_object();
+        w.key("status"); w.value(r->status);
+        w.key("rows");
+        w.begin_array();
+        for (const auto n : r->rows) w.value(n);
+        w.end_array();
+        w.key("ids");
+        w.begin_array();
+        for (const auto& i : r->ids) w.value(i);
+        w.end_array();
+        w.key("cost");
+        if (r->rows.empty()) w.null_value();
+        else w.value(r->cost);
+        w.key("inferred_steps"); w.value(r->inferred_steps);
+        w.end_object();
+    };
+    w.key("pinned");
+    if (in.pinned_row) {
+        w.begin_object();
+        w.key("row"); w.value(*in.pinned_row);
+        w.key("passage_id"); w.value(in.pinned_id);
+        w.key("baseline"); route(in.before);
+        w.key("branch"); route(in.after);
+        w.key("changed"); w.value(in.rationale_changed);
+        w.end_object();
+    } else {
+        w.null_value();
+    }
+    w.key("lines");
+    w.begin_array();
+    for (const auto& l : render_inspection(in)) w.value(l);
+    w.end_array();
+    w.end_object();
+    return w.take();
 }
 
 RunReport Session::run(std::string_view text, bool script_mode, std::stop_token stop) {
