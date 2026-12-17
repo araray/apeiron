@@ -4,6 +4,7 @@
 // ============================================================================
 
 #include "apeiron/core/Collection.hpp"
+#include "apeiron/core/Metrics.hpp"
 
 #include "test_helpers.hpp"
 
@@ -428,3 +429,24 @@ TEST(Collection, TheCollectionCommand) {
     EXPECT_EQ(run_aprn("collection frobnicate " + D).first, 1);
 }
 #endif
+
+// Operational signal aprn_publish_total: every publication by outcome.
+TEST(Collection, EveryPublicationIsCountedByOutcome) {
+    TempDir dir;
+    auto c = v2::Collection::create(dir.path);
+    ASSERT_TRUE(c.has_value());
+    apeiron::core::metrics_reset();
+    ASSERT_TRUE(c->publish(image("a"), "op-1", std::string()).has_value());
+    ASSERT_TRUE(c->publish(image("a"), "op-1").has_value());               // already published
+    EXPECT_FALSE(c->publish(image("b"), "op-2", std::string()).has_value());  // stale parent
+    EXPECT_FALSE(c->publish(image("b"), "").has_value());                  // no operation id
+    ASSERT_TRUE(c->publish(image("b"), "op-3").has_value());
+    const auto n = [](const char* outcome) {
+        return apeiron::core::metric_counter("aprn_publish_total", {{"outcome", outcome}});
+    };
+    EXPECT_EQ(n("confirmed"), 2u);
+    EXPECT_EQ(n("no_change"), 1u);
+    EXPECT_EQ(n("rejected"), 2u);
+    EXPECT_EQ(n("uncertain"), 0u);
+    apeiron::core::metrics_reset();
+}

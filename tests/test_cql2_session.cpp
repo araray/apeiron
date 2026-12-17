@@ -8,6 +8,7 @@
 
 #include "apeiron/Apeiron.hpp"
 #include "apeiron/core/Digest.hpp"
+#include "apeiron/core/Metrics.hpp"
 #include "apeiron/query/Cql2Session.hpp"
 #include "apeiron/systems/Assertions.hpp"
 #include "apeiron/systems/Branches.hpp"
@@ -2414,4 +2415,44 @@ TEST_F(Cql2Ring, EveryBranchStatementStatesWhatItChangesAndForHowLong) {
     EXPECT_TRUE(starts(effect(12).first, "branch c and its operations, removed from the session"));
     EXPECT_TRUE(starts(effect(12).second, "permanent for this session"));
     expect_contract(jsons(r));
+}
+
+// Operational signal aprn_candidates_total: where search candidates go.
+TEST_F(Cql2Ring, SearchCountsItsCandidatesByStageAndDisposition) {
+    Session q(*s_, options());
+    const auto n = [](const char* stage, const char* disposition) {
+        return core::metric_counter("aprn_candidates_total", {{"stage", stage}, {"disposition", disposition}});
+    };
+    core::metrics_reset();
+    (void)ok(q, "SEARCH \"reading 20\" k=3 mode=lexical");
+    const uint64_t lexical = n("lexical", "retrieved");
+    EXPECT_GE(lexical, 3u);
+    EXPECT_EQ(n("result", "returned"), 3u);
+    EXPECT_EQ(n("result", "cut"), lexical - 3u);
+    core::metrics_reset();
+    (void)ok(q, "SEARCH \"station marker\" k=3 mode=exact");
+    const uint64_t retrieved = n("dense", "retrieved");
+    EXPECT_GE(retrieved, 3u);
+    EXPECT_EQ(n("dense", "kept"), 3u);
+    EXPECT_EQ(retrieved, n("dense", "kept") + n("dense", "deleted") + n("dense", "masked") + n("dense", "duplicate") +
+                             n("dense", "over_limit"));
+    EXPECT_EQ(n("result", "returned"), 3u);
+    // On a branch hiding the best passage and the worst: the index is asked
+    // for k + 2, the best comes back masked and one candidate is over k.
+    const std::string all = last(ok(q, "SEARCH \"station marker\" k=20 mode=exact")).json;
+    std::vector<std::string> ids;
+    for (std::size_t at = all.find("\"passage_id\":\""); at != std::string::npos;
+         at = all.find("\"passage_id\":\"", at + 1)) {
+        const std::size_t b = at + 14;
+        ids.push_back(all.substr(b, all.find('"', b) - b));
+    }
+    ASSERT_GE(ids.size(), 6u);
+    core::metrics_reset();
+    (void)ok(q, "FORK hide FROM base; USE hide; EXCLUDE PASSAGE \"" + ids.front() + "\"; EXCLUDE PASSAGE \"" +
+                    ids.back() + "\"; SEARCH \"station marker\" k=3 mode=exact");
+    EXPECT_EQ(n("dense", "retrieved"), 5u);
+    EXPECT_EQ(n("dense", "masked"), 1u);
+    EXPECT_EQ(n("dense", "over_limit"), 1u);
+    EXPECT_EQ(n("dense", "kept"), 3u);
+    core::metrics_reset();
 }

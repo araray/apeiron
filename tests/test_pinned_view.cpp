@@ -22,6 +22,7 @@
 
 #include "apeiron/ArenaSession.hpp"
 #include "apeiron/PinnedView.hpp"
+#include "apeiron/core/Metrics.hpp"
 #include "apeiron/core/EdgeStore.hpp"
 #include "apeiron/core/HyperArena.hpp"
 #include "apeiron/core/Superblock.hpp"
@@ -341,4 +342,45 @@ TEST_F(PinnedViewTest, ResultsNameTheirArena)
     ASSERT_TRUE(again.has_value());
     EXPECT_EQ(core::arena_id_hex(again->arena().superblock()), assigned);
     session_ = std::move(again);
+}
+
+// Operational signal aprn_pinned_bytes: the bytes of pinned copies still
+// alive, so a consumer keeping an old view stays visible.
+TEST_F(PinnedViewTest, PinnedBytesCountEveryLiveCopy)
+{
+    const uint64_t before = PinnedView::pinned_bytes_in_use();
+    auto p1 = session_->pin();
+    const uint64_t one = PinnedView::pinned_bytes_in_use() - before;
+    EXPECT_GT(one, session_->graph().num_edges() * sizeof(core::HalfEdge));
+    (void)session_->pin();  // the same generation: no new copy
+    EXPECT_EQ(PinnedView::pinned_bytes_in_use(), before + one);
+    // The session moves on; the old view, still held, stays counted.
+    (void)session_->graph().add_edge(0, 5, 0.3f, 2.0f, core::EdgeType::Hallucinated);
+    auto p2 = session_->pin();
+    ASSERT_NE(p1.get(), p2.get());
+    const uint64_t both = PinnedView::pinned_bytes_in_use();
+    EXPECT_GT(both, before + one);
+    EXPECT_NE(core::metrics_jsonl().find("\"metric\":\"aprn_pinned_bytes\",\"kind\":\"gauge\",\"labels\":{"
+                                         "\"owner\":\"pinned_view\"},\"value\":" + std::to_string(both) + "}"),
+              std::string::npos)
+        << core::metrics_jsonl();
+    // Released: counted out.
+    p1.reset();
+    EXPECT_EQ(PinnedView::pinned_bytes_in_use(), both - one);
+}
+
+TEST(PinnedViewData, AccountingIsOncePerCopy)
+{
+    const uint64_t before = PinnedView::pinned_bytes_in_use();
+    {
+        PinnedView::Data d;
+        d.live.assign(100, 0);
+        d.account();
+        const uint64_t once = PinnedView::pinned_bytes_in_use() - before;
+        EXPECT_EQ(once, d.bytes);
+        EXPECT_GE(d.bytes, 100 * sizeof(EntityId));
+        d.account();  // again: no change
+        EXPECT_EQ(PinnedView::pinned_bytes_in_use() - before, once);
+    }
+    EXPECT_EQ(PinnedView::pinned_bytes_in_use(), before);
 }

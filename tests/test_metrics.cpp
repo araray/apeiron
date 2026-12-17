@@ -6,6 +6,8 @@
 #include "apeiron/Apeiron.hpp"
 #include "apeiron/query/Cql2Session.hpp"
 #include "apeiron/query/Executor.hpp"
+#include "apeiron/systems/CannistraciHebb.hpp"
+#include "apeiron/systems/LinkScores.hpp"
 #include "apeiron/systems/PersistentHomology.hpp"
 #include "apeiron/systems/PhysarumSolver.hpp"
 
@@ -238,4 +240,26 @@ TEST(Metrics, TheCliAppendsItsSignalsAsJsonLinesAtExit) {
     std::filesystem::remove(sink.path());
     ASSERT_EQ(apeiron::test::run_aprn("cql -f \"" + arena.string() + "\" STATS").first, 0);
     EXPECT_FALSE(std::filesystem::exists(sink.path()));
+}
+
+TEST(Metrics, ProjectionBuildsAreTimedByRecipe) {
+    metrics_reset();
+    core::Graph g(5);
+    for (uint32_t i = 0; i + 1 < 5; ++i) g.add_edge(i, i + 1);
+    systems::LinkScoreConfig cfg;
+    (void)systems::score_links(g, cfg);
+    cfg.evidence_only = false;
+    (void)systems::score_links(g, cfg);
+    systems::LinkExclusions ex;
+    ex.nodes.push_back(4);
+    (void)systems::explain_link(g, 0, 2, systems::LinkMethod::Ch3L2, ex, true);
+    (void)systems::CannistraciHebbSystem(systems::CannistraciHebbConfig{}).predict(g);
+    const auto h = [](const char* recipe) {
+        return metric_histogram_count("aprn_projection_build_seconds", {{"recipe", recipe}});
+    };
+    EXPECT_EQ(h("evidence"), 1u);
+    EXPECT_EQ(h("all_relations"), 1u);
+    EXPECT_EQ(h("evidence_excluding"), 1u);
+    EXPECT_GE(h("legacy_all_relations") + h("legacy_evidence"), 1u);
+    metrics_reset();
 }

@@ -7,6 +7,7 @@
 
 #include <cstdio>
 #include <filesystem>
+#include <random>
 #include <string>
 #include <utility>
 
@@ -24,24 +25,21 @@ namespace apeiron::test {
 class TempFile {
 public:
     explicit TempFile(const std::string& suffix = ".aprn") {
-        // Use PID + counter + random for uniqueness across parallel CTest processes
+        // PID + counter + a random part: unique across parallel CTest
+        // processes, and across a recycled PID meeting files an earlier
+        // process left behind (a stale ledger beside a fresh arena made
+        // proposal tests fail intermittently).
         auto tmp_dir = std::filesystem::temp_directory_path();
         auto pid = static_cast<int>(getpid());
-        path_ = tmp_dir / ("apeiron_test_" + std::to_string(pid) + "_" + std::to_string(counter_++) + suffix);
-        // Ensure it doesn't exist from a previous crashed test
-        std::filesystem::remove(path_);
+        static thread_local std::mt19937_64 rng{std::random_device{}()};
+        char tag[20];
+        std::snprintf(tag, sizeof(tag), "%08llx", static_cast<unsigned long long>(rng() & 0xffffffffULL));
+        path_ = tmp_dir / ("apeiron_test_" + std::to_string(pid) + "_" + std::to_string(counter_++) + "_" + tag + suffix);
+        // Ensure neither it nor a sidecar exists from a previous crashed test
+        remove_all_of(path_);
     }
 
-    ~TempFile() {
-        std::error_code ec;
-        std::filesystem::remove(path_, ec);
-        // Companion written beside an arena by every ingest (Lineage.hpp).
-        std::filesystem::remove(path_.string() + ".lineage.jsonl", ec);
-        // Writer-lock sidecar a writable session takes (WriterLock.hpp).
-        std::filesystem::remove(path_.string() + ".lock", ec);
-        // Projection sidecar a read-only session writes (ProjectionCache.hpp).
-        std::filesystem::remove(path_.string() + ".projection", ec);
-    }
+    ~TempFile() { remove_all_of(path_); }
 
     TempFile(const TempFile&) = delete;
     TempFile& operator=(const TempFile&) = delete;
@@ -50,6 +48,16 @@ public:
     [[nodiscard]] std::string string() const { return path_.string(); }
 
 private:
+    /// The file and every sidecar the engine writes beside an arena path.
+    static void remove_all_of(const std::filesystem::path& p) {
+        std::error_code ec;
+        std::filesystem::remove(p, ec);
+        for (const char* side : {".lineage.jsonl", ".lock", ".projection", ".proposals.jsonl", ".assertions.jsonl",
+                                 ".log", ".history", ".journal", ".map.jsonl", ".export.csv", ".tmp"})
+            std::filesystem::remove(p.string() + side, ec);
+        std::filesystem::remove_all(p.string() + ".projections", ec);
+    }
+
     std::filesystem::path path_;
     static inline int counter_ = 0;
 };
