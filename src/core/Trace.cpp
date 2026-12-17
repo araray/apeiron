@@ -67,6 +67,8 @@ const char* trace_stage_name(TraceStage s) noexcept {
     case TraceStage::Validation: return "validation";
     case TraceStage::Publication: return "publication";
     case TraceStage::Formatting: return "formatting";
+    case TraceStage::Open: return "open";
+    case TraceStage::Mapping: return "mapping";
     }
     return "statement";
 }

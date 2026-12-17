@@ -49,6 +49,8 @@ enum class TraceStage : uint8_t {
     Validation,
     Publication,
     Formatting,
+    Open,         ///< Opening an arena session (the root of its stages)
+    Mapping,      ///< Mapping the arena file
 };
 
 [[nodiscard]] const char* trace_stage_name(TraceStage s) noexcept;

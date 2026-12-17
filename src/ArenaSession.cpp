@@ -12,6 +12,8 @@
 #include "apeiron/core/WriteJournal.hpp"
 #include "apeiron/core/EdgeStore.hpp"
 #include "apeiron/core/ProjectionCache.hpp"
+#include "apeiron/core/Metrics.hpp"
+#include "apeiron/core/Trace.hpp"
 #include "apeiron/core/WriterLock.hpp"
 #include "apeiron/systems/Curation.hpp"
 #include "apeiron/systems/Lineage.hpp"
@@ -82,6 +84,12 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
         return std::nullopt;
     }
 
+    // Trace (spec recovery guide, "Opening is slow"): the open is the root
+    // of its mapping, verification and projection spans. Error until the
+    // session is returned.
+    core::TraceSpan open_span(core::TraceStage::Open);
+    open_span.status("error");
+
     ArenaSession session;
     session.opts_ = options;
     session.arena_path_ = path;
@@ -108,6 +116,8 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
             .create_if_missing = false,
             .read_only = options.read_only,
         };
+        core::TraceSpan mapping(core::TraceStage::Mapping);
+        mapping.count("bytes", file_size);
         session.arena_ = std::make_shared<core::HyperArena>(opts);
     } catch (const std::exception& e) {
         why = std::string("cannot open arena: ") + e.what();
@@ -284,9 +294,13 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
     } else switch (store_state) {
     case core::EdgeStore::State::Populated: {
         auto store = core::EdgeStore::attach(*session.arena_);
+        core::TraceSpan verification(core::TraceStage::Validation);
+        verification.count("records", sb.edge_count);
         const auto check = store ? store->verify(n)
                                  : core::EdgeStore::Verification{
                                        false, 0, 0, "store cannot be attached"};
+        verification.status(check.ok ? "ok" : "withheld");
+        verification.end();
         if (!check.ok) {
             session.graph_source_ = GraphSource::Withheld;
             session.graph_source_detail_ =
@@ -307,12 +321,17 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
         session.graph_source_ = GraphSource::CommittedEmpty;
         session.graph_source_detail_ = "edge store: committed empty";
         break;
-    case core::EdgeStore::State::Invalid:
+    case core::EdgeStore::State::Invalid: {
+        // The header check failed before any record was read.
+        core::TraceSpan verification(core::TraceStage::Validation);
+        verification.count("records", 0);
+        verification.status("withheld");
         session.graph_source_ = GraphSource::Withheld;
         session.graph_source_detail_ =
             "edge store header is inconsistent (record size, bounds or "
             "counters)";
         break;
+    }
     case core::EdgeStore::State::Absent:
     case core::EdgeStore::State::Unsaved:
         derive = true;
@@ -755,6 +774,7 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
         };
     }
 
+    open_span.status("ok");
     return session;
 }
 
@@ -821,6 +841,10 @@ void ArenaSession::DeferredGraph::probe() {
     if (cache != Options::ProjectionCache::Off && arena != nullptr) {
         core::ProjectionKey pk;
         {
+            // The key binds the whole file: on a large arena this hash is
+            // most of a sidecar open.
+            core::TraceSpan hashing(core::TraceStage::Validation);
+            hashing.count("bytes", arena->mapped_size());
             core::Sha256 file;
             file.update(std::span<const std::byte>(
                 static_cast<const std::byte*>(arena->mapped_data()), arena->mapped_size()));
@@ -856,10 +880,15 @@ void ArenaSession::DeferredGraph::probe() {
         cache_key = core::to_hex(*key);
         sidecar = name.empty() ? core::projection_sidecar_path(arena_path)
                                : core::named_projection_csr(arena_path, name);
+        core::TraceSpan loading(core::TraceStage::GraphBuild);
+        core::MetricTimer timer("aprn_projection_build_seconds", {{"recipe", "knn_load"}});
         auto read = core::read_projection_sidecar(sidecar, *key, n);
         cache_state = std::string(core::sidecar_state_name(read.state));
         cache_detail = read.reason;
+        loading.status(cache_state);
+        if (read.state != core::SidecarState::Hit) timer.cancel();  // a miss builds nothing
         if (read.state == core::SidecarState::Hit) {
+            loading.count("arcs", read.projection.arcs.size());
             core::projection_into_graph(read.projection, *graph, core::EdgeType::HNSW);
             cache_detail = std::to_string(read.projection.arcs.size()) + " arcs loaded from " +
                            sidecar.filename().string();
@@ -874,6 +903,9 @@ void ArenaSession::DeferredGraph::ensure() {
     if (!pending) return;
     pending = false;
     const auto n = static_cast<uint32_t>(index->live.size());
+    core::TraceSpan deriving(core::TraceStage::GraphBuild);
+    deriving.count("rows", n);
+    core::MetricTimer timer("aprn_projection_build_seconds", {{"recipe", "knn_derive"}});
 
     // Historical path: rebuild the k-NN graph from HNSW search. Mutual first
     // collects every row's choices, then keeps the reciprocal ones.
