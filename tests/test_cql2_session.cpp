@@ -1663,3 +1663,103 @@ TEST_F(Cql2Ring, InspectShowsAnAppliedPredictionChangingTheRationale) {
     EXPECT_TRUE(plain.witnesses.empty());
     EXPECT_FALSE(plain.rationale_changed);
 }
+
+// ---- The same inspection in the terminal and the viewer (deliverable 18) ----
+
+#include "apeiron/ipc/IpcClient.hpp"
+#include "apeiron/ipc/IpcServer.hpp"
+#include "apeiron/ui/Shell.hpp"
+#include "apeiron/viz/InspectorPanel.hpp"
+
+#include <chrono>
+
+TEST_F(Cql2Ring, TheTerminalAndTheViewerShowTheSameInspection) {
+    Session q(*s_, options());
+    ok(q, "PREDICT max=5 AS p; FORK b FROM base; USE b; APPLY p max=1; EXCLUDE PASSAGE \"4\"");
+
+    // The terminal: the shell's :inspect escape over this session.
+    query::ExecutorContext ctx;
+    query::Executor executor(ctx);
+    ui::Shell shell(executor);
+    shell.set_cql2_session(&q);
+    const auto terminal = [&](const std::string& line) { return shell.handle_line(line).output; };
+
+    // The viewer: the inspector's own command, sent over IPC to an engine
+    // whose delegate is the one aprn tui wires (client_command first).
+    TempFile socket_file{".sock"};
+    ipc::IpcConfig cfg{};
+    cfg.enabled = true;
+    cfg.socket_path = socket_file.string();
+    cfg.max_clients = 2;
+    cfg.buffer_size_kb = 1024;
+    cfg.heartbeat_interval_ms = 20;
+    ipc::IpcServer::Delegates delegates{};
+    delegates.command_stoppable = [&q](uint32_t, const std::string& line, std::stop_token)
+        -> std::pair<bool, std::string> {
+        if (auto r = query::cql2::client_command(q, line)) return {r->ok, r->text};
+        return {false, "dialect 1"};
+    };
+    auto server = ipc::IpcServer::start(cfg, std::move(delegates));
+    ASSERT_NE(server, nullptr);
+    ipc::IpcClient client(cfg.resolved_socket_path());
+    client.set_auto_reconnect(false);
+    ASSERT_TRUE(client.connect());
+    core::GraphSnapshot snap;
+    core::EventLog replay;
+    viz::InspectorPanel inspector;
+    std::map<uint32_t, uint32_t> pending;
+    uint32_t next_id = 1;
+    const auto viewer = [&](uint32_t node, std::optional<uint32_t> pinned) {
+        inspector.set_pinned_origin(pinned);
+        const std::string cmd = viz::InspectorPanel::inspect_command(node, inspector.pinned_origin());
+        EXPECT_TRUE(viz::InspectorPanel::is_inspect_command(cmd));
+        const uint32_t id = next_id++;
+        pending[id] = node;
+        EXPECT_TRUE(client.send_command(id, cmd));
+        const auto start = std::chrono::steady_clock::now();
+        while (pending.count(id) && std::chrono::steady_clock::now() - start < std::chrono::seconds(10))
+            client.poll(5, snap, replay, [&](const ipc::CommandResult& r) {
+                if (const auto it = pending.find(r.id); it != pending.end()) {
+                    inspector.set_branch_inspection(it->second, viz::InspectorPanel::inspection_lines(r.message));
+                    pending.erase(it);
+                }
+            });
+        EXPECT_EQ(inspector.branch_node(), node);
+        return inspector.branch_lines();
+    };
+
+    for (const auto& [node, pinned] : std::vector<std::pair<uint32_t, std::optional<uint32_t>>>{
+             {4, 0}, {5, 0}, {2, std::nullopt}, {3, 19}}) {
+        const auto shown = viewer(node, pinned);
+        std::string line = ":inspect " + std::to_string(node);
+        if (pinned) line += " pin " + std::to_string(*pinned);
+        const auto printed = viz::InspectorPanel::inspection_lines(terminal(line));
+        EXPECT_EQ(shown, printed) << line;
+        EXPECT_EQ(printed, render_inspection(q.inspect(std::to_string(node), pinned ? std::to_string(*pinned) : "")));
+    }
+    // Both name the same edit scope, witnesses and changed rationale.
+    const auto four = viewer(4, 0);
+    const auto has_line = [&](const std::string& prefix) {
+        return std::any_of(four.begin(), four.end(), [&](const std::string& l) { return l.rfind(prefix, 0) == 0; });
+    };
+    EXPECT_TRUE(has_line("  * t.5 EXCLUDE PASSAGE 4 (mask)"));
+    EXPECT_TRUE(has_line("excluded: masked by t.5"));
+    EXPECT_TRUE(has_line("  hidden original to row 3 "));
+    EXPECT_TRUE(has_line("rationale from pinned row 0 ") );
+    EXPECT_TRUE(has_line("  branch  : no_path"));
+    server->stop();
+
+    // Without a session the shell says so; a malformed line is refused.
+    ui::Shell bare(executor);
+    EXPECT_EQ(bare.handle_line(":inspect 4").output, "dialect 2 needs an arena: open one with -f");
+    EXPECT_EQ(terminal(":inspect"), "usage: :inspect ROW [pin ROW] (a row number or a passage key)");
+    EXPECT_EQ(terminal(":inspect 99"), "error[UNKNOWN_NODE] row 99 is not in this snapshot (rows 0..19)");
+    // :cql2 runs dialect 2 in the same session: the branch is still b.
+    EXPECT_NE(terminal(":cql2 STATS").find("relations"), std::string::npos);
+    const auto failed = query::cql2::client_command(q, ":cql2 STATS; NEAREST 99");
+    ASSERT_TRUE(failed);
+    EXPECT_FALSE(failed->ok);
+    EXPECT_NE(failed->text.find("1 of 2 statement(s) completed; stopped at the first error"), std::string::npos)
+        << failed->text;
+    EXPECT_FALSE(query::cql2::client_command(q, "STATS"));
+}
