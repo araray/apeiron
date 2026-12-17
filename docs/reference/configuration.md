@@ -125,6 +125,9 @@ Plugins register component columns through the runtime `ComponentRegistry`. When
 | TOML key | Default | Consumer and behavior |
 | --- | --- | --- |
 | `observability.metrics_path` | `""` | When set, `aprn` appends its operational signals to this file as JSON Lines when it exits. Empty means off |
+| `observability.trace_path` | `""` | When set, each finished trace span is appended to this file as a JSON line. Empty means off |
+| `observability.log_max_bytes` | `10485760` | Both files rotate before a write would take them past this size. `0` means never rotate |
+| `observability.log_retain` | `3` | Number of rotated files kept: `path.1`, the newest, up to `path.N`. With `0` the old content is dropped |
 
 Each line is one series, tagged with the process's 8-digit hexadecimal run id:
 
@@ -157,6 +160,35 @@ Label values are short identifiers: letters, digits, `_`, `-` and `.`, at most 4
 
 ```sh
 APRN_OBSERVABILITY_METRICS_PATH=metrics.jsonl ./build/bin/aprn cql -f notes.aprn STATS
+```
+
+### Trace spans
+
+A trace is a tree of spans, one JSON line per span as it ends, carrying the same run id:
+
+```json
+{"run":"3f9c01a2","span":7,"parent":3,"stage":"index_search","seconds":0.000183,"status":"ok","counters":{"candidates":12}}
+```
+
+- `parent` is the span open on the same thread when this one began, or `null` for a root.
+- A child ends, and is written, before its parent.
+- `profile` appears when the program sets a profile version.
+
+The stages:
+
+- an ingest run, `ingest`, is the root of `extraction` (chunking, with the chunk count), `embedding` and `graph_build` (index and neighbour graph);
+- a query statement, `statement`, follows the dialect 2 script's `validation` and holds the steps it ran:
+  - `index_search` (dense or lexical, with the candidate count);
+  - `filtering` (retrieved, masked, kept);
+  - `fusion` for hybrid search;
+  - `formatting` of the rows;
+  - `scoring` with its projection `graph_build`, for link scoring;
+  - `publication` of a collection revision, with its outcome as status.
+
+A span carries only a duration, counters and identifiers. Counter names and status follow the label rule above. Passage text, queries, provider command arguments and file paths never appear.
+
+```sh
+APRN_OBSERVABILITY_TRACE_PATH=trace.jsonl ./build/bin/aprn ingest notes.txt -o notes.aprn
 ```
 
 ## IPC
