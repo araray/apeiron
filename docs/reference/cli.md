@@ -606,7 +606,7 @@ Removes the `Manual` relation between A and B (the one `aprn link` adds), both d
 aprn relations PATH A B [--json]
 ```
 
-Read-only. Lists each relation type present between A and B: direction, weight, whether it is the visible one, and the ids of the active assertions that support it. A relation with none says `origin not recorded`: it was derived (k-NN, ingest) or predates the ledger. Then the full history of assertions on the pair, any state, with actor, time, rationale and end reason; then any disagreement between the ledger and the store. An active assertion whose relation is absent (the process stopped between recording it and publishing the store) is `unmaterialized`, and one naming an earlier row with the same id is `stale-endpoint`; neither counts as support. `--json` prints `relations`, `assertions` (with each one's stable `assertion:` key) and `issues`.
+Read-only. Lists each relation type present between A and B: direction, weight, whether it is the visible one, and the ids of the active assertions that support it. A relation with none says `origin not recorded`: it was derived (k-NN, ingest) or predates the ledger. Then the full history of assertions on the pair, any state, with actor, time, rationale and end reason; then any disagreement between the ledger and the store. An active assertion whose relation is absent (the process stopped between recording it and publishing the store) is `unmaterialized`, and one naming an earlier row with the same id is `stale-endpoint`; neither counts as support. Accepted proposals on the pair whose acceptance grants `assert` follow as reviewed assertions, with reviewer, time, reason and evidence. They are not relations of the corpus; an acceptance with only `navigate` or `rank` is not listed. `--json` prints `relations`, `assertions` (with each one's stable `assertion:` key), `issues` and `reviewed_assertions`.
 
 ## propose
 
@@ -638,10 +638,18 @@ Lists the proposal sets, each proposal with its state now, and marks a set whose
 
 ```text
 aprn review PATH PROPOSAL --to STATE [--reason TEXT] [--evidence TEXT]... [--expect-rev N]
-            [--op-id ID] [--valid-until TIME] [--actor NAME] [--json]
+            [--op-id ID] [--valid-until TIME] [--actor NAME] [--grant navigate,rank,assert] [--json]
 ```
 
-Appends one decision to the proposal's history (spec EVO-01). The allowed moves are proposed → in_review or expired; in_review → accepted or rejected; accepted → suspended, revoked or expired; suspended → in_review or revoked. Rejected, revoked and expired are final. Accepting, rejecting and revoking need `--reason`; `--evidence` may repeat. `--expect-rev` refuses the decision when another one was recorded since the reviewer read the proposal (`stale revision`), so two reviewers cannot both win. `--op-id` makes a retry safe: the same id and target print the recorded decision, and the same id for anything else is refused. Accepting, and reopening a suspended proposal, check its roots at write time. `--valid-until` bounds an acceptance, after which it reads as expired. An undecided proposal past its set's `--expires` must be recorded as expired before anything else. An acceptance is a reviewed navigation association, not a relation of the corpus. It writes no relation, supports no later prediction, and is shown only through the overlay budget.
+Appends one decision to the proposal's history (spec EVO-01). The allowed moves are proposed → in_review or expired; in_review → accepted or rejected; accepted → suspended, revoked or expired; suspended → in_review or revoked. Rejected, revoked and expired are final. Accepting, rejecting and revoking need `--reason`; `--evidence` may repeat. `--expect-rev` refuses the decision when another one was recorded since the reviewer read the proposal (`stale revision`), so two reviewers cannot both win. `--op-id` makes a retry safe: the same id and target print the recorded decision, and the same id for anything else is refused. Accepting, and reopening a suspended proposal, check its roots at write time. `--valid-until` bounds an acceptance, after which it reads as expired. An undecided proposal past its set's `--expires` must be recorded as expired before anything else. An acceptance is never a relation of the corpus: it writes no relation and supports no later prediction.
+
+`--grant` names what an acceptance authorizes (spec ID-03). Granting one authorizes none of the others:
+
+- `navigate`, the default, shows the pair as a reviewed association through the overlay budget, and `APPLY accepted` may apply it on a branch.
+- `rank` makes the pair a ranking feature: it counts as support in `SEARCH`/`NEAREST … rerank=approved`, while the endpoints are still the rows that were accepted.
+- `assert` displays it as a reviewed assertion in `aprn relations`. It needs `--evidence`, the reviewer's own: the witness paths that make two passages worth reading together cannot establish that one entails the other.
+
+Grants are recorded with the acceptance. They are given only by an acceptance, and none is in force while the proposal is suspended, revoked or expired; reopening and accepting again sets them anew. An acceptance recorded before grants existed reads as `navigate`, which is what acceptance meant then. `--json` reports the `grants`.
 
 ## delete
 
