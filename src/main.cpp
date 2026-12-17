@@ -4166,7 +4166,8 @@ apeiron::ui::ExitMode run_tui_dashboard(
     apeiron::systems::AutomataRunner *automata = nullptr,
     uint32_t refresh_rate_ms = 16,
     uint32_t automata_interval_ms = 0,
-    apeiron::core::OwnerLane *owner_lane = nullptr) {
+    apeiron::core::OwnerLane *owner_lane = nullptr,
+    apeiron::query::cql2::Session *cql2 = nullptr) {
   // Sheaf consistency scores for visual flagging (IP-AUDIT-0006).
   // Declared before the TuiApp so the node-info resolver's captured
   // reference always outlives it.
@@ -4392,6 +4393,7 @@ apeiron::ui::ExitMode run_tui_dashboard(
   // :export/:import menu intercepted in front of it. The pane Shell
   // keeps history in memory only (no file beside the dashboard).
   apeiron::ui::Shell pane_shell(executor);
+  pane_shell.set_cql2_session(cql2);
   auto iequals = [](const std::string &a, const std::string &b) {
     if (a.size() != b.size()) return false;
     for (std::size_t i = 0; i < a.size(); i++) {
@@ -4694,6 +4696,14 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
   // across the dashboard ↔ REPL switches below and is unwired once, at
   // the scope's single exit; a disabled or unbindable config leaves the
   // engine exactly as before.
+  // S2 deliverable 18: one dialect 2 session for :inspect and :cql2 from
+  // the dashboard's command line, the REPL and the viewer over IPC, so
+  // every client shows the same inspection lines.
+  std::optional<apeiron::query::cql2::Session> cql2_session;
+  if (session_opt) cql2_session.emplace(*session_opt);
+  apeiron::query::cql2::Session *cql2_ptr =
+      cql2_session ? &*cql2_session : nullptr;
+
   const apeiron::ipc::IpcConfig ipc_cfg =
       apeiron::ipc::IpcConfig::load(config_path);
   std::unique_ptr<apeiron::ipc::IpcServer> ipc_server;
@@ -4724,7 +4734,7 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
               cap.snapshot.apply_force_layout();
               return cap;
             },
-            [&executor, &owner_lane](uint32_t id, const std::string &cql,
+            [&executor, &owner_lane, cql2_ptr](uint32_t id, const std::string &cql,
                                      std::stop_token stop)
                 -> std::pair<bool, std::string> {
               (void)id;
@@ -4738,6 +4748,11 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
               if (admission == apeiron::core::OwnerLane::Admission::Closed) {
                 return {false, "cancelled: the session is shutting down; "
                                "not run"};
+              }
+              // :inspect and :cql2 run in the shared dialect 2 session.
+              if (cql2_ptr) {
+                if (auto reply = apeiron::query::cql2::client_command(*cql2_ptr, cql))
+                  return {reply->ok, reply->text};
               }
               // A CancelRequest for this id stops the statement (ARC-03).
               executor.context().stop = std::move(stop);
@@ -4772,7 +4787,7 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
       cfg.get<int>("automata.scan_interval_ms", 1000));
   const auto mode = run_tui_dashboard(
       session_opt, graph, communities, executor, history_lines,
-      automata.get(), refresh_ms, automata_ms, &owner_lane);
+      automata.get(), refresh_ms, automata_ms, &owner_lane, cql2_ptr);
   if (automata) automata->stop();
 
   if (mode == apeiron::ui::ExitMode::ToRepl) {
@@ -4784,6 +4799,7 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
       repl_opts.history_path = arena_path + ".history";
     }
     apeiron::ui::Shell repl_shell(executor, repl_opts);
+    repl_shell.set_cql2_session(cql2_ptr);
     // The REPL statement's owner access; the :tui launcher hands it back
     // while the relaunched dashboard runs (the dashboard guards each of
     // its own events and frames), so IPC is not shut out meanwhile.
@@ -4792,7 +4808,7 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
       repl_access.reset();
       const auto again = run_tui_dashboard(
           session_opt, graph, communities, executor, history_lines,
-          automata.get(), refresh_ms, automata_ms, &owner_lane);
+          automata.get(), refresh_ms, automata_ms, &owner_lane, cql2_ptr);
       repl_access = owner_lane.acquire();
       return again == apeiron::ui::ExitMode::ToRepl
                  ? "Dashboard switched to the REPL — back to the shell."
@@ -5095,6 +5111,13 @@ int cmd_shell(int argc, char *argv[], const std::string &config_path) {
     shell_opts.history_path = arena_path + ".history";
   }
   apeiron::ui::Shell shell(executor, shell_opts);
+  // :inspect and :cql2: one dialect 2 session over the arena (none for the
+  // demo graph).
+  std::optional<apeiron::query::cql2::Session> cql2_session;
+  if (session_opt) {
+    cql2_session.emplace(*session_opt);
+    shell.set_cql2_session(&*cql2_session);
+  }
 
 #ifdef APEIRON_HAS_TUI
   // :tui — exactly the dashboard cmd_tui runs, over the same session
@@ -5107,7 +5130,7 @@ int cmd_shell(int argc, char *argv[], const std::string &config_path) {
   shell.set_tui_launcher([&]() -> std::string {
     const auto mode = run_tui_dashboard(
         session_opt, graph, communities, executor, history_lines, nullptr,
-        refresh_ms, 0);
+        refresh_ms, 0, nullptr, cql2_session ? &*cql2_session : nullptr);
     return mode == apeiron::ui::ExitMode::ToRepl
                ? "Dashboard switched to the REPL — back to the shell."
                : "TUI closed — back to the shell.";

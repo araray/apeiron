@@ -38,6 +38,7 @@
 
 #pragma once
 
+#include "apeiron/query/Cql2Session.hpp"
 #include "apeiron/query/Executor.hpp"
 #include "apeiron/query/Parser.hpp"
 
@@ -144,6 +145,10 @@ public:
     /// Attach the :tui launcher (the CLI wires the FTXUI dashboard).
     void set_tui_launcher(TuiLauncher launcher);
 
+    /// The dialect 2 session behind :inspect and :cql2 (null: those
+    /// escapes say an arena is needed). It must outlive the shell.
+    void set_cql2_session(query::cql2::Session* session) noexcept { cql2_ = session; }
+
 private:
     [[nodiscard]] ShellResponse handle_statement(const std::string& line);
     [[nodiscard]] ShellResponse handle_escape(const std::string& line);
@@ -159,6 +164,7 @@ private:
     std::string mode_ = "repl";
     NlDispatch nl_dispatch_;
     TuiLauncher tui_launcher_;
+    query::cql2::Session* cql2_ = nullptr;
     std::ofstream history_file_;
 };
 

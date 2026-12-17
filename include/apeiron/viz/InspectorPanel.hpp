@@ -45,6 +45,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -226,7 +227,56 @@ public:
         return per_row < std::size_t{1} ? std::size_t{1} : per_row;
     }
 
+    // -- branch inspection (S2 deliverable 18) ------------------------------
+
+    /// The line the "Inspect on branch" action sends to the engine: the
+    /// shared dialect 2 client line (query::cql2::client_command), so the
+    /// viewer and the terminal ask the same question.
+    [[nodiscard]] static std::string inspect_command(uint32_t node_id,
+                                                     std::optional<uint32_t> pinned) {
+        std::string out = ":inspect " + std::to_string(node_id);
+        if (pinned) out += " pin " + std::to_string(*pinned);
+        return out;
+    }
+
+    /// True for a line the engine answers with an inspection.
+    [[nodiscard]] static bool is_inspect_command(std::string_view cql) noexcept {
+        return cql.size() >= 8 && cql.substr(0, 8) == ":inspect";
+    }
+
+    /// The engine's reply split into the lines the "Branch inspection"
+    /// section shows, unchanged (the engine renders them for every
+    /// client); a trailing newline adds no empty line.
+    [[nodiscard]] static std::vector<std::string> inspection_lines(std::string_view message) {
+        std::vector<std::string> out;
+        std::size_t at = 0;
+        while (at < message.size()) {
+            const std::size_t nl = message.find('\n', at);
+            const std::size_t end = nl == std::string_view::npos ? message.size() : nl;
+            out.emplace_back(message.substr(at, end - at));
+            if (nl == std::string_view::npos) break;
+            at = nl + 1;
+        }
+        return out;
+    }
+
+    /// Hold an inspection reply for a node; render() shows it while that
+    /// node is selected.
+    void set_branch_inspection(uint32_t node_id, std::vector<std::string> lines) {
+        branch_node_ = node_id;
+        branch_lines_ = std::move(lines);
+    }
+    [[nodiscard]] const std::vector<std::string>& branch_lines() const noexcept { return branch_lines_; }
+    [[nodiscard]] std::optional<uint32_t> branch_node() const noexcept { return branch_node_; }
+    /// The route origin the inspection uses ("Pin as route origin").
+    [[nodiscard]] std::optional<uint32_t> pinned_origin() const noexcept { return pinned_origin_; }
+    void set_pinned_origin(std::optional<uint32_t> node_id) noexcept { pinned_origin_ = node_id; }
+
 private:
+    std::optional<uint32_t> branch_node_;
+    std::vector<std::string> branch_lines_;
+    mutable std::optional<uint32_t> pinned_origin_;
+
     /// Neighbors-table sort key (§4.2: clickable headers) — the table
     /// columns in order.
     enum class SortColumn : uint8_t {

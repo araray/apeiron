@@ -165,6 +165,22 @@ struct Inspection {
 /// The inspection as one JSON object (aprn.inspect/1).
 [[nodiscard]] std::string inspection_json(const Inspection& in);
 
+/// A client line's reply: whether it succeeded and the text to show.
+struct ClientReply {
+    bool ok = false;
+    std::string text;
+};
+
+/// The dialect 2 lines every interactive client shares (the terminal
+/// shell, the dashboard's command line and the viewer over IPC), so they
+/// show the same facts for the same request:
+///
+///   :inspect ROW [pin ROW]   render_inspection of one passage
+///   :cql2 STATEMENTS         run a dialect 2 submission (script mode)
+///
+/// Returns nothing for any other line (it stays dialect 1).
+[[nodiscard]] std::optional<ClientReply> client_command(class Session& session, std::string_view line);
+
 /// Process exit code for an error code (spec UX-01): 2 syntax or input,
 /// 3 file, 4 capability, 5 limit, 6 stale or conflicting state, 7
 /// numerical, 130 interrupted.

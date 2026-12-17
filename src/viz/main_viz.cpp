@@ -112,6 +112,7 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <cstddef>
 #include <cstdio>
 #include <expected>
@@ -593,6 +594,8 @@ struct AppState {
     // 8d panel state (the app owns it; the panels.hpp sinks carry
     // every cross-panel effect).
     apeiron::viz::InspectorPanel inspector;
+    /// Command ids of :inspect requests in flight, by the node they ask about.
+    std::map<uint32_t, uint32_t> pending_inspect;
     apeiron::viz::CommandBarState command_bar;
     apeiron::viz::LensState lens_state;
     apeiron::viz::PersistencePanel persistence_panel;  // 9a (§4.3)
@@ -1119,6 +1122,14 @@ bool frame(AppState& app, apeiron::viz::VizEngine& engine,
     if (app.ipc) {
         app.ipc->poll(kIpcPollBudgetMs, app.snap, app.replay,
                       [&app](const apeiron::ipc::CommandResult& result) {
+                          // An inspection reply also fills the inspector.
+                          if (const auto it = app.pending_inspect.find(result.id);
+                              it != app.pending_inspect.end()) {
+                              app.inspector.set_branch_inspection(
+                                  it->second,
+                                  apeiron::viz::InspectorPanel::inspection_lines(result.message));
+                              app.pending_inspect.erase(it);
+                          }
                           apeiron::query::QueryResult qr;
                           qr.success = result.ok;
                           qr.message = result.message;
@@ -1325,6 +1336,8 @@ bool frame(AppState& app, apeiron::viz::VizEngine& engine,
         }
         if (app.ipc && app.ipc->is_connected()) {
             const uint32_t id = app.next_cmd_id++;
+            if (apeiron::viz::InspectorPanel::is_inspect_command(cql))
+                app.pending_inspect[id] = app.selected;
             if (app.ipc->send_command(id, std::string(cql))) {
                 app.command_bar.output_lines.push_back(
                     "→ engine (id " + std::to_string(id) + ")");
@@ -1340,6 +1353,14 @@ bool frame(AppState& app, apeiron::viz::VizEngine& engine,
             return;
         }
 
+        // A snapshot has no branches: the inspection is the engine's.
+        if (apeiron::viz::InspectorPanel::is_inspect_command(cql)) {
+            apeiron::query::QueryResult no;
+            no.success = false;
+            no.message = "branch inspection needs a live engine (aprn tui with [ipc] enabled)";
+            apeiron::viz::append_result_lines(app.command_bar, no);
+            return;
+        }
         apeiron::viz::SnapshotRun run =
             apeiron::viz::run_snapshot_query_full(app.snap, cql);
         apeiron::viz::append_result_lines(app.command_bar, run.qr);

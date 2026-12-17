@@ -445,11 +445,27 @@ void InspectorPanel::render(const core::GraphSnapshot& snap,
     if (ImGui::Button("Check consistency")) {
         if (cql) cql("CONSISTENCY threshold=1.0");
     }
+    // S2 deliverable 18: the dialect 2 inspection, answered by the engine
+    // with the same lines the terminal's :inspect prints.
+    if (ImGui::Button("Pin as route origin")) pinned_origin_ = node.id;
+    ImGui::SameLine();
+    if (ImGui::Button("Inspect on branch")) {
+        if (cql) cql(inspect_command(node.id, pinned_origin_));
+    }
+    if (pinned_origin_) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("route origin: node %u", *pinned_origin_);
+    }
     ImGui::BeginDisabled(snap.mapper_nodes.empty());
     if (ImGui::Button("Show in Mapper")) {
         show_mapper_members_ = true;
     }
     ImGui::EndDisabled();
+
+    if (branch_node_ && *branch_node_ == node.id && !branch_lines_.empty()) {
+        ImGui::SeparatorText("Branch inspection");
+        for (const auto& l : branch_lines_) ImGui::TextUnformatted(l.c_str());
+    }
 
     // -- footer: the Mapper clusters containing this node -------------------
     if (show_mapper_members_) {

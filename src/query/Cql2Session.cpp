@@ -3307,6 +3307,62 @@ std::string inspection_json(const Inspection& in) {
     return w.take();
 }
 
+std::optional<ClientReply> client_command(Session& session, std::string_view line) {
+    const auto trim = [](std::string_view v) {
+        while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.remove_prefix(1);
+        while (!v.empty() && (v.back() == ' ' || v.back() == '\t' || v.back() == '\n' || v.back() == '\r'))
+            v.remove_suffix(1);
+        return v;
+    };
+    line = trim(line);
+    const auto word = [&](std::string_view w) {
+        if (line.size() < w.size()) return false;
+        for (std::size_t i = 0; i < w.size(); ++i)
+            if (std::tolower(static_cast<unsigned char>(line[i])) != w[i]) return false;
+        return line.size() == w.size() || line[w.size()] == ' ' || line[w.size()] == '\t';
+    };
+    const auto join = [](const std::vector<std::string>& lines) {
+        std::string out;
+        for (const auto& l : lines) {
+            if (!out.empty()) out += '\n';
+            out += l;
+        }
+        return out;
+    };
+    if (word(":inspect")) {
+        std::vector<std::string> args;
+        std::string_view rest = trim(line.substr(8));
+        while (!rest.empty()) {
+            const auto sp = rest.find_first_of(" \t");
+            args.emplace_back(rest.substr(0, sp));
+            rest = sp == std::string_view::npos ? std::string_view{} : trim(rest.substr(sp));
+        }
+        std::string pinned;
+        if (args.size() == 3 && (args[1] == "pin" || args[1] == "PIN")) pinned = args[2];
+        else if (args.size() != 1)
+            return ClientReply{false, "usage: :inspect ROW [pin ROW] (a row number or a passage key)"};
+        const auto in = session.inspect(args[0], pinned);
+        return ClientReply{in.ok, join(render_inspection(in))};
+    }
+    if (word(":cql2")) {
+        const std::string_view text = trim(line.substr(5));
+        if (text.empty()) return ClientReply{false, "usage: :cql2 STATEMENTS (dialect 2, script mode)"};
+        const auto report = session.run(text, true);
+        std::vector<std::string> lines;
+        for (const auto& o : report.outcomes) {
+            if (o.status == "ERROR" && o.diagnostic)
+                lines.push_back("error[" + o.diagnostic->code + "] " + o.diagnostic->stage + ": " + o.diagnostic->message);
+            else
+                lines.push_back(o.text);
+        }
+        if (!report.complete && report.statements > 0)
+            lines.push_back(std::to_string(report.outcomes.size() - 1) + " of " + std::to_string(report.statements) +
+                            " statement(s) completed; stopped at the first error");
+        return ClientReply{report.complete, join(lines)};
+    }
+    return std::nullopt;
+}
+
 RunReport Session::run(std::string_view text, bool script_mode, std::stop_token stop) {
     impl_->run_stop = std::move(stop);
     struct Reset {

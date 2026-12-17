@@ -119,7 +119,7 @@ const std::vector<std::string>& completion_candidates() {
             // bottom-pane escapes (:repl/:map run there — listed so the
             // shared TAB completer offers them), and exit words.
             ":tui", ":render", ":stats", ":history", ":help",
-            ":mode", ":repl", ":map",
+            ":mode", ":repl", ":map", ":inspect", ":cql2",
             ":quit", ":q", ":exit", "quit", "exit",
         };
         return words;
@@ -173,6 +173,11 @@ std::string shell_help_text() {
            "  :history [N]            List dispatched statements; re-run\n"
            "                          entry N (1-based, oldest first)\n"
            "  :ask <question>         Ask in natural language (the NL agent)\n"
+           "  :inspect ROW [pin ROW]  Inspect a passage on the dialect 2 branch:\n"
+           "                          edit scope, witnesses, exclusion and the\n"
+           "                          route from the pinned row (same lines as\n"
+           "                          the viewer's inspector)\n"
+           "  :cql2 STATEMENTS        Run dialect 2 statements in this session\n"
            "  :help                   This text\n"
            "  :quit, :q               Exit the shell (also: quit, exit, EOF)\n"
            "Anything else is a CQL statement (try HELP). A statement that\n"
@@ -278,6 +283,11 @@ ShellResponse Shell::handle_escape(const std::string& line) {
             oss << ", history file: " << options_.history_path.string();
         }
         return reply(oss.str());
+    }
+    if (iequals(name, "inspect") || iequals(name, "cql2")) {
+        if (!cql2_) return reply("dialect 2 needs an arena: open one with -f");
+        const auto r = query::cql2::client_command(*cql2_, line);
+        return reply(r ? r->text : std::string("not a dialect 2 line"));
     }
     if (iequals(name, "render")) return render_escape(args);
     if (iequals(name, "mode")) return mode_escape(args);
