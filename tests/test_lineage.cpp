@@ -138,6 +138,49 @@ TEST(Digest, Sha256MatchesFipsVectors)
     EXPECT_EQ(core::to_hex(h.finish()), hex_of(text));
 }
 
+TEST(Digest, HardwareAndPortableBlockFunctionsAgree)
+{
+    // Both block functions on the FIPS vectors and on pseudo-random inputs
+    // of every length around the block and padding boundaries.
+    std::string data(4096 + 129, '\0');
+    uint64_t x = 0x9e3779b97f4a7c15ull;
+    for (auto& c : data) {
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        c = static_cast<char>(x);
+    }
+    std::vector<std::string> inputs = {"", "abc", std::string(1000000, 'a')};
+    for (std::size_t len : {1u, 55u, 56u, 63u, 64u, 65u, 119u, 128u, 1000u, 4096u + 129u})
+        inputs.push_back(data.substr(0, len));
+    std::vector<std::string> fast;
+    for (const auto& in : inputs) fast.push_back(hex_of(in));
+    core::Sha256::force_portable(true);
+    EXPECT_FALSE(core::Sha256::hardware_accelerated());
+    for (std::size_t i = 0; i < inputs.size(); ++i)
+        EXPECT_EQ(hex_of(inputs[i]), fast[i]) << "length " << inputs[i].size();
+    EXPECT_EQ(hex_of("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    core::Sha256::force_portable(false);
+    // Uneven incremental updates take both the buffered and the bulk path.
+    core::Sha256 h;
+    for (std::size_t i = 0, step = 1; i < data.size(); i += step, step = step * 3 % 257 + 1)
+        h.update(std::string_view(data).substr(i, step));
+    EXPECT_EQ(core::to_hex(h.finish()), hex_of(data));
+    RecordProperty("sha_ni", core::Sha256::hardware_accelerated() ? "yes" : "no");
+#if defined(__linux__) && defined(__x86_64__)
+    // A CPU that reports the SHA extensions gets the hardware path.
+    std::ifstream cpuinfo("/proc/cpuinfo");
+    std::string line;
+    bool has_sha = false, has_sse41 = false, has_ssse3 = false;
+    while (std::getline(cpuinfo, line)) {
+        if (line.rfind("flags", 0) != 0) continue;
+        has_sha = line.find(" sha_ni") != std::string::npos;
+        has_sse41 = line.find(" sse4_1") != std::string::npos;
+        has_ssse3 = line.find(" ssse3") != std::string::npos;
+        break;
+    }
+    if (has_sha && has_sse41 && has_ssse3) EXPECT_TRUE(core::Sha256::hardware_accelerated());
+#endif
+}
+
 TEST(Digest, FramingSeparatesMissingEmptyNullAndBoundaries)
 {
     const auto key = [](auto&& fill) {
