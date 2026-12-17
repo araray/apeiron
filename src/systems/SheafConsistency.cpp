@@ -36,6 +36,7 @@
 //
 // ============================================================================
 
+#include "apeiron/core/Workers.hpp"
 #include "apeiron/systems/SheafConsistency.hpp"
 #include "apeiron/core/SimdVec.hpp"
 #include "apeiron/util/Monoid.hpp"
@@ -636,9 +637,8 @@ ConsistencyResult compute_consistency(
     // every thread count.
     const uint32_t units =
         std::min<uint32_t>(64u, static_cast<uint32_t>((n + 63u) / 64u));
-    const uint32_t threads = (config.threads == 0)
-        ? std::max(1u, static_cast<uint32_t>(std::thread::hardware_concurrency()))
-        : config.threads;
+    // ARC-02: 0 asks for the engine's limit; parallel_reduce leases the helpers.
+    const uint32_t threads = config.threads == 0 ? core::worker_limit() : config.threads;
     auto chunk_begin = [n, units](uint32_t u) -> uint32_t {
         const std::size_t nn = n;
         return static_cast<uint32_t>(

@@ -13,6 +13,7 @@
 //
 // ============================================================================
 
+#include "apeiron/core/Workers.hpp"
 #include "apeiron/systems/LinkScores.hpp"
 
 #include <algorithm>
@@ -304,11 +305,9 @@ struct GroupScan {
 };
 
 uint32_t effective_threads(uint32_t requested) {
-    if (requested == 0) {
-        const unsigned hw = std::thread::hardware_concurrency();
-        return hw == 0 ? 1u : std::min(kMaxThreads, static_cast<uint32_t>(hw));
-    }
-    return std::min(kMaxThreads, requested);
+    // ARC-02: 0 asks for the engine's limit; nothing goes above it.
+    const uint32_t limit = std::min(kMaxThreads, core::worker_limit());
+    return requested == 0 ? limit : std::min(limit, requested);
 }
 
 }  // namespace
@@ -489,7 +488,8 @@ LinkScoreResult score_links(const core::Graph& graph, const LinkScoreConfig& cfg
         }
     };
 
-    const uint32_t threads = groups < kParallelMinGroups ? 1u : effective_threads(cfg.threads);
+    core::WorkerLease lease(groups < kParallelMinGroups ? 1u : effective_threads(cfg.threads));
+    const uint32_t threads = lease.threads();
     {
         std::vector<std::thread> pool;
         if (threads > 1) pool.reserve(threads - 1);

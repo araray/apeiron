@@ -33,6 +33,8 @@
 
 #pragma once
 
+#include "apeiron/core/Workers.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -77,18 +79,11 @@ struct FilterMonoid {
 
 namespace monoid_detail {
 
-/// Thread cap for parallel_reduce, mirroring the ingest convention.
-constexpr uint32_t kMaxReduceThreads = 16;
-
 /// Clamp a requested worker-thread count: 0/1 stay sequential, anything
-/// larger is capped by hardware concurrency (16 at most). Returns 1 when
-/// hardware_concurrency() is unknown.
+/// larger is capped by the engine's worker limit (ARC-02).
 inline uint32_t effective_threads(uint32_t requested) {
     if (requested <= 1) return 1;
-    const unsigned hw = std::thread::hardware_concurrency();
-    const uint32_t cap =
-        hw == 0 ? 1u : std::min(kMaxReduceThreads, static_cast<uint32_t>(hw));
-    return std::min(requested, std::max(1u, cap));
+    return std::min(requested, core::worker_limit());
 }
 
 }  // namespace monoid_detail
@@ -110,7 +105,10 @@ template <typename Monoid, typename PartFn>
     if (units == 0) return Monoid::identity();
 
     std::vector<Value> parts(static_cast<std::size_t>(units));
-    const uint32_t t = monoid_detail::effective_threads(threads);
+    // ARC-02: helpers come from the engine's one budget; nested inside
+    // another section this may be the caller alone.
+    core::WorkerLease lease(units < 2 ? 1u : monoid_detail::effective_threads(threads));
+    const uint32_t t = lease.threads();
     if (t <= 1 || units < 2) {
         for (uint32_t u = 0; u < units; ++u) parts[u] = make_part(u);
     } else {

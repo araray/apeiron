@@ -3,6 +3,7 @@
 // Apeiron — Ingestion Pipeline Implementation (Phase 5)
 // ============================================================================
 
+#include "apeiron/core/Workers.hpp"
 #include "apeiron/systems/Ingest.hpp"
 #include "apeiron/core/Digest.hpp"
 #include "apeiron/systems/Lineage.hpp"
@@ -1959,15 +1960,10 @@ namespace {
 constexpr uint32_t kMaxIngestThreads = 16;
 
 /// Clamp a requested worker-thread count: 0/1 stay sequential, anything
-/// larger is capped by hardware concurrency (16 at most). Returns 1 when
-/// hardware_concurrency() is unknown.
+/// larger is capped by the engine's worker limit (ARC-02).
 inline uint32_t effective_ingest_threads(uint32_t requested) {
     if (requested <= 1) return 1;
-    const unsigned hw = std::thread::hardware_concurrency();
-    const uint32_t cap =
-        hw == 0 ? 1u
-                : std::min(kMaxIngestThreads, static_cast<uint32_t>(hw));
-    return std::min(requested, std::max(1u, cap));
+    return std::min({requested, kMaxIngestThreads, core::worker_limit()});
 }
 
 /// Run `body(unit)` for every unit in [0, units) across `threads` workers
@@ -1976,7 +1972,9 @@ inline uint32_t effective_ingest_threads(uint32_t requested) {
 /// `body` must be safe to call concurrently; units run in unspecified
 /// order, so callers must not depend on execution order.
 template <typename Fn>
-void run_units(uint32_t threads, uint32_t units, Fn&& body) {
+void run_units(uint32_t wanted, uint32_t units, Fn&& body) {
+    core::WorkerLease lease(units < 2 ? 1u : wanted);  // ARC-02: one budget for the engine
+    const uint32_t threads = lease.threads();
     if (threads <= 1 || units < 2) {
         for (uint32_t u = 0; u < units; ++u) body(u);
         return;

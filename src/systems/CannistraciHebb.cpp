@@ -3,6 +3,7 @@
 // Apeiron — Cannistraci-Hebb Implementation
 // ============================================================================
 
+#include "apeiron/core/Workers.hpp"
 #include "apeiron/systems/CannistraciHebb.hpp"
 
 #include <algorithm>
@@ -183,12 +184,9 @@ NodeScan scan_source(const Projection& proj, uint32_t i, float threshold,
 
 /// Resolve the effective worker count for a predict() call.
 uint32_t effective_threads(uint32_t requested) {
-    if (requested == 0) {
-        const unsigned hw = std::thread::hardware_concurrency();
-        if (hw == 0) return 1;
-        return std::min(kMaxPredictThreads, static_cast<uint32_t>(hw));
-    }
-    return std::min(kMaxPredictThreads, requested);
+    // ARC-02: 0 asks for the engine's limit; nothing goes above it.
+    const uint32_t limit = std::min(kMaxPredictThreads, core::worker_limit());
+    return requested == 0 ? limit : std::min(limit, requested);
 }
 
 } // namespace
@@ -293,8 +291,8 @@ CannistraciHebbResult CannistraciHebbSystem::predict(const core::Graph& graph) c
         }
     };
 
-    const uint32_t threads =
-        n < kParallelPredictMinNodes ? 1u : effective_threads(config_.threads);
+    core::WorkerLease lease(n < kParallelPredictMinNodes ? 1u : effective_threads(config_.threads));
+    const uint32_t threads = lease.threads();
     {
         std::vector<std::thread> pool;
         if (threads > 1) pool.reserve(threads - 1);

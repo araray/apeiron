@@ -81,9 +81,13 @@ struct CannistraciHebbConfig {
     bool     evidence_only  = true;
 
     /// Worker threads for predict() scans (T1E-07).
-    ///   0 = auto: min(hardware_concurrency, 16) workers, sequential if unknown
+    ///   0 = auto: the engine's worker limit (core::worker_limit(): the
+    ///       smaller of 8 and the process CPU allowance, ARC-02)
     ///   1 = force a single worker
-    ///   N = use N workers (capped at 16)
+    ///   N = up to N workers, never above that limit
+    /// Helpers are leased from the engine's one budget (core::WorkerLease),
+    /// so a scan nested in another parallel section may run on its caller
+    /// alone.
     /// Every worker count yields the same proposals, order, counters and
     /// status (the merge is in source order; see the top-k contract above).
     uint32_t threads = 0;
