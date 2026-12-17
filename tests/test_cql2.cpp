@@ -344,6 +344,18 @@ TEST(Cql2, OptionsAreClosedAndTyped) {
     EXPECT_EQ(fails("NEAREST \"row 3\"").code, "TYPE");
     EXPECT_EQ(fails("NEAREST 3 k=5 ef=0").code, "RANGE");
     EXPECT_EQ(fails("MAPPER overlap=1").code, "RANGE");
+    // STR-02 sweeps: values within range, known lenses, none repeated, 16 settings at most.
+    ok("MAPPER overlaps=\"0|0.25|0.5\" lenses=\"degree|density\"");
+    for (const char* q : {"MAPPER overlaps=\"0|1\"", "MAPPER overlaps=\"0.1|\"", "MAPPER overlaps=\"x\"",
+                          "MAPPER overlaps=\"0|0.1|0.2|0.3|0.4|0.5|0.6|0.7|0.8\"", "MAPPER lenses=\"\"",
+                          "MAPPER lenses=\"degree|density|component|eccentricity|degree\""})
+        EXPECT_EQ(fails(q).code, "RANGE") << q;
+    for (const char* q : {"MAPPER lenses=\"degree|pagerank\"", "MAPPER overlaps=\"0.1|0.1\"",
+                          "MAPPER lenses=\"density|density\""})
+        EXPECT_EQ(fails(q).code, "TYPE") << q;
+    const auto many = fails("MAPPER overlaps=\"0|0.1|0.2|0.3|0.4\" lenses=\"degree|density|component|eccentricity\"");
+    EXPECT_EQ(many.code, "RANGE");
+    EXPECT_NE(many.message.find("20 settings"), std::string::npos) << many.message;
     ok("MAPPER overlap=0");
     EXPECT_EQ(fails("APPLY x edge=\"3-3\"", false, [] { Environment e; e.active = "b"; e.branches.insert("b"); return e; }()).code,
               "TYPE");

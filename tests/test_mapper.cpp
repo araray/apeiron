@@ -531,3 +531,81 @@ TEST(MapperT09, ReversingEveryRelationChangesNothing) {
     EXPECT_EQ(cells_of(a), cells_of(b));
     EXPECT_EQ(a.noise_points, b.noise_points);
 }
+
+// ---- STR-02: the cover summary and co-membership --------------------------------------------
+
+namespace {
+
+/// Six points, lens 0..5, three cells [0,2] [2,4] [4,6]; [4,6] holds
+/// point 5 only, as noise. Clusters: A={0,1,2} in cell 0, B={2,3} and
+/// C={3} in cell 1, linked A-B. Point 4 is in no cell's cluster and not
+/// noise (unassigned); point 5 is noise only.
+MapperResult hand_cover() {
+    MapperResult m;
+    m.intervals = {{0.f, 2.f}, {2.f, 4.f}, {4.f, 6.f}, {7.f, 9.f}};  // the last cell is empty
+    m.lens_values = {0, 1, 2, 3, 4.5f, 5};
+    m.nodes = {{0, 0, {0, 1, 2}, 1.f}, {1, 1, {2, 3}, 3.f}, {2, 1, {3}, 3.f}};
+    m.node_to_reeb = {{0}, {0}, {0, 1}, {1, 2}, {}, {}};
+    m.noise_points = {5};
+    m.unassigned = {4, 5};
+    m.reeb_graph = Graph(3);
+    m.reeb_graph.add_edge(0, 1);
+    return m;
+}
+
+}  // namespace
+
+TEST(MapperSummary, CountsAssignmentNoiseMembershipsCellsAndTheNerve) {
+    const auto m = hand_cover();
+    const auto s = summarize(m, [](uint32_t) { return true; });
+    EXPECT_EQ(s.points, 6u);
+    EXPECT_EQ(s.assigned, 4u);
+    EXPECT_DOUBLE_EQ(s.assigned_fraction, 4.0 / 6.0);
+    EXPECT_EQ(s.unassigned, 2u);
+    EXPECT_EQ(s.noise_only, 1u);
+    EXPECT_DOUBLE_EQ(s.mean_memberships, 6.0 / 4.0);  // 1 + 1 + 2 + 2
+    EXPECT_EQ(s.max_memberships, 2u);
+    EXPECT_EQ(s.multi_member, 2u);
+    EXPECT_EQ(s.cells, 4u);
+    EXPECT_EQ(s.empty_cells, 1u);
+    EXPECT_EQ(s.clusters, 3u);
+    EXPECT_EQ(s.components, 2u);  // {A, B} and {C}
+    EXPECT_EQ(s.isolated_clusters, 1u);
+
+    // Hiding point 3 empties C (no longer counted) and leaves B with 2 only.
+    const auto h = summarize(m, [](uint32_t n) { return n != 3; });
+    EXPECT_EQ(h.points, 5u);
+    EXPECT_EQ(h.assigned, 3u);
+    EXPECT_EQ(h.multi_member, 1u);
+    EXPECT_EQ(h.clusters, 2u);
+    EXPECT_EQ(h.components, 1u);
+    EXPECT_EQ(h.isolated_clusters, 0u);
+    // Hiding point 4 (the only one with lens 4.5) leaves [4,6] occupied by 5.
+    EXPECT_EQ(summarize(m, [](uint32_t n) { return n != 4; }).empty_cells, 1u);
+    // Hiding 4 and 5 empties [4,6] too.
+    EXPECT_EQ(summarize(m, [](uint32_t n) { return n < 4; }).empty_cells, 2u);
+
+    MapperResult none;
+    const auto z = summarize(none, [](uint32_t) { return true; });
+    EXPECT_EQ(z.points, 0u);
+    EXPECT_EQ(z.assigned_fraction, 0.0);
+    EXPECT_EQ(z.mean_memberships, 0.0);
+}
+
+TEST(MapperSummary, CoMembershipIsTheJaccardIndexOfSharedPairs) {
+    const auto all = [](uint32_t) { return true; };
+    const auto a = hand_cover();  // pairs 01 02 12 23
+    EXPECT_EQ(co_membership_jaccard(a, a, all, 100), 1.0);
+    auto b = hand_cover();
+    b.nodes = {{0, 0, {0, 1}, 1.f}, {1, 1, {2, 3, 4}, 3.f}};  // pairs 01 23 24 34
+    EXPECT_DOUBLE_EQ(*co_membership_jaccard(a, b, all, 100), 2.0 / 6.0);
+    EXPECT_EQ(co_membership_jaccard(a, b, all, 100), co_membership_jaccard(b, a, all, 100));
+    // Hidden points take their pairs with them: without 2, a = {01}, b = {01 34}.
+    EXPECT_DOUBLE_EQ(*co_membership_jaccard(a, b, [](uint32_t n) { return n != 2; }, 100), 0.5);
+    // No pair on either side, or too many pairs, is no comparison.
+    MapperResult singles;
+    singles.nodes = {{0, 0, {0}, 0.f}};
+    EXPECT_FALSE(co_membership_jaccard(singles, singles, all, 100).has_value());
+    EXPECT_FALSE(co_membership_jaccard(a, b, all, 3).has_value());
+    EXPECT_TRUE(co_membership_jaccard(a, b, all, 4).has_value());
+}

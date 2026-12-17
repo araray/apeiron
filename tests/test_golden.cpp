@@ -139,7 +139,7 @@ struct Run {
 
 /// Ingest the field notes and run the golden requests; nullopt when the CLI or
 /// python3 is missing.
-std::optional<Run> golden_run(const fs::path& dir) {
+std::optional<Run> golden_run(const fs::path& dir, const std::vector<std::string>& qs = requests()) {
     if (apeiron::test::aprn_binary_path().empty() || std::system("python3 -c '' 2>/dev/null") != 0)
         return std::nullopt;
     const Cwd here(kRoot);
@@ -167,7 +167,7 @@ std::optional<Run> golden_run(const fs::path& dir) {
     aprn_v2_result_release(e);
     if (st != 0) return std::nullopt;
     Run run;
-    for (const auto& q : requests()) {
+    for (const auto& q : qs) {
         aprn_v2_result* r = nullptr;
         run.status.push_back(aprn_v2_execute(s, {reinterpret_cast<const uint8_t*>(q.data()), q.size()}, nullptr, &r));
         run.raw.push_back(json_of(r));
@@ -312,4 +312,40 @@ TEST(Golden, EveryExportedVariantHasAValidSchemaFixture) {
     EXPECT_TRUE(files.empty()) << "a fixture without a variant: " << *files.begin();
     std::string why;
     if (const auto ok = contract_check(records, why)) EXPECT_TRUE(*ok) << why;
+}
+
+// STR-02: each row of a MAPPER sweep is the cover MAPPER computes with that
+// lens and overlap, summarized the same way; the base row is this cover.
+TEST(GoldenSweep, EachRowIsTheCoverOfItsSetting) {
+    Scratch dir;
+    const std::string m = "MAPPER intervals=4 ";
+    const auto run = golden_run(dir.p, {m + "overlaps=\"0|0.6\" lenses=\"degree|density\"", m + "overlap=0",
+                                        m + "overlap=0.6", m + "lens=density overlap=0", m + "lens=density overlap=0.6",
+                                        m});
+    if (!run) GTEST_SKIP() << "needs the aprn CLI and python3";
+    for (const auto st : run->status) ASSERT_EQ(st, 0);
+    const auto sweep = confy::Value::parse(run->raw[0]).at("result");
+    const auto summary = [&](std::size_t i) { return confy::Value::parse(run->raw[i]).at("result").at("summary").dump(); };
+    const auto& rows = sweep.at("sweep");
+    ASSERT_EQ(rows.size(), 4u);
+    // Rows run lens by lens, overlap by overlap; none is the base (overlap 0.3).
+    const std::size_t from[] = {1, 2, 3, 4};
+    for (std::size_t i = 0; i < 4; ++i) {
+        EXPECT_FALSE(rows[i].at("base").get<bool>());
+        EXPECT_EQ(rows[i].at("summary").dump(), summary(from[i])) << i;
+    }
+    EXPECT_EQ(sweep.at("summary").dump(), summary(5));
+    // The covers differ, so their co-membership with the base is below 1, and
+    // at least one sweep setting changes how much is assigned.
+    bool differs = false;
+    for (const auto& r : rows) {
+        const double j = r.at("co_membership_with_base").get<double>();
+        EXPECT_GE(j, 0.0);
+        EXPECT_LE(j, 1.0);
+        differs = differs || j < 1.0;
+    }
+    EXPECT_TRUE(differs);
+    std::string why;
+    const auto verdict = contract_check(run->raw, why);
+    if (verdict) EXPECT_TRUE(*verdict) << why;
 }

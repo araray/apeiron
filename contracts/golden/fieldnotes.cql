@@ -31,3 +31,4 @@ PACKET "why is the ocean salty" budget=400 facets="salt|ice" against="the ocean 
 PACKET "ocean" budget=60 facets="salt|zzzqqq" mode=lexical tokenizer=bytes
 RERANK "salt in the ocean" candidates="passage:bfecff2d12073ab689c69216407b202758864fc1bf0142700d5cc008c33df3cb,passage:2e9d1e284bf43a1bf96fa2038217851714569a5da158ead2d31e00d4ccd8f42e,passage:d87d51545003250c358e11535019f4e2779dcfe020c78c6eff35e59fec92028c" upstream="golden@1" k=2 expand=2
 RERANK "salt" candidates="passage:b9b1098c60f7ac5db58fe9b8e95abfd8329f880f8a4d924c8bba1f41aafa3ab6,passage:0000000000000000000000000000000000000000000000000000000000000000" mode=lexical
+MAPPER intervals=4 overlaps="0.1|0.3" lenses="degree|density"
