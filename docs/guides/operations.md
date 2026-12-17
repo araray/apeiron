@@ -45,7 +45,7 @@ graph_k = 10
 
 ## Rebuild and recovery
 
-A writable mapping can change the arena before a command finishes. `flush` requests synchronization of mapped bytes. This revision has no transactional rollback or CLI repair command. An edge store whose records fail verification is withheld rather than rebuilt: the session shows zero edges, prints the first failing record, and refuses every write that would overwrite the store, so the records stay available for recovery. See [store states](../design/storage.md#store-states). The superblock itself is copy-on-write: each flush writes the data, then a checksummed backup superblock with a bumped epoch, then flips the primary, so an interrupted flush leaves at least one valid copy and the next open selects it.
+A writable mapping can change the arena before a command finishes. `flush` requests synchronization of mapped bytes. `LOAD`, `INSERT` and the session route of `ingest` run under a [rollback journal](../design/storage.md#write-journal): a failure rolls the arena back, and a crash leaves the journal for the next writable open to apply. Other in-place commands have no rollback, and there is no CLI repair command. An edge store whose records fail verification is withheld rather than rebuilt: the session shows zero edges, prints the first failing record, and refuses every write that would overwrite the store, so the records stay available for recovery. See [store states](../design/storage.md#store-states). The superblock itself is copy-on-write: each flush writes the data, then a checksummed backup superblock with a bumped epoch, then flips the primary, so an interrupted flush leaves at least one valid copy and the next open selects it.
 
 - Keep one writer. Writable sessions and `aprn ingest` enforce this through `<arena>.lock`; a second writer is refused (open it read-only, or close the first). Leave the `.lock` file in place: it is empty and reused. Stop writers and close active mappings before copying a dataset. Preserve the original until a replacement passes the checks above.
 - For a different model, dimension, corpus or chunking strategy, build a separate file. Reusing a path is not a clean rebuild: `ingest` merges the new rows into what is already there, and `index` publishes a new canonical vector base.
@@ -60,6 +60,37 @@ cp "$arena" "$backup/notes.aprn"
 cmp "$arena" "$backup/notes.aprn"
 "$aprn" info "$backup/notes.aprn"
 ```
+
+## Back up and restore a collection
+
+A format 2 [collection](../reference/cli.md#collection) generation is immutable and content addressed. Back up a named one, not whatever `CURRENT` happens to be at the time:
+
+```sh
+aprn collection branch "$coll" backup-2026-12           # name the root to keep
+aprn collection export "$coll" --branch backup-2026-12 --out backup.aprn
+aprn verify backup.aprn --full                           # every section and object digest
+```
+
+Restore into an empty location and check it before selecting it:
+
+```sh
+aprn collection init "$restore"                          # refuses a non-empty directory
+aprn collection publish "$restore" backup.aprn --op restore-2026-12 --expect-empty
+aprn collection verify "$restore" --full                 # assembles and digest-checks every object
+aprn collection export "$restore" --out check.aprn && cmp backup.aprn check.aprn
+```
+
+Export reproduces the published file byte for byte, so `cmp` compares the restored generation with the backup's manifest and every section. No command runs queries on a format 2 file yet. Until one does, run your probe queries on the format 1 arena the snapshot came from, before you retire it. Exercise this restore before relying on the backup.
+
+What survives which failure:
+
+- **Process termination** (a kill, a crash, an out-of-memory exit). This is tested.
+  - The journal tests stop a child process at each write boundary and check that the next open rolls back or replays to the same bytes.
+  - The collection tests inject a failure at each publication step (after the objects, after the manifest, at the root replacement) and check that the previous generation stays selected and readable.
+- **Power loss or a kernel crash.** This rests on the storage device honouring `fsync` and is not tested; no process-kill campaign can test it.
+  - The journal and collection writers sync each file and its directory before the step that depends on them.
+  - A publication whose final directory sync fails reports `commit_unknown` instead of success (see [troubleshooting](#troubleshooting)).
+  - A format 1 arena relies on `msync` of its mapping and on the [copy-on-write superblock](../design/storage.md#copy-on-write-publication): an older valid header can be recovered, but payload pages already overwritten in place cannot be rolled back.
 
 ## Curation and the provenance log
 
