@@ -462,3 +462,72 @@ TEST(MapperNoise, MixedCellKeepsTheClusterAndReportsTheNoise) {
     EXPECT_EQ(r.noise_points, (std::vector<uint32_t>{3, 4}));
     EXPECT_EQ(r.unassigned, (std::vector<uint32_t>{3, 4}));
 }
+
+// ---- T09 (STR-01/02): noise only, change of units, reversed orientation ------
+
+namespace {
+std::vector<std::pair<uint32_t, std::vector<uint32_t>>> cells_of(const MapperResult& r) {
+    std::vector<std::pair<uint32_t, std::vector<uint32_t>>> out;
+    for (const auto& n : r.nodes) {
+        auto m = n.members;
+        std::sort(m.begin(), m.end());
+        out.emplace_back(n.interval_index, std::move(m));
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+/// Two one-way 4-cycles joined by a one-way bridge, and its reverse.
+Graph directed_pair(bool reversed) {
+    Graph g(8);
+    const auto arc = [&](uint32_t u, uint32_t v) {
+        if (reversed) std::swap(u, v);
+        g.add_directed_edge(u, v, 1.0f, 1.0f, EdgeType::Original);
+    };
+    for (uint32_t c = 0; c < 2; ++c)
+        for (uint32_t i = 0; i < 4; ++i) arc(c * 4 + i, c * 4 + (i + 1) % 4);
+    arc(3, 4);
+    return g;
+}
+}  // namespace
+
+TEST(MapperT09, NoiseOnlyStaysUnassignedWithNoFallbackGroup) {
+    const Graph g = make_path(6);
+    MapperConfig cfg;
+    cfg.num_intervals = 2;
+    cfg.overlap = 0.25f;
+    cfg.dbscan = {.epsilon = 0.0f, .min_points = 10};  // no cell can hold a core
+    const auto r = Mapper(cfg).compute(g, [](uint32_t n) { return static_cast<float>(n); });
+    EXPECT_TRUE(r.nodes.empty());
+    EXPECT_EQ(r.noise_points, (std::vector<uint32_t>{0, 1, 2, 3, 4, 5}));
+    EXPECT_EQ(r.unassigned, (std::vector<uint32_t>{0, 1, 2, 3, 4, 5}));
+    EXPECT_EQ(r.reeb_graph.num_edges(), 0u);
+}
+
+TEST(MapperT09, AChangeOfUnitsInTheLensChangesNothing) {
+    const Graph g = directed_pair(false);
+    MapperConfig cfg;
+    cfg.num_intervals = 3;
+    cfg.overlap = 0.3f;
+    cfg.dbscan = {.epsilon = 0.0f, .min_points = 1};
+    const auto lens = [](uint32_t n) { return static_cast<float>((n * 5) % 8); };
+    const auto a = Mapper(cfg).compute(g, lens);
+    // Seconds to milliseconds, with an offset: an affine change of units.
+    const auto b = Mapper(cfg).compute(g, [&](uint32_t n) { return 1000.0f * lens(n) + 7.0f; });
+    ASSERT_FALSE(a.nodes.empty());
+    EXPECT_EQ(cells_of(a), cells_of(b));
+    EXPECT_EQ(a.unassigned, b.unassigned);
+    EXPECT_EQ(a.noise_points, b.noise_points);
+}
+
+TEST(MapperT09, ReversingEveryRelationChangesNothing) {
+    MapperConfig cfg;
+    cfg.num_intervals = 2;
+    cfg.overlap = 0.25f;
+    cfg.dbscan = {.epsilon = 0.0f, .min_points = 2};
+    const auto lens = [](uint32_t n) { return static_cast<float>(n / 4); };
+    const auto a = Mapper(cfg).compute(directed_pair(false), lens);
+    const auto b = Mapper(cfg).compute(directed_pair(true), lens);
+    ASSERT_FALSE(a.nodes.empty());
+    EXPECT_EQ(cells_of(a), cells_of(b));
+    EXPECT_EQ(a.noise_points, b.noise_points);
+}

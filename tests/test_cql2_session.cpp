@@ -1389,7 +1389,7 @@ TEST_F(Cql2Ring, CommunityResolutionIsAppliedAndReported) {
     EXPECT_TRUE(has(low, "\"resolution\":0.01,")) << low;
     EXPECT_NEAR(std::stod(low.substr(low.find("\"modularity\":") + 13)), 0.99, 1e-6) << low;  // 1 − γ
     EXPECT_TRUE(has(r.outcomes[0].json, "\"count\":1,")) << r.outcomes[0].json;
-    EXPECT_TRUE(has(r.outcomes[1].json, "\"seed\":42,\"resolution\":1,")) << r.outcomes[1].json;
+    EXPECT_TRUE(has(r.outcomes[1].json, "\"seed\":42,\"objective\":\"modularity\",\"projection\":\"symmetric_max\",\"resolution\":1,")) << r.outcomes[1].json;
     const auto n = [](const std::string& j) { return std::stoi(j.substr(j.find("\"count\":") + 8)); };
     EXPECT_GT(n(r.outcomes[2].json), n(r.outcomes[1].json));
     EXPECT_EQ(last(q.run("COMMUNITY resolution=0", false)).code, "RANGE");
@@ -1540,4 +1540,28 @@ TEST_F(Cql2Ring, NearestRerankApprovedReordersTheSameRowsByApprovedRelations) {
     const auto on_branch = witnessed(nearest);
     const auto on_base = witnessed("USE base; " + nearest);
     EXPECT_EQ(on_branch, on_base + 1) << src;
+}
+
+// ---- T09 through the session (STR-01) ---------------------------------------
+
+TEST_F(Cql2Ring, CommunityExportsTheObjectiveAndSaysWhenItIsUndefined) {
+    Session q(*s_, options());
+    auto r = ok(q, "COMMUNITY", false);
+    const std::string& all = last(r).json;
+    EXPECT_TRUE(has(all, "\"objective\":\"modularity\",\"projection\":\"symmetric_max\"")) << all;
+    EXPECT_TRUE(has(all, "\"end\":\"converged\",\"disconnected\":0,")) << all;
+    // Singletons on the 4-regular ring: −20·(4/80)² = −0.05.
+    const double mod = std::stod(all.substr(all.find("\"modularity\":") + 13));
+    EXPECT_NEAR(std::stod(all.substr(all.find("\"achieved_gain\":") + 16)), mod + 0.05, 1e-6) << all;
+    // Masking every odd row leaves the even rows with no relation between
+    // them (both ring steps are odd): m = 0, singletons, undefined modularity.
+    std::string script = "FORK evens FROM base; USE evens; ";
+    for (int i = 1; i < 20; i += 2) script += "EXCLUDE PASSAGE \"" + std::to_string(i) + "\"; ";
+    script += "COMMUNITY";
+    r = ok(q, script);
+    const std::string& evens = last(r).json;
+    EXPECT_TRUE(has(evens, "\"modularity\":null,\"achieved_gain\":null,\"count\":10,")) << evens;
+    EXPECT_TRUE(has(evens, "\"end\":\"no_relations\"")) << evens;
+    EXPECT_TRUE(has(evens, "NO_RELATIONS: ")) << evens;
+    expect_contract(jsons(r));
 }

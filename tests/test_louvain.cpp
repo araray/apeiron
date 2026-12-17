@@ -202,3 +202,95 @@ TEST(LouvainResolution, LowMergesHighSplitsAndTheScoreUsesGamma) {
     const auto high = louvain(g, cfg);
     EXPECT_GT(high.num_communities, 2u);
 }
+
+// ---- T09 (STR-01): reversed orientation, isolated rows, m = 0 ---------------
+
+namespace {
+/// Two one-way 4-cycles joined by a one-way bridge, optionally reversed.
+Graph directed_cycles(bool reversed) {
+    Graph g(8);
+    const auto arc = [&](uint32_t u, uint32_t v) {
+        if (reversed) std::swap(u, v);
+        g.add_directed_edge(u, v, 1.0f, 1.0f, EdgeType::Original);
+    };
+    for (uint32_t c = 0; c < 2; ++c)
+        for (uint32_t i = 0; i < 4; ++i) arc(c * 4 + i, c * 4 + (i + 1) % 4);
+    arc(3, 4);
+    return g;
+}
+}  // namespace
+
+TEST(LouvainT09, ReversingEveryRelationGivesTheSamePartition) {
+    LouvainConfig cfg;
+    cfg.seed = 3;
+    const auto a = louvain(directed_cycles(false), cfg);
+    const auto b = louvain(directed_cycles(true), cfg);
+    EXPECT_EQ(a.community_ids, b.community_ids);
+    EXPECT_FLOAT_EQ(a.modularity, b.modularity);
+    // The symmetric projection of a one-way relation is the undirected one.
+    Graph u(8);
+    for (uint32_t c = 0; c < 2; ++c)
+        for (uint32_t i = 0; i < 4; ++i) u.add_edge(c * 4 + i, c * 4 + (i + 1) % 4);
+    u.add_edge(3, 4);
+    const auto c = louvain(u, cfg);
+    EXPECT_EQ(a.community_ids, c.community_ids);
+    EXPECT_FLOAT_EQ(a.modularity, c.modularity);
+    EXPECT_EQ(a.num_communities, 2u);
+    // m = 9: Q = 2·(4/9 − (9/18)²).
+    EXPECT_NEAR(a.modularity, 2.0 * (4.0 / 9.0 - 0.25), 1e-6);
+}
+
+TEST(LouvainT09, AsymmetricWeightsTakeTheLargerDirection) {
+    Graph g(2);
+    g.add_directed_edge(0, 1, 2.0f, 1.0f, EdgeType::Original);
+    g.add_directed_edge(1, 0, 5.0f, 1.0f, EdgeType::Original);
+    Graph h(2);
+    h.add_edge(0, 1, 5.0f);
+    const auto a = louvain(g, {});
+    const auto b = louvain(h, {});
+    EXPECT_EQ(a.community_ids, b.community_ids);
+    EXPECT_FLOAT_EQ(a.modularity, b.modularity);
+    EXPECT_FLOAT_EQ(a.singleton_modularity, b.singleton_modularity);
+}
+
+TEST(LouvainT09, IsolatedRowsAreSingletonsAndNoRelationsIsUndefined) {
+    Graph g(8);  // two triangles and two isolated rows
+    for (uint32_t c = 0; c < 2; ++c)
+        for (uint32_t i = 0; i < 3; ++i) g.add_edge(c * 3 + i, c * 3 + (i + 1) % 3);
+    const auto r = louvain(g, {});
+    EXPECT_TRUE(r.defined);
+    EXPECT_EQ(r.num_communities, 4u);
+    EXPECT_NE(r.community_ids[6], r.community_ids[7]);
+    for (uint32_t i = 0; i < 6; ++i) {
+        EXPECT_NE(r.community_ids[i], r.community_ids[6]);
+        EXPECT_NE(r.community_ids[i], r.community_ids[7]);
+    }
+    EXPECT_NEAR(r.modularity, 0.5, 1e-6);          // 2·(3/6 − (6/12)²)
+    EXPECT_NEAR(r.singleton_modularity, -1.0 / 6, 1e-6);  // −6·(2/12)²
+    EXPECT_EQ(r.end, LouvainEnd::Converged);
+    const auto none = louvain(Graph(5), {});
+    EXPECT_FALSE(none.defined);
+    EXPECT_EQ(none.end, LouvainEnd::NoRelations);
+    EXPECT_EQ(none.num_communities, 5u);
+    EXPECT_FALSE(louvain(Graph(0), {}).defined);
+    EXPECT_FALSE(louvain(Graph(1), {}).defined);
+}
+
+TEST(LouvainT09, ALevelCapIsReported) {
+    LouvainConfig cfg;
+    cfg.max_iterations = 0;
+    const auto r = louvain(bridged_cliques(), cfg);
+    EXPECT_EQ(r.end, LouvainEnd::LevelCap);
+    EXPECT_NEAR(r.modularity, r.singleton_modularity, 1e-6);  // nothing moved
+}
+
+TEST(LouvainT09, OneRowWithALoopIsOneCommunityWithQOneMinusGamma) {
+    Graph g(1);
+    g.add_edge(0, 0, 2.0f);
+    LouvainConfig cfg;
+    cfg.resolution = 0.5;
+    const auto r = louvain(g, cfg);
+    EXPECT_TRUE(r.defined);
+    EXPECT_EQ(r.num_communities, 1u);
+    EXPECT_NEAR(r.modularity, 0.5, 1e-6);
+}
