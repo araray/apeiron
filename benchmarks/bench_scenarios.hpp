@@ -110,6 +110,27 @@ struct RenderParams {
     uint64_t seed = 5;
 };
 
+/// Frame scenario (spec UX-02): input-to-paint over the complete path, not
+/// rasterization alone. Each input is timed from the input to the frame's
+/// last byte written: navigation inputs (select the next node: no layout
+/// work) and edit inputs (publish a graph with one more edge: the view
+/// takes the new graph and lays it out again). Each is split into input or
+/// layout (publishing is a pointer swap inside set_graph, which lays out),
+/// raster (draw and UTF-8 encode) and write (the frame written to
+/// /dev/null, standing in for the terminal).
+struct FrameParams {
+    uint32_t nodes = 10'000;
+    uint32_t edges = 50'000;
+    uint32_t chars_w = 120;
+    uint32_t chars_h = 40;
+    uint32_t navigations = 200;     ///< Navigation inputs (timed)
+    uint32_t edits = 5;             ///< Edit inputs (timed; each lays out again)
+    uint32_t time_budget_s = 60;    ///< Stop early after this long
+    uint64_t seed = 5;
+};
+
+[[nodiscard]] std::vector<ScenarioReport> run_frames(const FrameParams& p);
+
 /// Force-layout scenario (§9.3 rows 1-3): ms/iteration on three
 /// configurations — exact O(N²) at 1K nodes and Barnes-Hut at 10K/50K.
 /// The Barnes-Hut rows drive the EXISTING ForceLayout's core approximation

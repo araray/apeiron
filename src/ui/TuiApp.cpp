@@ -358,6 +358,25 @@ void TuiApp::set_graph(const core::Graph &graph) {
   relayout();
 }
 
+void TuiApp::update_graph(const core::Graph &graph) {
+  impl_->graph = &graph;
+  if (impl_->selected != UINT32_MAX && impl_->selected >= graph.num_nodes())
+    impl_->selected = UINT32_MAX;
+  if (impl_->layout.positions().empty() || graph.num_nodes() == 0) {
+    impl_->layout_dirty = true;
+    relayout();
+    return;
+  }
+  auto params = impl_->layout_params;
+  params.width = 200.0f;
+  params.height = 200.0f;
+  impl_->layout.set_params(params);
+  const float start = std::sqrt(params.width * params.width + params.height * params.height) / 10.0f;
+  impl_->layout.relax(graph, std::max(1u, params.iterations / 5),
+                      (params.initial_temp > 0.0f ? params.initial_temp : start) / 10.0f);
+  impl_->layout_dirty = false;
+}
+
 void TuiApp::set_communities(std::vector<uint32_t> communities) {
   impl_->communities = std::move(communities);
 }

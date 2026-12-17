@@ -198,6 +198,12 @@ public:
     /// Set the graph to visualize. Triggers layout recomputation.
     void set_graph(const core::Graph& graph);
 
+    /// Publish an edited version of the shown graph (rows added or relations
+    /// changed): the selection stays and the layout relaxes from the current
+    /// positions, a fifth of the iterations from a tenth of the starting
+    /// temperature, rather than starting over (spec UX-02).
+    void update_graph(const core::Graph& graph);
+
     /// Set community/cluster IDs per node (for coloring).
     /// Vector must have size == graph.num_nodes().
     void set_communities(std::vector<uint32_t> communities);

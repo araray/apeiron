@@ -125,6 +125,14 @@ public:
     /// Call this before step() for incremental iteration.
     void init(const core::Graph& graph);
 
+    /// Lay out an edited graph from the current positions (spec UX-02: an
+    /// edit must not cost a full layout, nor move the whole picture). Nodes
+    /// keep their positions by index; a new node starts at the centroid of
+    /// its placed neighbours (random when it has none); then `iterations`
+    /// steps cool linearly from `initial_temp`. Without current positions
+    /// this is compute().
+    void relax(const core::Graph& graph, uint32_t iterations, float initial_temp);
+
     /// Run a single iteration of the force simulation.
     /// Returns the current temperature (cooling progress indicator).
     /// Call init() first, then call step() repeatedly.

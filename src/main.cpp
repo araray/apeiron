@@ -5105,11 +5105,11 @@ apeiron::ui::ExitMode run_tui_dashboard(
         // (read-only sessions get the executor's pinned DML refusal).
         const auto result = executor.run("LOAD \"" + path + "\"");
         if (result.success) {
-          // load_file re-indexed the session in place: rebind and
-          // relayout so the dashboard shows the added nodes.
-          app.set_graph(graph);
+          // load_file re-indexed the session in place: publish the edited
+          // graph; the layout relaxes from the current positions and the
+          // added nodes start beside their neighbours (UX-02).
+          app.update_graph(graph);
           app.set_communities(communities);
-          app.relayout();
         }
         return result.format();
       }

@@ -27,6 +27,36 @@ void ForceLayout::compute(const core::Graph &graph) {
   step_n(params_.iterations);
 }
 
+// ---- Warm start --------------------------------------------------------------
+
+void ForceLayout::relax(const core::Graph &graph, uint32_t iterations, float initial_temp) {
+  const uint32_t n = graph.num_nodes();
+  if (pos_.empty() || n == 0) {
+    compute(graph);
+    return;
+  }
+  std::vector<NodePos> kept = std::move(pos_);
+  const uint32_t placed = static_cast<uint32_t>(std::min<std::size_t>(kept.size(), n));
+  init(graph);  // k, temperature and a seeded random fallback for new nodes
+  for (uint32_t i = 0; i < placed; ++i) pos_[i] = kept[i];
+  for (uint32_t i = placed; i < n; ++i) {
+    float sx = 0.0f, sy = 0.0f;
+    uint32_t c = 0;
+    for (const auto &e : graph.neighbors(i)) {
+      if (e.target < placed) {
+        sx += pos_[e.target].x;
+        sy += pos_[e.target].y;
+        ++c;
+      }
+    }
+    if (c > 0) pos_[i] = {sx / static_cast<float>(c), sy / static_cast<float>(c)};
+  }
+  temp_ = std::max(initial_temp, params_.min_temp);
+  cool_rate_ = (temp_ - params_.min_temp) / static_cast<float>(std::max(iterations, 1u));
+  iteration_ = 0;
+  step_n(iterations);
+}
+
 // ---- Initialization --------------------------------------------------------
 
 void ForceLayout::init(const core::Graph &graph) {

@@ -573,6 +573,142 @@ std::vector<ScenarioReport> run_render(const RenderParams& p) {
     return {row};
 }
 
+// ---- Scenario: input-to-paint frames (UX-02) ---------------------------------
+
+namespace {
+
+/// Percentile by nearest rank over a copy.
+double percentile_ms(std::vector<double> v, double q) {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    const auto rank = static_cast<std::size_t>(std::ceil(q * static_cast<double>(v.size())));
+    return v[std::min(v.size(), std::max<std::size_t>(rank, 1)) - 1];
+}
+
+double mean_ms(const std::vector<double>& v) {
+    if (v.empty()) return 0.0;
+    double s = 0.0;
+    for (const double x : v) s += x;
+    return s / static_cast<double>(v.size());
+}
+
+std::string plain_ms(double ms) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.2f", ms);
+    return buf;
+}
+
+}  // namespace
+
+std::vector<ScenarioReport> run_frames(const FrameParams& p) {
+    const std::string size = std::to_string(p.chars_w) + "x" + std::to_string(p.chars_h) + " cells, N=" +
+                             human_count(p.nodes);
+    ScenarioReport nav, edit, cold;
+    nav.scenario = edit.scenario = cold.scenario = "frame";
+    nav.label = "navigate, " + size;
+    edit.label = "edit, " + size;
+    cold.label = "relayout, " + size;
+#ifdef APEIRON_HAS_TUI
+    try {
+        auto graph = make_benchmark_graph(p.nodes, p.edges, p.seed);
+#ifdef _WIN32
+        const std::unique_ptr<std::FILE, int (*)(std::FILE*)> sink(std::fopen("NUL", "wb"), &std::fclose);
+#else
+        const std::unique_ptr<std::FILE, int (*)(std::FILE*)> sink(std::fopen("/dev/null", "wb"), &std::fclose);
+#endif
+        if (!sink) throw std::runtime_error("cannot open the null device");
+        const auto write_frame = [&](const std::string& frame) {
+            std::fwrite(frame.data(), 1, frame.size(), sink.get());
+            std::fflush(sink.get());
+        };
+        const auto ms_since = [](Clock::time_point t) {
+            return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
+        };
+
+        ui::TuiApp app;
+        ui::ForceLayoutParams layout;
+        layout.barnes_hut_theta = 0.5f;
+        app.set_layout_params(layout);
+        app.set_graph(graph);
+        write_frame(app.render_frame(p.chars_w, p.chars_h));  // first paint, not timed
+
+        const auto deadline = Clock::now() + std::chrono::seconds(p.time_budget_s);
+        // Navigation: the selection moves; nothing is laid out again.
+        std::vector<double> total, input, raster, write;
+        const auto t_nav = Clock::now();
+        for (uint32_t i = 0; i < p.navigations && Clock::now() < deadline; ++i) {
+            const auto t0 = Clock::now();
+            app.select_node(i % p.nodes);
+            const auto t1 = Clock::now();
+            const std::string frame = app.render_frame(p.chars_w, p.chars_h);
+            const auto t2 = Clock::now();
+            write_frame(frame);
+            input.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+            raster.push_back(std::chrono::duration<double, std::milli>(t2 - t1).count());
+            write.push_back(ms_since(t2));
+            total.push_back(ms_since(t0));
+        }
+        nav.seconds = elapsed_s(t_nav);
+        nav.metrics.push_back({"inputs", std::to_string(total.size())});
+        nav.metrics.push_back({"p50-ms", plain_ms(percentile_ms(total, 0.50))});
+        nav.metrics.push_back({"p95-ms", plain_ms(percentile_ms(total, 0.95))});
+        nav.metrics.push_back({"max-ms", plain_ms(percentile_ms(total, 1.0))});
+        nav.metrics.push_back({"input-ms", plain_ms(mean_ms(input))});
+        nav.metrics.push_back({"raster-ms", plain_ms(mean_ms(raster))});
+        nav.metrics.push_back({"write-ms", plain_ms(mean_ms(write))});
+        nav.metrics.push_back({"60fps-target",
+                               !total.empty() && percentile_ms(total, 0.95) <= 1000.0 / 60.0 ? "met" : "NOT met"});
+
+        // An edit (one more edge) published to the view: warm, the layout
+        // relaxing from the current positions (update_graph); and cold, a
+        // full layout from scratch (set_graph), for comparison.
+        std::mt19937_64 rng(p.seed + 1);
+        const auto edits = [&](ScenarioReport& row, bool warm) {
+            std::vector<double> etotal, lay, eraster, ewrite;
+            const auto t_edit = Clock::now();
+            for (uint32_t i = 0; i < p.edits && Clock::now() < deadline; ++i) {
+                const uint32_t u = static_cast<uint32_t>(rng() % p.nodes);
+                const uint32_t v = (u + 1 + static_cast<uint32_t>(rng() % (p.nodes - 1))) % p.nodes;
+                graph.add_edge(u, v);
+                // Publishing is a pointer swap; the call lays out before it
+                // returns.
+                const auto t0 = Clock::now();
+                if (warm) app.update_graph(graph);
+                else app.set_graph(graph);
+                const auto t2 = Clock::now();
+                const std::string frame = app.render_frame(p.chars_w, p.chars_h);
+                const auto t3 = Clock::now();
+                write_frame(frame);
+                lay.push_back(std::chrono::duration<double, std::milli>(t2 - t0).count());
+                eraster.push_back(std::chrono::duration<double, std::milli>(t3 - t2).count());
+                ewrite.push_back(ms_since(t3));
+                etotal.push_back(ms_since(t0));
+            }
+            row.seconds = elapsed_s(t_edit);
+            row.metrics.push_back({"inputs", std::to_string(etotal.size())});
+            row.metrics.push_back({"p50-ms", plain_ms(percentile_ms(etotal, 0.50))});
+            row.metrics.push_back({"p95-ms", plain_ms(percentile_ms(etotal, 0.95))});
+            row.metrics.push_back({"max-ms", plain_ms(percentile_ms(etotal, 1.0))});
+            row.metrics.push_back({"layout-ms", plain_ms(mean_ms(lay))});
+            row.metrics.push_back({"raster-ms", plain_ms(mean_ms(eraster))});
+            row.metrics.push_back({"write-ms", plain_ms(mean_ms(ewrite))});
+            if (etotal.empty()) throw std::runtime_error("the time budget ran out before any edit");
+        };
+        edits(edit, true);
+        edits(cold, false);
+        if (total.empty()) throw std::runtime_error("the time budget ran out before any input");
+    } catch (const std::exception& e) {
+        nav.ok = edit.ok = cold.ok = false;
+        nav.error = edit.error = cold.error = e.what();
+    }
+#else
+    (void)p;
+    nav.ok = edit.ok = cold.ok = false;
+    nav.error = edit.error = cold.error = "skipped: this binary was built without TUI (APEIRON_BUILD_TUI=OFF)";
+#endif
+    return {nav, edit, cold};
+}
+
 // ---- Scenario: force layout (§9.3 rows 1-3) --------------------------------
 //
 // One measured row: `iterations` timed ForceLayout steps after a two-step

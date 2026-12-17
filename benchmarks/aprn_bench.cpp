@@ -32,6 +32,7 @@
 // loopback's viz-side drain thread.
 // ============================================================================
 
+#include "apeiron/core/Workers.hpp"
 #include "benchmarks/bench_scenarios.hpp"
 
 #include "apeiron/core/SimdVec.hpp"
@@ -107,6 +108,20 @@ std::vector<ScenarioReport> render_quick() {
 
 std::vector<ScenarioReport> render_full() {
     return apeiron::bench::run_render({});
+}
+
+std::vector<ScenarioReport> frame_quick() {
+    apeiron::bench::FrameParams p;
+    p.nodes = 2'000;
+    p.edges = 10'000;
+    p.navigations = 50;
+    p.edits = 3;
+    p.time_budget_s = 20;
+    return apeiron::bench::run_frames(p);
+}
+
+std::vector<ScenarioReport> frame_full() {
+    return apeiron::bench::run_frames({});
 }
 
 std::vector<ScenarioReport> layout_quick() {
@@ -332,10 +347,8 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    const unsigned hw = std::thread::hardware_concurrency();
-    const uint32_t threads_note =
-        threads_flag.value_or(hw == 0 ? 1u
-                                      : std::min<uint32_t>(16, static_cast<uint32_t>(hw)));
+    // ARC-02: an automatic thread count is the engine's worker limit.
+    const uint32_t threads_note = threads_flag.value_or(apeiron::core::worker_limit());
 
     using SlotFn = std::vector<ScenarioReport> (*)();
     struct Slot {
@@ -352,6 +365,7 @@ int main(int argc, char* argv[]) {
         {"ingest", ingest_quick, ingest_full, false},
         {"ch", ch_quick, nullptr, false},  // full pass wired below
         {"render", render_quick, render_full, false},
+        {"frame", frame_quick, frame_full, false},
         {"layout", layout_quick, layout_full, false},
         {"louvain", louvain_quick, louvain_full, false},
         {"snapshot", snapshot_quick, snapshot_full, false},
