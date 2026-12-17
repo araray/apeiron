@@ -149,7 +149,10 @@ The signals recorded now:
   - in the `lexical` stage, what BM25 `retrieved`;
   - in the `result` stage, what was `returned` and what `k` `cut`.
 - `aprn_pinned_bytes`, a gauge by `owner` (`pinned_view`): the estimated bytes of pinned read views still alive, including old ones a slow consumer still holds.
-- `aprn_projection_build_seconds`, a histogram by `recipe`: link-scoring projections `evidence` or `all_relations` (with `_excluding` when passages or relations are excluded), and the legacy engine's `legacy_evidence` or `legacy_all_relations`.
+- `aprn_projection_build_seconds`, a histogram by `recipe`:
+  - link-scoring projections `evidence` or `all_relations` (with `_excluding` when passages or relations are excluded);
+  - the legacy engine's `legacy_evidence` or `legacy_all_relations`;
+  - a session's k-NN graph, as `knn_load` from a valid sidecar or `knn_derive` from the index. Their ratio shows whether the sidecar is saving work.
 - `aprn_publish_total`, a counter by `outcome` for every collection publication:
   - `confirmed`;
   - `uncertain`, when the commit may not have reached the disk;
@@ -177,6 +180,12 @@ A trace is a tree of spans, one JSON line per span as it ends, carrying the same
 The stages:
 
 - an ingest run, `ingest`, is the root of `extraction` (chunking, with the chunk count), `embedding` and `graph_build` (index and neighbour graph);
+- opening an arena session, `open`, is the root of:
+  - `mapping` (the file's bytes);
+  - `validation` for edge-store verification (`withheld` when it fails) and for hashing the file into the projection sidecar key, often most of a sidecar open;
+  - `graph_build`, the sidecar load, whose status is the cache state (`hit`, `missing`, `stale` or `invalid`).
+
+  A read-only session derives a missing k-NN graph later, under the first statement that needs it, as a `graph_build` span with its row count;
 - a query statement, `statement`, follows the dialect 2 script's `validation` and holds the steps it ran:
   - `index_search` (dense or lexical, with the candidate count);
   - `filtering` (retrieved, masked, kept);
