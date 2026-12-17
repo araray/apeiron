@@ -352,3 +352,78 @@ TEST_F(ShadowArena, TheCliWritesANewFileAndATable) {
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
+
+TEST(ShadowMetrics, TheExpansionRule) {
+    EXPECT_FALSE(shadow::expansion_verdict(10, 10, 0.1, 0.0).has_value());
+    EXPECT_FALSE(shadow::expansion_verdict(12, 10, 0.1, std::nullopt).has_value()) << "nDCG unmeasured";
+    EXPECT_EQ(*shadow::expansion_verdict(9, 10, 0.5, 0.5), "9 task(s) measured both E and F; 10 are needed");
+    EXPECT_EQ(*shadow::expansion_verdict(0, 0, 0.5, 0.5), "0 task(s) measured both E and F; 1 are needed");
+    EXPECT_EQ(*shadow::expansion_verdict(10, 10, 0.0, 0.5), "E's evidence recall does not exceed the cost-matched F's");
+    EXPECT_EQ(*shadow::expansion_verdict(10, 10, std::nullopt, 0.5), "E's evidence recall does not exceed the cost-matched F's");
+    EXPECT_EQ(*shadow::expansion_verdict(10, 10, 0.2, -0.01), "E's nDCG is below the cost-matched F's");
+}
+
+TEST(ShadowMetrics, OnlyAValidatedSummaryOptsIntoExpansion) {
+    const std::string corpus = "corpus:" + std::string(64, 'c'), projection = "projection:" + std::string(64, 'p');
+    const auto summary = [&](bool validated, const std::string& extra = "") {
+        return R"({"schema":"aprn.shadow/1","kind":"summary","corpus":")" + corpus + R"(","projection":")" + projection +
+               R"(","profile":{"k":10,"hops":1,"additions":40,"mode":"hybrid"},"expansion":{"n":12,)" +
+               R"("evidence_recall_difference":0.25,"ndcg_difference":0.1,"validated":)" + (validated ? "true" : "false") +
+               R"(,"reason":)" + (validated ? "null" : R"("too few")") + "}" + extra + "}";
+    };
+    auto p = shadow::validated_expansion(summary(true));
+    ASSERT_TRUE(p.has_value()) << p.error();
+    EXPECT_EQ(p->corpus, corpus);
+    EXPECT_EQ(p->projection, projection);
+    EXPECT_EQ(p->hops, 1u);
+    EXPECT_EQ(p->additions, 40u);
+    EXPECT_EQ(p->tasks, 12u);
+    EXPECT_DOUBLE_EQ(p->recall_gain, 0.25);
+    p = shadow::validated_expansion(summary(false));
+    ASSERT_FALSE(p.has_value());
+    EXPECT_NE(p.error().find("too few"), std::string::npos) << p.error();
+    EXPECT_FALSE(shadow::validated_expansion("{").has_value());
+    EXPECT_FALSE(shadow::validated_expansion(R"({"schema":"aprn.shadow/1","kind":"arm"})").has_value());
+    EXPECT_FALSE(shadow::validated_expansion(R"({"schema":"aprn.shadow/1","kind":"summary"})").has_value());
+}
+
+TEST_F(ShadowArena, TheSummaryValidatesExpansionByItsRule) {
+    shadow::Options o;
+    o.k = 2;
+    o.arms = {"E", "F"};
+    o.min_validation_tasks = 1000;
+    std::ostringstream out;
+    (void)shadow::run(*s_, {salt_task()}, o, out);
+    auto recs = lines(out.str());
+    auto s = recs.back();
+    EXPECT_EQ(s["corpus"].get<std::string>().rfind("corpus:", 0), 0u);
+    EXPECT_EQ(s["projection"].get<std::string>().rfind("projection:", 0), 0u);
+    EXPECT_EQ(s["profile"]["hops"], 2);
+    EXPECT_FALSE(s["expansion"]["validated"].get<bool>());
+    EXPECT_NE(s["expansion"]["reason"].get<std::string>().find("1 task(s) measured both E and F; 1000 are needed"),
+              std::string::npos);
+    EXPECT_FALSE(shadow::validated_expansion(recs.back().dump()).has_value());
+    // With the bar at one task, the verdict follows the measured differences.
+    o.min_validation_tasks = 1;
+    for (const auto& t : {salt_task(), [&] {
+                              auto u = salt_task();
+                              u.relevant = {{keys_[5], 3}};
+                              u.facets.clear();
+                              u.counter.clear();
+                              return u;
+                          }()}) {
+        std::ostringstream o2;
+        (void)shadow::run(*s_, {t}, o, o2);
+        const auto sum = lines(o2.str()).back();
+        const auto& e = sum["expansion"];
+        const double rd = e["evidence_recall_difference"].get<double>();
+        const bool want = rd > 0 && (e["ndcg_difference"].is_null() || e["ndcg_difference"].get<double>() >= 0);
+        EXPECT_EQ(e["validated"].get<bool>(), want) << sum.dump();
+        EXPECT_EQ(shadow::validated_expansion(sum.dump()).has_value(), want);
+    }
+    // Without both E and F nothing is validated.
+    o.arms = {"E"};
+    std::ostringstream o3;
+    (void)shadow::run(*s_, {salt_task()}, o, o3);
+    EXPECT_FALSE(lines(o3.str()).back()["expansion"]["validated"].get<bool>());
+}

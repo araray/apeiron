@@ -2,6 +2,7 @@
 #include "apeiron/Apeiron.hpp"
 #include "apeiron/mcp/McpServer.hpp"
 #include "apeiron/query/Cql2Session.hpp"
+#include "apeiron/query/Shadow.hpp"
 #include "apeiron/systems/Lineage.hpp"
 #include "apeiron/systems/Proposals.hpp"
 #include "apeiron/util/Json.hpp"
@@ -396,4 +397,68 @@ TEST_F(McpArena, TheCliServesOnStdio) {
     EXPECT_EQ(apeiron::test::run_aprn("mcp -f " + a + " --max-k 0 2>/dev/null").first, 2);
     EXPECT_EQ(apeiron::test::run_aprn("mcp -f /nonexistent.aprn < /dev/null 2>/dev/null").first, 3);
     EXPECT_EQ(apeiron::test::run_aprn("mcp -f " + a + " --forget nope < /dev/null 2>/dev/null").first, 3);
+    // An expansion profile that is missing, or not a validated summary, is a bad binding.
+    EXPECT_EQ(apeiron::test::run_aprn("mcp -f " + a + " --expansion-profile /nonexistent.jsonl < /dev/null").first, 3);
+    std::ofstream(dir.p / "shadow.jsonl") << R"({"schema":"aprn.shadow/1","kind":"summary","expansion":{"validated":false,"reason":"r"},"profile":{}})"
+                                          << "\n";
+    EXPECT_EQ(apeiron::test::run_aprn("mcp -f " + a + " --expansion-profile \"" + (dir.p / "shadow.jsonl").string() +
+                                      "\" < /dev/null")
+                  .first,
+              3);
+}
+
+TEST_F(McpArena, ExpansionOnlyOnAValidatedProfileForThisCorpus) {
+    // Without a profile, expand is refused and not offered.
+    {
+        mcp::Server srv(*s_, bindings());
+        const auto r = call(srv, "apeiron_search", {{"query", "salt"}, {"expand", true}});
+        EXPECT_TRUE(r["isError"].get<bool>());
+        EXPECT_NE(message(r).find("not validated"), std::string::npos) << message(r);
+        EXPECT_FALSE(call(srv, "apeiron_search", {{"query", "salt"}, {"expand", false}, {"profile", "lexical"}})["isError"]
+                         .get<bool>());
+        const auto tools = Json::parse(*srv.handle(R"({"jsonrpc":"2.0","id":1,"method":"tools/list"})"));
+        EXPECT_FALSE(tools["result"]["tools"][0]["inputSchema"]["properties"].contains("expand"));
+    }
+    query::cql2::Session q(*s_);
+    const auto ctx = Json::parse(q.run("STATS", false).outcomes.back().json)["context"];
+    query::shadow::ExpansionProfile p;
+    p.corpus = ctx["corpus"].get<std::string>();
+    p.projection = ctx["projection"].get<std::string>();
+    p.hops = 1;
+    p.additions = 4;
+    p.tasks = 12;
+    // Another corpus's profile is a bad binding.
+    {
+        auto b = bindings();
+        b.expansion = p;
+        b.expansion->corpus = "corpus:" + std::string(64, '0');
+        mcp::Server srv(*s_, b);
+        ASSERT_TRUE(srv.setup_error().has_value());
+        EXPECT_NE(srv.setup_error()->find("validated on corpus:0000"), std::string::npos) << *srv.setup_error();
+        b.expansion = p;
+        b.expansion->projection = "projection:" + std::string(64, '0');
+        mcp::Server other(*s_, b);
+        EXPECT_TRUE(other.setup_error().has_value());
+    }
+    auto b = bindings();
+    b.expansion = p;
+    b.forget = {key_of(4)};
+    mcp::Server srv(*s_, b);
+    ASSERT_FALSE(srv.setup_error().has_value()) << *srv.setup_error();
+    const auto tools = Json::parse(*srv.handle(R"({"jsonrpc":"2.0","id":1,"method":"tools/list"})"));
+    const auto& expand = tools["result"]["tools"][0]["inputSchema"]["properties"]["expand"];
+    EXPECT_EQ(expand["type"], "boolean");
+    EXPECT_NE(expand["description"].get<std::string>().find("1 hops, at most 4 additions"), std::string::npos);
+    auto r = call(srv, "apeiron_search", {{"query", "salt water"}, {"expand", true}, {"profile", "lexical"}, {"k", 5}});
+    ASSERT_FALSE(r["isError"].get<bool>()) << r.dump();
+    bool explored = false;
+    for (const auto& t : r["structuredContent"]["trail"])
+        explored |= t.get<std::string>().find("expansion: 1 hops") != std::string::npos;
+    EXPECT_TRUE(explored) << r.dump();
+    EXPECT_EQ(r["structuredContent"].dump().find(key_of(4)), std::string::npos) << "the scope still binds";
+    for (const auto& row : r["structuredContent"]["result"]["rows"]) EXPECT_TRUE(row.contains("quoted_evidence"));
+    r = call(srv, "apeiron_search", {{"query", "salt"}, {"expand", true}, {"profile", "exact"}});
+    EXPECT_TRUE(r["isError"].get<bool>());
+    EXPECT_NE(message(r).find("expand works with profile hybrid, dense or lexical"), std::string::npos) << message(r);
+    EXPECT_TRUE(call(srv, "apeiron_search", {{"query", "salt"}, {"expand", "yes"}})["isError"].get<bool>());
 }
