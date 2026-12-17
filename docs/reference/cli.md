@@ -239,12 +239,14 @@ With `--json`, the result is one compact machine-readable object instead of the 
 ### Dialect 2
 
 ```text
-aprn cql -f ARENA --dialect 2 [--format text|json|jsonl] [--allow-partial] [--allow-degraded] [--output-dir DIR] [--map NAME=SRC[/TGT[/WEIGHTS]]]...
+aprn cql -f ARENA --dialect 2 [--format text|json|jsonl] [--allow-partial] [--allow-degraded] [--output-dir DIR] [--map NAME=SRC[/TGT[/WEIGHTS]]]... [--filter NAME=TERMS]...
          [--embed-cmd CMD] [--emodel NAME] [--graph NAME] (STATEMENT | --script FILE)
 aprn run -f ARENA --dialect 2 [--format jsonl|json|text] [options as above] --script FILE
 aprn cql --dialect 2 --check [--json | --format json|text] [--output-dir DIR] (STATEMENT | --script FILE)
 aprn cql --dialect 2 --registry
 ```
+
+`--filter NAME=TERMS` binds a [search filter](../CQL_USAGE.md#running-dialect-2) for `SEARCH filter=NAME`, for example `--filter study=tag:salt-study,-tag:draft`. A malformed filter exits 2.
 
 `--dialect 1` selects the language above explicitly; `--dialect 2` selects [CQL 2](../CQL_USAGE.md#dialect-2), and any other value exits 2. A dialect 2 statement is never retried as dialect 1.
 
@@ -334,14 +336,14 @@ Every dispatched statement, successful or failed, is appended to `<arena>.histor
 aprn mcp -f ARENA [--embed-cmd CMD] [--emodel NAME] [--graph NAME]
          [--scope EXPERIMENT.json] [--forget KEY]... [--experiments DIR]
          [--max-k N] [--max-tokens N] [--max-alternatives N] [--deadline-ms N]
-         [--expansion-profile SHADOW_RECORDS.jsonl] [--config FILE]
+         [--expansion-profile SHADOW_RECORDS.jsonl] [--filter NAME=TERMS]... [--config FILE]
 ```
 
 `aprn mcp` is the optional MCP surface (spec "Optional MCP surface", S4). It is a Model Context Protocol server speaking newline-delimited JSON-RPC 2.0 on standard input and output, with protocol versions 2025-06-18, 2025-03-26 and 2024-11-05. Standard output carries only protocol messages; diagnostics go to standard error. A host such as an agent framework starts it as a stdio server. It offers six read-only tools, each a dialect 2 statement on one [session](../CQL_USAGE.md#running-dialect-2):
 
 | Tool | Arguments | Runs |
 | --- | --- | --- |
-| `apeiron_search` | `query`, `k`, `profile` (hybrid, dense, lexical, exact), `expand` (only on a validated profile) | `SEARCH`, or `EXPLORE` with `expand`; each hit adds `quoted_evidence`, the passage text |
+| `apeiron_search` | `query`, `k`, `profile` (hybrid, dense, lexical, exact), `filter` (one of the host's `--filter` names), `expand` (only on a validated profile) | `SEARCH`, or `EXPLORE` with `expand`; each hit adds `quoted_evidence`, the passage text |
 | `apeiron_path` | `from`, `to` (passage IDs), `objective` (shortest, hops, widest, alternatives), `alternatives` | `PATHFIND` |
 | `apeiron_explain` | `result_id`, `item` | The item of an earlier result, with its trail, warnings, citations, witnesses, reasons and metric |
 | `apeiron_compare` | `left`, `right` (experiment IDs), `measures` (edges, communities, topology) | `RESTORE`, then `COMPARE` |
