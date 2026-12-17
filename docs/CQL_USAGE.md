@@ -447,7 +447,7 @@ value      = number | string | name | "TRUE" | "FALSE" | "NULL" ;
 | `PATHFIND node TO node` | `mode` (shortest, hops, widest, alternatives, flow), `view` (current, baseline), `iterations` (200, flow only), `alternatives` (3, alternatives only) |
 | `PREDICT` | `method` (ch3_l2_v1, ch3_l3_v1, ch2_l2_v1, common_neighbors, resource_allocation), `max` (100, may be 0), `threshold` (0), `universe` (global, local with `seed_node`, rerank with `pairs` = a named proposal result) |
 | `HOMOLOGY` | `space` (`vectors`, `graph_distance`, `flag`), `mode` (`exact`, `prefix`, `landmarks`), `max_dim` (1, 0–1), `sample`, `threshold` (0 is the zero grade; omitted is the full range), `seed` (42) |
-| `COMMUNITY` | `method` (louvain), `seed` (42); `resolution` not yet. `count` and the labels cover communities with a visible member: a masked row is cut off and its singleton is not counted |
+| `COMMUNITY` | `method` (louvain), `seed` (42), `resolution` (1, above 0: γ in Q = Σ σin/2m − γ(σtot/2m)², applied to every move and to the reported `modularity`; higher favours smaller communities). `count` and the labels cover communities with a visible member: a masked row is cut off and its singleton is not counted |
 | `MAPPER` | `lens` (degree, eccentricity, density, component), `intervals` (8), `overlap` (0.3, in [0,1)), `min_affinity` (0.5), `min_pts` (3) |
 | `CONSISTENCY` | `mode` (identity, metadata; coordinates not yet), `threshold` |
 | `STATS` | `scope` (available, graph) |
