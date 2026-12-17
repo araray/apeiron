@@ -90,7 +90,33 @@ struct Options {
     uint64_t reserve = 0;
     std::vector<std::string> arms;  ///< Empty: all
     std::string clock_override;     ///< Tests: a fixed envelope time
+    /// The expansion profile is validated (summary `expansion.validated`)
+    /// when at least this many tasks measured both E and F, E's mean
+    /// evidence recall exceeds F's, and E's mean nDCG is not below F's
+    /// where measured. Otherwise the default (no expansion) stands.
+    std::size_t min_validation_tasks = 10;
 };
+
+/// The validation rule: why expansion is not validated, or nullopt when it
+/// is. `n` tasks measured both E and F; the means are E - F.
+[[nodiscard]] std::optional<std::string> expansion_verdict(std::size_t n, std::size_t min_tasks,
+                                                           std::optional<double> recall_difference,
+                                                           std::optional<double> ndcg_difference);
+
+/// A host may opt into graph expansion only on a validated profile (S4):
+/// what a shadow summary validated, for the corpus and projection it ran on.
+struct ExpansionProfile {
+    std::string corpus;      ///< corpus:<hex> of the arena measured
+    std::string projection;  ///< projection:<hex> of the graph measured
+    uint64_t hops = 2;
+    uint64_t additions = 128;
+    std::size_t tasks = 0;
+    double recall_gain = 0;  ///< Mean E - F evidence recall
+};
+
+/// The profile a shadow summary record validates; the reason when it is not
+/// a summary, or does not validate expansion.
+[[nodiscard]] std::expected<ExpansionProfile, std::string> validated_expansion(std::string_view summary_line);
 
 struct Summary {
     std::size_t tasks = 0;

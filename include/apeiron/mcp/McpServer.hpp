@@ -33,6 +33,8 @@
 
 #pragma once
 
+#include "apeiron/query/Shadow.hpp"
+
 #include <cstdint>
 #include <deque>
 #include <filesystem>
@@ -71,6 +73,10 @@ struct Bindings {
     uint64_t deadline_ms = 0;       ///< Per call; 0: none
     std::size_t kept_results = 64;  ///< Results apeiron_explain can reach
     std::string clock_override;     ///< Tests: a fixed evaluation time
+    /// Graph expansion, opted into only on a profile a shadow run validated
+    /// for this corpus and projection (S4); none: apeiron_search refuses
+    /// `expand`.
+    std::optional<query::shadow::ExpansionProfile> expansion;
 };
 
 inline constexpr std::string_view kScopeBranch = "scope";

@@ -203,6 +203,7 @@ Summary run(ArenaSession& session, const std::vector<Task>& tasks, const Options
     // paired: arm -> task -> evidence recall, nDCG
     std::map<std::string, std::map<std::string, double>> paired_recall, paired_ndcg;
     std::size_t judgments = 0;
+    std::string corpus, projection;
 
     for (const auto& t : tasks) {
         ++sum.tasks;
@@ -327,6 +328,10 @@ Summary run(ArenaSession& session, const std::vector<Task>& tasks, const Options
             rec["shown"] = r.shown;
             rec["metrics"] = m;
             rec["context"] = r.envelope.value("context", Json::object());
+            if (corpus.empty() && r.ok && rec["context"].contains("corpus")) {
+                corpus = rec["context"]["corpus"].get<std::string>();
+                projection = rec["context"].value("projection", "");
+            }
             rec["warnings"] = r.envelope.value("warnings", Json::array());
             if (!r.ok) rec["error"] = r.envelope["result"];
             if (r.envelope.contains("withheld")) rec["withheld"] = r.envelope["withheld"];
@@ -371,11 +376,77 @@ Summary run(ArenaSession& session, const std::vector<Task>& tasks, const Options
         }
     }
     s["paired"] = pairs;
+    s["corpus"] = corpus.empty() ? Json(nullptr) : Json(corpus);
+    s["projection"] = projection.empty() ? Json(nullptr) : Json(projection);
+    s["profile"] = Json{{"k", o.k}, {"hops", o.hops}, {"additions", o.additions}, {"mode", "hybrid"}};
+    {
+        // S4: expansion only on a validated profile; Part 20: the default
+        // stays unchanged when the cost-matched comparison is inconclusive.
+        std::vector<double> recall, ndcg;
+        if (paired_recall.count("E") && paired_recall.count("F"))
+            for (const auto& [task, v] : paired_recall.at("E"))
+                if (const auto it = paired_recall.at("F").find(task); it != paired_recall.at("F").end())
+                    recall.push_back(v - it->second);
+        if (paired_ndcg.count("E") && paired_ndcg.count("F"))
+            for (const auto& [task, v] : paired_ndcg.at("E"))
+                if (const auto it = paired_ndcg.at("F").find(task); it != paired_ndcg.at("F").end())
+                    ndcg.push_back(v - it->second);
+        const auto rg = mean(recall), ng = mean(ndcg);
+        const std::string why = expansion_verdict(recall.size(), o.min_validation_tasks, rg, ng).value_or("");
+        s["expansion"] = Json{
+            {"rule", "validated when at least " + std::to_string(o.min_validation_tasks) +
+                         " tasks measured E and F, mean E - F evidence recall > 0, and mean E - F nDCG >= 0 where "
+                         "measured; otherwise the default (no expansion) stands"},
+            {"n", recall.size()},
+            {"evidence_recall_difference", opt(rg)},
+            {"ndcg_difference", opt(ng)},
+            {"validated", why.empty() && !corpus.empty()},
+            {"reason", why.empty() ? (corpus.empty() ? Json("no arm ran") : Json(nullptr)) : Json(why)}};
+    }
     s["unjudged"] = Json{{"judgments", judgments}, {"fraction", judgments ? Json(1.0) : Json(nullptr)},
                          {"fields", Json::array({"answer_accuracy", "supported_claim_precision", "appropriate_abstention"})}};
     sum.json = s.dump();
     out << sum.json << "\n";
     return sum;
+}
+
+std::optional<std::string> expansion_verdict(std::size_t n, std::size_t min_tasks, std::optional<double> recall_difference,
+                                             std::optional<double> ndcg_difference) {
+    if (n == 0 || n < min_tasks)
+        return std::to_string(n) + " task(s) measured both E and F; " + std::to_string(std::max<std::size_t>(min_tasks, 1)) +
+               " are needed";
+    if (!recall_difference || !(*recall_difference > 0)) return "E's evidence recall does not exceed the cost-matched F's";
+    if (ndcg_difference && *ndcg_difference < 0) return "E's nDCG is below the cost-matched F's";
+    return std::nullopt;
+}
+
+std::expected<ExpansionProfile, std::string> validated_expansion(std::string_view summary_line) {
+    Json s;
+    try {
+        s = Json::parse(summary_line);
+    } catch (const std::exception& e) {
+        return std::unexpected(std::string("not JSON: ") + e.what());
+    }
+    if (!s.is_object() || s.value("schema", "") != std::string(kShadowSchema) || s.value("kind", "") != "summary")
+        return std::unexpected("not an aprn.shadow/1 summary record");
+    if (!s.contains("expansion") || !s["expansion"].is_object() || !s.contains("profile"))
+        return std::unexpected("the summary has no expansion validation");
+    const auto& e = s["expansion"];
+    if (!e.value("validated", false))
+        return std::unexpected("the shadow run did not validate expansion: " +
+                               (e.contains("reason") && e["reason"].is_string() ? e["reason"].get<std::string>()
+                                                                                : std::string("no reason given")));
+    if (!s["corpus"].is_string() || !s["projection"].is_string())
+        return std::unexpected("the summary names no corpus or projection");
+    ExpansionProfile p;
+    p.corpus = s["corpus"].get<std::string>();
+    p.projection = s["projection"].get<std::string>();
+    p.hops = s["profile"].value("hops", uint64_t{2});
+    p.additions = s["profile"].value("additions", uint64_t{128});
+    p.tasks = e.value("n", std::size_t{0});
+    p.recall_gain = e.value("evidence_recall_difference", 0.0);
+    if (p.hops > 8 || p.additions > 100000) return std::unexpected("the profile's hops or additions are out of range");
+    return p;
 }
 
 }  // namespace apeiron::query::shadow

@@ -5590,10 +5590,12 @@ int cmd_mcp(int argc, char *argv[], const std::string &config_path) {
   std::string arena_path, embed_cmd, embed_model, graph_name;
   apeiron::mcp::Bindings b;
   bool deadline_set = false;
+  std::string expansion_profile;
   const auto usage = [] {
     std::cerr << "Usage: aprn mcp -f ARENA [--embed-cmd CMD] [--emodel NAME] [--graph NAME]\n"
                  "                [--scope EXPERIMENT.json] [--forget KEY]... [--experiments DIR]\n"
-                 "                [--max-k N] [--max-tokens N] [--max-alternatives N] [--deadline-ms N]\n";
+                 "                [--max-k N] [--max-tokens N] [--max-alternatives N] [--deadline-ms N]\n"
+                 "                [--expansion-profile SHADOW_RECORDS.jsonl]\n";
     return 2;
   };
   try {
@@ -5623,6 +5625,7 @@ int cmd_mcp(int argc, char *argv[], const std::string &config_path) {
       else if (arg == "--max-tokens") b.max_tokens = count(1, 10000000);
       else if (arg == "--max-alternatives") b.max_alternatives = count(1, 64);
       else if (arg == "--deadline-ms") { b.deadline_ms = count(0, UINT32_MAX); deadline_set = true; }
+      else if (arg == "--expansion-profile") expansion_profile = value();
       else if (arg == "--config") ++i;
       else throw std::invalid_argument("unknown option " + arg);
     }
@@ -5634,6 +5637,23 @@ int cmd_mcp(int argc, char *argv[], const std::string &config_path) {
   if (b.experiments && !std::filesystem::is_directory(*b.experiments)) {
     std::cerr << "Error: --experiments " << b.experiments->string() << " is not a directory\n";
     return 2;
+  }
+  if (!expansion_profile.empty()) {
+    // The last record of a shadow run is its summary.
+    std::ifstream in(expansion_profile);
+    std::string line, last;
+    while (std::getline(in, line))
+      if (line.find_first_not_of(" \t\r") != std::string::npos) last = line;
+    if (!in.eof() || last.empty()) {
+      std::cerr << "Error: cannot read a shadow summary from " << expansion_profile << "\n";
+      return 3;
+    }
+    auto p = apeiron::query::shadow::validated_expansion(last);
+    if (!p) {
+      std::cerr << "Error: --expansion-profile " << expansion_profile << ": " << p.error() << "\n";
+      return 3;
+    }
+    b.expansion = *p;
   }
   const auto cfg = load_config(config_path);
   if (!deadline_set) b.deadline_ms = static_cast<uint64_t>(std::max<int64_t>(0, cfg.get<int64_t>("query.deadline_ms", 0)));
@@ -5657,7 +5677,9 @@ int cmd_mcp(int argc, char *argv[], const std::string &config_path) {
   std::cerr << "aprn mcp: 6 read-only tools on " << arena_path << ", scope "
             << (b.scope_file ? b.scope_file->string() : std::string("a branch of the baseline"))
             << (b.forget.empty() ? "" : " with " + std::to_string(b.forget.size()) + " forgotten key(s)")
-            << "; max k " << b.max_k << ", max tokens " << b.max_tokens << "\n";
+            << "; max k " << b.max_k << ", max tokens " << b.max_tokens
+            << (b.expansion ? "; expansion validated (" + std::to_string(b.expansion->tasks) + " tasks)" : std::string())
+            << "\n";
   return server.serve(std::cin, std::cout);
 }
 
@@ -5671,7 +5693,8 @@ int cmd_shadow(int argc, char *argv[], const std::string &config_path) {
   const auto usage = [] {
     std::cerr << "Usage: aprn shadow -f ARENA --tasks TASKS.jsonl --out RECORDS.jsonl\n"
                  "                   [--arms C.lex,C,D,E,F,G,H] [-k N] [--hops N] [--additions N]\n"
-                 "                   [--budget N] [--reserve N] [--embed-cmd CMD] [--emodel NAME] [--graph NAME]\n";
+                 "                   [--budget N] [--reserve N] [--min-tasks N] [--embed-cmd CMD] [--emodel NAME]\n"
+                 "                   [--graph NAME]\n";
     return 2;
   };
   try {
@@ -5701,6 +5724,7 @@ int cmd_shadow(int argc, char *argv[], const std::string &config_path) {
       else if (arg == "--additions") o.additions = count(0, 100000);
       else if (arg == "--budget") o.budget = count(1, 10000000);
       else if (arg == "--reserve") o.reserve = count(0, 10000000);
+      else if (arg == "--min-tasks") o.min_validation_tasks = count(1, 1000000);
       else if (arg == "--arms") {
         std::stringstream in(value());
         for (std::string a; std::getline(in, a, ',');) {
@@ -5796,6 +5820,10 @@ int cmd_shadow(int argc, char *argv[], const std::string &config_path) {
     }
     std::cout << "\n";
   }
+  std::cout << "Expansion: " << (s["expansion"]["validated"].get<bool>()
+                                     ? std::string("validated for this corpus (pass the records to aprn mcp --expansion-profile)")
+                                     : "not validated: " + s["expansion"]["reason"].get<std::string>())
+            << "\n";
   std::cout << "Answer accuracy, supported-claim precision and abstention are unjudged: fill the records' judgments.\n";
   return sum.failed ? 1 : 0;
 }
