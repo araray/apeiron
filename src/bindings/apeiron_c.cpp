@@ -906,6 +906,28 @@ int aprn_cql2_run(aprn_cql2_t* cql2, const char* text, size_t text_len, int scri
     }
 }
 
+int aprn_cql2_bind_map(aprn_cql2_t* cql2, const char* name, const uint32_t* source, size_t count,
+                       const uint32_t* target, const float* weights) {
+    clear_error();
+    if (!cql2 || !cql2->cql || !name || !*name || !source || count == 0) {
+        set_error("NULL cql2 session, name or source, an empty name, or no coordinates");
+        return APRN_E_INVALID_INPUT;
+    }
+    try {
+        apeiron::systems::RestrictionSpec spec;
+        spec.kind = apeiron::systems::RestrictionSpec::Kind::Coordinates;
+        spec.source_indices.assign(source, source + count);
+        if (target) spec.target_indices.assign(target, target + count);
+        if (weights) spec.weights.assign(weights, weights + count);
+        std::lock_guard run_lock(cql2->run_mutex);
+        cql2->cql->bind_restriction_map(name, std::move(spec));
+        return APRN_OK;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return APRN_E_INTERNAL;
+    }
+}
+
 int aprn_cql2_set_limit(aprn_cql2_t* cql2, const char* name, uint64_t value) {
     clear_error();
     if (!cql2 || !cql2->cql || !name) {

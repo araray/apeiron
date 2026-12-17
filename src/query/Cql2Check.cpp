@@ -187,12 +187,10 @@ std::vector<StatementSpec> build_registry() {
     add("CONSISTENCY", "CONSISTENCY options [AS name]", "consistency", "compute",
         {enum_opt("mode",
                   {{"identity", true, "vectors with identity restriction maps"},
-                   {"coordinates", false, "coordinate restriction maps are not implemented yet"},
+                   {"coordinates", true, "vectors with a host-bound coordinate restriction map (maps=)"},
                    {"metadata", true, "metadata fields over Z2"}},
                   "identity", "stalks and maps"),
-         when(unsupported(typed_opt("maps", OptType::Text, "host-bound restriction maps by name"),
-                          "this host binds no restriction maps"),
-              "mode", {"coordinates"}),
+         when(typed_opt("maps", OptType::Text, "a host-bound restriction map by name"), "mode", {"coordinates"}),
          num_opt("threshold", 0, HUGE_VAL, "", "residual above which a relation is flagged")},
         "A residual report with units and coverage.");
     add("STATS", "STATS options [AS name]", "stats", "read",
@@ -657,6 +655,10 @@ std::optional<Diagnostic> validate(const Statement& s, Checked& out) {
                 return diag("TYPE", "validate", "edge is \"A-B\", two different rows", it->second.span, "\"A-B\"");
         }
     }
+    if (s.operation && s.operation->op == Op::Consistency && out.options.count("mode") &&
+        out.options.at("mode").text == "coordinates" && !out.options.count("maps"))
+        return diag("REQUIRED", "validate", "mode=coordinates needs maps=, a host-bound restriction map",
+                    out.options.at("mode").span, "maps=\"<name>\"");
     if (s.kind == Kind::Compare) {
         const auto& m = out.options.at("measures").list;
         const auto& values = spec.options[0].values;

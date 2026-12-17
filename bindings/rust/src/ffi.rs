@@ -338,6 +338,10 @@ extern "C" {
     /// Set a `[query]` limit by name for later submissions (0 is none).
     pub fn aprn_cql2_set_limit(cql2: *mut aprn_cql2_t, name: *const c_char, value: u64) -> c_int;
 
+    /// Bind a restriction map for `CONSISTENCY mode=coordinates maps=NAME`.
+    pub fn aprn_cql2_bind_map(cql2: *mut aprn_cql2_t, name: *const c_char, source: *const u32,
+                              count: usize, target: *const u32, weights: *const f32) -> c_int;
+
     /// Stop the running submission on this handle (any thread).
     pub fn aprn_cql2_cancel(cql2: *mut aprn_cql2_t);
 

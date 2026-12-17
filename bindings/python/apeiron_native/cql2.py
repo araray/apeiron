@@ -425,6 +425,25 @@ class Cql2Session:
         if status != 0:
             raise _fail("aprn_cql2_set_limit", name)
 
+    def bind_map(self, name: str, source, target=None, weights=None):
+        """Bind a restriction map for ``CONSISTENCY mode=coordinates
+        maps=NAME``: the stalk coordinates compared at each relation's
+        source endpoint, those at its target (default: the same) and their
+        weights (default: all 1; 0 drops a comparison)."""
+        self._check_open()
+        source = [int(i) for i in source]
+        n = len(source)
+        if n == 0 or (target is not None and len(target) != n) or (weights is not None and len(weights) != n):
+            raise ValueError("bind_map: source, target and weights need the same nonzero length")
+        u32 = ctypes.c_uint32 * n
+        src = u32(*source)
+        tgt = None if target is None else u32(*[int(i) for i in target])
+        wts = None if weights is None else (ctypes.c_float * n)(*[float(w) for w in weights])
+        with self._lock:
+            status = _lib().aprn_cql2_bind_map(self._handle, name.encode("utf-8"), src, n, tgt, wts)
+        if status != 0:
+            raise _fail("aprn_cql2_bind_map", name)
+
     def cancel(self):
         """Stop the running submission (any thread); later runs are not
         affected."""

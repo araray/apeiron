@@ -231,6 +231,10 @@ def _bind_prototypes(lib: ctypes.CDLL) -> None:
         lib.aprn_cql2_run.restype = ctypes.c_int
         lib.aprn_cql2_set_limit.argtypes = [ptr, ctypes.c_char_p, ctypes.c_uint64]
         lib.aprn_cql2_set_limit.restype = ctypes.c_int
+        lib.aprn_cql2_bind_map.argtypes = [ptr, ctypes.c_char_p, ctypes.POINTER(ctypes.c_uint32),
+                                           ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint32),
+                                           ctypes.POINTER(ctypes.c_float)]
+        lib.aprn_cql2_bind_map.restype = ctypes.c_int
         lib.aprn_cql2_cancel.argtypes = [ptr]
         lib.aprn_cql2_cancel.restype = None
         lib.aprn_cql2_result.argtypes = [ptr, ctypes.c_char_p]

@@ -109,6 +109,33 @@ impl Cql2Session {
         Ok(())
     }
 
+    /// Bind a restriction map for `CONSISTENCY mode=coordinates maps=NAME`:
+    /// the stalk coordinates compared at each relation's source endpoint,
+    /// those at its target (`None`: the same) and their weights (`None`:
+    /// all 1; 0 drops a comparison). An empty source is refused by the C
+    /// side; a target or weights of another length is a DimensionMismatch.
+    pub fn bind_map(&self, name: &str, source: &[u32], target: Option<&[u32]>,
+                    weights: Option<&[f32]>) -> Result<()> {
+        let c_name = CString::new(name)?;
+        let n = source.len();
+        // The C side reads `n` entries from each array: a shorter one would
+        // be read out of bounds.
+        for len in [target.map(<[u32]>::len), weights.map(<[f32]>::len)].into_iter().flatten() {
+            if len != n {
+                return Err(Error::DimensionMismatch { expected: n, provided: len });
+            }
+        }
+        let status = unsafe {
+            ffi::aprn_cql2_bind_map(self.handle, c_name.as_ptr(), source.as_ptr(), n,
+                                    target.map_or(std::ptr::null(), |t| t.as_ptr()),
+                                    weights.map_or(std::ptr::null(), |w| w.as_ptr()))
+        };
+        if status != 0 {
+            return Err(Error::last_api());
+        }
+        Ok(())
+    }
+
     /// Stop the running submission (from another thread).
     pub fn cancel(&self) {
         unsafe { ffi::aprn_cql2_cancel(self.handle) };

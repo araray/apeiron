@@ -3753,6 +3753,7 @@ int cmd_cql2(int argc, char *argv[], const std::string &config_path, bool run_cm
   bool allow_degraded = false;
   // aprn run: a script, JSON Lines by default (spec UX-01).
   std::string format = run_cmd ? "jsonl" : "text";
+  std::map<std::string, apeiron::systems::RestrictionSpec, std::less<>> restriction_maps;
   for (int i = 2; i < argc; ++i) {
     std::string arg = argv[i];
     if (arg == "--dialect" || arg == "--config") {
@@ -3784,6 +3785,62 @@ int cmd_cql2(int argc, char *argv[], const std::string &config_path, bool run_cm
       script_path = argv[++i];
     } else if (arg == "--output-dir" && i + 1 < argc) {
       output_dir = argv[++i];
+    } else if (arg == "--map" && i + 1 < argc) {
+      // NAME=SRC[/TGT[/WEIGHTS]], each a comma list: a restriction map for
+      // CONSISTENCY mode=coordinates maps=NAME (STR-03).
+      const std::string spec = argv[++i];
+      const auto eq = spec.find('=');
+      const auto bad = [&spec](const std::string& why) {
+        std::cerr << "Error: --map " << spec << ": " << why
+                  << " (NAME=0,1,2 or NAME=0,1/2,3 or NAME=0,1/2,3/1,0.5)\n";
+        return 2;
+      };
+      if (eq == std::string::npos || eq == 0) return bad("no NAME=");
+      std::vector<std::string> parts;
+      for (std::size_t at = eq + 1;;) {
+        const auto slash = spec.find('/', at);
+        parts.push_back(spec.substr(at, slash == std::string::npos ? std::string::npos : slash - at));
+        if (slash == std::string::npos) break;
+        at = slash + 1;
+      }
+      if (parts.size() > 3) return bad("more than three parts");
+      const auto list = [](const std::string& text, auto parse, auto& out) {
+        std::size_t at = 0;
+        while (at <= text.size()) {
+          const auto comma = text.find(',', at);
+          const std::string item = text.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+          if (item.empty()) return false;
+          char *end = nullptr;
+          errno = 0;
+          const auto v = parse(item.c_str(), &end);
+          if (errno != 0 || *end != '\0') return false;
+          out.push_back(v);
+          if (comma == std::string::npos) break;
+          at = comma + 1;
+        }
+        return !out.empty();
+      };
+      const auto as_index = [](const char *p, char **e) -> uint32_t {
+        if (*p == '-') { errno = ERANGE; *e = const_cast<char *>(p); return 0; }
+        const unsigned long long v = std::strtoull(p, e, 10);
+        if (v > UINT32_MAX) errno = ERANGE;
+        return static_cast<uint32_t>(v);
+      };
+      const auto as_weight = [](const char *p, char **e) -> float {
+        const float v = std::strtof(p, e);
+        if (!std::isfinite(v)) errno = ERANGE;
+        return v;
+      };
+      apeiron::systems::RestrictionSpec rs;
+      rs.kind = apeiron::systems::RestrictionSpec::Kind::Coordinates;
+      if (!list(parts[0], as_index, rs.source_indices)) return bad("the source coordinates are not a list of indices");
+      if (parts.size() > 1 && !list(parts[1], as_index, rs.target_indices))
+        return bad("the target coordinates are not a list of indices");
+      if (parts.size() > 2 && !list(parts[2], as_weight, rs.weights)) return bad("the weights are not finite numbers");
+      if ((!rs.target_indices.empty() && rs.target_indices.size() != rs.source_indices.size()) ||
+          (!rs.weights.empty() && rs.weights.size() != rs.source_indices.size()))
+        return bad("source, target and weights differ in length");
+      restriction_maps.insert_or_assign(spec.substr(0, eq), std::move(rs));
     } else if ((arg == "-f" || arg == "--file") && i + 1 < argc) {
       arena_path = argv[++i];
     } else if (arg.starts_with("--")) {
@@ -3863,6 +3920,7 @@ int cmd_cql2(int argc, char *argv[], const std::string &config_path, bool run_cm
     apeiron::core::InterruptScope interrupt;
     c2::SessionOptions so;
     so.limits = limits;
+    so.restriction_maps = restriction_maps;
     so.save_root = output_dir;
     so.stop = interrupt.token();
     so.deadline_ms = static_cast<uint64_t>(std::max<int64_t>(0, cfg.get<int64_t>("query.deadline_ms", 0)));

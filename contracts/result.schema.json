@@ -818,7 +818,8 @@
         "worst",
         "parity_classes",
         "parity_fields",
-        "skipped_fields"
+        "skipped_fields",
+        "coordinates"
       ],
       "properties": {
         "kind": {
@@ -982,6 +983,49 @@
             "type": "string",
             "minLength": 1
           }
+        },
+        "coordinates": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "map",
+                "source",
+                "target",
+                "weights"
+              ],
+              "properties": {
+                "map": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "source": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "target": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "weights": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  }
+                }
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     },

@@ -111,6 +111,10 @@ def semantics(record):
         assert comp["without_inconsistency"] is None or comp["without_inconsistency"] <= comp["total"]
         assert (comp["without_inconsistency"] is None) != (comp["of_consistent_relations"] is None)
         assert r["inconsistent_relations"] <= r["relations"]
+        assert (r["coordinates"] is not None) == (r["mode"] == "coordinates")
+        if r["coordinates"] is not None:
+            c = r["coordinates"]
+            assert len(c["source"]) == len(c["target"]) == len(c["weights"]) > 0
     elif kind == "stats":
         if r["degree"] is not None:
             assert r["degree"]["min"] <= r["degree"]["mean"] <= r["degree"]["max"]

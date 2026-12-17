@@ -43,10 +43,12 @@
 #pragma once
 
 #include "apeiron/query/Cql2.hpp"
+#include "apeiron/systems/SheafConsistency.hpp"
 
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stop_token>
@@ -79,6 +81,10 @@ struct SessionOptions {
     /// Stop token and per-statement deadline (ARC-03).
     std::stop_token stop{};
     uint64_t deadline_ms = 0;
+    /// Host-bound restriction maps for CONSISTENCY mode=coordinates
+    /// maps=NAME (STR-03): stalk coordinates compared at each endpoint and
+    /// their weights.
+    std::map<std::string, systems::RestrictionSpec, std::less<>> restriction_maps;
 };
 
 /// One executed (or refused) statement.
@@ -129,6 +135,9 @@ public:
     void set_limits(const Limits& limits);
     /// The per-statement deadline in milliseconds (0: none).
     void set_deadline_ms(uint64_t ms);
+    /// Bind (or replace) a restriction map for later submissions. A map is
+    /// checked against the stalks when a statement uses it.
+    void bind_restriction_map(std::string name, systems::RestrictionSpec spec);
 
     /// The envelope of a named result (empty when there is none).
     [[nodiscard]] std::string result_json(std::string_view name) const;

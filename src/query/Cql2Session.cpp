@@ -1641,12 +1641,37 @@ std::expected<void, Failure> Session::Impl::exec_mapper(Exec& x) {
 std::expected<void, Failure> Session::Impl::exec_consistency(Exec& x) {
     if (auto r = pin_view(x, false); !r) return r;
     const core::Graph& g = *x.g;
-    const bool metadata = text_opt(x, "mode", "identity") == "metadata";
+    const std::string mode = text_opt(x, "mode", "identity");
+    const bool metadata = mode == "metadata";
+    const bool coordinates = mode == "coordinates";
     auto& ctx = s.executor_context();
+    const systems::RestrictionSpec* map = nullptr;
+    std::string map_name;
+    if (coordinates) {
+        const auto* m = option(x, "maps");
+        map_name = m ? m->text : std::string();
+        const auto it = opt.restriction_maps.find(map_name);
+        if (it == opt.restriction_maps.end())
+            return std::unexpected(fail("UNDEFINED_NAME", "no restriction map named \"" + map_name +
+                                                              "\" is bound to this session",
+                                        m ? std::optional(m->span) : std::nullopt));
+        map = &it->second;
+    }
     if (!metadata && s.embed_dim() == 0) return std::unexpected(fail("UNAVAILABLE", "no stored vectors to compare"));
     if (metadata && !ctx.get_metadata) return std::unexpected(fail("UNAVAILABLE", "this session reads no metadata"));
     systems::SheafConfig cfg;
     cfg.mode = metadata ? systems::SheafMode::Metadata : systems::SheafMode::Embedding;
+    if (map) {
+        cfg.restriction = *map;
+        cfg.restriction.kind = systems::RestrictionSpec::Kind::Coordinates;
+        if (!cfg.restriction.valid(s.embed_dim()))
+            return std::unexpected(fail("INVALID_INPUT",
+                                        "restriction map " + map_name + " does not fit stalks of dimension " +
+                                            std::to_string(s.embed_dim()) +
+                                            ": it needs coordinates below the dimension, equal source and target "
+                                            "lengths and finite weights",
+                                        option(x, "maps")->span));
+    }
     if (const auto* t = option(x, "threshold"); t && t->explicit_value) cfg.threshold = static_cast<float>(t->number);
     cfg.control = x.control;
     const auto result = systems::compute_consistency(
@@ -1661,15 +1686,22 @@ std::expected<void, Failure> Session::Impl::exec_consistency(Exec& x) {
         nullptr);
     if (result.stop_reason != core::StopReason::None) return std::unexpected(stop_failure(result.stop_reason, "CONSISTENCY"));
     if (!result.error.empty()) return std::unexpected(fail("INVALID_INPUT", result.error));
-    x.trail.push_back(std::string("stalks: ") + (metadata ? "metadata fields over Z2" : "stored vectors, identity maps") +
+    x.trail.push_back(std::string("stalks: ") +
+                      (metadata ? "metadata fields over Z2"
+                                : coordinates ? "stored vectors, coordinate map " + map_name + " (" +
+                                                    std::to_string(map->source_indices.size()) + " compared coordinates)"
+                                              : "stored vectors, identity maps") +
                       "; rank by " + result.rank_method);
     const auto nn = [](float v) { return std::isfinite(v) ? std::max(0.0, static_cast<double>(v)) : 0.0; };
     JsonWriter w;
     w.begin_object();
     w.key("kind"); w.value("consistency");
-    w.key("mode"); w.value(metadata ? "metadata" : "identity");
+    w.key("mode"); w.value(mode);
     w.key("field"); w.value(result.field.empty() ? std::string(metadata ? "Z2" : "real") : result.field);
-    w.key("units"); w.value(metadata ? "fields that disagree on a relation" : "Euclidean norm of the difference of stored vectors");
+    w.key("units");
+    w.value(metadata ? "fields that disagree on a relation"
+            : coordinates ? "Euclidean norm of the weighted difference of the selected coordinates"
+                          : "Euclidean norm of the difference of stored vectors");
     w.key("threshold");
     if (metadata) w.null_value();
     else w.value(nn(result.threshold_used));
@@ -1724,6 +1756,30 @@ std::expected<void, Failure> Session::Impl::exec_consistency(Exec& x) {
     w.begin_array();
     for (const auto& f : result.skipped_fields) w.value(f);
     w.end_array();
+    // STR-03: the selected coordinates of the map in use.
+    w.key("coordinates");
+    if (map) {
+        const auto& src = map->source_indices;
+        const auto& tgt = map->target_indices.empty() ? src : map->target_indices;
+        w.begin_object();
+        w.key("map"); w.value(map_name);
+        w.key("source");
+        w.begin_array();
+        for (const auto i : src) w.value(i);
+        w.end_array();
+        w.key("target");
+        w.begin_array();
+        for (const auto i : tgt) w.value(i);
+        w.end_array();
+        w.key("weights");
+        w.begin_array();
+        for (std::size_t i = 0; i < src.size(); ++i)
+            w.value(map->weights.empty() ? 1.0 : static_cast<double>(map->weights[i]));
+        w.end_array();
+        w.end_object();
+    } else {
+        w.null_value();
+    }
     w.end_object();
     x.result = w.take();
     x.out.variant = "consistency";
@@ -2846,6 +2902,10 @@ const systems::Experiment& Session::experiment() const { return *impl_->exp; }
 
 const Limits& Session::limits() const { return impl_->opt.limits; }
 void Session::set_limits(const Limits& limits) { impl_->opt.limits = limits; }
+void Session::bind_restriction_map(std::string name, systems::RestrictionSpec spec) {
+    spec.kind = systems::RestrictionSpec::Kind::Coordinates;
+    impl_->opt.restriction_maps.insert_or_assign(std::move(name), std::move(spec));
+}
 void Session::set_deadline_ms(uint64_t ms) { impl_->opt.deadline_ms = ms; }
 
 Environment Session::environment() const {

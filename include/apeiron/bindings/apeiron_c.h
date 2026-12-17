@@ -466,6 +466,16 @@ int aprn_cql2_run(aprn_cql2_t* cql2, const char* text, size_t text_len, int scri
 /// handle or name, an unknown name, or a value its field cannot hold.
 int aprn_cql2_set_limit(aprn_cql2_t* cql2, const char* name, uint64_t value);
 
+/// Bind (or replace) a restriction map for CONSISTENCY mode=coordinates
+/// maps=NAME in later submissions: `count` stalk coordinates compared at
+/// the source endpoint, the same number at the target endpoint (NULL:
+/// the source coordinates) and their weights (NULL: all 1; a zero weight
+/// drops the comparison). The map is checked against the stalk dimension
+/// when a statement uses it. Returns APRN_OK, or APRN_E_INVALID_INPUT for a
+/// NULL handle, name or source, an empty name or count 0.
+int aprn_cql2_bind_map(aprn_cql2_t* cql2, const char* name, const uint32_t* source, size_t count,
+                       const uint32_t* target, const float* weights);
+
 /// Ask the running aprn_cql2_run on this handle to stop (any thread). The
 /// running statement ends INTERRUPTED; later runs are not affected. No
 /// effect when nothing runs.
