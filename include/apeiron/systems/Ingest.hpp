@@ -446,7 +446,32 @@ struct StructuredDocument {
     /// documents leave them empty ("inline").
     std::string source_label{};
     std::string source_format{};
+    /// The input record this document came from, for row formats (CSV,
+    /// JSONL, JSON): its key ("line 7", "element 2", "record",
+    /// "document") and the SHA-256 (hex) of its bytes as source_records()
+    /// defines them. Empty for one-stream formats and in-memory documents.
+    std::string source_record{};
+    std::string record_sha256{};
 };
+
+/// One record of a row-format file: its key and the digest of its bytes.
+struct SourceRecord {
+    std::string key;
+    std::string sha256;
+};
+
+/// The records of a CSV, JSONL or JSON file, keyed as the structured
+/// reader keys them (spec ID-02 locators; `aprn cite --check-source`):
+///   - JSONL: "line N" (1-based file line) over the line without its CR;
+///     blank lines are not records.
+///   - CSV: "line N" over the header line, a newline and the row line, so
+///     a renamed column changes every row; blank lines are not records.
+///   - JSON: "element I" (0-based) over the element's canonical dump for a
+///     top-level array, "record" over the canonical dump of a top-level
+///     object, "document" over the raw bytes of anything else.
+/// Other formats have no records (empty result).
+[[nodiscard]] std::expected<std::vector<SourceRecord>, std::string>
+source_records(const std::filesystem::path& path, InputFormat format);
 
 /// One input row an ingest could not use (spec v1.1 ING-01): which
 /// document (file and row key, e.g. "line 7"), at which stage, and why.

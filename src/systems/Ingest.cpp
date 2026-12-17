@@ -1509,6 +1509,75 @@ load_field_mapping(const std::filesystem::path& path) {
 
 namespace {
 
+/// Mark docs[first..] as read from one input record (ID-02 locator).
+void tag_records(std::vector<StructuredDocument>& docs, std::size_t first, const std::string& key,
+                 std::string_view bytes) {
+    if (first >= docs.size()) return;
+    const std::string digest = core::to_hex(core::Sha256::of(bytes));
+    for (std::size_t i = first; i < docs.size(); ++i) {
+        docs[i].source_record = key;
+        docs[i].record_sha256 = digest;
+    }
+}
+
+}  // namespace
+
+std::expected<std::vector<SourceRecord>, std::string>
+source_records(const std::filesystem::path& path, InputFormat format) {
+    std::vector<SourceRecord> out;
+    const auto add = [&out](std::string key, std::string_view bytes) {
+        out.push_back({std::move(key), core::to_hex(core::Sha256::of(bytes))});
+    };
+    if (format != InputFormat::JSONL && format != InputFormat::CSV && format != InputFormat::JSON) {
+        return out;
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return std::unexpected("Cannot open file: " + path.string());
+    if (format == InputFormat::JSONL) {
+        std::string line;
+        uint64_t n = 0;
+        while (std::getline(in, line)) {
+            ++n;
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.find_first_not_of(" \t") == std::string::npos) continue;
+            add("line " + std::to_string(n), line);
+        }
+        return out;
+    }
+    if (format == InputFormat::CSV) {
+        std::string header;
+        if (!std::getline(in, header)) return out;
+        std::string line;
+        uint64_t n = 1;
+        while (std::getline(in, line)) {
+            ++n;
+            if (line.empty()) continue;
+            add("line " + std::to_string(n), header + "\n" + line);
+        }
+        return out;
+    }
+    const std::string content{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    if (content.empty()) return out;
+    confy::Value root;
+    try {
+        root = confy::Value::parse(content);
+    } catch (const std::exception&) {
+        add("document", content);
+        return out;
+    }
+    if (root.is_array()) {
+        std::size_t i = 0;
+        for (const auto& elem : root) add("element " + std::to_string(i++), elem.dump());
+    } else if (root.is_object()) {
+        add("record", root.dump());
+    } else {
+        add("document", content);
+    }
+    return out;
+}
+
+namespace {
+
 std::expected<std::vector<StructuredDocument>, std::string>
 read_structured_documents_unlabeled(const std::filesystem::path& path,
                          InputFormat format,
@@ -1539,7 +1608,11 @@ read_structured_documents_unlabeled(const std::filesystem::path& path,
             ++line_no;
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.find_first_not_of(" \t") == std::string::npos) continue;
-            if (append_jsonl_line(line, mapping, docs)) continue;
+            const std::size_t first = docs.size();
+            if (append_jsonl_line(line, mapping, docs)) {
+                tag_records(docs, first, "line " + std::to_string(line_no), line);
+                continue;
+            }
             // ING-01: a row that yields no document is a rejection.
             if (rejected == nullptr) {
                 return std::unexpected(
@@ -1573,17 +1646,23 @@ read_structured_documents_unlabeled(const std::filesystem::path& path,
         }
 
         if (parsed && root.is_array()) {
+            std::size_t element = 0;
             for (const auto& elem : root) {
+                const std::size_t first = docs.size();
+                const std::string dumped = elem.dump();
                 if (!append_record_from_json_object(elem, mapping, docs)) {
-                    append_legacy_json(elem.dump());
+                    append_legacy_json(dumped);
                 }
+                tag_records(docs, first, "element " + std::to_string(element++), dumped);
             }
         } else if (parsed && root.is_object()) {
             if (!append_record_from_json_object(root, mapping, docs)) {
                 append_legacy_json(content);
             }
+            tag_records(docs, 0, "record", root.dump());
         } else {
             append_legacy_json(content);
+            tag_records(docs, 0, "document", content);
         }
         return docs;
     }
@@ -1645,9 +1724,12 @@ read_structured_documents_unlabeled(const std::filesystem::path& path,
         }
 
         // First non-empty data row (also used by auto vector detection).
+        const std::string header_line = line;
+        uint64_t csv_line_no = 1;  // the header
         std::string first_row;
         bool have_row = false;
         while (std::getline(in, first_row)) {
+            ++csv_line_no;
             if (!first_row.empty()) {
                 have_row = true;
                 break;
@@ -1703,13 +1785,16 @@ read_structured_documents_unlabeled(const std::filesystem::path& path,
                 doc.metadata_json = meta.dump();
             }
 
+            const std::size_t first = docs.size();
             docs.push_back(std::move(doc));
+            tag_records(docs, first, "line " + std::to_string(csv_line_no), header_line + "\n" + std::string(row));
         };
 
         if (have_row) {
             append_row(first_row);
             std::string line;
             while (std::getline(in, line)) {
+                ++csv_line_no;
                 if (line.empty()) continue;
                 append_row(line);
             }
@@ -2859,6 +2944,8 @@ IngestPipeline::ingest_structured(
                 .bytes = documents[d].text.size(),
                 .revision = source_revision(documents[d].text, documents[d].metadata_json,
                                             documents[d].embedding),
+                .record = documents[d].source_record,
+                .record_sha256 = documents[d].record_sha256,
             });
         }
         run.passages.reserve(result.entities_stored);

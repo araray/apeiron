@@ -338,7 +338,8 @@ int cmd_cite(int argc, char *argv[]) {
       std::cout << "  source " << c.source->index << ": "
                 << (c.source->label.empty() ? "(in-memory)" : c.source->label)
                 << " (" << c.source->format << ", " << c.source->bytes
-                << " bytes, sha256 " << c.source->sha256.substr(0, 16) << "...)\n";
+                << " bytes, sha256 " << c.source->sha256.substr(0, 16) << "...)"
+                << (c.source->record.empty() ? std::string() : ", " + c.source->record) << "\n";
     }
     if (c.passage) {
       std::cout << "  bytes [" << c.passage->begin << ", " << c.passage->end

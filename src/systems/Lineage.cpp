@@ -36,6 +36,10 @@ std::string source_line(const std::string& run, const LineageSource& s)
     w.key("sha256"); w.value(s.sha256);
     w.key("bytes");  w.value(s.bytes);
     w.key("revision"); w.value(s.revision.empty() ? s.sha256 : s.revision);
+    if (!s.record.empty()) {
+        w.key("record");        w.value(s.record);
+        w.key("record_sha256"); w.value(s.record_sha256);
+    }
     w.end_object();
     return w.take();
 }
@@ -66,6 +70,10 @@ void write_source(util::JsonWriter& w, const LineageSource& s)
     w.key("sha256"); w.value(s.sha256);
     w.key("bytes");  w.value(s.bytes);
     w.key("revision"); w.value(s.revision.empty() ? s.sha256 : s.revision);
+    if (!s.record.empty()) {
+        w.key("record");        w.value(s.record);
+        w.key("record_sha256"); w.value(s.record_sha256);
+    }
     w.end_object();
 }
 
@@ -408,6 +416,10 @@ LineageIndex LineageIndex::load(const std::filesystem::path& arena_path)
                 s.bytes = v.at("bytes").get<uint64_t>();
                 s.revision = v.contains("revision") ? v.at("revision").get<std::string>()
                                                     : s.sha256;
+                if (v.contains("record") && v.contains("record_sha256")) {
+                    s.record = v.at("record").get<std::string>();
+                    s.record_sha256 = v.at("record_sha256").get<std::string>();
+                }
                 index.sources_[source_key(v.at("run").get<std::string>(), s.index)] = s;
             } else if (kind == "passage") {
                 LineagePassage p;
@@ -506,6 +518,27 @@ Citation cite(const LineageIndex& index, EntityId entity, std::string_view arena
         for (const auto& s : *streams) {
             if (core::to_hex(core::Sha256::of(s)) == c.source->sha256) {
                 c.source_check = "matches";
+                break;
+            }
+        }
+    } else if ((fmt == "csv" || fmt == "jsonl" || fmt == "json") && !c.source->record.empty()) {
+        // A row stream: re-read the one input record it came from (key and
+        // raw-record digest recorded at ingest). Ledgers from before record
+        // keys leave the check "unchecked".
+        std::error_code ec;
+        if (!std::filesystem::exists(c.source->label, ec)) {
+            c.source_check = "missing";
+            return c;
+        }
+        const InputFormat f = fmt == "csv" ? InputFormat::CSV
+                            : fmt == "jsonl" ? InputFormat::JSONL
+                                             : InputFormat::JSON;
+        auto records = source_records(c.source->label, f);
+        if (!records) return c;
+        c.source_check = "changed";
+        for (const auto& r : *records) {
+            if (r.key == c.source->record) {
+                if (r.sha256 == c.source->record_sha256) c.source_check = "matches";
                 break;
             }
         }

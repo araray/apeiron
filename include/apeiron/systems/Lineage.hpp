@@ -73,6 +73,10 @@ struct LineageSource {
     std::string sha256;   ///< Digest of the stream (hex)
     uint64_t bytes = 0;
     std::string revision; ///< source_revision(): equals sha256 for a text-only source
+    /// Row formats (CSV, JSONL, JSON): the input record's key and digest
+    /// (systems::source_records); empty otherwise and in older ledgers.
+    std::string record{};
+    std::string record_sha256{};
 };
 
 /// The revision of one input source (spec ID-01, ING-03; conformance review
