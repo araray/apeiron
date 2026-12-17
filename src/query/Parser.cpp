@@ -252,6 +252,7 @@ std::string dump_ast(const Statement& stmt) {
             r += s.persistence ? "true" : "false";
             r += " mapper=";
             r += s.mapper ? "true" : "false";
+            if (!s.layout_from.empty()) r += " layout_from=\"" + s.layout_from + "\"";
             return r;
         } else if constexpr (std::is_same_v<T, SubgraphStmt>) {
             return "SUBGRAPH " + std::to_string(s.node_id) +
@@ -1140,7 +1141,7 @@ ParseResult Parser::parse_snapshot_export() {
     if (auto e = take_into_path()) return std::unexpected(*e);
 
     bool seen_format = false, seen_layout = false,
-         seen_persistence = false, seen_mapper = false;
+         seen_persistence = false, seen_mapper = false, seen_from = false;
     auto args = parse_named_args();
     if (!args) return std::unexpected(args.error());
     for (auto& arg : *args) {
@@ -1182,11 +1183,25 @@ ParseResult Parser::parse_snapshot_export() {
             auto flag = value_as_bool(arg.value);
             if (!flag) return std::unexpected(flag.error());
             stmt.mapper = *flag;
+        } else if (ascii_iequals(arg.name, "layout_from")) {
+            if (seen_from) {
+                return std::unexpected(error("duplicate EXPORT SNAPSHOT argument 'layout_from'"));
+            }
+            seen_from = true;
+            auto* s = std::get_if<std::string>(&arg.value);
+            if (!s || s->empty()) {
+                return std::unexpected(error("layout_from must name a snapshot file, got '" +
+                                             dump_value(arg.value) + "'"));
+            }
+            stmt.layout_from = *s;
         } else {
             return std::unexpected(error(
                 "unknown EXPORT SNAPSHOT argument '" + arg.name +
-                "' (expected format, layout, persistence or mapper)"));
+                "' (expected format, layout, layout_from, persistence or mapper)"));
         }
+    }
+    if (!stmt.layout_from.empty() && !stmt.layout) {
+        return std::unexpected(error("layout_from needs layout=true: there are no coordinates to keep"));
     }
 
     // The flags-first ordering (CQL_USAGE example) puts INTO last.

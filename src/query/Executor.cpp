@@ -3419,11 +3419,31 @@ QueryResult Executor::exec_snapshot_export(const SnapshotExportStmt& stmt) {
         results.mapper = ctx_.mapper_result_owned.get();
         results.mapper_source = {true, ctx_.mapper_provenance.statement, ctx_.mapper_provenance.rows};
     }
+    // layout_from: keep an earlier snapshot's coordinates, so two exports
+    // compared side by side share positions.
+    std::optional<core::GraphSnapshot> reference;
+    uint32_t kept = 0;
+    if (!stmt.layout_from.empty()) {
+        auto read = ends_with(stmt.layout_from, ".json") ? core::GraphSnapshot::read_json(stmt.layout_from)
+                                                         : core::GraphSnapshot::read_msgpack(stmt.layout_from);
+        if (!read)
+            return refuse("layout_from: " + read.error(), Status::Unavailable, "a readable snapshot file",
+                          "export the earlier state with EXPORT SNAPSHOT first");
+        reference = std::move(*read);
+        const uint32_t n = ctx_.graph ? ctx_.graph->num_nodes() : 0;
+        for (const auto& node : reference->nodes)
+            if (node.id < n) ++kept;
+        results.layout_reference = &*reference;
+    }
     auto r = ctx_.export_snapshot(path, stmt.format, stmt.layout, results);
     if (!r) {
         return QueryResult{.success = false, .message = r.error(), .data = {}};
     }
-    return QueryResult{.success = true, .message = *r, .data = {}};
+    std::string message = *r;
+    if (reference)
+        message += "; " + std::to_string(kept) + " node" + (kept == 1 ? "" : "s") +
+                   " kept the coordinates of " + stmt.layout_from;
+    return QueryResult{.success = true, .message = std::move(message), .data = {}};
 }
 
 QueryResult Executor::exec_subgraph(const SubgraphStmt& stmt) {

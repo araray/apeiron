@@ -196,6 +196,10 @@ struct GraphSnapshot {
         float persistence_radius = -1.0f;
         const systems::MapperResult* mapper = nullptr;
         ResultSource mapper_source;
+        /// An earlier snapshot whose coordinates to keep (adopt_layout),
+        /// so two exports compared side by side share positions; null =
+        /// a fresh layout. Used only when the layout is included.
+        const GraphSnapshot* layout_reference = nullptr;
     };
 
     // --- Serialization ---
@@ -228,6 +232,14 @@ struct GraphSnapshot {
     // from the front of a buffer — trailing bytes beyond the image are
     // rejected, mirroring the file reader's trailing-bytes rule.
     void write_msgpack_bytes(std::vector<std::byte>& out) const;
+
+    /// Keep an earlier snapshot's coordinates (spec: "reuse pinned
+    /// coordinates across comparisons"). A node whose id is in `reference`
+    /// takes its position exactly. Any other node goes to the centroid of
+    /// its neighbours placed so far, in ascending id. A node with none
+    /// keeps its own position. Returns how many nodes kept a reference
+    /// position.
+    uint32_t adopt_layout(const GraphSnapshot& reference);
 
     /// The byte profile of this snapshot's MessagePack image (the image is
     /// packed and discarded; nothing is written). The export stays lossless:

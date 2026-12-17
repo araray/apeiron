@@ -1191,7 +1191,54 @@ GraphSnapshot GraphSnapshot::from_session(const ArenaSession& session,
         snap.assertions_collapsed = snap.assertions_active - relations.size();
         snap.assertions_known = true;
     }
+    if (include_layout && results.layout_reference != nullptr) snap.adopt_layout(*results.layout_reference);
     return snap;
+}
+
+uint32_t GraphSnapshot::adopt_layout(const GraphSnapshot& reference) {
+    std::unordered_map<uint32_t, std::pair<float, float>> at;
+    at.reserve(reference.nodes.size());
+    for (const Node& r : reference.nodes) at.emplace(r.id, std::make_pair(r.pos_x, r.pos_y));
+    std::unordered_map<uint32_t, std::size_t> index;
+    index.reserve(nodes.size());
+    for (std::size_t i = 0; i < nodes.size(); ++i) index.emplace(nodes[i].id, i);
+    std::vector<std::vector<std::size_t>> adj(nodes.size());
+    for (const Edge& e : edges) {
+        const auto a = index.find(e.source), b = index.find(e.target);
+        if (a == index.end() || b == index.end() || a->second == b->second) continue;
+        adj[a->second].push_back(b->second);
+        adj[b->second].push_back(a->second);
+    }
+    std::vector<bool> placed(nodes.size(), false);
+    uint32_t kept = 0;
+    for (std::size_t i = 0; i < nodes.size(); ++i) {
+        if (const auto it = at.find(nodes[i].id); it != at.end()) {
+            nodes[i].pos_x = it->second.first;
+            nodes[i].pos_y = it->second.second;
+            placed[i] = true;
+            ++kept;
+        }
+    }
+    std::vector<std::size_t> order(nodes.size());
+    for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return nodes[a].id < nodes[b].id; });
+    for (const std::size_t i : order) {
+        if (placed[i]) continue;
+        double sx = 0.0, sy = 0.0;
+        uint32_t k = 0;
+        for (const std::size_t j : adj[i])
+            if (placed[j]) {
+                sx += nodes[j].pos_x;
+                sy += nodes[j].pos_y;
+                ++k;
+            }
+        if (k > 0) {
+            nodes[i].pos_x = static_cast<float>(sx / k);
+            nodes[i].pos_y = static_cast<float>(sy / k);
+        }
+        placed[i] = true;
+    }
+    return kept;
 }
 
 void GraphSnapshot::apply_force_layout() {

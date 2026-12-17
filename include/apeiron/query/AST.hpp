@@ -301,6 +301,7 @@ struct SnapshotExportStmt {
     bool        layout = true;       ///< Include pre-computed layout positions
     bool        persistence = false; ///< Include persistence barcodes (expensive)
     bool        mapper = false;      ///< Include Mapper skeleton
+    std::string layout_from;         ///< Keep this earlier snapshot's coordinates ("" = fresh layout)
 };
 
 /// SUBGRAPH node_id [depth=N] — k-hop neighborhood extraction (spec §5.2).
