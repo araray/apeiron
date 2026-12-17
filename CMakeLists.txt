@@ -329,6 +329,7 @@ add_library(apeiron_core_obj OBJECT
     src/core/Graph.cpp
     src/core/Digest.cpp
     src/core/ProjectionCache.cpp
+    src/core/FormatV2.cpp
     src/ConfigKeys.cpp
     src/BuildInfo.cpp
     # T2-01: persisted graph-edge store

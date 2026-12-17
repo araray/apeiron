@@ -1,0 +1,157 @@
+// include/apeiron/core/FormatV2.hpp
+// ============================================================================
+// Apeiron — format 2 reader and verifier (spec v1.1 Part 05 "Format 2 ·
+// proposed byte contract", STO-02; S3 "implement the v2 reader and verifier
+// before the writer")
+// ============================================================================
+//
+// A format 2 `.aprn` is a sealed snapshot: a 4,096-byte header, a directory
+// of 96-byte entries and 64-byte-aligned sections. Every integer is
+// unsigned little-endian and is read with bounded decoders (no struct
+// casts); every offset and length is checked before any slice.
+//
+// Header (inclusive byte ranges):
+//   0–7     magic 41 50 52 4e 32 0d 0a 1a
+//   8–11    u16 major (2), u16 minor
+//   12–15   u32 header size (4096)
+//   16–23   u64 exact sealed file length
+//   24–31   u64 generation ordinal
+//   32–63   corpus manifest SHA-256 (of the manifest section's bytes)
+//   64–95   directory SHA-256 over the serialized entries
+//   96–103  u64 directory offset (4096)
+//   104–111 u32 entry count, u32 entry stride (96)
+//   112–119 u64 required feature mask (0 in 2.0)
+//   120–127 u64 optional feature mask
+//   128–159 header SHA-256 with these bytes zeroed
+//   160–4095 zero
+//
+// Entry: type:u32@0 version:u16@4 flags:u16@6 section_id:u64@8 offset:u64@16
+// stored_bytes:u64@24 raw_bytes:u64@32 row_count:u64@40 stride:u32@48
+// alignment:u32@52 sha256@56 zero@88. Flag bit 0 = required.
+//
+// Section types: 1 manifest (canonical JSON, required once), 2 passage rows
+// (96-byte records, required once), 3 text, 4 vector matrix (per profile),
+// 5 source and evidence records (JSON Lines), 6 ANN index, 7 graph
+// projection, 8 analysis artifact, 9 row map (per profile), 10 lexical
+// postings. Types 6, 7, 8 and 10 are optional accelerators or reports: a
+// failing one is quarantined, never fatal.
+//
+// The manifest (schema "aprn.manifest/2.0", canonical = the compact,
+// key-sorted serialization) names the sections by id:
+//
+//   {"format":"aprn/2.0",
+//    "passages":{"section":ID,"rows":N},
+//    "text":{"section":ID} or null,
+//    "sources":{"section":ID,"rows":M,"schema":"..."} or null,
+//    "profiles":[{"id":"...","dimension":D,"metric":"cosine|l2|ip",
+//                 "role":"...","vectors":{"section":ID,"rows":V},
+//                 "row_map":{"section":ID}}, ...],
+//    ...other members (build inputs) are kept and not interpreted}
+//
+// Verification levels: Lazy checks the header, the directory, every entry's
+// bounds and the manifest with its references; Full also hashes every
+// section and checks every record and cross-reference. The result lists
+// the sections whose bytes were checked.
+// ============================================================================
+
+#pragma once
+
+#include "apeiron/core/Digest.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <limits>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace apeiron::core::v2 {
+
+inline constexpr std::array<uint8_t, 8> kMagic = {0x41, 0x50, 0x52, 0x4e, 0x32, 0x0d, 0x0a, 0x1a};
+inline constexpr uint32_t kHeaderSize = 4096;
+inline constexpr uint32_t kEntryStride = 96;
+inline constexpr uint64_t kSectionAlignment = 64;
+inline constexpr uint32_t kPassageStride = 96;
+inline constexpr uint64_t kAbsent = std::numeric_limits<uint64_t>::max();
+inline constexpr uint16_t kFlagRequired = 1;
+
+enum class SectionType : uint32_t {
+    Manifest = 1, Passages = 2, Text = 3, Vectors = 4, Sources = 5,
+    AnnIndex = 6, Projection = 7, Analysis = 8, RowMap = 9, Lexical = 10,
+};
+
+struct Header {
+    uint16_t major = 0;
+    uint16_t minor = 0;
+    uint32_t header_size = 0;
+    uint64_t file_length = 0;
+    uint64_t generation = 0;
+    Sha256::Digest manifest_sha{};
+    Sha256::Digest directory_sha{};
+    uint64_t directory_offset = 0;
+    uint32_t entry_count = 0;
+    uint32_t entry_stride = 0;
+    uint64_t required_features = 0;
+    uint64_t optional_features = 0;
+    Sha256::Digest header_sha{};
+};
+
+struct Entry {
+    uint32_t type = 0;
+    uint16_t version = 0;
+    uint16_t flags = 0;
+    uint64_t section_id = 0;
+    uint64_t offset = 0;
+    uint64_t stored_bytes = 0;
+    uint64_t raw_bytes = 0;
+    uint64_t row_count = 0;
+    uint32_t stride = 0;
+    uint32_t alignment = 0;
+    Sha256::Digest sha{};
+
+    [[nodiscard]] bool required() const noexcept { return (flags & kFlagRequired) != 0; }
+};
+
+enum class Level : uint8_t { Lazy, Full };
+
+/// One finding. `section` is the section id, or kAbsent for the file.
+struct Diagnostic {
+    enum class Kind : uint8_t {
+        Error,        ///< The file cannot be used
+        Skipped,      ///< An optional section this build does not understand
+        Quarantined,  ///< An optional section that failed its checks
+    };
+    Kind kind = Kind::Error;
+    uint64_t section = kAbsent;
+    std::string message;
+};
+
+[[nodiscard]] std::string_view diagnostic_kind_name(Diagnostic::Kind kind) noexcept;
+
+struct Verification {
+    bool ok = false;               ///< No Error diagnostic
+    bool read_only = false;        ///< A newer minor: readable, never writable
+    Level level = Level::Lazy;
+    Header header;
+    std::vector<Entry> entries;    ///< As decoded (ascending section id when valid)
+    std::vector<uint64_t> checked; ///< Sections whose bytes were hashed and checked
+    std::vector<Diagnostic> diagnostics;
+
+    [[nodiscard]] std::size_t errors() const noexcept;
+};
+
+/// True when `bytes` start with the format 2 magic.
+[[nodiscard]] bool has_v2_magic(std::span<const std::byte> bytes) noexcept;
+
+/// Verify a whole file image.
+[[nodiscard]] Verification verify(std::span<const std::byte> file, Level level);
+
+/// Read `path` and verify it; a file that cannot be read is an Error.
+[[nodiscard]] Verification verify_file(const std::filesystem::path& path, Level level);
+
+/// The verification as one JSON object (aprn.verify/1).
+[[nodiscard]] std::string verification_json(const Verification& v, const std::string& path);
+
+} // namespace apeiron::core::v2

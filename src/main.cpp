@@ -13,6 +13,7 @@
 #include "apeiron/util/Json.hpp"
 #include "apeiron/query/Cql2.hpp"
 #include "apeiron/query/Cql2Session.hpp"
+#include "apeiron/core/FormatV2.hpp"
 #include "apeiron/core/GraphQuality.hpp"
 #include "apeiron/systems/Compact.hpp"
 #include "apeiron/systems/GraphComparison.hpp"
@@ -128,6 +129,7 @@ void print_usage() {
       << "  aprn graph info|build <path>          Inspect or commit the stored graph\n"
       << "  aprn doctor [path] [--json]           Build, host, configuration and arena report\n"
       << "  aprn compact <src> <dst> [--json]     Copy live rows densely into a new arena (closes gaps)\n"
+      << "  aprn verify <file> [--full] [--json]  Verify a format 2 snapshot (header, directory, sections)\n"
       << "  aprn graph-quality <path> [-k N] [--samples N] [--seed S] [--json]\n"
       << "                     [--graph-k N] [--top N] [--compare-max N]\n"
       << "                                         Graph structure and sampled row quality\n"
@@ -1128,6 +1130,64 @@ apeiron::ArenaSession::Options session_options_from(
 /// this build is, what the host permits, the effective configuration with
 /// where each value came from, and — given an arena — its format, epoch,
 /// graph source and companions. Read-only; derives nothing.
+/// `aprn verify FILE [--full] [--json]` (spec v1.1 STO-02): verify a format 2
+/// snapshot. Lazy by default (header, directory, bounds, manifest and its
+/// references); --full hashes every section and checks every record. A
+/// format 1 arena is not a format 2 snapshot: it is reported, not verified.
+/// Exit 0 when it verifies, 2 when it does not, 1 on usage or a file that
+/// cannot be read.
+int cmd_verify(int argc, char *argv[]) {
+  namespace v2 = apeiron::core::v2;
+  std::string path;
+  bool full = false, json_out = false;
+  for (int i = 2; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--full") full = true;
+    else if (arg == "--json") json_out = true;
+    else if (arg == "--config" && i + 1 < argc) ++i;
+    else if (!arg.empty() && arg[0] != '-' && path.empty()) path = arg;
+    else {
+      path.clear();
+      break;
+    }
+  }
+  if (path.empty()) {
+    std::cerr << "Usage: aprn verify FILE [--full] [--json]\n";
+    return 1;
+  }
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(path, ec)) {
+    std::cerr << "Error: cannot read " << path << "\n";
+    return 1;
+  }
+  {
+    std::ifstream in(path, std::ios::binary);
+    char head[8] = {};
+    in.read(head, sizeof head);
+    if (!v2::has_v2_magic(std::as_bytes(std::span<const char>(head, static_cast<std::size_t>(in.gcount()))))) {
+      std::cerr << path << " is not a format 2 snapshot (a format 1 arena is checked by "
+                << "`aprn doctor " << path << "`)\n";
+      return 2;
+    }
+  }
+  const auto v = v2::verify_file(path, full ? v2::Level::Full : v2::Level::Lazy);
+  if (json_out) {
+    std::cout << v2::verification_json(v, path) << "\n";
+  } else {
+    std::cout << path << ": format " << v.header.major << "." << v.header.minor
+              << (v.read_only ? " (newer minor: read-only)" : "") << ", generation "
+              << v.header.generation << ", " << v.entries.size() << " section(s)\n"
+              << (v.ok ? "verified" : "FAILED") << " (" << (full ? "full" : "lazy") << "; checked "
+              << v.checked.size() << " of " << v.entries.size() << " section(s))\n";
+    for (const auto &d : v.diagnostics) {
+      std::cout << "  " << v2::diagnostic_kind_name(d.kind);
+      if (d.section != v2::kAbsent) std::cout << " [section " << d.section << "]";
+      std::cout << ": " << d.message << "\n";
+    }
+  }
+  return v.ok ? 0 : 2;
+}
+
 /// `aprn compact SRC DST [--json]` (spec ING-04 "Repair gaps", T16):
 /// copy SRC's live rows densely into the new arena DST, rebuild its index
 /// with the configured recipe, restore curated relations and fields, and
@@ -6375,6 +6435,9 @@ int main(int argc, char *argv[]) {  if (argc < 2) {
   }
   if (cmd == "graph") {
     return cmd_graph(argc, argv, global_config_path);
+  }
+  if (cmd == "verify") {
+    return cmd_verify(argc, argv);
   }
   if (cmd == "compact") {
     return cmd_compact(argc, argv, global_config_path);
