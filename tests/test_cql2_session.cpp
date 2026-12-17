@@ -2101,3 +2101,114 @@ TEST_F(Cql2Ring, InspectModeRefusesBranchStatementsAndCapabilitiesSaySo) {
     // A file that is not there: a file error.
     EXPECT_EQ(other.run("RESTORE c FROM \"none.json\"").first, -3);
 }
+
+// ---- EXP-02: an explanation over its budget comes in chunks with a cursor ---------
+
+TEST(ExplainChunks, CutsWithinTheBudgetAndNeverInsideACharacter) {
+    using apeiron::query::cql2::explain_chunk_starts;
+    EXPECT_EQ(explain_chunk_starts("", 64), (std::vector<std::size_t>{0}));
+    EXPECT_EQ(explain_chunk_starts("abcdefgh", 3), (std::vector<std::size_t>{0, 3, 6}));
+    EXPECT_EQ(explain_chunk_starts("abcdef", 3), (std::vector<std::size_t>{0, 3}));
+    // "é" is two bytes: a cut never lands between them.
+    const std::string t = "a\xc3\xa9\xc3\xa9\xc3\xa9";  // a é é é: 7 bytes
+    EXPECT_EQ(explain_chunk_starts(t, 2), (std::vector<std::size_t>{0, 1, 3, 5}));
+    EXPECT_EQ(explain_chunk_starts(t, 4), (std::vector<std::size_t>{0, 3}));  // "aé", then "éé"
+    EXPECT_EQ(explain_chunk_starts(t, 3), (std::vector<std::size_t>{0, 3, 5}));
+    // A character wider than the budget is still taken whole.
+    EXPECT_EQ(explain_chunk_starts("\xf0\x9f\x8c\x8a!", 1), (std::vector<std::size_t>{0, 4}));
+}
+
+TEST_F(Cql2Ring, AnExplanationOverItsBudgetComesInChunksBoundToTheSnapshot) {
+    auto o = options();
+    Session q(*s_, o);
+    const std::string read = "SELECT * FROM nodes LIMIT 20";
+    const auto whole = ok(q, "EXPLAIN " + read, false);
+    const auto w = confy::Value::parse(last(whole).json);
+    const std::string full = w["result"]["result"].dump();
+    ASSERT_GT(full.size(), 400u);
+    // Within the budget: the explanation as before.
+    {
+        const auto r = ok(q, "EXPLAIN budget=1000000 " + read, false);
+        const auto v = confy::Value::parse(last(r).json);
+        EXPECT_FALSE(v["result"].contains("chunk"));
+        EXPECT_EQ(v["result"]["result"].dump(), full);
+    }
+    // Over it: chunks whose texts make up the complete result, each with
+    // the whole trail, the next one named by its cursor.
+    std::string joined, after;
+    std::vector<std::string> cursors;
+    std::size_t index = 0, count = 0;
+    while (true) {
+        const std::string stmt = "EXPLAIN budget=150" + (after.empty() ? "" : " after=\"" + after + "\"") + " " + read;
+        const auto r = ok(q, stmt, false);
+        EXPECT_EQ(last(r).status, "OK");
+        const auto v = confy::Value::parse(last(r).json);
+        const auto& ex = v["result"];
+        EXPECT_TRUE(ex["result"].is_null());
+        EXPECT_EQ(ex["trail"].dump(), w["result"]["trail"].dump());  // caveats are never cut
+        const auto& ch = ex["chunk"];
+        EXPECT_EQ(ch["index"].get<uint64_t>(), index);
+        EXPECT_EQ(ch["result_kind"].get<std::string>(), "table");
+        EXPECT_LE(ch["end"].get<uint64_t>() - ch["begin"].get<uint64_t>(), 150u);
+        EXPECT_EQ(ch["begin"].get<uint64_t>(), joined.size());
+        count = ch["count"].get<uint64_t>();
+        joined += ch["text"].get<std::string>();
+        expect_contract(jsons(r));
+        ++index;
+        if (ch["next"].is_null()) break;
+        after = ch["next"].get<std::string>();
+        cursors.push_back(after);
+        ASSERT_LT(index, 100u);
+    }
+    EXPECT_EQ(index, count);
+    EXPECT_GE(count, 3u);
+    EXPECT_EQ(confy::Value::parse(joined).dump(), full);
+    // The same request gives the same cursors.
+    EXPECT_EQ(confy::Value::parse(last(ok(q, "EXPLAIN budget=150 " + read, false)).json)["result"]["chunk"]["next"]
+                  .get<std::string>(),
+              cursors[0]);
+    // A cursor continues only its own explanation: another budget, another
+    // statement, or the same statement on another branch head is STALE.
+    const auto stale = [&](const std::string& stmt) {
+        const auto r = q.run(stmt, false);
+        EXPECT_EQ(last(r).code, "STALE") << stmt << "\n" << last(r).json;
+        EXPECT_EQ(last(r).exit_code, 6);
+    };
+    stale("EXPLAIN budget=151 after=\"" + cursors[0] + "\" " + read);
+    stale("EXPLAIN budget=150 after=\"" + cursors[0] + "\" SELECT * FROM nodes LIMIT 19");
+    stale("EXPLAIN budget=150 after=\"cursor:" + std::string(64, '0') + "\" " + read);
+    ok(q, "FORK trial FROM base; USE trial; EXCLUDE PASSAGE \"3\"", true);
+    stale("EXPLAIN budget=150 after=\"" + cursors[0] + "\" " + read);
+    // The same branch at another head, with the same result: rows 0-4 do
+    // not touch the edge 12-13, so only the head tells the cursor apart.
+    const std::string few = "SELECT * FROM nodes LIMIT 5";
+    const auto first = confy::Value::parse(last(ok(q, "EXPLAIN budget=100 " + few, false)).json)["result"]["chunk"];
+    ASSERT_FALSE(first["next"].is_null());
+    ok(q, "EXCLUDE EDGE \"12-13\"", false);
+    const auto again = confy::Value::parse(last(ok(q, "EXPLAIN budget=100 " + few, false)).json)["result"]["chunk"];
+    EXPECT_EQ(again["digest"].get<std::string>(), first["digest"].get<std::string>());
+    stale("EXPLAIN budget=100 after=\"" + first["next"].get<std::string>() + "\" " + few);
+    // The same statement at the same head in a session whose limits change
+    // the result (a lower max_rows cuts the rows): the digest tells it apart.
+    {
+        Session full_rows(*s_, options());
+        const auto c0 = confy::Value::parse(last(full_rows.run("EXPLAIN budget=150 COMMUNITY", false)).json);
+        const std::string next = c0["result"]["chunk"]["next"].get<std::string>();
+        EXPECT_EQ(last(full_rows.run("EXPLAIN budget=150 after=\"" + next + "\" COMMUNITY", false)).status, "OK");
+        auto lo = options();
+        lo.limits.max_rows = 5;
+        Session cut(*s_, lo);
+        const auto r = cut.run("EXPLAIN budget=150 after=\"" + next + "\" COMMUNITY", false);
+        EXPECT_EQ(last(r).code, "STALE") << last(r).json;
+    }
+    // The check: after needs budget, a cursor's shape, and budget's range.
+    const std::string cursor = "\"cursor:" + std::string(64, 'a') + "\"";
+    const auto refused = [&](const std::string& stmt, const std::string& code) {
+        const auto r = q.run(stmt, false);
+        EXPECT_EQ(last(r).code, code) << stmt << "\n" << last(r).json;
+    };
+    refused("EXPLAIN after=" + cursor + " STATS", "WRONG_MODE");
+    refused("EXPLAIN budget=64 after=\"x\" STATS", "TYPE");
+    refused("EXPLAIN budget=64 after=\"cursor:0000\" STATS", "TYPE");
+    refused("EXPLAIN budget=10 STATS", "RANGE");
+}
