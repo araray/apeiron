@@ -223,10 +223,28 @@ struct PathSide {
     std::vector<std::string> inferred_roots;  ///< Roots behind overlay steps
 };
 
+/// One input that differs between the two sides of a comparison (PRD-02:
+/// "Changed inputs are listed before reporting a delta"): a baseline, when
+/// the sides were forked from different ones, or an operation in one side's
+/// view and not in the other's (matched by the digest of its resolved
+/// content, so the same operation inherited or repeated is not a change).
+struct ChangedInput {
+    bool        left = true;     ///< Which side holds it
+    std::string input;           ///< "baseline" or "operation"
+    std::string head;            ///< baseline: its snapshot head
+    uint64_t    generation = 0;  ///< baseline: its arena generation
+    std::string profile;         ///< baseline: its graph profile
+    std::string op;              ///< operation: "apply" or "exclude"
+    std::string op_id;
+    std::string digest;          ///< operation: digest of its content
+    std::string target;          ///< apply: its source; exclude: kind and target
+};
+
 struct CompareReport {
     std::string left, right;
     std::string left_head, right_head;
     bool same_baseline = true;
+    std::vector<ChangedInput> changes;    ///< Left side's first, each in view order
     std::vector<RelationDelta> added;     ///< In right, not in left
     std::vector<RelationDelta> removed;   ///< In left, not in right
     std::map<std::string, uint64_t> left_counts, right_counts;  ///< "type/disposition"

@@ -1761,6 +1761,7 @@
         "left_head",
         "right_head",
         "same_baseline",
+        "changes",
         "measures",
         "edges",
         "paths",
@@ -1791,6 +1792,54 @@
         },
         "same_baseline": {
           "type": "boolean"
+        },
+        "changes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "side",
+              "input"
+            ],
+            "properties": {
+              "side": {
+                "enum": [
+                  "left",
+                  "right"
+                ]
+              },
+              "input": {
+                "enum": [
+                  "baseline",
+                  "operation"
+                ]
+              },
+              "head": {
+                "$ref": "#/$defs/key"
+              },
+              "generation": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "profile": {
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "apply",
+                  "exclude"
+                ]
+              },
+              "digest": {
+                "type": "string",
+                "minLength": 1
+              },
+              "target": {
+                "type": "string"
+              }
+            }
+          }
         },
         "measures": {
           "type": "array",

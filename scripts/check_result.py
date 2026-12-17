@@ -174,6 +174,20 @@ def semantics(record):
         if r["action"] in ("use", "fork"):
             assert r["active"] == r["branch"] or r["action"] == "fork"
     elif kind == "comparison":
+        # PRD-02: the changed inputs come before the deltas, and with none
+        # (same baseline, same operations) there is no delta.
+        keys = list(r.keys())
+        assert keys.index("changes") < keys.index("measures")
+        for c in r["changes"]:
+            if c["input"] == "baseline":
+                assert {"head", "generation", "profile"} <= c.keys() and "op" not in c
+            else:
+                assert {"op", "digest", "target"} <= c.keys() and "head" not in c
+        sides = [c["side"] for c in r["changes"]]
+        assert sides == sorted(sides, key=lambda s: s != "left")
+        assert any(c["input"] == "baseline" for c in r["changes"]) == (not r["same_baseline"])
+        if not r["changes"] and r["edges"] is not None:
+            assert not r["edges"]["added"] and not r["edges"]["removed"]
         for m in r["measures"]:
             assert m in ("edges", "paths", "source_coverage", "ranks", "communities", "topology")
         assert (r["edges"] is not None) == ("edges" in r["measures"])

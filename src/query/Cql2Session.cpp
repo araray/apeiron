@@ -3380,6 +3380,30 @@ std::expected<void, Failure> Session::Impl::run_branch_op(Exec& x) {
         w.key("left_head"); w.value("snapshot:" + r->right_head);
         w.key("right_head"); w.value("snapshot:" + r->left_head);
         w.key("same_baseline"); w.value(r->same_baseline);
+        // PRD-02: what differs between the sides, before any delta. The
+        // engine's left is b, so a's changes (the engine's right) come first.
+        // An operation is named by its content digest, not by the call that
+        // made it (an op_id depends on the caller's operation prefix).
+        w.key("changes");
+        w.begin_array();
+        for (const bool engine_left : {false, true})
+            for (const auto& c : r->changes) {
+                if (c.left != engine_left) continue;
+                w.begin_object();
+                w.key("side"); w.value(engine_left ? "right" : "left");
+                w.key("input"); w.value(c.input);
+                if (c.input == "baseline") {
+                    w.key("head"); w.value("snapshot:" + c.head);
+                    w.key("generation"); w.value(c.generation);
+                    w.key("profile"); w.value(c.profile);
+                } else {
+                    w.key("op"); w.value(c.op);
+                    w.key("digest"); w.value(c.digest);
+                    w.key("target"); w.value(c.target);
+                }
+                w.end_object();
+            }
+        w.end_array();
         w.key("measures");
         w.begin_array();
         for (const auto& mm : measures) w.value(mm);

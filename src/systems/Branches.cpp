@@ -980,6 +980,42 @@ BranchResult<CompareReport> Experiment::compare(std::string_view left, std::stri
         rep.conditional = true;
         rep.conditional_reason = "the branches were forked from different baselines";
     }
+    // PRD-02: the inputs that differ, before any delta.
+    {
+        const auto lops = view_ops(*l), rops = view_ops(*r);
+        const auto list = [&](const Branch& b, const std::vector<const BranchOp*>& mine,
+                              const std::vector<const BranchOp*>& theirs, bool left_side) {
+            if (!rep.same_baseline) {
+                ChangedInput c;
+                c.left = left_side;
+                c.input = "baseline";
+                c.head = b.base->head;
+                c.generation = b.base->generation;
+                c.profile = b.base->profile;
+                rep.changes.push_back(std::move(c));
+            }
+            std::map<std::string, std::size_t> other;
+            for (const auto* op : theirs) ++other[op->digest];
+            for (const auto* op : mine) {
+                if (auto it = other.find(op->digest); it != other.end() && it->second > 0) {
+                    --it->second;
+                    continue;
+                }
+                ChangedInput c;
+                c.left = left_side;
+                c.input = "operation";
+                c.op = op->kind == BranchOp::Kind::Apply ? "apply" : "exclude";
+                c.op_id = op->op_id;
+                c.digest = op->digest;
+                c.target = op->kind == BranchOp::Kind::Apply
+                    ? op->source
+                    : std::string(exclude_kind_name(op->exclude_kind)) + " " + op->target;
+                rep.changes.push_back(std::move(c));
+            }
+        };
+        list(*l, lops, rops, true);
+        list(*r, rops, lops, false);
+    }
     if (opt.edges) {
         const auto ls = relations(*lv->graph, lv->overlay), rs = relations(*rv->graph, rv->overlay);
         for (const auto& x : rs)
