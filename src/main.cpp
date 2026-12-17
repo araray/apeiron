@@ -22,6 +22,7 @@
 #include "apeiron/core/Collection.hpp"
 #include "apeiron/core/FormatV2.hpp"
 #include "apeiron/systems/ExportV2.hpp"
+#include "apeiron/systems/Families.hpp"
 #include "apeiron/systems/Migrate.hpp"
 #include "apeiron/core/GraphQuality.hpp"
 #include "apeiron/systems/Compact.hpp"
@@ -1024,7 +1025,11 @@ int cmd_graph_quality(int argc, char *argv[], const std::string &config_path) {
     std::cerr << "Error: cannot open " << arena_path << "\n";
     return 1;
   }
-  const auto r = apeiron::core::graph_quality(session->graph(), session->hnsw(), k, samples, seed);
+  // Evidence families from the lineage companion: source-family diversity
+  // and family-level resampling. None known: both say unavailable.
+  const auto fam = apeiron::systems::evidence_families(*session);
+  const auto r = apeiron::core::graph_quality(session->graph(), session->hnsw(), k, samples, seed,
+                                              fam.known > 0 ? &fam.family : nullptr);
   const auto cmp = apeiron::systems::compare_with_exact(session->graph(), session->hnsw(),
                                                         *graph_k, top_n, seed, compare_max);
   if (json_out) {
@@ -1045,6 +1050,28 @@ int cmd_graph_quality(int argc, char *argv[], const std::string &config_path) {
   if (r.length) {
     std::printf("  edge length min %.4f  p50 %.4f  p90 %.4f  max %.4f\n", r.length->min,
                 r.length->p50, r.length->p90, r.length->max);
+  }
+  if (r.component_size) {
+    std::printf("  component size min %.0f  p50 %.0f  p90 %.0f  max %.0f\n", r.component_size->min,
+                r.component_size->p50, r.component_size->p90, r.component_size->max);
+  }
+  std::printf("  duplicates %.2f%% of rows (%llu zero-length edges); proposals %s of edges; reciprocal "
+              "neighbors %s\n",
+              r.duplicate_fraction * 100.0, static_cast<unsigned long long>(r.zero_length_edges),
+              r.proposal_share ? (std::to_string(*r.proposal_share * 100.0).substr(0, 5) + "%").c_str() : "n/a",
+              r.reciprocal_rate
+                  ? (std::to_string(*r.reciprocal_rate * 100.0).substr(0, 5) + "% of " +
+                     std::to_string(r.reciprocal_pairs) + " choices").c_str()
+                  : "n/a");
+  if (r.families) {
+    std::printf("  families: %llu distinct over %llu known rows (diversity %.4f, %llu unknown); the "
+                "largest component spans %llu\n",
+                static_cast<unsigned long long>(r.families->families),
+                static_cast<unsigned long long>(r.families->known), r.families->diversity,
+                static_cast<unsigned long long>(r.families->unknown),
+                static_cast<unsigned long long>(r.families->largest_component_families));
+  } else {
+    std::cout << "  families: unknown (no lineage companion)\n";
   }
   std::cout << "Row quality: geometric rows against exact k=" << r.k << " (metric " << r.metric
             << ", up to " << r.per_stratum << " rows per stratum, seed " << r.seed << ")\n"

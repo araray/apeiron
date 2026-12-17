@@ -57,7 +57,8 @@ std::vector<uint32_t> top_decile(const std::vector<uint32_t>& nodes,
 } // namespace
 
 GraphQualityReport graph_quality(const Graph& g, const HNSWIndex& index, std::size_t k,
-                                 std::size_t per_stratum, uint64_t seed)
+                                 std::size_t per_stratum, uint64_t seed,
+                                 const std::unordered_map<EntityId, std::string>* families)
 {
     GraphQualityReport r;
     r.nodes = g.num_nodes();
@@ -67,11 +68,13 @@ GraphQualityReport graph_quality(const Graph& g, const HNSWIndex& index, std::si
     r.per_stratum = per_stratum;
     r.seed = seed;
     r.metric = metric_name(index.metric());
-    r.family_resampling = "unavailable: the arena stores no document-family ids";
+    r.family_resampling = families ? "family stratum: one row per evidence family"
+                                   : "unavailable: no evidence families (the arena has no lineage companion)";
     const uint32_t n = r.nodes;
 
     // ---- Structure -------------------------------------------------------
     std::vector<double> lengths;
+    uint64_t proposed = 0;
     g.for_each_edge([&](uint32_t src, const HalfEdge& e) {
         bool reverse = false;
         if (src != e.target) {
@@ -83,8 +86,12 @@ GraphQualityReport graph_quality(const Graph& g, const HNSWIndex& index, std::si
         if (!reverse || src <= e.target) {
             ++r.logical_edges;
             lengths.push_back(static_cast<double>(e.length));
+            if (e.length == 0.0f && src != e.target) ++r.zero_length_edges;
+            if (e.type == EdgeType::Hallucinated) ++proposed;
         }
     });
+    if (r.logical_edges > 0)
+        r.proposal_share = static_cast<double>(proposed) / static_cast<double>(r.logical_edges);
     if (n < 2) {
         r.density_note = "fewer than two vertices";
     } else {
@@ -102,7 +109,8 @@ GraphQualityReport graph_quality(const Graph& g, const HNSWIndex& index, std::si
     });
     std::vector<uint32_t> comp(n, UINT32_MAX);
     std::vector<uint32_t> stack;
-    uint32_t isolates = 0;
+    std::vector<double> sizes;
+    uint32_t isolates = 0, largest_id = 0;
     for (uint32_t s = 0; s < n; ++s) {
         if (g.degree(s) == 0 && undirected[s].empty()) ++isolates;
         if (comp[s] != UINT32_MAX) continue;
@@ -121,9 +129,29 @@ GraphQualityReport graph_quality(const Graph& g, const HNSWIndex& index, std::si
                 }
             }
         }
-        r.largest_component = std::max(r.largest_component, size);
+        if (size > r.largest_component) {
+            r.largest_component = size;
+            largest_id = id;
+        }
+        sizes.push_back(size);
     }
+    if (!sizes.empty()) r.component_size = quantiles(sizes);
     if (n > 0) {
+        // Duplicates: rows at zero distance from another row they relate to.
+        uint32_t duplicated = 0;
+        for (uint32_t u = 0; u < n; ++u) {
+            bool zero = false;
+            for (const uint32_t v : undirected[u]) {
+                if (v == u) continue;
+                for (const auto& e : g.neighbors(u))
+                    if (e.target == v && e.length == 0.0f) zero = true;
+                for (const auto& e : g.neighbors(v))
+                    if (e.target == u && e.length == 0.0f) zero = true;
+                if (zero) break;
+            }
+            duplicated += zero ? 1 : 0;
+        }
+        r.duplicate_fraction = static_cast<double>(duplicated) / static_cast<double>(n);
         r.isolate_fraction = static_cast<double>(isolates) / static_cast<double>(n);
         std::vector<double> degrees(n);
         for (uint32_t u = 0; u < n; ++u) degrees[u] = g.degree(u);
@@ -183,10 +211,38 @@ GraphQualityReport graph_quality(const Graph& g, const HNSWIndex& index, std::si
     strata.push_back({"low_density", rows.empty() ? rows : top_decile(rows, scale_score), {}});
     strata.push_back({"newly_ingested", rows.empty() ? rows : top_decile(rows, recency_score), {}});
     strata.push_back({"multilingual", {}, "the arena records no language per row"});
+    // Family-level resampling (GRA-03): one row per family, its lowest node.
+    if (families) {
+        GraphQualityReport::Families f;
+        std::unordered_map<std::string, uint32_t> first;  // family -> lowest node with a vector
+        std::unordered_set<std::string> spanned;          // families of the largest component
+        for (uint32_t u = 0; u < n; ++u) {
+            const auto it = families->find(entity_of(u));
+            if (it == families->end()) {
+                ++f.unknown;
+                continue;
+            }
+            ++f.known;
+            if (comp[u] == largest_id) spanned.insert(it->second);
+            if (index.vector_of(entity_of(u)) != nullptr) first.emplace(it->second, u);  // u ascends
+        }
+        std::unordered_set<std::string> distinct;
+        for (uint32_t u = 0; u < n; ++u)
+            if (const auto it = families->find(entity_of(u)); it != families->end()) distinct.insert(it->second);
+        f.families = distinct.size();
+        f.diversity = f.known == 0 ? 0.0 : static_cast<double>(f.families) / static_cast<double>(f.known);
+        f.largest_component_families = spanned.size();
+        r.families = f;
+        std::vector<uint32_t> heads;
+        for (const auto& [fam, u] : first) heads.push_back(u);
+        std::sort(heads.begin(), heads.end());
+        strata.push_back({"family", heads, "no row with a vector has a family"});
+    }
 
-    std::unordered_map<uint32_t, std::pair<double, double>> measured;  // node -> (recall, jaccard)
-    const auto measure = [&](uint32_t u) {
-        if (auto hit = measured.find(u); hit != measured.end()) return hit->second;
+    // A row's exact k nearest other rows, computed once.
+    std::unordered_map<uint32_t, std::unordered_set<uint32_t>> exact_rows;
+    const auto truth_of = [&](uint32_t u) -> const std::unordered_set<uint32_t>& {
+        if (auto hit = exact_rows.find(u); hit != exact_rows.end()) return hit->second;
         const float* vec = index.vector_of(entity_of(u));
         auto exact = index.exact_search(vec, k + 1);
         std::unordered_set<uint32_t> truth;
@@ -195,6 +251,13 @@ GraphQualityReport graph_quality(const Graph& g, const HNSWIndex& index, std::si
             if (auto it = node_of.find(x.entity_id); it != node_of.end()) truth.insert(it->second);
             if (truth.size() == k) break;
         }
+        return exact_rows.emplace(u, std::move(truth)).first->second;
+    };
+    std::vector<uint32_t> random_pick;
+    std::unordered_map<uint32_t, std::pair<double, double>> measured;  // node -> (recall, jaccard)
+    const auto measure = [&](uint32_t u) {
+        if (auto hit = measured.find(u); hit != measured.end()) return hit->second;
+        const auto& truth = truth_of(u);
         const auto row = row_of(u);
         std::size_t hit = 0;
         for (const uint32_t v : row) hit += truth.count(v);
@@ -241,6 +304,20 @@ GraphQualityReport graph_quality(const Graph& g, const HNSWIndex& index, std::si
         q.mean_recall = recall_sum / static_cast<double>(q.rows);
         q.mean_jaccard = jaccard_sum / static_cast<double>(q.rows);
         r.strata.push_back(std::move(q));
+        if (si == 0) random_pick = pick;
+    }
+
+    // Reciprocal neighbor rate over the random stratum's sampled rows.
+    if (!random_pick.empty()) {
+        uint64_t mutual = 0;
+        for (const uint32_t u : random_pick) {
+            for (const uint32_t v : truth_of(u)) {
+                ++r.reciprocal_pairs;
+                if (index.vector_of(entity_of(v)) != nullptr && truth_of(v).count(u)) ++mutual;
+            }
+        }
+        if (r.reciprocal_pairs > 0)
+            r.reciprocal_rate = static_cast<double>(mutual) / static_cast<double>(r.reciprocal_pairs);
     }
     return r;
 }
@@ -276,6 +353,27 @@ std::string graph_quality_json(const GraphQualityReport& r)
     w.key("top_percent_arc_share"); w.value(r.top_percent_arc_share);
     w.key("length");
     if (r.length) quant(*r.length); else w.null_value();
+    w.key("component_size");
+    if (r.component_size) quant(*r.component_size); else w.null_value();
+    w.key("duplicate_fraction"); w.value(r.duplicate_fraction);
+    w.key("zero_length_edges");  w.value(r.zero_length_edges);
+    w.key("proposal_share");
+    if (r.proposal_share) w.value(*r.proposal_share); else w.null_value();
+    w.key("reciprocal_rate");
+    if (r.reciprocal_rate) w.value(*r.reciprocal_rate); else w.null_value();
+    w.key("reciprocal_pairs");   w.value(r.reciprocal_pairs);
+    w.key("families");
+    if (r.families) {
+        w.begin_object();
+        w.key("known");     w.value(r.families->known);
+        w.key("unknown");   w.value(r.families->unknown);
+        w.key("families");  w.value(r.families->families);
+        w.key("diversity"); w.value(r.families->diversity);
+        w.key("largest_component_families"); w.value(r.families->largest_component_families);
+        w.end_object();
+    } else {
+        w.null_value();
+    }
     w.key("rows");
     w.begin_object();
     w.key("k");           w.value(static_cast<uint64_t>(r.k));
