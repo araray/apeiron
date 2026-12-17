@@ -172,8 +172,7 @@ std::vector<StatementSpec> build_registry() {
     add("COMMUNITY", "COMMUNITY options [AS name]", "communities", "compute",
         {enum_opt("method", {{"louvain", true, ""}}, "louvain", "partition method"),
          uint_opt("seed", 0, 18446744073709551615.0, "42", "visit order seed"),
-         unsupported(num_opt("resolution", 0, HUGE_VAL, "", "modularity resolution", true),
-                     "this Louvain implementation has resolution 1.0 only")},
+         num_opt("resolution", 0, HUGE_VAL, "1", "modularity resolution γ; higher favours smaller communities", true)},
         "Labels with the objective and memberships.");
     add("MAPPER", "MAPPER options [AS name]", "mapper", "compute",
         {enum_opt("lens",

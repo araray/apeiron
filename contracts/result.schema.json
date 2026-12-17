@@ -626,6 +626,7 @@
         "kind",
         "method",
         "seed",
+        "resolution",
         "modularity",
         "count",
         "levels",
@@ -643,6 +644,10 @@
         "seed": {
           "type": "integer",
           "minimum": 0
+        },
+        "resolution": {
+          "type": "number",
+          "exclusiveMinimum": 0
         },
         "modularity": {
           "type": "number"

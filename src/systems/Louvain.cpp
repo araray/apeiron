@@ -126,14 +126,14 @@ Sigmas compute_sigmas(const LGraph& lg, const std::vector<uint32_t>& comm) {
 
 /// Modularity of the partition described by the sigma statistics (double
 /// accumulation for a stable convergence check).
-double modularity(const LGraph& lg, const Sigmas& s) {
+double modularity(const LGraph& lg, const Sigmas& s, double gamma) {
     if (lg.m2 <= 0.0f) return 0.0;
     const double m2 = static_cast<double>(lg.m2);
     double q = 0.0;
     for (uint32_t c = 0; c < lg.n; ++c) {
         const double sin = static_cast<double>(s.in[c]);
         const double stot = static_cast<double>(s.tot[c]);
-        q += sin / m2 - (stot / m2) * (stot / m2);
+        q += sin / m2 - gamma * (stot / m2) * (stot / m2);
     }
     return q;
 }
@@ -144,14 +144,14 @@ double modularity(const LGraph& lg, const Sigmas& s) {
 /// For a node i (removed from its community while evaluating), the score of
 /// candidate community b is
 ///
-///     kin[b] − sigma_tot[b] · k_i / m2
+///     kin[b] − γ · sigma_tot[b] · k_i / m2
 ///
 /// where kin[b] = Σ_{j∈b, j≠i} A_ij. The k_i²/m2² and A_ii/m2 terms of the
 /// exact modularity gain are identical across all candidates (including
 /// staying) and are dropped; ties keep the current community.
 uint32_t local_pass(const LGraph& lg, std::vector<uint32_t>& comm,
-                     Sigmas& s, Splitmix64& rng) {
-    const float inv_m2 = (lg.m2 > 0.0f) ? 1.0f / lg.m2 : 0.0f;
+                     Sigmas& s, Splitmix64& rng, float gamma) {
+    const float gamma_over_m2 = (lg.m2 > 0.0f) ? gamma / lg.m2 : 0.0f;  // γ / m2
 
     std::vector<uint32_t> order(lg.n);
     std::iota(order.begin(), order.end(), 0u);
@@ -196,10 +196,10 @@ uint32_t local_pass(const LGraph& lg, std::vector<uint32_t>& comm,
 
         // Best community, starting with "stay".
         uint32_t best = ci;
-        float best_score = kin[ci] - s.tot[ci] * ki * inv_m2;
+        float best_score = kin[ci] - s.tot[ci] * ki * gamma_over_m2;
         for (uint32_t cv : touched) {
             if (cv == ci) continue;
-            const float score = kin[cv] - s.tot[cv] * ki * inv_m2;
+            const float score = kin[cv] - s.tot[cv] * ki * gamma_over_m2;
             if (score > best_score) {  // strict: ties stay put
                 best_score = score;
                 best = cv;
@@ -300,15 +300,15 @@ LouvainResult louvain(const core::Graph& graph, const LouvainConfig& cfg) {
     for (;;) {
         // Phase 1: local moving on the current level.
         Sigmas s = compute_sigmas(cur, comm);
-        double q = modularity(cur, s);
+        double q = modularity(cur, s, cfg.resolution);
         for (uint32_t pass = 0; pass < cfg.max_iterations; ++pass) {
             if (meter.check_now()) {
                 res.stop_reason = meter.reason();
                 return res;  // singleton labels: not a result (see header)
             }
-            const uint32_t moves = local_pass(cur, comm, s, rng);
+            const uint32_t moves = local_pass(cur, comm, s, rng, static_cast<float>(cfg.resolution));
             if (moves == 0) break;
-            const double q2 = modularity(cur, s);
+            const double q2 = modularity(cur, s, cfg.resolution);
             if (q2 - q < static_cast<double>(cfg.convergence_theta)) break;
             q = q2;
         }
@@ -347,7 +347,7 @@ LouvainResult louvain(const core::Graph& graph, const LouvainConfig& cfg) {
     // Final modularity on the original graph.
     LGraph base = build_lgraph(graph);
     Sigmas s = compute_sigmas(base, res.community_ids);
-    res.modularity = static_cast<float>(modularity(base, s));
+    res.modularity = static_cast<float>(modularity(base, s, cfg.resolution));
 
     return res;
 }

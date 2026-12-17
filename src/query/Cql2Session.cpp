@@ -1491,6 +1491,7 @@ std::expected<void, Failure> Session::Impl::exec_community(Exec& x) {
     if (auto r = pin_view(x, false); !r) return r;
     systems::LouvainConfig cfg = s.executor_context().community;
     cfg.seed = uint_opt(x, "seed", 42);
+    cfg.resolution = option(x, "resolution") ? option(x, "resolution")->number : 1.0;
     cfg.control = x.control;
     const auto r = systems::louvain(*x.g, cfg);
     if (r.stop_reason != core::StopReason::None) return std::unexpected(stop_failure(r.stop_reason, "COMMUNITY"));
@@ -1509,7 +1510,7 @@ std::expected<void, Failure> Session::Impl::exec_community(Exec& x) {
         for (auto& l : labels)
             if (const auto it = dense.find(l); it != dense.end()) l = it->second;
     }
-    x.trail.push_back("Louvain, resolution 1, seed " + std::to_string(cfg.seed) + ": " + std::to_string(r.levels) +
+    x.trail.push_back("Louvain, resolution " + util::json_number(cfg.resolution) + ", seed " + std::to_string(cfg.seed) + ": " + std::to_string(r.levels) +
                       " level(s), modularity " + util::json_number(static_cast<double>(r.modularity)) + ", " +
                       std::to_string(community_count) + " communities with a visible member");
     JsonWriter w;
@@ -1517,6 +1518,7 @@ std::expected<void, Failure> Session::Impl::exec_community(Exec& x) {
     w.key("kind"); w.value("communities");
     w.key("method"); w.value("louvain");
     w.key("seed"); w.value(cfg.seed);
+    w.key("resolution"); w.value(cfg.resolution);
     w.key("modularity"); w.value(static_cast<double>(r.modularity));
     w.key("count"); w.value(community_count);
     w.key("levels"); w.value(r.levels);

@@ -63,6 +63,13 @@ struct LouvainConfig {
     /// on the same graph always yields the same partition.
     uint64_t seed = 0;
 
+    /// Resolution γ of the modularity objective, Q_γ = Σ_c [σin/2m −
+    /// γ (σtot/2m)²] (spec STR-01; default 1). Applied in every local move,
+    /// in the per-level convergence check and in the final score;
+    /// aggregation is independent of it. Higher values favour smaller
+    /// communities. Must be positive and finite.
+    double resolution = 1.0;
+
     /// Stop token and deadline (spec ARC-03), checked before every
     /// local-moving pass. A stopped run sets stop_reason; its labels are
     /// not a result and callers must not apply them.
