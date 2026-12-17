@@ -22,6 +22,7 @@ Expect two zero-distance hits because rows 0 and 1 are identical. A raw index se
 | --- | --- |
 | `aprn_version()` | Borrowed, process-lifetime C string with the engine version |
 | `aprn_last_error()` | Borrowed thread-local diagnostic or `NULL`. Copy it immediately after a failed call. |
+| `aprn_abi_version()` | `(major << 16) \| minor` of this library's C ABI. The header's `APRN_ABI_MAJOR` and `APRN_ABI_MINOR` are what a client was built against; a different major must not be used, and a newer minor only adds symbols. This edition is 1.1, which adds `aprn_session_open_ex` and the `aprn_cql2_*` calls. |
 
 Many operations clear the thread-local string on entry. Some sentinel returns have no diagnostic. Check the documented return value first. Validate non-null paths, IDs, dimensions and buffer lengths in the caller. Some functions, including graph mutation, do not catch all C++ exceptions.
 
@@ -114,3 +115,35 @@ A session resolves an arena the same way `aprn cql -f`, the Python `ArenaSession
 `aprn_session_cql_status(session, query, query_len, permitted, json, &out)` is the typed form of the same call. The query is `query_len` bytes of UTF-8 with no terminator needed. A null pointer is allowed only with length 0, and an embedded NUL is invalid input. `*out` is set to `NULL` before any work, then receives the reply. The reply is also present when the statement fails, so test the returned status before reading it. Statuses are `APRN_OK` (0), `APRN_DEGRADED` (1), `APRN_PARTIAL` (2), and the negative errors `APRN_E_INVALID_INPUT` (−1), `APRN_E_UNAVAILABLE` (−2), `APRN_E_IO` (−3), `APRN_E_LIMIT` (−4), `APRN_E_CANCELED` (−5), `APRN_E_STALE` (−6), `APRN_E_NUMERICAL` (−7), `APRN_E_INTERNAL` (−8) and `APRN_E_UNSUPPORTED_VERSION` (−9). A `NULL` session or `out`, or unknown effect bits, return `APRN_E_INVALID_INPUT` with `aprn_last_error` set. `aprn_status_name(status)` returns the status's name (`"ok"`, `"limit"`, …) as a static string, or `"unknown"`. Python's `Session.cql_status` and Rust's `Session::cql_status` return `(status, name, reply)`.
 
 `aprn_session_introspect(session)` returns one JSON object: `backend` (`"c"`), `dialect`, `read_only`, `graph_source` and `graph_source_detail`, `generation`, `nodes`, `edges` (linked pairs), `edge_types`, `embedder` and `capabilities`. Other clients report the same object with their own `backend`, so differences between clients show up directly. Free both strings with `aprn_free_string`.
+
+`aprn_session_open_ex(path, read_only, graph_k, embed_cmd, embed_model)` opens the same session with an encoder for `SEARCH` and `LOAD`: `embed_cmd` is the shell command `aprn --embed-cmd` takes (text on stdin, floats on stdout) and `embed_model` the declared model name, `NULL` or empty for none. The arena records the encoder profile it was built with, and `SEARCH` refuses a different one with `UNAVAILABLE` (`encoder_unavailable: the stored vectors were produced under another profile …`), so pass the command string the arena was ingested with.
+
+## CQL dialect 2
+
+A dialect 2 session runs [CQL 2](../CQL_USAGE.md#running-dialect-2) statements and scripts with the same engine as `aprn cql --dialect 2`. It keeps the branches, the named results and the latest result of each kind across calls, and shares ownership of its arena session, so `aprn_session_close` may come first. Each statement yields one `aprn.result/2.0` envelope ([contracts/result.schema.json](../../contracts/result.schema.json)).
+
+| Call | Contract |
+| --- | --- |
+| `aprn_cql2_open(session, abi_major, output_dir, operation_prefix, &out)` | `APRN_OK` and a handle in `*out`, or a negative status with `*out` `NULL`: `APRN_E_UNSUPPORTED_VERSION` when `abi_major` is not this library's major, `APRN_E_INVALID_INPUT` for a `NULL` session or `out`. `output_dir` grants `SAVE` a directory (`NULL`: `SAVE` is refused at check). `operation_prefix` fixes the operation ids `<prefix>.<n>` (`NULL`: derived from the arena and the start time). |
+| `aprn_cql2_run(cql2, text, text_len, script, &out)` | Checks the whole submission (`script != 0` for a script), then runs it until the first error. `*out` receives the envelopes, one JSON object per line, also when a statement failed; free it with `aprn_free_string`. Returns the [UX-01 exit class](cli.md#dialect-2): 0, 2 input, 3 file, 4 capability, 5 a limit or a `PARTIAL` result, 6 a state conflict, 7 numerical, 130 interrupted. A `NULL` handle or `out`, a `NULL` text with a nonzero length, or an embedded NUL return `APRN_E_INVALID_INPUT` with `*out` `NULL`. Byte ranges in error records count bytes of the UTF-8 text. |
+| `aprn_cql2_set_limit(cql2, name, value)` | Sets one limit for later submissions by its `query.*` name: `max_rows`, `max_results`, `max_statement_bytes`, `max_tokens`, `max_ast_depth`, `max_statements` or `deadline_ms`; 0 means none. `APRN_E_INVALID_INPUT` for an unknown name or a value the field cannot hold. The defaults are the configuration defaults. |
+| `aprn_cql2_cancel(cql2)` | From any thread: the running `aprn_cql2_run` stops, its current or next statement ending `INTERRUPTED` (exit 130). Later runs are unaffected; with nothing running it does nothing. |
+| `aprn_cql2_result(cql2, name)` | The envelope of a named result (`AS name`), or `NULL`. Named results are immutable. |
+| `aprn_cql2_environment(cql2)` | `{"active","branches":[…],"results":{name:kind}}`. |
+| `aprn_cql2_close(cql2)` | Releases the handle (`NULL` is accepted). Strings it returned stay valid until freed. |
+
+Calls on one handle are serialized; only `aprn_cql2_cancel` is meant to come from another thread. Python wraps this as `apeiron_native.cql2.Cql2Session` and Rust as `apeiron::cql2::Cql2Session`; see [the bindings](bindings.md#cql-dialect-2).
+
+```c
+aprn_session_t* s = aprn_session_open("notes.aprn", 1, 0);
+aprn_cql2_t* q = NULL;
+if (aprn_cql2_open(s, APRN_ABI_MAJOR, NULL, NULL, &q) != APRN_OK) { /* aprn_last_error() */ }
+aprn_session_close(s);                         /* q keeps the arena session */
+const char* script = "PREDICT max=10 AS p; FORK b FROM base; USE b; APPLY p; PATHFIND 0 TO 7";
+char* lines = NULL;
+int code = aprn_cql2_run(q, script, strlen(script), 1, &lines);
+fputs(lines, stdout);                          /* one aprn.result/2.0 record per line */
+aprn_free_string(lines);
+aprn_cql2_close(q);
+return code;
+```

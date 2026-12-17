@@ -87,12 +87,39 @@ LD_LIBRARY_PATH="$PWD/build${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
 | Run CQL | `ap.cql("STATS", graph, idx)` with that ctypes graph | `cql::execute("STATS", Some(&graph), Some(&idx))?` |
 | Limit effects | `ap.cql(q, graph, effects=["file_export"])`; `effects=()` is inspection only | `cql::execute_with_effects(q, Some(&graph), None, cql::Effects::NONE)?` |
 | Handle failures | `ApeironError`, argument errors | `Result` and `Option` |
+| CQL dialect 2 | `cql2.Cql2Session(path).execute(script, script=True)` | `Cql2Session::open(&session, None, None)?.run(script, true)?` |
+
+## CQL dialect 2
+
+Both bindings run [CQL 2](../CQL_USAGE.md#running-dialect-2) through the [C ABI](c.md#cql-dialect-2), with the engine `aprn cql --dialect 2` uses, so the same script over the same arena yields the same records in the CLI, C, C++, Python and Rust, apart from the operation ids and the evaluation time. A session keeps its branches and named results across calls.
+
+```python
+from apeiron_native.cql2 import Cql2Session, Cql2Error
+
+with Cql2Session("notes.aprn", output_dir="out", embed_cmd="python3 docs/examples/terms.py") as q:
+    run = q.execute("PREDICT max=10 AS bridges; FORK rain FROM base; USE rain; "
+                    "APPLY bridges max=1; PATHFIND 0 TO 7", script=True)
+    route = run.results[-1]
+    print(route.kind, route.data["nodes"], route.context.snapshot)
+    try:
+        q.execute("PREDICT max=-1")
+    except Cql2Error as e:                       # Cql2InputError here: exit 2
+        print(e.code, e.begin, e.end)            # RANGE 12 14
+```
+
+- `run()` never raises for a statement that failed: the error record is last and `Run.exit_code` is its UX-01 class. `execute()` raises the class of that error — `Cql2InputError` (2), `Cql2FileError` (3), `Cql2CapabilityError` (4), `Cql2LimitError` (5), `Cql2ConflictError` (6), `Cql2NumericalError` (7), `Cql2Interrupted` (130), all under `ApeironError` — with `code`, `stage`, byte range and the run so far on `exc.run`. A `PARTIAL` result raises `Cql2PartialError` unless `allow_partial=True`.
+- A `Result` is a frozen dataclass: `status`, `context` (a frozen `Context`, `None` before execution), `warnings`, `kind`, `data` (the result object, read-only mappings and tuples) and `envelope`, the record as the engine wrote it. Results stay valid after the session closes.
+- `limits={"max_rows": 100}` or `set_limit(name, value)` sets the `[query]` limits; `embed_cmd` gives `SEARCH` its encoder (the command string the arena was ingested with). A `Cql2Session` built over an open `Session` shares it; that session may close first.
+- `cancel()` stops the running submission from another thread. `close()` cancels a running submission and waits for it. `await q.arun(text)` runs off the event loop; cancelling the awaiting task cancels the native run and waits for it.
+- A library whose ABI major differs from `cql2.ABI_MAJOR` is refused when the session opens.
+
+In Rust, `Cql2Session::open(&session, output_dir, operation_prefix)?` returns a session whose `run(text, script)?` gives a `Run { exit_code, records }` of envelope strings (the crate has no JSON dependency); `set_limit`, `cancel`, `result(name)` and `environment()` mirror the C calls, and `Session::open_with_encoder` opens a session with an encoder for `SEARCH`.
 
 ## Why answers differ from the CLI
 
 - An `ArenaSession` loads the arena's stored edges. A C-backed `Graph(n)` begins empty. Construct the edges you need before using graph statistics or analysis.
 - Index-backed CLI `NEAREST` excludes the selected node. The C ABI callback can include it. To control this explicitly, request extra raw hits and filter by **entity ID**. Keep distinct entities at distance zero.
-- Both bindings return formatted CQL strings. A query error can arrive inside that string. `SEARCH` needs an encoder callback. Embed the query externally and pass the vector to the index instead.
+- For dialect 1, both bindings return formatted CQL strings. A query error can arrive inside that string. `SEARCH` needs an encoder callback. Embed the query externally and pass the vector to the index instead.
 - Each CQL call uses a new executor. For retained Mapper results or writable topology fields use the [C++ API](cpp.md).
 
 ## Verify the installation

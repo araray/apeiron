@@ -183,6 +183,15 @@ with strided rows (`VectorBlockView`); its addressing rules are
 documented in [the layout reader](apeiron_native/ctypes_api/_layout.py) and
 [arena format](../../docs/design/storage.md).
 
+## CQL dialect 2
+
+`apeiron_native.cql2.Cql2Session` runs CQL 2 statements and scripts over an
+arena through the C ABI, keeping branches and named results across calls.
+Results are frozen dataclasses that outlive the session; failures are typed
+(`Cql2InputError`, `Cql2CapabilityError`, `Cql2ConflictError`, …, all under
+`ApeironError`) with byte ranges; `cancel()`, `close()` and `arun()` stop a
+running submission. See [the bindings reference](../../docs/reference/bindings.md#cql-dialect-2).
+
 ## Tests
 
 From `bindings/python` with pytest available:
@@ -191,7 +200,7 @@ From `bindings/python` with pytest available:
 PYTHONPATH=. .venv-nb/bin/python -m pytest tests/ -q
 ```
 
-106 tests, all offline (they include the `apeiron.agent` suite): library resolution and ctypes RAII, arena lifecycle,
+137 tests, all offline (they include the `apeiron.agent` suite): library resolution and ctypes RAII, arena lifecycle,
 entity manager and component registry, blob round-trips against raw
 file bytes, both binding layers over one library, HNSW attach/search
 and the callback cache, CQL round-trips with structured rows, the
@@ -199,7 +208,8 @@ zero-copy mutation proof (live visibility, flush persistence, read-only
 reopen, raw disk bytes), slot-indexed (recycled-id) sessions,
 schema discovery and TOML emission, the external embed-server
 subprocess end-to-end, and arenas built by the `aprn` CLI opened
-through the package.
+through the package, and CQL dialect 2 (records equal to `aprn run`,
+frozen results, typed errors, limits, partial results, cancellation).
 
 ## Limitations
 

@@ -111,6 +111,12 @@ let session = Session::open("notes.aprn", true, 0)?;
 let json = session.cql_json("STATS", cql::Effects::NONE)?;
 let info = session.introspect()?;
 
+// CQL dialect 2: branches and named results across calls, one
+// aprn.result/2.0 envelope (JSON text) per statement, the UX-01 exit class.
+let q = Cql2Session::open(&session, None, None)?;
+let run = q.run("PREDICT max=10 AS p; FORK b FROM base; USE b; APPLY p", true)?;
+assert_eq!(run.exit_code, 0);
+
 version() // engine version string, e.g. "0.9.0"
 ```
 
