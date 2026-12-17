@@ -97,6 +97,10 @@ Every parallel section of the engine draws its helper threads from one process-w
 
 The calling thread always works. A section that starts while others hold helpers, or inside another one, gets only what is left, at worst none, and then runs on its caller alone; a single request cannot multiply the pool. A `threads` setting (`ingest.threads`, or a prediction's or sheaf check's worker count) asks for at most that many workers, and 0 where accepted asks for the limit. No result depends on the number of workers: sections merge by stable key or in unit order.
 
+With a limit of 3 or more, one helper is a foreground lane for interactive work: a command typed in the TUI, or a command sent by `aprn-viz`. Background work, such as a batch prediction or an ingest, never takes it, so an interactive request beside a long batch still gets a second thread.
+
+Link scoring cuts its sources into blocks by an estimate of the paths each one opens: its wedges for length 2, one hop further for length 3. A hub whose estimate reaches a block's share is a block of its own. A run of light sources therefore never waits behind it on one worker. The blocks are ranges of ascending sources, so the result and a `max_work` cut stay the same for any worker count.
+
 ## Plugins
 
 `aprn` loads plug-in modules before command dispatch (spec v1r1 §Plug-in Mechanisms). Both keys default to empty, so nothing loads unless configured. Loaded plugins are announced on stderr with their name, version and kind.
