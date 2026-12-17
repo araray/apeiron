@@ -8,6 +8,12 @@
 #include <bit>
 #include <cstring>
 
+#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+#define APEIRON_SHA_NI 1
+#include <cpuid.h>
+#include <immintrin.h>
+#endif
+
 namespace apeiron::core {
 
 namespace {
@@ -30,7 +36,131 @@ uint32_t load_be32(const uint8_t* p) noexcept
     return (uint32_t{p[0]} << 24) | (uint32_t{p[1]} << 16) | (uint32_t{p[2]} << 8) | uint32_t{p[3]};
 }
 
+void blocks_portable(std::array<uint32_t, 8>& state, const uint8_t* p, std::size_t count) noexcept
+{
+    for (; count > 0; --count, p += 64) {
+        std::array<uint32_t, 64> w{};
+        for (std::size_t i = 0; i < 16; ++i) w[i] = load_be32(p + 4 * i);
+        for (std::size_t i = 16; i < 64; ++i) {
+            const uint32_t s0 = std::rotr(w[i - 15], 7) ^ std::rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = std::rotr(w[i - 2], 17) ^ std::rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+        uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+        for (std::size_t i = 0; i < 64; ++i) {
+            const uint32_t s1 = std::rotr(e, 6) ^ std::rotr(e, 11) ^ std::rotr(e, 25);
+            const uint32_t ch = (e & f) ^ (~e & g);
+            const uint32_t t1 = h + s1 + ch + kRound[i] + w[i];
+            const uint32_t s0 = std::rotr(a, 2) ^ std::rotr(a, 13) ^ std::rotr(a, 22);
+            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t t2 = s0 + maj;
+            h = g;
+            g = f;
+            f = e;
+            e = d + t1;
+            d = c;
+            c = b;
+            b = a;
+            a = t1 + t2;
+        }
+        state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+        state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+    }
+}
+
+#ifdef APEIRON_SHA_NI
+// The SHA extensions: each _mm_sha256rnds2_epu32 runs two rounds on the
+// state held as ABEF / CDGH; sha256msg1/msg2 extend the message schedule
+// four words at a time. Round group i (rounds 4i..4i+3) uses W[i % 4].
+__attribute__((target("sha,sse4.1,ssse3")))
+void blocks_sha_ni(std::array<uint32_t, 8>& state, const uint8_t* p, std::size_t count) noexcept
+{
+    const __m128i byte_swap = _mm_set_epi64x(0x0c0d0e0f08090a0bLL, 0x0405060700010203LL);
+    __m128i tmp = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&state[0]));
+    __m128i state1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&state[4]));
+    tmp = _mm_shuffle_epi32(tmp, 0xB1);             // CDAB
+    state1 = _mm_shuffle_epi32(state1, 0x1B);       // EFGH
+    __m128i state0 = _mm_alignr_epi8(tmp, state1, 8);  // ABEF
+    state1 = _mm_blend_epi16(state1, tmp, 0xF0);    // CDGH
+
+    for (; count > 0; --count, p += 64) {
+        const __m128i abef = state0;
+        const __m128i cdgh = state1;
+        __m128i w[4];
+        for (int i = 0; i < 16; ++i) {
+            __m128i& cur = w[i % 4];
+            if (i < 4) {
+                cur = _mm_shuffle_epi8(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16 * i)), byte_swap);
+            }
+            __m128i msg = _mm_add_epi32(
+                cur, _mm_loadu_si128(reinterpret_cast<const __m128i*>(&kRound[4 * static_cast<std::size_t>(i)])));
+            state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+            if (i >= 3 && i <= 14) {
+                __m128i& next = w[(i + 1) % 4];
+                const __m128i t = _mm_alignr_epi8(cur, w[(i + 3) % 4], 4);
+                next = _mm_add_epi32(next, t);
+                next = _mm_sha256msg2_epu32(next, cur);
+            }
+            msg = _mm_shuffle_epi32(msg, 0x0E);
+            state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+            if (i >= 1 && i <= 12) {
+                __m128i& prev = w[(i + 3) % 4];
+                prev = _mm_sha256msg1_epu32(prev, cur);
+            }
+        }
+        state0 = _mm_add_epi32(state0, abef);
+        state1 = _mm_add_epi32(state1, cdgh);
+    }
+
+    tmp = _mm_shuffle_epi32(state0, 0x1B);          // FEBA
+    state1 = _mm_shuffle_epi32(state1, 0xB1);       // DCHG
+    state0 = _mm_blend_epi16(tmp, state1, 0xF0);    // DCBA
+    state1 = _mm_alignr_epi8(state1, tmp, 8);       // HGFE
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(&state[0]), state0);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(&state[4]), state1);
+}
+
+bool cpu_has_sha_ni() noexcept
+{
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    if (!__get_cpuid(1, &a, &b, &c, &d)) return false;
+    const bool ssse3 = (c >> 9) & 1u;
+    const bool sse41 = (c >> 19) & 1u;
+    if (!__get_cpuid_count(7, 0, &a, &b, &c, &d)) return false;
+    const bool sha = (b >> 29) & 1u;
+    return ssse3 && sse41 && sha;
+}
+#endif
+
+using BlockFn = void (*)(std::array<uint32_t, 8>&, const uint8_t*, std::size_t) noexcept;
+
+BlockFn chosen_blocks() noexcept
+{
+#ifdef APEIRON_SHA_NI
+    static const BlockFn fn = cpu_has_sha_ni() ? &blocks_sha_ni : &blocks_portable;
+    return fn;
+#else
+    return &blocks_portable;
+#endif
+}
+
+bool g_force_portable = false;
+
 } // namespace
+
+bool Sha256::hardware_accelerated() noexcept
+{
+    return !g_force_portable && chosen_blocks() != &blocks_portable;
+}
+
+void Sha256::force_portable(bool portable) noexcept { g_force_portable = portable; }
+
+void Sha256::blocks(const uint8_t* p, std::size_t count) noexcept
+{
+    (g_force_portable ? &blocks_portable : chosen_blocks())(state_, p, count);
+}
 
 void Sha256::reset() noexcept
 {
@@ -38,37 +168,6 @@ void Sha256::reset() noexcept
               0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
     buffered_ = 0;
     total_bytes_ = 0;
-}
-
-void Sha256::block(const uint8_t* p) noexcept
-{
-    std::array<uint32_t, 64> w{};
-    for (std::size_t i = 0; i < 16; ++i) w[i] = load_be32(p + 4 * i);
-    for (std::size_t i = 16; i < 64; ++i) {
-        const uint32_t s0 = std::rotr(w[i - 15], 7) ^ std::rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
-        const uint32_t s1 = std::rotr(w[i - 2], 17) ^ std::rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-    }
-    uint32_t a = state_[0], b = state_[1], c = state_[2], d = state_[3];
-    uint32_t e = state_[4], f = state_[5], g = state_[6], h = state_[7];
-    for (std::size_t i = 0; i < 64; ++i) {
-        const uint32_t s1 = std::rotr(e, 6) ^ std::rotr(e, 11) ^ std::rotr(e, 25);
-        const uint32_t ch = (e & f) ^ (~e & g);
-        const uint32_t t1 = h + s1 + ch + kRound[i] + w[i];
-        const uint32_t s0 = std::rotr(a, 2) ^ std::rotr(a, 13) ^ std::rotr(a, 22);
-        const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-        const uint32_t t2 = s0 + maj;
-        h = g;
-        g = f;
-        f = e;
-        e = d + t1;
-        d = c;
-        c = b;
-        b = a;
-        a = t1 + t2;
-    }
-    state_[0] += a; state_[1] += b; state_[2] += c; state_[3] += d;
-    state_[4] += e; state_[5] += f; state_[6] += g; state_[7] += h;
 }
 
 void Sha256::update(std::span<const std::byte> data) noexcept
@@ -83,10 +182,14 @@ void Sha256::update(std::span<const std::byte> data) noexcept
         p += take;
         n -= take;
         if (buffered_ < buffer_.size()) return;
-        block(buffer_.data());
+        blocks(buffer_.data(), 1);
         buffered_ = 0;
     }
-    for (; n >= 64; p += 64, n -= 64) block(p);
+    if (n >= 64) {
+        blocks(p, n / 64);
+        p += (n / 64) * 64;
+        n %= 64;
+    }
     if (n > 0) {
         std::memcpy(buffer_.data(), p, n);
         buffered_ = n;

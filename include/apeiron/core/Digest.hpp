@@ -3,9 +3,11 @@
 // Apeiron — SHA-256 and framed identity digests (spec v1.1 ID-01)
 // ============================================================================
 //
-// Sha256 is a portable FIPS 180-4 implementation (no dependency, no SIMD):
-// identity digests are computed once per passage at ingest and per
-// citation check, far off any hot path.
+// Sha256 is a FIPS 180-4 implementation without dependencies. On x86-64
+// CPUs with the SHA extensions (SHA-NI) the block function uses them,
+// chosen once at run time; elsewhere a portable block function runs. Both
+// give the same digest. The projection sidecar (ProjectionCache.hpp)
+// hashes whole arena files, where the extensions matter.
 //
 // ID-01 framing: an identity hashes a domain tag such as "aprn/passage/1"
 // followed by each ordered field. Each field is a one-byte kind, then for
@@ -53,8 +55,14 @@ public:
         return h.finish();
     }
 
+    /// True when the block function uses the CPU's SHA extensions.
+    [[nodiscard]] static bool hardware_accelerated() noexcept;
+    /// Test hook: force the portable block function (true) or restore the
+    /// run-time choice (false). Not for concurrent use with hashing.
+    static void force_portable(bool portable) noexcept;
+
 private:
-    void block(const uint8_t* p) noexcept;
+    void blocks(const uint8_t* p, std::size_t count) noexcept;
 
     std::array<uint32_t, 8> state_{};
     std::array<uint8_t, 64> buffer_{};
