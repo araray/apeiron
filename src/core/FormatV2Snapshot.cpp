@@ -57,17 +57,20 @@ double exact_distance(std::string_view metric, std::span<const float> a, std::sp
 }
 
 std::expected<Snapshot, std::string> Snapshot::open(const std::filesystem::path& path, Level level) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return std::unexpected("cannot read " + path.string());
+    std::vector<char> raw((std::istreambuf_iterator<char>(in)), {});
+    const auto b = std::as_bytes(std::span(raw));
+    return from_image(std::vector<std::byte>(b.begin(), b.end()), level, path.string());
+}
+
+std::expected<Snapshot, std::string> Snapshot::from_image(std::vector<std::byte> image, Level level,
+                                                          const std::string& name) {
     Snapshot s;
-    {
-        std::ifstream in(path, std::ios::binary);
-        if (!in) return std::unexpected("cannot read " + path.string());
-        std::vector<char> raw((std::istreambuf_iterator<char>(in)), {});
-        const auto b = std::as_bytes(std::span(raw));
-        s.image_.assign(b.begin(), b.end());
-    }
+    s.image_ = std::move(image);
     s.verification_ = verify(s.image_, level);
     if (!s.verification_.ok) {
-        std::string why = path.string() + " does not verify:";
+        std::string why = name + " does not verify:";
         for (const auto& d : s.verification_.diagnostics)
             if (d.kind == Diagnostic::Kind::Error) why += " " + d.message + ";";
         return std::unexpected(why);

@@ -13,6 +13,8 @@
 #include "apeiron/util/Json.hpp"
 #include "apeiron/query/Cql2.hpp"
 #include "apeiron/query/Cql2Session.hpp"
+#include "apeiron/core/AtomicFile.hpp"
+#include "apeiron/core/Collection.hpp"
 #include "apeiron/core/FormatV2.hpp"
 #include "apeiron/systems/ExportV2.hpp"
 #include "apeiron/systems/Migrate.hpp"
@@ -134,6 +136,8 @@ void print_usage() {
       << "  aprn verify <file> [--full] [--json]  Verify a format 2 snapshot (header, directory, sections)\n"
       << "  aprn migrate <old> --out <new> [--dry-run] [--check-source] [--recover] [--json]\n"
       << "                                        Format 1 arena to format 2, compared row by row\n"
+      << "  aprn collection <init|publish|status|verify|export|branch|gc> DIR ...\n"
+      << "                                        Local collection of format 2 generations\n"
       << "  aprn graph-quality <path> [-k N] [--samples N] [--seed S] [--json]\n"
       << "                     [--graph-k N] [--top N] [--compare-max N]\n"
       << "                                         Graph structure and sampled row quality\n"
@@ -1263,6 +1267,222 @@ int cmd_migrate(int argc, char *argv[]) {
   }
   std::cout << "Migrated; " << old_path << " unchanged\n";
   return 0;
+}
+
+/// `aprn collection SUBCOMMAND DIR ...` (spec Part 05 STO-03): a local
+/// collection of format 2 generations.
+///   init DIR
+///   publish DIR FILE --op ID [--expect GEN|--expect-empty]
+///   status DIR [--json]
+///   verify DIR [--full] [--generation GEN]
+///   export DIR --out FILE [--generation GEN|--branch NAME]
+///   branch DIR NAME [GEN]          (GEN defaults to CURRENT)
+///   gc DIR [--retain N]
+/// Exit 0 on success, 2 when verification fails, a commit is uncertain or
+/// a publication conflicts, 1 on usage and other errors.
+int cmd_collection(int argc, char *argv[]) {
+  namespace v2 = apeiron::core::v2;
+  const auto usage = [] {
+    std::cerr << "Usage: aprn collection init DIR\n"
+                 "       aprn collection publish DIR FILE --op ID [--expect GEN | --expect-empty]\n"
+                 "       aprn collection status DIR [--json]\n"
+                 "       aprn collection verify DIR [--full] [--generation GEN]\n"
+                 "       aprn collection export DIR --out FILE [--generation GEN | --branch NAME]\n"
+                 "       aprn collection branch DIR NAME [GEN]\n"
+                 "       aprn collection gc DIR [--retain N]\n";
+    return 1;
+  };
+  if (argc < 4) return usage();
+  const std::string sub = argv[2], dir = argv[3];
+  std::vector<std::string> pos;
+  std::string op, expect, out, generation, branch;
+  bool expect_given = false, json_out = false, full = false;
+  std::size_t retain = 2;
+  for (int i = 4; i < argc; ++i) {
+    const std::string a = argv[i];
+    if (a == "--op" && i + 1 < argc) op = argv[++i];
+    else if (a == "--expect" && i + 1 < argc) { expect = argv[++i]; expect_given = true; }
+    else if (a == "--expect-empty") { expect.clear(); expect_given = true; }
+    else if ((a == "--out" || a == "-o") && i + 1 < argc) out = argv[++i];
+    else if (a == "--generation" && i + 1 < argc) generation = argv[++i];
+    else if (a == "--branch" && i + 1 < argc) branch = argv[++i];
+    else if (a == "--retain" && i + 1 < argc) {
+      try { retain = static_cast<std::size_t>(std::stoul(argv[++i])); } catch (...) { return usage(); }
+    }
+    else if (a == "--json") json_out = true;
+    else if (a == "--full") full = true;
+    else if (a == "--config" && i + 1 < argc) ++i;
+    else if (!a.empty() && a[0] != '-') pos.push_back(a);
+    else return usage();
+  }
+  const auto fail = [](const std::string &why) {
+    std::cerr << "Error: " << why << "\n";
+    return 1;
+  };
+
+  if (sub == "init") {
+    if (!pos.empty()) return usage();
+    auto c = v2::Collection::create(dir);
+    if (!c) return fail(c.error());
+    std::cout << "Created collection " << dir << "\n";
+    return 0;
+  }
+  auto c = v2::Collection::open(dir);
+  if (!c) return fail(c.error());
+  // The generation a command reads: --generation, --branch, else CURRENT.
+  const auto pick = [&]() -> std::expected<std::string, std::string> {
+    if (!generation.empty()) return generation;
+    if (!branch.empty()) {
+      for (const auto &[name, id] : c->branches())
+        if (name == branch) return id;
+      return std::unexpected("no branch " + branch);
+    }
+    auto cur = c->current();
+    if (!cur) {
+      std::string why = cur.error();
+      if (auto prev = c->previous(); prev && *prev)
+        why += "; the recovery point is generation " + (*prev)->generation +
+               " (read it with --generation)";
+      return std::unexpected(why);
+    }
+    if (!*cur) return std::unexpected("the collection is empty");
+    return (*cur)->generation;
+  };
+
+  if (sub == "publish") {
+    if (pos.size() != 1 || op.empty()) return usage();
+    std::ifstream in(pos[0], std::ios::binary);
+    if (!in) return fail("cannot read " + pos[0]);
+    std::vector<char> raw((std::istreambuf_iterator<char>(in)), {});
+    const auto bytes = std::as_bytes(std::span<const char>(raw));
+    auto r = c->publish(bytes, op, expect_given ? std::optional<std::string>(expect) : std::nullopt);
+    if (!r) {
+      std::cerr << "Error: " << r.error() << "\n";
+      return r.error().find("expected parent") != std::string::npos ||
+                     r.error().find("with different content") != std::string::npos
+                 ? 2 : 1;
+    }
+    std::cout << v2::publish_outcome_name(r->outcome) << ": generation " << r->current.ordinal << " "
+              << r->current.generation << " (operation " << r->current.operation << "; "
+              << r->objects_written << " objects written, " << r->objects_reused << " reused";
+    if (r->objects_repaired) std::cout << ", " << r->objects_repaired << " repaired";
+    std::cout << ")\n";
+    if (r->outcome == v2::PublishOutcome::CommitUnknown) {
+      std::cout << "The final directory sync failed: run `aprn collection status " << dir
+                << "` and resolve operation " << op << " before retrying\n";
+      return 2;
+    }
+    return 0;
+  }
+  if (sub == "status") {
+    if (!pos.empty()) return usage();
+    auto cur = c->current();
+    auto prev = c->previous();
+    const auto hist = c->history();
+    const auto br = c->branches();
+    if (json_out) {
+      apeiron::util::JsonWriter w;
+      w.begin_object();
+      w.key("schema"); w.value("aprn.collection-status/1");
+      w.key("path"); w.value(dir);
+      w.key("current_ok"); w.value(cur.has_value());
+      if (!cur) { w.key("current_error"); w.value(cur.error()); }
+      w.key("history");
+      w.begin_array();
+      for (const auto &d : hist) {
+        apeiron::util::JsonWriter row;
+        row.begin_object();
+        row.key("ordinal"); row.value(d.ordinal);
+        row.key("generation"); row.value(d.generation);
+        row.key("operation"); row.value(d.operation);
+        row.end_object();
+        w.raw(row.take());
+      }
+      w.end_array();
+      w.key("recovery_point");
+      if (prev && *prev) w.value((*prev)->generation); else w.null_value();
+      w.key("branches");
+      w.begin_object();
+      for (const auto &[name, id] : br) { w.key(name); w.value(id); }
+      w.end_object();
+      w.end_object();
+      std::cout << w.take() << "\n";
+      return cur ? 0 : 2;
+    }
+    std::cout << "Collection " << dir << "\n";
+    if (!cur) {
+      std::cout << "  CURRENT does not verify: " << cur.error() << "\n";
+      if (prev && *prev) std::cout << "  Recovery point: generation " << (*prev)->ordinal << " " << (*prev)->generation << "\n";
+      return 2;
+    }
+    if (!*cur) {
+      std::cout << "  Empty\n";
+      return 0;
+    }
+    for (const auto &d : hist)
+      std::cout << "  " << (d.generation == (*cur)->generation ? "CURRENT " : "        ") << d.ordinal << " "
+                << d.generation << " (" << d.operation << ")\n";
+    if (prev && *prev) std::cout << "  Recovery point: generation " << (*prev)->ordinal << "\n";
+    for (const auto &[name, id] : br) std::cout << "  Branch " << name << " -> " << id << "\n";
+    return 0;
+  }
+  if (sub == "verify") {
+    if (!pos.empty()) return usage();
+    auto id = pick();
+    if (!id) {
+      std::cerr << "Error: " << id.error() << "\n";
+      return 2;
+    }
+    auto snap = c->open_generation(*id, full ? v2::Level::Full : v2::Level::Lazy);
+    if (!snap) {
+      std::cout << "FAILED: " << snap.error() << "\n";
+      if (auto prev = c->previous(); prev && *prev && (*prev)->generation != *id)
+        std::cout << "  The recovery point, generation " << (*prev)->generation
+                  << ", can be read with --generation\n";
+      return 2;
+    }
+    std::cout << "verified generation " << snap->verification().header.generation << " " << *id << " ("
+              << (full ? "full" : "lazy") << "; " << snap->rows() << " rows, "
+              << snap->verification().entries.size() << " sections)\n";
+    return 0;
+  }
+  if (sub == "export") {
+    if (!pos.empty() || out.empty()) return usage();
+    auto id = pick();
+    if (!id) return fail(id.error());
+    auto image = c->assemble(*id, v2::Level::Full);
+    if (!image) return fail(image.error());
+    if (auto why = apeiron::core::publish_atomically(out, *image, apeiron::core::PublishMode::NoReplace))
+      return fail(*why);
+    std::cout << "Exported generation " << *id << " to " << out << " (" << image->size() << " bytes)\n";
+    return 0;
+  }
+  if (sub == "branch") {
+    if (pos.empty() || pos.size() > 2) return usage();
+    std::string id;
+    if (pos.size() == 2) {
+      id = pos[1];
+    } else {
+      auto cur = pick();
+      if (!cur) return fail(cur.error());
+      id = *cur;
+    }
+    if (auto r = c->set_branch(pos[0], id); !r) return fail(r.error());
+    std::cout << "Branch " << pos[0] << " -> " << id << "\n";
+    return 0;
+  }
+  if (sub == "gc") {
+    if (!pos.empty()) return usage();
+    auto r = c->collect(retain);
+    if (!r) return fail(r.error());
+    std::cout << "Kept " << r->kept.size() << " generation(s)";
+    if (!r->pinned.empty()) std::cout << " (" << r->pinned.size() << " pinned by a live reader)";
+    std::cout << "; removed " << r->generations_removed << " generation(s), " << r->objects_removed
+              << " object(s), " << r->leases_removed << " stale lease(s), " << r->staging_removed
+              << " staging file(s)\n";
+    return 0;
+  }
+  return usage();
 }
 
 /// `aprn compact SRC DST [--json]` (spec ING-04 "Repair gaps", T16):
@@ -6563,6 +6783,9 @@ int main(int argc, char *argv[]) {  if (argc < 2) {
   }
   if (cmd == "migrate") {
     return cmd_migrate(argc, argv);
+  }
+  if (cmd == "collection") {
+    return cmd_collection(argc, argv);
   }
   if (cmd == "compact") {
     return cmd_compact(argc, argv, global_config_path);

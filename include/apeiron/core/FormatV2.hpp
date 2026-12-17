@@ -243,6 +243,9 @@ public:
 
     [[nodiscard]] static std::expected<Snapshot, std::string> open(const std::filesystem::path& path,
                                                                     Level level = Level::Lazy);
+    /// The same over an image already in memory; `name` labels errors.
+    [[nodiscard]] static std::expected<Snapshot, std::string> from_image(std::vector<std::byte> image, Level level,
+                                                                          const std::string& name);
 
     [[nodiscard]] const Verification& verification() const noexcept { return verification_; }
     [[nodiscard]] std::string_view manifest_json() const noexcept;

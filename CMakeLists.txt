@@ -332,6 +332,7 @@ add_library(apeiron_core_obj OBJECT
     src/core/FormatV2.cpp
     src/core/FormatV2Writer.cpp
     src/core/FormatV2Snapshot.cpp
+    src/core/Collection.cpp
     src/core/AtomicFile.cpp
     src/ConfigKeys.cpp
     src/BuildInfo.cpp

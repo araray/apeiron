@@ -4,6 +4,7 @@
 // ============================================================================
 
 #include "apeiron/core/AtomicFile.hpp"
+#include "apeiron/core/Collection.hpp"
 #include "apeiron/core/FormatV2.hpp"
 
 #include <confy/Value.hpp>
@@ -221,6 +222,13 @@ std::expected<std::vector<std::byte>, std::string> encode(const WriteSnapshot& s
         return std::unexpected(why);
     }
     return out;
+}
+
+void reseal_generation(std::vector<std::byte>& image, uint64_t generation) {
+    if (image.size() < kHeaderSize) return;
+    put64(image, 24, generation);
+    std::fill(image.begin() + 128, image.begin() + 160, std::byte{0});
+    put_digest(image, 128, sha_of(std::span(image).first(kHeaderSize)));
 }
 
 std::expected<WriteReport, std::string> write_sealed(const std::filesystem::path& path, const WriteSnapshot& snapshot) {
