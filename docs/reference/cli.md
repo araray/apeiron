@@ -215,7 +215,7 @@ With `--json`, the result is one compact machine-readable object instead of the 
 ### Dialect 2
 
 ```text
-aprn cql -f ARENA --dialect 2 [--format text|json|jsonl] [--allow-partial] [--output-dir DIR]
+aprn cql -f ARENA --dialect 2 [--format text|json|jsonl] [--allow-partial] [--allow-degraded] [--output-dir DIR]
          [--embed-cmd CMD] [--emodel NAME] (STATEMENT | --script FILE)
 aprn run -f ARENA --dialect 2 [--format jsonl|json|text] [options as above] --script FILE
 aprn cql --dialect 2 --check [--json | --format json|text] [--output-dir DIR] (STATEMENT | --script FILE)
@@ -226,7 +226,7 @@ aprn cql --dialect 2 --registry
 
 **Running.** Without `--check`, the submission runs against the arena `-f` names, opened read-only (exit 3 if it cannot be opened; there is no demo graph in dialect 2, so a missing `-f` exits 2). The whole submission is checked first; then each statement runs in order in one session that holds the branches and the named results, and stops at the first error. `aprn run` is the script form (`--script` required, `--dialect 2` required, JSON Lines by default). With `--format json` or `jsonl` stdout carries only the [result envelopes](../CQL_USAGE.md#running-dialect-2), one `aprn.result/2.0` object per line; with `text` (the default of `aprn cql`) each result prints as a short summary, errors print on stderr with a caret under the span, and a script ends with `N of M statement(s) completed` on stderr. `--embed-cmd` and `--emodel` give `SEARCH` its encoder, as for `aprn query`. `--output-dir DIR` grants the directory `SAVE` may create files in. Ctrl-C stops the running statement (`INTERRUPTED`, exit 130). `query.deadline_ms` bounds each statement.
 
-Exit status: the first error decides — 2 syntax, validation or an unknown node; 3 a file; 4 a capability the build or session lacks (`UNSUPPORTED`, `CAPABILITY`, `UNAVAILABLE`); 5 a limit; 6 a conflict with state (`IMMUTABLE_BASELINE`, `NAME_IN_USE`, `DESTINATION_EXISTS`, `NOTHING_TO_UNDO`, `STALE`, …); 7 numerical; 130 interrupted. With no error, a `PARTIAL` result exits 5 unless `--allow-partial` accepts it.
+Exit status: the first error decides — 2 syntax, validation or an unknown node; 3 a file; 4 a capability the build or session lacks (`UNSUPPORTED`, `CAPABILITY`, `UNAVAILABLE`); 5 a limit; 6 a conflict with state (`IMMUTABLE_BASELINE`, `NAME_IN_USE`, `DESTINATION_EXISTS`, `NOTHING_TO_UNDO`, `STALE`, …); 7 numerical; 130 interrupted. With no error, a `PARTIAL` result exits 5 unless `--allow-partial` accepts it, then a `DEGRADED` result (hybrid search without an encoder) exits 8 unless `--allow-degraded` accepts it.
 
 ```sh
 aprn run -f notes.aprn --dialect 2 --embed-cmd "python3 docs/examples/terms.py" --script fieldnotes.cql > out.jsonl
