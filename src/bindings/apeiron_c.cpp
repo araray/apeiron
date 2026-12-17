@@ -935,6 +935,8 @@ int aprn_cql2_set_limit(aprn_cql2_t* cql2, const char* name, uint64_t value) {
     else if (n == "max_tokens") ok = narrow(l.max_tokens);
     else if (n == "max_ast_depth") ok = narrow(l.max_ast_depth);
     else if (n == "max_statements") ok = narrow(l.max_statements);
+    else if (n == "homology_max_edges") ok = narrow(l.homology_max_edges);
+    else if (n == "homology_max_triangles") ok = narrow(l.homology_max_triangles);
     else {
         set_error("unknown limit " + std::string(n));
         return APRN_E_INVALID_INPUT;

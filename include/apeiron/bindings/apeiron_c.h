@@ -460,7 +460,8 @@ int aprn_cql2_run(aprn_cql2_t* cql2, const char* text, size_t text_len, int scri
 
 /// Set one limit for later submissions, by its `query.*` configuration
 /// name: max_rows, max_results, max_statement_bytes, max_tokens,
-/// max_ast_depth, max_statements or deadline_ms. 0 means none, as in the
+/// max_ast_depth, max_statements, homology_max_edges,
+/// homology_max_triangles or deadline_ms. 0 means none, as in the
 /// configuration. Returns APRN_OK, or APRN_E_INVALID_INPUT for a NULL
 /// handle or name, an unknown name, or a value its field cannot hold.
 int aprn_cql2_set_limit(aprn_cql2_t* cql2, const char* name, uint64_t value);

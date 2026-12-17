@@ -90,7 +90,7 @@ confy::Config load_config(const std::string& config_path = {}) {
       {"community", {{"algorithm", "louvain"}, {"max_iterations", 20}, {"convergence_theta", 1e-7}, {"seed", 0}}},
       {"tui", {{"braille_enabled", true}, {"color_mode", "truecolor"}, {"refresh_rate_ms", 16},
                {"command_history_lines", 4}}},
-      {"query", {{"snippet_max_len", 120}, {"homology_sample_cap", 500}, {"graph_rerank_weight", 0.15}, {"graph_rerank_predicted_bonus", 0.0}, {"deadline_ms", 0}, {"max_rows", 10000}, {"max_statement_bytes", 65536}, {"max_tokens", 100000}, {"max_ast_depth", 64}, {"max_plan_work", 4000000000LL}, {"max_results", 1000}}},
+      {"query", {{"snippet_max_len", 120}, {"homology_sample_cap", 500}, {"graph_rerank_weight", 0.15}, {"graph_rerank_predicted_bonus", 0.0}, {"deadline_ms", 0}, {"max_rows", 10000}, {"max_statement_bytes", 65536}, {"max_tokens", 100000}, {"max_ast_depth", 64}, {"max_plan_work", 4000000000LL}, {"max_results", 1000}, {"homology_max_edges", 500000}, {"homology_max_triangles", 200000}}},
       {"ingest", {{"chunk_size", 512}, {"chunk_overlap", 64}, {"min_chunk_len", 32},
                   {"embedding_provider", "stub"}, {"embedding_file", ""},
                   {"embedding_dim", 128}, {"graph_k", 10}, {"threads", 1}}},
@@ -3837,6 +3837,8 @@ int cmd_cql2(int argc, char *argv[], const std::string &config_path, bool run_cm
   limits.max_ast_depth = static_cast<uint32_t>(limit("query.max_ast_depth", 64, UINT32_MAX));
   limits.max_rows = limit("query.max_rows", 10000, UINT64_MAX);
   limits.max_results = limit("query.max_results", 1000, UINT64_MAX);
+  limits.homology_max_edges = static_cast<uint32_t>(limit("query.homology_max_edges", 500000, UINT32_MAX));
+  limits.homology_max_triangles = static_cast<uint32_t>(limit("query.homology_max_triangles", 200000, UINT32_MAX));
   if (!check_only) {
     // Execute (spec CQL-01): the session checks the whole submission
     // again against its live state, then runs it statement by statement.

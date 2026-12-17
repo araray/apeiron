@@ -272,7 +272,8 @@ class Cql2Session:
     the operation ids (``<prefix>.<n>``), for reproducible records.
     ``limits`` sets the ``[query]`` limits by name (``max_rows``,
     ``max_results``, ``max_statement_bytes``, ``max_tokens``,
-    ``max_ast_depth``, ``max_statements``, ``deadline_ms``; 0 is none).
+    ``max_ast_depth``, ``max_statements``, ``homology_max_edges``,
+    ``homology_max_triangles``, ``deadline_ms``; 0 is none).
     ``embed_cmd``/``embed_model`` give a path-opened session its encoder for
     ``SEARCH`` (as ``aprn --embed-cmd``); without one ``SEARCH`` is
     ``UNAVAILABLE``.

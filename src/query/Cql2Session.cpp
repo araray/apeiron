@@ -1262,8 +1262,64 @@ std::expected<void, Failure> Session::Impl::exec_homology(Exec& x) {
         sample = r->uint;
     }
     if (sample < 2) return std::unexpected(fail("RANGE", "a barcode needs at least 2 sampled rows", std::nullopt, "validate"));
+    const std::string mode = text_opt(x, "mode", "exact");
     std::vector<uint32_t> rows = eligible;
-    if (sample < eligible.size()) {
+    if (mode == "landmarks") {
+        // An explicit smaller sample: max-min landmarks in the space's own
+        // metric, starting from the seed's first row. Selection and its
+        // coverage are reported apart from the barcode (Part 10).
+        if (space == "flag")
+            return std::unexpected(fail("WRONG_MODE", "landmarks need a metric space: vectors or graph_distance",
+                                        option(x, "mode")->span));
+        const auto* sr = option(x, "sample");
+        if (!sr || !sr->explicit_value)
+            return std::unexpected(fail("REQUIRED", "mode=landmarks needs sample=, the number of landmarks",
+                                        option(x, "mode")->span, "validate"));
+        std::vector<std::pair<std::string, uint32_t>> order;
+        for (const auto n : eligible) {
+            core::FramedDigest d("aprn/sample/1");
+            d.u64(seed).bytes(node_key(n));
+            order.emplace_back(core::to_hex(d.finish()), n);
+        }
+        const std::size_t first = static_cast<std::size_t>(
+            std::min_element(order.begin(), order.end()) - order.begin());
+        std::unordered_map<uint32_t, std::size_t> at;
+        for (std::size_t i = 0; i < eligible.size(); ++i) at.emplace(eligible[i], i);
+        std::string bad;
+        const auto from = [&](std::size_t i) {
+            std::vector<double> d(eligible.size(), std::numeric_limits<double>::infinity());
+            if (vectors) {
+                const float* a = s.get_node_vector(eligible[i]);
+                for (std::size_t j = 0; j < eligible.size(); ++j)
+                    d[j] = core::simd::distance_l2(a, s.get_node_vector(eligible[j]), dim);
+            } else {
+                auto len = systems::single_source_lengths(g, eligible[i],
+                                                          [&x](uint32_t n) { return x.masked.count(n) > 0; });
+                if (!len) {
+                    bad = len.error();
+                    return d;
+                }
+                for (const auto& [n, l] : *len)
+                    if (const auto it = at.find(n); it != at.end()) d[it->second] = l;
+            }
+            return d;
+        };
+        double coverage = 0.0;
+        const auto picked = systems::maxmin_landmarks(eligible.size(), sample, first, from, &coverage);
+        if (!bad.empty()) return std::unexpected(fail("NUMERICAL", bad));
+        rows.clear();
+        for (const auto i : picked) rows.push_back(eligible[i]);
+        std::sort(rows.begin(), rows.end());
+        x.trail.push_back("landmarks: " + std::to_string(rows.size()) + " of " + std::to_string(eligible.size()) +
+                          " eligible rows by max-min selection from the seed's first row (seed " +
+                          std::to_string(seed) + "); coverage: every eligible row lies within " +
+                          (std::isfinite(coverage) ? util::json_number(coverage) + " of a landmark"
+                                                   : std::string("no finite radius of a landmark (a component has none)")));
+        if (rows.size() < sample)
+            x.warnings.push_back("LANDMARKS: only " + std::to_string(rows.size()) + " distinct landmarks exist");
+        if (rows.size() < 2)
+            return std::unexpected(fail("RANGE", "a barcode needs at least 2 landmarks", std::nullopt, "validate"));
+    } else if (sample < eligible.size()) {
         // Seeded and platform-independent: order by a digest of (seed, key).
         std::vector<std::pair<std::string, uint32_t>> order;
         for (const auto n : eligible) {
@@ -1318,9 +1374,11 @@ std::expected<void, Failure> Session::Impl::exec_homology(Exec& x) {
     const bool bounded = th && th->explicit_value;
     cfg.max_threshold = bounded ? static_cast<float>(th->number) : -1.0f;
     cfg.control = x.control;
+    cfg.max_edges = opt.limits.homology_max_edges;
+    cfg.max_triangles = opt.limits.homology_max_triangles;
     const float* basep = vecs.data();
     const std::size_t m = rows.size();
-    const auto report = vectors
+    auto report = vectors
         ? systems::compute_persistence_report(
               [basep, dim](uint32_t i, uint32_t j) {
                   return core::simd::distance_l2(basep + static_cast<std::size_t>(i) * dim,
@@ -1333,13 +1391,55 @@ std::expected<void, Failure> Session::Impl::exec_homology(Exec& x) {
     using HS = systems::HomologyStatus;
     if (report.status == HS::Stopped) return std::unexpected(stop_failure(report.stop_reason, "HOMOLOGY"));
     if (report.status == HS::InvalidInput) return std::unexpected(fail("NUMERICAL", report.detail));
-    const bool cutoff_complete = report.status != HS::Truncated;
-    if (report.status == HS::Truncated)
+    // Part 10 execution modes. exact (and landmarks, which runs exact on its
+    // selection): a cap that would cut the requested range is LIMIT, with
+    // the estimate and what fits; no barcode is claimed. prefix: the last
+    // whole grade that fits, the tail censored.
+    const bool prefix = mode == "prefix";
+    if (!prefix && report.status == HS::Truncated)
+        return std::unexpected(fail(
+            "LIMIT", "the exact barcode needs " + std::to_string(report.candidate_pairs) +
+                         " candidate pairs within the request, above the edge cap of " + std::to_string(cfg.max_edges) +
+                         "; whole grades fit through radius " + util::json_number(report.completed_radius) +
+                         ": use mode=prefix, threshold=" + util::json_number(report.completed_radius) +
+                         ", a smaller sample or mode=landmarks"));
+    if (!prefix && report.status == HS::H1Refused)
+        return std::unexpected(fail(
+            "LIMIT", "dimension 1 needs more than " + std::to_string(cfg.max_triangles) + " triangles (" +
+                         report.detail + ")" +
+                         (report.suggested_radius > 0
+                              ? "; threshold=" + util::json_number(report.suggested_radius) + " fits"
+                              : std::string()) +
+                         "; max_dim=0 computes dimension 0 alone, mode=prefix the dimension-1 prefix that fits"));
+    bool narrowed = false;  // prefix: completed below the requested radius
+    if (prefix && report.status == HS::H1Refused) {
+        // Finish H1 through the largest whole grade whose triangles fit.
+        const float fit = report.suggested_radius;
+        auto fitted = cfg;
+        fitted.max_threshold = fit;
+        auto again = vectors
+            ? systems::compute_persistence_report(
+                  [basep, dim](uint32_t i, uint32_t j) {
+                      return core::simd::distance_l2(basep + static_cast<std::size_t>(i) * dim,
+                                                     basep + static_cast<std::size_t>(j) * dim, dim);
+                  },
+                  static_cast<uint32_t>(m), fitted)
+            : systems::compute_persistence_report(
+                  [&matrix, m](uint32_t i, uint32_t j) { return matrix[static_cast<std::size_t>(i) * m + j]; },
+                  static_cast<uint32_t>(m), fitted);
+        if (again.status == HS::Stopped) return std::unexpected(stop_failure(again.stop_reason, "HOMOLOGY"));
+        partial(x, "PREFIX: exact through radius " + util::json_number(fit) +
+                       ", the last whole grade whose triangles fit the cap of " + std::to_string(cfg.max_triangles) +
+                       "; bars alive there are right-censored");
+        report = std::move(again);
+        narrowed = true;
+        // A prefix run that is itself cut by the edge cap reports below.
+        if (report.status == HS::H1Refused) report.status = HS::Truncated;
+    }
+    const bool cutoff_complete = report.status != HS::Truncated && !narrowed;
+    if (report.status == HS::Truncated) {
         partial(x, "TRUNCATED: exact through radius " + util::json_number(report.completed_radius) + ": " + report.detail);
-    if (report.status == HS::H1Refused)
-        partial(x, "H1_REFUSED: dimension 0 is exact, dimension 1 was not computed: " + report.detail +
-                       (report.suggested_radius > 0 ? "; threshold=" + util::json_number(report.suggested_radius) + " fits"
-                                                    : std::string()));
+    }
     x.trail.push_back(std::string(vectors ? "Vietoris-Rips on Euclidean distances of " : "Vietoris-Rips on the graph metric of ") +
                       std::to_string(rows.size()) + (vectors ? " stored vectors; " : " rows; ") +
                       std::to_string(report.edges) + " edges, " + std::to_string(report.triangles) + " triangles");

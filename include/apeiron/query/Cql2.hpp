@@ -166,6 +166,8 @@ struct Limits {
     uint32_t max_statements      = 10000;  ///< Per script
     uint64_t max_rows            = 10000;  ///< Largest SELECT LIMIT; most rows a result lists
     uint64_t max_results         = 1000;   ///< Named results a session retains
+    uint32_t homology_max_edges     = 500000;  ///< HOMOLOGY: most filtration edges
+    uint32_t homology_max_triangles = 200000;  ///< HOMOLOGY: most triangles counted for dimension 1
 };
 
 struct ParseResult {

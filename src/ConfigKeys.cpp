@@ -52,6 +52,7 @@ const std::vector<std::string_view>& known_config_keys()
             "query.graph_rerank_predicted_bonus",
             "query.deadline_ms", "query.max_rows", "query.max_statement_bytes",
             "query.max_tokens", "query.max_ast_depth", "query.max_plan_work", "query.max_results",
+            "query.homology_max_edges", "query.homology_max_triangles",
             "ingest.chunk_size", "ingest.chunk_overlap", "ingest.min_chunk_len",
             "ingest.embedding_provider", "ingest.embedding_file", "ingest.embedding_dim",
             "ingest.graph_k", "ingest.threads",

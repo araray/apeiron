@@ -98,7 +98,8 @@ impl Cql2Session {
 
     /// Set a `[query]` limit by name for later submissions: `max_rows`,
     /// `max_results`, `max_statement_bytes`, `max_tokens`, `max_ast_depth`,
-    /// `max_statements` or `deadline_ms`; 0 is none.
+    /// `max_statements`, `homology_max_edges`, `homology_max_triangles` or
+    /// `deadline_ms`; 0 is none.
     pub fn set_limit(&self, name: &str, value: u64) -> Result<()> {
         let c_name = CString::new(name)?;
         let status = unsafe { ffi::aprn_cql2_set_limit(self.handle, c_name.as_ptr(), value) };
