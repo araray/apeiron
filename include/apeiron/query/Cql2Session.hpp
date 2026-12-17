@@ -87,6 +87,22 @@ struct HostFilter {
 /// `filter:<64 hex>`, the SHA-256 of the canonical terms.
 [[nodiscard]] std::string filter_digest(const HostFilter& f);
 
+/// One row as a filter sees it; each part is asked for only when the
+/// filter has terms of its kind. `family` is a `family:` key or empty,
+/// `source` the cited source path or empty.
+struct FilterRow {
+    std::function<std::vector<std::string>()> tags;
+    std::function<std::string()> family;
+    std::function<std::string()> source;
+};
+
+/// Whether a row passes: no excluded term matches, and for each kind with
+/// included terms one of them matches (a source term is a path prefix).
+[[nodiscard]] bool filter_passes(const HostFilter& f, const FilterRow& row);
+
+/// The `family:` key of an evidence family name (as rows report it).
+[[nodiscard]] std::string family_key(std::string_view family_name);
+
 struct SessionOptions {
     Limits limits{};
     /// Granted SAVE destination; none: SAVE is refused at plan.

@@ -14,6 +14,7 @@
 #include "apeiron/query/Cql2.hpp"
 #include "apeiron/mcp/McpServer.hpp"
 #include "apeiron/query/Cql2Session.hpp"
+#include "apeiron/query/Bundle.hpp"
 #include "apeiron/query/Shadow.hpp"
 #include "apeiron/core/AtomicFile.hpp"
 #include "apeiron/core/Collection.hpp"
@@ -174,6 +175,8 @@ void print_usage() {
          "stdio (host-bound scope)\n"
       << "  aprn shadow -f arena.aprn --tasks F --out F  Recorded tasks "
          "through arms C-H\n"
+      << "  aprn bundle -f arena.aprn --experiment F --out DIR  Review "
+         "bundle of a saved experiment\n"
       << "  aprn ask   <path> <question...>       Ask in natural language: "
          "spawns the\n"
       << "                                        Python agent (apeiron.agent; "
@@ -5849,6 +5852,86 @@ int cmd_shadow(int argc, char *argv[], const std::string &config_path) {
   return sum.failed ? 1 : 0;
 }
 
+int cmd_bundle(int argc, char *argv[], const std::string &config_path) {
+  namespace bundle = apeiron::query::bundle;
+  std::string arena_path, experiment, out_dir, verify_dir, embed_cmd, embed_model, graph_name, share = "keys";
+  bundle::Options o;
+  const auto usage = [] {
+    std::cerr << "Usage: aprn bundle -f ARENA --experiment SAVED.json --out DIR [--share keys|text]\n"
+                 "                   [--withhold TERMS] [--check-source]\n"
+                 "       aprn bundle --verify DIR [-f ARENA]\n";
+    return 2;
+  };
+  try {
+    for (int i = 2; i < argc; ++i) {
+      const std::string arg = argv[i];
+      const auto value = [&]() -> std::string {
+        if (i + 1 >= argc) throw std::invalid_argument(arg + " needs a value");
+        return argv[++i];
+      };
+      if (arg == "-f" || arg == "--file") arena_path = value();
+      else if (arg == "--experiment") experiment = value();
+      else if (arg == "--out") out_dir = value();
+      else if (arg == "--verify") verify_dir = value();
+      else if (arg == "--share") {
+        share = value();
+        if (share != "keys" && share != "text") throw std::invalid_argument("--share takes keys or text");
+      } else if (arg == "--withhold") {
+        auto f = apeiron::query::cql2::parse_filter(value());
+        if (!f) throw std::invalid_argument("--withhold: " + f.error());
+        o.withhold = *f;
+      } else if (arg == "--check-source") o.check_source = true;
+      else if (arg == "--embed-cmd") embed_cmd = value();
+      else if (arg == "--emodel") embed_model = value();
+      else if (arg == "--graph") graph_name = value();
+      else if (arg == "--config") ++i;
+      else throw std::invalid_argument("unknown option " + arg);
+    }
+  } catch (const std::exception &e) {
+    std::cerr << "Error: " << e.what() << "\n";
+    return usage();
+  }
+  o.share_text = share == "text";
+  const bool verifying = !verify_dir.empty();
+  if (verifying ? (!experiment.empty() || !out_dir.empty()) : (arena_path.empty() || experiment.empty() || out_dir.empty()))
+    return usage();
+  std::optional<apeiron::ArenaSession> session;
+  if (!arena_path.empty()) {
+    const auto cfg = load_config(config_path);
+    std::string why;
+    try {
+      session = apeiron::ArenaSession::open(
+          arena_path, with_graph(session_options_from(cfg, embed_cmd, /*writable=*/false, embed_model), graph_name), why);
+    } catch (const std::exception &e) {
+      why = e.what();
+    }
+    if (!session) {
+      std::cerr << "Error: cannot use arena " << arena_path << ": " << (why.empty() ? "it could not be opened" : why) << "\n";
+      return 3;
+    }
+  }
+  if (verifying) {
+    const auto v = bundle::verify(verify_dir, session ? &*session : nullptr);
+    if (!v) {
+      std::cerr << "Error: " << v.error().message << "\n";
+      return v.error().exit_code;
+    }
+    for (const auto &p : v->problems) std::cout << "problem: " << p << "\n";
+    std::cout << "Bundle " << verify_dir << ": " << v->witnesses << " witness(es), "
+              << (v->problems.empty() ? "intact" : std::to_string(v->problems.size()) + " problem(s)")
+              << (v->replayed ? ", replayed on " + arena_path : std::string(", not replayed (no arena)")) << "\n";
+    return v->problems.empty() ? 0 : 1;
+  }
+  const auto w = bundle::write(*session, experiment, out_dir, o);
+  if (!w) {
+    std::cerr << "Error: " << w.error().message << "\n";
+    return w.error().exit_code;
+  }
+  std::cout << "Bundle " << out_dir << " (" << w->digest << "): " << w->witnesses << " witness(es), " << w->with_text
+            << " with text, " << w->withheld << " withheld, " << w->unverified << " not verified against their source\n";
+  return 0;
+}
+
 int cmd_shell(int argc, char *argv[], const std::string &config_path) {
   // Parse -f <arena> / --embed-cmd <cmd> / --write; --config is handled
   // globally in main().
@@ -7244,6 +7327,9 @@ int main(int argc, char *argv[]) {  if (argc < 2) {
   }
   if (cmd == "shadow") {
     return cmd_shadow(argc, argv, global_config_path);
+  }
+  if (cmd == "bundle") {
+    return cmd_bundle(argc, argv, global_config_path);
   }
   // T2-10: natural-language ask through the Python agent
   if (cmd == "ask") {

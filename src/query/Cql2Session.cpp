@@ -235,6 +235,37 @@ std::string filter_terms(const HostFilter& f) {
 
 std::string filter_digest(const HostFilter& f) { return "filter:" + sha256_hex("aprn/filter/1\n" + filter_terms(f)); }
 
+bool filter_passes(const HostFilter& f, const FilterRow& row) {
+    const auto prefixed = [](const std::set<std::string>& prefixes, const std::string& path) {
+        return std::any_of(prefixes.begin(), prefixes.end(),
+                           [&](const std::string& p) { return path.compare(0, p.size(), p) == 0; });
+    };
+    if (!f.tags.empty() || !f.exclude_tags.empty()) {
+        const auto tags = row.tags();
+        const auto has = [&](const std::set<std::string>& set) {
+            return std::any_of(tags.begin(), tags.end(), [&](const std::string& t) { return set.count(t) > 0; });
+        };
+        if (has(f.exclude_tags) || (!f.tags.empty() && !has(f.tags))) return false;
+    }
+    if (!f.families.empty() || !f.exclude_families.empty()) {
+        const std::string fam = row.family();
+        if (f.exclude_families.count(fam) || (!f.families.empty() && !f.families.count(fam))) return false;
+    }
+    if (!f.sources.empty() || !f.exclude_sources.empty()) {
+        const std::string path = row.source();
+        if ((!path.empty() && prefixed(f.exclude_sources, path)) ||
+            (!f.sources.empty() && (path.empty() || !prefixed(f.sources, path))))
+            return false;
+    }
+    return true;
+}
+
+std::string family_key(std::string_view family_name) {
+    core::FramedDigest d("aprn/family-key/1");
+    d.bytes(family_name);
+    return "family:" + core::to_hex(d.finish());
+}
+
 std::optional<std::string> apply_named_limit(Limits& l, std::string_view n, uint64_t value) {
     // 0 means none, as in the [query] configuration.
     std::optional<std::string> why;
@@ -372,7 +403,7 @@ struct Session::Impl {
     std::string family_key(const std::string& name) {
         auto it = family_keys.find(name);
         if (it != family_keys.end()) return it->second;
-        return family_keys.emplace(name, "family:" + hex_of("aprn/family-key/1", {name})).first->second;
+        return family_keys.emplace(name, cql2::family_key(name)).first->second;
     }
 
     std::optional<std::string> family_of(uint32_t n) {
@@ -593,34 +624,18 @@ struct Session::Impl {
             return std::unexpected(fail("UNDEFINED_NAME", "no filter named \"" + r->text + "\" is bound to this session",
                                         r->span));
         const HostFilter& f = it->second;
-        const bool by_tag = !f.tags.empty() || !f.exclude_tags.empty();
-        const bool by_family = !f.families.empty() || !f.exclude_families.empty();
-        const bool by_source = !f.sources.empty() || !f.exclude_sources.empty();
-        const auto prefixed = [](const std::set<std::string>& prefixes, const std::string& path) {
-            return std::any_of(prefixes.begin(), prefixes.end(),
-                               [&](const std::string& p) { return path.compare(0, p.size(), p) == 0; });
-        };
         const auto passes = [&](uint32_t n) {
             const EntityId e = base->node_entity(n);
-            if (by_tag) {
-                const auto tags = systems::get_tags(s, e);
-                const auto has = [&](const std::set<std::string>& set) {
-                    return std::any_of(tags.begin(), tags.end(), [&](const std::string& t) { return set.count(t) > 0; });
-                };
-                if (has(f.exclude_tags) || (!f.tags.empty() && !has(f.tags))) return false;
-            }
-            if (by_family) {
-                const std::string fam = family_of(n).value_or("");
-                if (f.exclude_families.count(fam) || (!f.families.empty() && !f.families.count(fam))) return false;
-            }
-            if (by_source) {
-                const auto c = systems::cite(lineage, e, s.get_text(n));
-                const std::string path = c.source ? c.source->label : std::string();
-                if ((!path.empty() && prefixed(f.exclude_sources, path)) ||
-                    (!f.sources.empty() && (path.empty() || !prefixed(f.sources, path))))
-                    return false;
-            }
-            return true;
+            return filter_passes(f, FilterRow{
+                                        [&] {
+                                            const auto t = systems::get_tags(s, e);
+                                            return std::vector<std::string>(t.begin(), t.end());
+                                        },
+                                        [&] { return family_of(n).value_or(""); },
+                                        [&] {
+                                            const auto c = systems::cite(lineage, e, s.get_text(n));
+                                            return c.source ? c.source->label : std::string();
+                                        }});
         };
         uint64_t visible = 0, passed = 0;
         std::vector<uint32_t> out;
