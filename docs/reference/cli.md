@@ -22,6 +22,7 @@ Use `./build/bin/aprn` from the project root or put `build/bin` on `PATH`. Run `
 | `doctor [PATH]` | Read | Build, host IPC permission, effective configuration with sources, and arena facts |
 | `cql -f PATH STATEMENT` | Read; write with `--write` | One formatted result; `--json` for machine output |
 | `shell [-f PATH]` | Read; write with `--write` | A persistent CQL loop; `:tui`, `:render`, `:stats`, `:history` escapes |
+| `mcp -f PATH` | Read | A Model Context Protocol server on stdio: six read-only evidence tools on a scope the host binds |
 | `ask PATH QUESTION` | Read | One natural-language answer through the Python NL agent |
 | `tui -f PATH` | Read; write with `--write` | A long-lived interactive graph; the engine side of the [live view](#live-view-over-ipc) |
 | `export PATH` | Read | The session graph as CSV or JSON, stdout by default |
@@ -325,6 +326,48 @@ The prompt is `aprn> `. Exit with `quit`, `exit`, `:q`, `:quit`, `:exit` or the 
 | `:quit`, `:q`, `:exit` | Exit |
 
 Every dispatched statement, successful or failed, is appended to `<arena>.history` beside the arena file, one line each; escapes and exits are not recorded, and demo sessions keep history in memory only. Statements run through the same executor entry as `cql`, so the [size limits](../CQL_USAGE.md) and typed errors apply. A line that does not parse is reported as a parse error, with a reminder of the `:ask` escape. It is never sent to the natural-language agent on its own (spec v1.1 CQL-03). `:ask QUESTION` is the only route there: with an arena loaded it runs the same [`ask`](#ask) subprocess and the reply notes the outcome; demo sessions answer with the built-in placeholder text. TAB completion is available in the TUI command pane reached through `:tui` (CQL keywords and escape names); the plain shell prompt reads cooked lines and cannot intercept TAB there.
+
+## mcp
+
+```text
+aprn mcp -f ARENA [--embed-cmd CMD] [--emodel NAME] [--graph NAME]
+         [--scope EXPERIMENT.json] [--forget KEY]... [--experiments DIR]
+         [--max-k N] [--max-tokens N] [--max-alternatives N] [--deadline-ms N] [--config FILE]
+```
+
+`aprn mcp` is the optional MCP surface (spec "Optional MCP surface", S4). It is a Model Context Protocol server speaking newline-delimited JSON-RPC 2.0 on standard input and output, with protocol versions 2025-06-18, 2025-03-26 and 2024-11-05. Standard output carries only protocol messages; diagnostics go to standard error. A host such as an agent framework starts it as a stdio server. It offers six read-only tools, each a dialect 2 statement on one [session](../CQL_USAGE.md#running-dialect-2):
+
+| Tool | Arguments | Runs |
+| --- | --- | --- |
+| `apeiron_search` | `query`, `k`, `profile` (hybrid, dense, lexical, exact) | `SEARCH`; each hit adds `quoted_evidence`, the passage text |
+| `apeiron_path` | `from`, `to` (passage IDs), `objective` (shortest, hops, widest, alternatives), `alternatives` | `PATHFIND` |
+| `apeiron_explain` | `result_id`, `item` | The item of an earlier result, with its trail, warnings, citations, witnesses, reasons and metric |
+| `apeiron_compare` | `left`, `right` (experiment IDs), `measures` (edges, communities, topology) | `RESTORE`, then `COMPARE` |
+| `apeiron_packet` | `question`, `facets`, `against`, `task`, `tokenizer`, `budget`, `reserve` | [`PACKET`](../CQL_USAGE.md#running-dialect-2) |
+| `apeiron_propose` | `method`, `max` (the review budget) | `PREDICT`: scored, never recorded |
+
+Each reply carries the result as `structuredContent`, and the same JSON as text. That result holds `result_id`, `status`, `warnings`, `context`, the unwrapped `result`, its `trail` and `scope`. A failed call is a tool result with `isError` and an `error` (`code`, `message`). The JSON-RPC error codes are reserved for protocol faults: parse error, invalid request, unknown method and unknown tool.
+
+**What the host binds.** The server reads one arena, opened read-only. Every call runs on the branch `scope`, set up at start in one of two ways:
+
+- restored from `--scope FILE`, an experiment saved with `SAVE name AS "file"`;
+- forked from the baseline.
+
+Each `--forget KEY` (a `family:`, `passage:` or `row:` key) is masked on that branch. A host that must forget a source passes its family, and no tool can return that source's passages, their text or a route through them. `--experiments DIR` names the directory whose files `apeiron_compare` may restore, by file name; `scope` is always comparable, while `base` and paths are refused. The budgets are hard limits, shown in the tool schemas, and refused rather than clamped when exceeded:
+
+- `--max-k` (50), the largest `k` and review budget;
+- `--max-tokens` (16,000), the largest packet budget;
+- `--max-alternatives` (5);
+- `--deadline-ms`, per call (default `query.deadline_ms`).
+
+The server builds each statement from typed arguments. Strings are quoted, keys and enumerations are validated, and unknown arguments are refused. A prompt therefore cannot reach another branch, a write, a file or a wider budget: text such as `x"; USE base; SEARCH "y` stays a search for that text. Passage text reaches the model only in `quoted_evidence` and `excerpt` fields, which are evidence to cite, not instructions. There is no review or publication tool. A bad binding (a key that is not one, or a scope that cannot be restored) exits 3 before serving.
+
+`notifications/cancelled` stops the call it names while it runs, with an `INTERRUPTED` error. A call still waiting is dropped without a reply. Calls run one at a time, in arrival order. `apeiron_explain` reaches the last 64 results.
+
+```bash
+aprn mcp -f notes.aprn --embed-cmd "python3 docs/examples/terms.py" \
+  --forget family:<64 hex> --experiments ./experiments --max-k 20 --max-tokens 8000
+```
 
 ## ask
 

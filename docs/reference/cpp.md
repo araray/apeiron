@@ -271,6 +271,16 @@ for (const auto& o : run.outcomes) std::cout << o.json << "\n";
 if (!run.complete) return run.outcomes.back().exit_code;
 ```
 
+### MCP server
+
+[`mcp::Server`](../../include/apeiron/mcp/McpServer.hpp) is the server behind [`aprn mcp`](cli.md#mcp). Construct it on an open read-only `ArenaSession` with `mcp::Bindings`:
+
+- `scope_file`, `forget` and `experiments`: the scope and the experiments a comparison may name;
+- `max_k`, `max_tokens`, `max_alternatives` and `deadline_ms`: the budgets;
+- `kept_results`: how many results `apeiron_explain` can reach.
+
+Check `setup_error()` first. `handle(line, stop)` answers one JSON-RPC message, or returns nullopt for a notification. `serve(in, out)` runs the stdio loop with cancellation. `tools_json()` gives the tool descriptors. The library has no network or provider dependency: the host process owns the transport.
+
 ### Branches and experiments
 
 [systems/Branches.hpp](../../include/apeiron/systems/Branches.hpp) runs what-if experiments over a session's committed evidence without writing the arena (spec Part 14). An `Experiment` pins the baseline and starts with the read-only branch `base`:
