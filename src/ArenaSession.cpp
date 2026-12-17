@@ -249,7 +249,39 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
     // or never-committed ("unsaved") store derives k-NN edges from HNSW.
     const auto store_state = core::EdgeStore::classify(sb);
     bool derive = false;
-    switch (store_state) {
+    // A named disposable projection replaces the store and the default
+    // derivation as the session's graph (read-only sessions only).
+    const bool named = !options.projection_name.empty();
+    core::ProjectionRecipe named_recipe = core::ProjectionRecipe::Union;
+    uint32_t named_k = options.graph_k;
+    if (named) {
+        if (!session.arena_->read_only())
+            throw std::invalid_argument("a named projection needs a read-only session");
+        if (!core::valid_projection_name(options.projection_name))
+            throw std::invalid_argument("invalid projection name '" + options.projection_name +
+                                        "': a letter or _, then letters, digits, _ or -, at most 64");
+        if (options.projection_build) {
+            named_recipe = *options.projection_build;
+        } else {
+            std::string why;
+            const auto d = core::read_projection_descriptor(
+                core::named_projection_descriptor(path, options.projection_name), why);
+            if (!d)
+                throw std::runtime_error("no projection named '" + options.projection_name + "' (" + why +
+                                         "); build it with: aprn graph build " + path + " --name " +
+                                         options.projection_name);
+            named_recipe = d->recipe;
+            named_k = d->k;
+        }
+        if (named_k == 0) throw std::invalid_argument("a projection needs a neighbour width above 0");
+    }
+    if (named) {
+        derive = true;
+        session.graph_source_ = GraphSource::Projection;
+        session.graph_source_detail_ = "projection " + options.projection_name + ": " +
+                                       std::string(core::projection_recipe_name(named_recipe)) +
+                                       " k-NN, k=" + std::to_string(named_k) + ", from the HNSW index";
+    } else switch (store_state) {
     case core::EdgeStore::State::Populated: {
         auto store = core::EdgeStore::attach(*session.arena_);
         const auto check = store ? store->verify(n)
@@ -306,14 +338,17 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
         d.hnsw = session.hnsw_.get();
         d.index = ix;
         d.vector = get_vec_fn;
-        d.k = options.graph_k;
+        d.k = named ? named_k : options.graph_k;
+        d.name = named ? options.projection_name : std::string();
+        d.recipe = named_recipe;
         // Only a read-only session derives lazily, and only it may reuse a
         // disposable projection: a writable one commits the derived edges
         // to the arena's own store instead.
         if (session.arena_->read_only()) {
             d.arena = session.arena_.get();
             d.arena_path = path;
-            d.cache = resolve_projection_cache(options.projection_cache);
+            d.cache = named && options.projection_build ? Options::ProjectionCache::ReadWrite
+                                                        : resolve_projection_cache(options.projection_cache);
             if (d.cache != Options::ProjectionCache::Off) d.cache_state = "pending";
         } else {
             d.cache_detail = "a writable session commits derived edges to the arena's store";
@@ -769,14 +804,11 @@ std::string ArenaSession::introspect_json(std::string_view backend) const {
     return w.take();
 }
 
-void ArenaSession::DeferredGraph::ensure() {
-    if (!pending) return;
-    pending = false;
+void ArenaSession::DeferredGraph::probe() {
+    if (probed || !pending) return;
+    probed = true;
     const auto n = static_cast<uint32_t>(index->live.size());
-
     // The projection sidecar: a matching, valid one replaces the search.
-    std::optional<core::Sha256::Digest> key;
-    std::filesystem::path sidecar;
     if (cache != Options::ProjectionCache::Off && arena != nullptr) {
         core::ProjectionKey pk;
         {
@@ -788,6 +820,12 @@ void ArenaSession::DeferredGraph::ensure() {
         pk.recipe = "hnsw-knn/1: per live row in row order, search(vector, k); skip self and "
                     "rows not live; undirected arc, affinity 1/(1+length), length = "
                     "analysis_length; a repeated pair keeps its first arc";
+        // A named projection's recipe changes the arcs (the default sidecar
+        // keeps its historical key).
+        if (recipe == core::ProjectionRecipe::Mutual)
+            pk.recipe += "; mutual/1: a pair is kept only when each row lists the other";
+        else if (recipe == core::ProjectionRecipe::Directed)
+            pk.recipe += "; directed/1: each row keeps only its own choices, as one-way arcs";
         {
             core::FramedDigest scope("aprn/projection-scope/1");
             scope.u64(n);
@@ -807,7 +845,8 @@ void ArenaSession::DeferredGraph::ensure() {
         pk.tie_policy = "search result order (distance, then entity id)";
         key = pk.digest();
         cache_key = core::to_hex(*key);
-        sidecar = core::projection_sidecar_path(arena_path);
+        sidecar = name.empty() ? core::projection_sidecar_path(arena_path)
+                               : core::named_projection_csr(arena_path, name);
         auto read = core::read_projection_sidecar(sidecar, *key, n);
         cache_state = std::string(core::sidecar_state_name(read.state));
         cache_detail = read.reason;
@@ -815,11 +854,30 @@ void ArenaSession::DeferredGraph::ensure() {
             core::projection_into_graph(read.projection, *graph, core::EdgeType::HNSW);
             cache_detail = std::to_string(read.projection.arcs.size()) + " arcs loaded from " +
                            sidecar.filename().string();
-            return;
+            pending = false;
         }
     }
+}
 
-    // Historical path: rebuild the k-NN graph from HNSW search.
+void ArenaSession::DeferredGraph::ensure() {
+    if (!pending) return;
+    probe();
+    if (!pending) return;
+    pending = false;
+    const auto n = static_cast<uint32_t>(index->live.size());
+
+    // Historical path: rebuild the k-NN graph from HNSW search. Mutual first
+    // collects every row's choices, then keeps the reciprocal ones.
+    std::set<std::pair<uint32_t, uint32_t>> chose;
+    if (recipe == core::ProjectionRecipe::Mutual)
+        for (uint32_t i = 0; i < n; ++i) {
+            const float* vec = vector(index->live[i]);
+            if (!vec) continue;
+            for (const auto& r : hnsw->search(vec, k)) {
+                const auto it = index->to_node.find(r.entity_id);
+                if (it != index->to_node.end() && it->second != i && it->second < n) chose.insert({i, it->second});
+            }
+        }
     for (uint32_t i = 0; i < n; ++i) {
         const float* vec = vector(index->live[i]);
         if (!vec) continue;
@@ -832,13 +890,33 @@ void ArenaSession::DeferredGraph::ensure() {
             const uint32_t target = it->second;
             if (target == i || target >= n) continue;
             const float len = hnsw->analysis_length(vec, r.entity_id, r.distance);
-            graph->add_edge(i, target, 1.0f / (1.0f + len), len, core::EdgeType::HNSW);
+            if (recipe == core::ProjectionRecipe::Mutual && !chose.count({target, i})) continue;
+            if (recipe == core::ProjectionRecipe::Directed)
+                graph->add_directed_edge(i, target, 1.0f / (1.0f + len), len, core::EdgeType::HNSW);
+            else
+                graph->add_edge(i, target, 1.0f / (1.0f + len), len, core::EdgeType::HNSW);
         }
     }
 
     if (key && cache == Options::ProjectionCache::ReadWrite) {
         const auto projection = core::projection_from_graph(*graph, core::EdgeType::HNSW);
-        const auto error = core::write_projection_sidecar(sidecar, *key, projection);
+        std::optional<std::string> error;
+        if (!name.empty()) {
+            std::error_code ec;
+            std::filesystem::create_directories(sidecar.parent_path(), ec);
+            if (ec) error = "cannot create " + sidecar.parent_path().string() + ": " + ec.message();
+        }
+        if (!error) error = core::write_projection_sidecar(sidecar, *key, projection);
+        if (!error && !name.empty()) {
+            core::ProjectionDescriptor d;
+            d.name = name;
+            d.recipe = recipe;
+            d.k = k;
+            d.key = cache_key;
+            d.arcs = projection.arcs.size();
+            d.symmetric = projection.symmetric;
+            error = core::write_projection_descriptor(core::named_projection_descriptor(arena_path, name), d);
+        }
         if (!cache_detail.empty()) cache_detail += "; ";
         cache_detail += error ? "not written: " + *error
                               : "derived and written (" + std::to_string(projection.arcs.size()) + " arcs)";
@@ -859,6 +937,12 @@ std::string ArenaSession::projection_cache_json() const {
     if (deferred_->cache_key.empty()) w.null_value(); else w.value(deferred_->cache_key);
     w.end_object();
     return w.take();
+}
+
+std::string ArenaSession::probe_projection() const {
+    if (!deferred_) return "off";
+    deferred_->probe();
+    return deferred_->cache_state;
 }
 
 SessionIdentity ArenaSession::identity() const {
@@ -954,6 +1038,7 @@ const char* ArenaSession::graph_source_name(GraphSource s) noexcept {
     case GraphSource::CommittedEmpty: return "committed-empty";
     case GraphSource::Derived:        return "derived";
     case GraphSource::Withheld:       return "withheld";
+    case GraphSource::Projection:     return "projection";
     }
     return "unknown";
 }

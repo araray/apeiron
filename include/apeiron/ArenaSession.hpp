@@ -26,6 +26,7 @@
 #include "apeiron/core/GraphReranker.hpp"
 #include "apeiron/core/HNSWIndex.hpp"
 #include "apeiron/core/HyperArena.hpp"
+#include "apeiron/core/ProjectionCache.hpp"
 #include "apeiron/core/Types.hpp"
 #include "apeiron/core/WriterLock.hpp"
 #include "apeiron/PinnedView.hpp"
@@ -89,6 +90,17 @@ public:
         /// writes one; ReadWrite also writes the derived projection.
         enum class ProjectionCache : uint8_t { Auto, Off, Read, ReadWrite };
         ProjectionCache projection_cache = ProjectionCache::Auto;
+
+        /// A named disposable projection (`<arena>.projections/<name>`) to
+        /// use as the graph instead of the edge store or the default
+        /// derivation; read-only sessions only. Without projection_build
+        /// its descriptor must exist (it names the recipe and width); a
+        /// stale or missing projection file is a cache miss, re-derived
+        /// with that recipe and, unless the cache mode forbids it, written.
+        std::string projection_name;
+        /// Build (or rebuild) the named projection with this recipe and
+        /// graph_k, writing its file and descriptor.
+        std::optional<core::ProjectionRecipe> projection_build;
 
         /// Shell command for ExternalEmbeddingProvider (text in on stdin,
         /// floats out on stdout). Empty → StubEmbeddingProvider.
@@ -195,6 +207,11 @@ public:
     /// True while a derived graph is still pending: the arena has no
     /// committed store and nothing has asked for the graph yet. Reads that
     /// need only vectors, text or the index never build it.
+    /// For a session over a named projection, or a deferred derived graph:
+    /// the sidecar's state (hit, missing, stale, invalid, off) without
+    /// deriving anything; a hit loads the graph.
+    [[nodiscard]] std::string probe_projection() const;
+
     [[nodiscard]] bool graph_deferred() const noexcept {
         return deferred_ && deferred_->pending;
     }
@@ -287,6 +304,7 @@ public:
                          ///< rebuilt from the HNSW index
         Withheld,        ///< The store failed verification: zero arcs shown,
                          ///< every write that would overwrite it refused
+        Projection,      ///< A named disposable projection (Options::projection_name)
     };
 
     [[nodiscard]] GraphSource graph_source() const noexcept { return graph_source_; }
@@ -504,6 +522,15 @@ private:
         std::string cache_detail;          ///< Why a miss, and what was written
         std::string cache_key;             ///< Key digest (hex) once computed
 
+        // A named projection (Options::projection_name).
+        std::string name;                  ///< Empty: the default sidecar
+        core::ProjectionRecipe recipe = core::ProjectionRecipe::Union;
+        bool probed = false;
+        std::optional<core::Sha256::Digest> key;
+        std::filesystem::path sidecar;
+
+        /// Compute the key and read the sidecar; a hit loads the graph.
+        void probe();
         /// Derive now if still pending; afterwards a no-op.
         void ensure();
     };

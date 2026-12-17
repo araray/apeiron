@@ -140,4 +140,55 @@ struct SidecarRead {
     const std::filesystem::path& path, const Sha256::Digest& key,
     const CsrProjection& projection);
 
+// ---- Named disposable projections (spec "aprn graph build … --projection
+// union --name local"; `--graph local`) -------------------------------------------
+//
+// A named projection lives in `<arena>.projections/`: `<name>.csr`, the
+// sidecar codec above bound to its key, and `<name>.json`, a descriptor
+// (aprn.projection/1) recording the name, the recipe, the neighbour width,
+// the key it was built for and the arc count. The descriptor says how to
+// rebuild the projection; the key says whether the stored arcs still match
+// the arena. Both are disposable: deleting the directory loses nothing.
+
+/// How a projection's arcs follow from the k-NN search.
+enum class ProjectionRecipe : uint8_t {
+    Union,     ///< A relation for every pair where either row lists the other
+               ///< among its k nearest (the historical derivation; symmetric)
+    Mutual,    ///< Only pairs where each row lists the other (symmetric)
+    Directed,  ///< Each row's own k choices, as one-way arcs
+};
+
+[[nodiscard]] std::string_view projection_recipe_name(ProjectionRecipe r) noexcept;
+[[nodiscard]] std::optional<ProjectionRecipe> parse_projection_recipe(std::string_view name) noexcept;
+
+/// A projection name: a letter or _, then letters, digits, _ or -, at most 64.
+[[nodiscard]] bool valid_projection_name(std::string_view name) noexcept;
+
+/// `<arena>.projections`, and the two files of a named projection in it.
+[[nodiscard]] std::filesystem::path named_projection_dir(const std::filesystem::path& arena);
+[[nodiscard]] std::filesystem::path named_projection_csr(const std::filesystem::path& arena, std::string_view name);
+[[nodiscard]] std::filesystem::path named_projection_descriptor(const std::filesystem::path& arena,
+                                                                std::string_view name);
+
+struct ProjectionDescriptor {
+    std::string name;
+    ProjectionRecipe recipe = ProjectionRecipe::Union;
+    uint32_t k = 0;
+    std::string key;        ///< Hex key digest the arcs were built for
+    uint64_t arcs = 0;
+    bool symmetric = false;
+};
+
+/// The descriptor as JSON (aprn.projection/1).
+[[nodiscard]] std::string projection_descriptor_json(const ProjectionDescriptor& d);
+/// Read a descriptor; nullopt (and `why`) when missing or malformed.
+[[nodiscard]] std::optional<ProjectionDescriptor> read_projection_descriptor(const std::filesystem::path& path,
+                                                                             std::string& why);
+/// Write a descriptor atomically; an error message, or nullopt.
+[[nodiscard]] std::optional<std::string> write_projection_descriptor(const std::filesystem::path& path,
+                                                                     const ProjectionDescriptor& d);
+/// The named projections beside an arena, by name (their descriptors).
+[[nodiscard]] std::vector<std::string> named_projections(const std::filesystem::path& arena);
+
+
 } // namespace apeiron::core

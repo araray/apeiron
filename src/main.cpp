@@ -1992,7 +1992,9 @@ int cmd_doctor(int argc, char *argv[], const std::string &config_path) {
 int cmd_graph(int argc, char *argv[], const std::string &config_path) {
   const auto usage = [] {
     std::cerr << "Usage: aprn graph info ARENA [--json]\n"
-                 "       aprn graph build ARENA [--neighbors K]\n";
+                 "       aprn graph build ARENA [--neighbors K]\n"
+                 "       aprn graph build ARENA --name NAME [--projection union|mutual|directed] "
+                 "[--neighbors K] [--json]\n";
     return 1;
   };
   if (argc < 4) return usage();
@@ -2000,10 +2002,15 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
   const std::string arena_path = argv[3];
   bool json_out = false;
   int neighbors = 0;
+  std::string name, recipe_name;
   for (int i = 4; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--json") {
       json_out = true;
+    } else if (arg == "--name" && i + 1 < argc) {
+      name = argv[++i];
+    } else if (arg == "--projection" && i + 1 < argc) {
+      recipe_name = argv[++i];
     } else if (arg == "--neighbors" && i + 1 < argc) {
       neighbors = std::atoi(argv[++i]);
     } else if (arg == "--config" && i + 1 < argc) {
@@ -2019,6 +2026,66 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
     return 1;
   }
   const confy::Config cfg = load_config(config_path);
+  if ((!name.empty() || !recipe_name.empty()) && action != "build") return usage();
+  if (!recipe_name.empty() && name.empty()) {
+    std::cerr << "Error: --projection names the recipe of a named projection: add --name NAME\n";
+    return 2;
+  }
+  if (!name.empty()) {
+    // A named disposable projection: derived read-only from the HNSW index,
+    // written beside the arena, never into it.
+    if (!apeiron::core::valid_projection_name(name)) {
+      std::cerr << "Error: invalid projection name '" << name
+                << "': a letter or _, then letters, digits, _ or -, at most 64\n";
+      return 2;
+    }
+    const auto recipe = apeiron::core::parse_projection_recipe(recipe_name.empty() ? "union" : recipe_name);
+    if (!recipe) {
+      std::cerr << "Error: --projection is union, mutual or directed\n";
+      return 2;
+    }
+    auto popts = session_options_from(cfg, "", /*writable=*/false);
+    if (neighbors > 0) popts.graph_k = static_cast<uint32_t>(neighbors);
+    popts.projection_name = name;
+    popts.projection_build = *recipe;
+    std::string why;
+    std::optional<apeiron::ArenaSession> ps;
+    try {
+      ps = apeiron::ArenaSession::open(arena_path, popts, why);
+    } catch (const std::exception &e) {
+      why = e.what();
+    }
+    if (!ps) {
+      std::cerr << "Error: cannot open " << arena_path << ": " << why << "\n";
+      return 1;
+    }
+    const std::string before = ps->probe_projection();
+    (void)ps->graph();
+    std::string err;
+    const auto d = apeiron::core::read_projection_descriptor(
+        apeiron::core::named_projection_descriptor(arena_path, name), err);
+    const auto cache = confy::Value::parse(ps->projection_cache_json());
+    const std::string detail = cache.value("detail", std::string());
+    if (!d || detail.find("not written") != std::string::npos) {
+      std::cerr << "Error: projection " << name << " was not written: "
+                << (d ? detail : err) << "\n";
+      return 1;
+    }
+    const bool current = before == "hit";
+    if (json_out) {
+      std::cout << apeiron::core::projection_descriptor_json(*d).insert(
+                       1, std::string("\"state\":\"") + (current ? "current" : "built") + "\",")
+                << "\n";
+    } else {
+      std::cout << "Projection " << name << ": " << apeiron::core::projection_recipe_name(d->recipe)
+                << " k-NN, k=" << d->k << ", " << d->arcs << " arcs"
+                << (d->symmetric ? " (symmetric)" : "") << "; "
+                << (current ? "already current" : "written to " +
+                                                       apeiron::core::named_projection_dir(arena_path).string())
+                << "\n";
+    }
+    return 0;
+  }
   auto opts = session_options_from(cfg, "", /*writable=*/action == "build");
   if (neighbors > 0) opts.graph_k = static_cast<uint32_t>(neighbors);
   auto session = apeiron::ArenaSession::open(arena_path, opts);
@@ -2035,6 +2102,51 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
         });
     return pairs;
   };
+
+  // The named projections beside the arena and whether each still matches it.
+  struct Named {
+    std::string name, recipe, state, detail;
+    uint32_t k = 0;
+    uint64_t arcs = 0;
+  };
+  std::vector<Named> projections;
+  if (action == "info") {
+    for (const auto &pn : apeiron::core::named_projections(arena_path)) {
+      Named n;
+      n.name = pn;
+      std::string err;
+      const auto d = apeiron::core::read_projection_descriptor(
+          apeiron::core::named_projection_descriptor(arena_path, pn), err);
+      if (!d) {
+        n.state = "invalid";
+        n.detail = err;
+        projections.push_back(n);
+        continue;
+      }
+      n.recipe = std::string(apeiron::core::projection_recipe_name(d->recipe));
+      n.k = d->k;
+      n.arcs = d->arcs;
+      auto popts = session_options_from(cfg, "", /*writable=*/false);
+      popts.projection_name = pn;
+      popts.projection_cache = apeiron::ArenaSession::Options::ProjectionCache::Read;
+      std::string why;
+      try {
+        auto ps = apeiron::ArenaSession::open(arena_path, popts, why);
+        if (ps) {
+          n.state = ps->probe_projection();
+          n.detail = confy::Value::parse(ps->projection_cache_json()).value("detail", std::string());
+        } else {
+          n.state = "invalid";
+          n.detail = why;
+        }
+      } catch (const std::exception &e) {
+        n.state = "invalid";
+        n.detail = e.what();
+      }
+      if (n.state == "hit") n.state = "current";
+      projections.push_back(n);
+    }
+  }
 
   if (action == "info") {
     // Never derives: a deferred projection is reported as not built.
@@ -2056,6 +2168,20 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
       } else {
         w.value(static_cast<uint64_t>(edges));
       }
+      w.key("projections");
+      w.begin_array();
+      for (const auto &n : projections) {
+        w.begin_object();
+        w.key("name"); w.value(n.name);
+        w.key("recipe");
+        if (n.recipe.empty()) w.null_value(); else w.value(n.recipe);
+        w.key("k"); w.value(n.k);
+        w.key("arcs"); w.value(n.arcs);
+        w.key("state"); w.value(n.state);
+        w.key("detail"); w.value(n.detail);
+        w.end_object();
+      }
+      w.end_array();
       w.end_object();
       std::cout << w.take() << "\n";
       return 0;
@@ -2068,6 +2194,16 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
                    "statement needs it; `aprn graph build` commits it)\n";
     } else {
       std::cout << "  Edges: " << edges << "\n";
+    }
+    for (const auto &n : projections) {
+      std::cout << "Projection " << n.name << ": ";
+      if (n.recipe.empty()) {
+        std::cout << n.state << " (" << n.detail << ")\n";
+        continue;
+      }
+      std::cout << n.recipe << " k-NN, k=" << n.k << ", " << n.arcs << " arcs, " << n.state;
+      if (n.state != "current") std::cout << " (" << n.detail << "; rebuilt on use)";
+      std::cout << "\n";
     }
     return 0;
   }
@@ -2111,6 +2247,8 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
     return 1;
   case Source::Derived:
     break;
+  case Source::Projection:
+    return 1;  // a writable session never opens over a named projection
   }
   if (session->graph_source_detail().find("committed by migration") ==
       std::string::npos) {
@@ -3971,6 +4109,13 @@ apeiron::systems::LouvainConfig community_from_config(
 
 /// Build ArenaSession::Options from the loaded config + CLI flags.
 /// `writable` is set only by `cql --write` / `shell --write` (T2-15).
+/// `--graph NAME`: use the named disposable projection as the graph.
+apeiron::ArenaSession::Options with_graph(apeiron::ArenaSession::Options opts,
+                                          const std::string &graph_name) {
+  opts.projection_name = graph_name;
+  return opts;
+}
+
 apeiron::ArenaSession::Options session_options_from(
     const confy::Config &cfg, const std::string &embed_cmd,
     bool writable, const std::string &embed_model) {
@@ -4150,7 +4295,7 @@ std::string cql2_render(const apeiron::query::cql2::Diagnostic &d,
 /// capability error until the session that runs it exists.
 int cmd_cql2(int argc, char *argv[], const std::string &config_path, bool run_cmd = false) {
   namespace c2 = apeiron::query::cql2;
-  std::string query, script_path, arena_path, embed_cmd, embed_model;
+  std::string query, script_path, arena_path, embed_cmd, embed_model, graph_name;
   std::optional<std::filesystem::path> output_dir;
   bool json_out = false, check_only = false, registry = false, allow_partial = false;
   bool allow_degraded = false;
@@ -4180,6 +4325,8 @@ int cmd_cql2(int argc, char *argv[], const std::string &config_path, bool run_cm
       allow_partial = true;
     } else if (arg == "--allow-degraded") {
       allow_degraded = true;
+    } else if (arg == "--graph" && i + 1 < argc) {
+      graph_name = argv[++i];
     } else if (arg == "--embed-cmd" && i + 1 < argc) {
       embed_cmd = argv[++i];
     } else if (arg == "--emodel" && i + 1 < argc) {
@@ -4311,7 +4458,7 @@ int cmd_cql2(int argc, char *argv[], const std::string &config_path, bool run_cm
     std::optional<apeiron::ArenaSession> session;
     try {
       session = apeiron::ArenaSession::open(
-          arena_path, session_options_from(cfg, embed_cmd, /*writable=*/false, embed_model), why);
+          arena_path, with_graph(session_options_from(cfg, embed_cmd, /*writable=*/false, embed_model), graph_name), why);
     } catch (const std::exception &e) {
       why = e.what();
     }
@@ -4450,7 +4597,7 @@ int cmd_cql(int argc, char *argv[], const std::string &config_path) {
   // as query
   std::string arena_path;
   std::string query_str;
-  std::string embed_cmd;
+  std::string embed_cmd, graph_name;
   std::string embed_model;  // ING-04: declared model for LOAD/INSERT runs
   bool json_out = false;
   bool write_mode = false;  // T2-15: --write enables DML statements
@@ -4461,6 +4608,8 @@ int cmd_cql(int argc, char *argv[], const std::string &config_path) {
       introspect = true;
     } else if ((arg == "-f" || arg == "--file") && i + 1 < argc) {
       arena_path = argv[++i];
+    } else if (arg == "--graph" && i + 1 < argc) {
+      graph_name = argv[++i];
     } else if (arg == "--embed-cmd" && i + 1 < argc) {
       embed_cmd = argv[++i];
     } else if (arg == "--emodel" && i + 1 < argc) {
@@ -4497,7 +4646,7 @@ int cmd_cql(int argc, char *argv[], const std::string &config_path) {
       auto cfg = load_config(config_path);
       std::string why;
       auto session = apeiron::ArenaSession::open(
-          arena_path, session_options_from(cfg, embed_cmd, write_mode, embed_model), why);
+          arena_path, with_graph(session_options_from(cfg, embed_cmd, write_mode, embed_model), graph_name), why);
       if (session) {
         if (write_mode) {
           wire_mutation_hooks(session->executor_context(), *session);
@@ -4985,7 +5134,7 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
 #ifdef APEIRON_HAS_TUI
   // Parse flags
   std::string arena_path;
-  std::string embed_cmd;
+  std::string embed_cmd, graph_name;
   std::string embed_model;  // ING-04: declared model for LOAD/INSERT runs
   bool use_automata = false;
   bool write_mode = false;  // T2-17: --write enables inspector editing
@@ -4993,6 +5142,8 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
     std::string arg = argv[i];
     if ((arg == "-f" || arg == "--file") && i + 1 < argc) {
       arena_path = argv[++i];
+    } else if (arg == "--graph" && i + 1 < argc) {
+      graph_name = argv[++i];
     } else if (arg == "--embed-cmd" && i + 1 < argc) {
       embed_cmd = argv[++i];
     } else if (arg == "--emodel" && i + 1 < argc) {
@@ -5018,7 +5169,7 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
     std::string why;
     try {
       session_opt = apeiron::ArenaSession::open(
-          arena_path, session_options_from(cfg, embed_cmd, write_mode, embed_model), why);
+          arena_path, with_graph(session_options_from(cfg, embed_cmd, write_mode, embed_model), graph_name), why);
     } catch (const std::exception &e) {
       why = e.what();
     }

@@ -6,8 +6,12 @@
 #include "apeiron/core/ProjectionCache.hpp"
 
 #include "apeiron/core/AtomicFile.hpp"
+#include "apeiron/util/Json.hpp"
+
+#include <confy/Value.hpp>
 
 #include <algorithm>
+#include <span>
 #include <bit>
 #include <cerrno>
 #include <cmath>
@@ -289,5 +293,113 @@ std::optional<std::string> write_projection_sidecar(const std::filesystem::path&
     const std::string bytes = encode(key, projection);
     return publish_atomically(path, std::as_bytes(std::span<const char>(bytes)));
 }
+
+// ---- Named projections ----------------------------------------------------------------
+
+std::string_view projection_recipe_name(ProjectionRecipe r) noexcept {
+    switch (r) {
+    case ProjectionRecipe::Union: return "union";
+    case ProjectionRecipe::Mutual: return "mutual";
+    case ProjectionRecipe::Directed: return "directed";
+    }
+    return "union";
+}
+
+std::optional<ProjectionRecipe> parse_projection_recipe(std::string_view name) noexcept {
+    for (const auto r : {ProjectionRecipe::Union, ProjectionRecipe::Mutual, ProjectionRecipe::Directed})
+        if (projection_recipe_name(r) == name) return r;
+    return std::nullopt;
+}
+
+bool valid_projection_name(std::string_view n) noexcept {
+    if (n.empty() || n.size() > 64) return false;
+    const auto letter = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; };
+    if (!letter(n[0])) return false;
+    return std::all_of(n.begin(), n.end(),
+                       [&](char c) { return letter(c) || (c >= '0' && c <= '9') || c == '-'; });
+}
+
+std::filesystem::path named_projection_dir(const std::filesystem::path& arena) {
+    return std::filesystem::path(arena.string() + ".projections");
+}
+
+std::filesystem::path named_projection_csr(const std::filesystem::path& arena, std::string_view name) {
+    return named_projection_dir(arena) / (std::string(name) + ".csr");
+}
+
+std::filesystem::path named_projection_descriptor(const std::filesystem::path& arena, std::string_view name) {
+    return named_projection_dir(arena) / (std::string(name) + ".json");
+}
+
+std::string projection_descriptor_json(const ProjectionDescriptor& d) {
+    util::JsonWriter w;
+    w.begin_object();
+    w.key("format"); w.value("aprn.projection/1");
+    w.key("name"); w.value(d.name);
+    w.key("recipe"); w.value(projection_recipe_name(d.recipe));
+    w.key("k"); w.value(d.k);
+    w.key("key"); w.value(d.key);
+    w.key("arcs"); w.value(d.arcs);
+    w.key("symmetric"); w.value(d.symmetric);
+    w.end_object();
+    return w.take();
+}
+
+std::optional<ProjectionDescriptor> read_projection_descriptor(const std::filesystem::path& path, std::string& why) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        why = "no descriptor " + path.filename().string();
+        return std::nullopt;
+    }
+    const std::string text{std::istreambuf_iterator<char>(in), {}};
+    try {
+        const auto v = confy::Value::parse(text);
+        if (v.value("format", std::string()) != "aprn.projection/1") {
+            why = path.filename().string() + " is not an aprn.projection/1 descriptor";
+            return std::nullopt;
+        }
+        ProjectionDescriptor d;
+        d.name = v.at("name").get<std::string>();
+        const auto r = parse_projection_recipe(v.at("recipe").get<std::string>());
+        if (!r || !valid_projection_name(d.name)) {
+            why = path.filename().string() + " names an unknown recipe or an invalid name";
+            return std::nullopt;
+        }
+        d.recipe = *r;
+        d.k = v.at("k").get<uint32_t>();
+        d.key = v.at("key").get<std::string>();
+        d.arcs = v.at("arcs").get<uint64_t>();
+        d.symmetric = v.at("symmetric").get<bool>();
+        if (d.k == 0) {
+            why = path.filename().string() + " has a zero neighbour width";
+            return std::nullopt;
+        }
+        return d;
+    } catch (const std::exception& e) {
+        why = path.filename().string() + " is malformed: " + e.what();
+        return std::nullopt;
+    }
+}
+
+std::optional<std::string> write_projection_descriptor(const std::filesystem::path& path,
+                                                       const ProjectionDescriptor& d) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec) return "cannot create " + path.parent_path().string() + ": " + ec.message();
+    const std::string text = projection_descriptor_json(d) + "\n";
+    return publish_atomically(path, std::as_bytes(std::span(text.data(), text.size())));
+}
+
+std::vector<std::string> named_projections(const std::filesystem::path& arena) {
+    std::vector<std::string> out;
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator(named_projection_dir(arena), ec)) {
+        const auto p = e.path();
+        if (p.extension() == ".json" && valid_projection_name(p.stem().string())) out.push_back(p.stem().string());
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
 
 } // namespace apeiron::core
