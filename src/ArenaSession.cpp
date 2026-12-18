@@ -900,11 +900,30 @@ void ArenaSession::DeferredGraph::probe() {
         if (read.state == core::SidecarState::Hit) {
             loading.count("arcs", read.projection.arcs.size());
             core::projection_into_graph(read.projection, *graph, core::EdgeType::HNSW);
+            keep_ranks(read.projection);
             cache_detail = std::to_string(read.projection.arcs.size()) + " arcs loaded from " +
                            sidecar.filename().string();
             pending = false;
         }
     }
+}
+
+void ArenaSession::DeferredGraph::keep_ranks(const core::CsrProjection& projection) {
+    ranks.clear();
+    if (!projection.ranked) return;
+    for (uint32_t u = 0; u < projection.rows(); ++u)
+        for (uint64_t i = projection.offsets[u]; i < projection.offsets[u + 1]; ++i) {
+            const auto& a = projection.arcs[i];
+            ranks[(static_cast<uint64_t>(u) << 32) | a.target] = {a.rank_out, a.rank_in};
+        }
+}
+
+std::optional<std::pair<uint32_t, uint32_t>> ArenaSession::arc_ranks(uint32_t u, uint32_t v) const {
+    ensure_graph();
+    if (!deferred_) return std::nullopt;
+    const auto it = deferred_->ranks.find((static_cast<uint64_t>(u) << 32) | v);
+    if (it == deferred_->ranks.end()) return std::nullopt;
+    return it->second;
 }
 
 void ArenaSession::DeferredGraph::ensure() {
@@ -926,6 +945,7 @@ void ArenaSession::DeferredGraph::ensure() {
         float length;
     };
     std::vector<std::vector<Choice>> choices(n);
+    std::vector<std::vector<uint32_t>> chosen(n);  // the same choices, for the input ranks
     std::set<std::pair<uint32_t, uint32_t>> chose;
     for (uint32_t i = 0; i < n; ++i) {
         const float* vec = vector(index->live[i]);
@@ -938,6 +958,7 @@ void ArenaSession::DeferredGraph::ensure() {
             const uint32_t target = it->second;
             if (target == i || target >= n) continue;
             choices[i].push_back({target, hnsw->analysis_length(vec, r.entity_id, r.distance)});
+            chosen[i].push_back(target);
             chose.insert({i, target});
         }
     }
@@ -961,8 +982,10 @@ void ArenaSession::DeferredGraph::ensure() {
         }
     }
 
+    auto projection = core::projection_from_graph(*graph, core::EdgeType::HNSW);
+    core::rank_projection(projection, chosen);
+    keep_ranks(projection);
     if (key && cache == Options::ProjectionCache::ReadWrite) {
-        const auto projection = core::projection_from_graph(*graph, core::EdgeType::HNSW);
         std::optional<std::string> error;
         if (!name.empty()) {
             std::error_code ec;

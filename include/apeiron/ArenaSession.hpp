@@ -215,6 +215,13 @@ public:
     /// deriving anything; a hit loads the graph.
     [[nodiscard]] std::string probe_projection() const;
 
+    /// Both input ranks of the derived k-NN arc u -> v (spec GRA-02):
+    /// v's 1-based place among u's own choices and u's among v's, 0 when
+    /// that row did not choose the other. nullopt when the graph was not
+    /// derived from the HNSW index (a committed store, or a projection
+    /// file without ranks) or holds no such arc. Builds a pending graph.
+    [[nodiscard]] std::optional<std::pair<uint32_t, uint32_t>> arc_ranks(uint32_t u, uint32_t v) const;
+
     [[nodiscard]] bool graph_deferred() const noexcept {
         return deferred_ && deferred_->pending;
     }
@@ -529,6 +536,10 @@ private:
         std::string name;                  ///< Empty: the default sidecar
         core::ProjectionRecipe recipe = core::ProjectionRecipe::Union;
         core::ProjectionKernel kernel = core::ProjectionKernel::Inverse;
+        /// Both input ranks per arc (key u << 32 | v), from the derivation
+        /// or a ranked projection file.
+        std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> ranks;
+        void keep_ranks(const core::CsrProjection& projection);
         bool probed = false;
         std::optional<core::Sha256::Digest> key;
         std::filesystem::path sidecar;

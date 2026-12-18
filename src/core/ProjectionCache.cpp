@@ -30,10 +30,11 @@ namespace apeiron::core {
 namespace {
 
 constexpr char kMagic[8] = {'A', 'P', 'R', 'N', 'P', 'R', 'J', '1'};
-constexpr uint32_t kCodecVersion = 1;
-constexpr uint32_t kRecordSize = 16;
+constexpr uint32_t kCodecVersion = 2;
+constexpr uint32_t kRecordSize = 24;
 constexpr std::size_t kHeaderSize = 8 + 4 + 4 + 32 + 8 + 8 + 4 + 4;
 constexpr uint32_t kFlagSymmetric = 1u;
+constexpr uint32_t kFlagRanked = 2u;
 
 void put_u32(std::string& out, uint32_t v) {
     for (int i = 0; i < 4; ++i) out.push_back(static_cast<char>((v >> (8 * i)) & 0xFFu));
@@ -73,7 +74,7 @@ std::string encode(const Sha256::Digest& key, const CsrProjection& p) {
     out.append(reinterpret_cast<const char*>(key.data()), key.size());
     put_u64(out, p.rows());
     put_u64(out, p.arcs.size());
-    put_u32(out, p.symmetric ? kFlagSymmetric : 0u);
+    put_u32(out, (p.symmetric ? kFlagSymmetric : 0u) | (p.ranked ? kFlagRanked : 0u));
     put_u32(out, 0u);
     for (const uint64_t o : p.offsets) put_u64(out, o);
     for (const auto& a : p.arcs) {
@@ -81,6 +82,8 @@ std::string encode(const Sha256::Digest& key, const CsrProjection& p) {
         put_f32(out, a.affinity);
         put_f32(out, a.length);
         put_u32(out, a.edge_ordinal);
+        put_u32(out, a.rank_out);
+        put_u32(out, a.rank_in);
     }
     const auto sum = digest_of(out, out.size());
     out.append(reinterpret_cast<const char*>(sum.data()), sum.size());
@@ -138,6 +141,22 @@ CsrProjection projection_from_graph(const Graph& graph, EdgeType type) {
     return p;
 }
 
+void rank_projection(CsrProjection& p, const std::vector<std::vector<uint32_t>>& choices) {
+    const auto rank_of = [&](uint32_t u, uint32_t v) -> uint32_t {
+        if (u >= choices.size()) return 0;
+        const auto& c = choices[u];
+        const auto it = std::find(c.begin(), c.end(), v);
+        return it == c.end() ? 0u : static_cast<uint32_t>(it - c.begin()) + 1u;
+    };
+    for (uint32_t u = 0; u < p.rows(); ++u)
+        for (uint64_t i = p.offsets[u]; i < p.offsets[u + 1]; ++i) {
+            auto& a = p.arcs[i];
+            a.rank_out = rank_of(u, a.target);
+            a.rank_in = rank_of(a.target, u);
+        }
+    p.ranked = true;
+}
+
 void projection_into_graph(const CsrProjection& p, Graph& graph, EdgeType type) {
     const uint32_t n = p.rows();
     std::vector<const ProjectionArc*> row;
@@ -181,6 +200,14 @@ std::optional<std::string> validate_projection(const CsrProjection& p, uint32_t 
                 return "row " + std::to_string(u) + " is not sorted by target";
             if (!std::isfinite(a.affinity) || !std::isfinite(a.length) || a.length < 0.0f)
                 return "record " + std::to_string(i) + " holds a non-finite or negative value";
+            if (!p.ranked && (a.rank_out != 0u || a.rank_in != 0u))
+                return "record " + std::to_string(i) + " holds ranks, but the projection is not ranked";
+            if (p.ranked && a.rank_out == 0u && a.rank_in == 0u)
+                return "record " + std::to_string(i) + " was chosen by neither row";
+            if (p.ranked && a.rank_out != 0u)
+                for (uint64_t j = begin; j < i; ++j)
+                    if (p.arcs[j].rank_out == a.rank_out)
+                        return "row " + std::to_string(u) + " repeats rank " + std::to_string(a.rank_out);
             if (a.edge_ordinal == kMissingOrdinal) {
                 any_missing = true;
                 continue;
@@ -202,7 +229,8 @@ std::optional<std::string> validate_projection(const CsrProjection& p, uint32_t 
                 const auto it = std::lower_bound(first, last, u, [](const ProjectionArc& x, uint32_t t) {
                     return x.target < t;
                 });
-                if (it == last || it->target != u || it->affinity != a.affinity || it->length != a.length)
+                if (it == last || it->target != u || it->affinity != a.affinity || it->length != a.length ||
+                    it->rank_out != a.rank_in || it->rank_in != a.rank_out)
                     return "marked symmetric, but " + std::to_string(u) + " -> " +
                            std::to_string(a.target) + " has no equal reverse arc";
             }
@@ -244,14 +272,20 @@ SidecarRead read_projection_sidecar(const std::filesystem::path& path,
     std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     if (bytes.size() < kHeaderSize + 8 + 32) return invalid("truncated header");
     if (std::memcmp(bytes.data(), kMagic, sizeof kMagic) != 0) return invalid("not a projection sidecar");
+    if (get_u32(bytes, 8) == 1u) {
+        // The older codec cannot carry ranks: a cache miss, derived again.
+        out.state = SidecarState::Stale;
+        out.reason = "written by the older codec csr16/1, without input ranks";
+        return out;
+    }
     if (get_u32(bytes, 8) != kCodecVersion)
         return invalid("codec version " + std::to_string(get_u32(bytes, 8)) + " is not supported");
-    if (get_u32(bytes, 12) != kRecordSize) return invalid("record size is not 16");
+    if (get_u32(bytes, 12) != kRecordSize) return invalid("record size is not 24");
     const uint64_t n = get_u64(bytes, 48);
     const uint64_t arcs = get_u64(bytes, 56);
     const uint32_t flags = get_u32(bytes, 64);
     if (n >= kMissingOrdinal || arcs >= kMissingOrdinal) return invalid("counts exceed the codec");
-    if ((flags & ~kFlagSymmetric) != 0u || get_u32(bytes, 68) != 0u)
+    if ((flags & ~(kFlagSymmetric | kFlagRanked)) != 0u || get_u32(bytes, 68) != 0u)
         return invalid("unknown flags");
     const uint64_t expected = kHeaderSize + 8 * (n + 1) + kRecordSize * arcs + 32;
     if (bytes.size() != expected)
@@ -268,6 +302,7 @@ SidecarRead read_projection_sidecar(const std::filesystem::path& path,
         return invalid("holds " + std::to_string(n) + " rows, the arena " + std::to_string(rows));
     CsrProjection p;
     p.symmetric = (flags & kFlagSymmetric) != 0u;
+    p.ranked = (flags & kFlagRanked) != 0u;
     p.offsets.resize(static_cast<std::size_t>(n) + 1);
     std::size_t at = kHeaderSize;
     for (auto& o : p.offsets) { o = get_u64(bytes, at); at += 8; }
@@ -277,6 +312,8 @@ SidecarRead read_projection_sidecar(const std::filesystem::path& path,
         a.affinity = get_f32(bytes, at + 4);
         a.length = get_f32(bytes, at + 8);
         a.edge_ordinal = get_u32(bytes, at + 12);
+        a.rank_out = get_u32(bytes, at + 16);
+        a.rank_in = get_u32(bytes, at + 20);
         at += kRecordSize;
     }
     if (auto why = validate_projection(p, rows)) return invalid(*why);

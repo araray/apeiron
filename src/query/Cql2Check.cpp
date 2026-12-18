@@ -313,7 +313,7 @@ const std::map<std::string, std::vector<FieldSpec>>& tables() {
                    {"community", "uint", true}}},
         {"edges", {{"edge_id", "key"}, {"src", "uint"}, {"dst", "uint"}, {"layer", "string"},
                    {"relation", "string"}, {"affinity", "number"}, {"length", "number"},
-                   {"disposition", "string"}}},
+                   {"disposition", "string"}, {"rank_out", "uint", true}, {"rank_in", "uint", true}}},
         {"clusters", {{"id", "uint"}, {"size", "uint"}, {"cell", "uint"}}},
         {"proposals", {{"id", "string"}, {"src", "uint"}, {"dst", "uint"}, {"score", "number"},
                        {"eligible", "bool"}}},

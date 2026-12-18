@@ -2999,18 +2999,27 @@ std::expected<void, Failure> Session::Impl::exec_select(Exec& x) {
             t.node.push_back(n);
         }
     } else if (table == "edges") {
-        t.columns = {"edge_id", "src", "dst", "layer", "relation", "affinity", "length", "disposition"};
+        t.columns = {"edge_id", "src", "dst", "layer", "relation", "affinity", "length", "disposition",
+                     "rank_out", "rank_in"};
         std::vector<std::tuple<uint32_t, uint32_t, uint8_t, std::vector<Cell>>> rows;
         g.for_each_edge([&](uint32_t u, const core::HalfEdge& e) {
             if (!lists_arc(g, u, e)) return;
             const bool sym = symmetric_arc(g, u, e);
             const bool ov = e.type == core::EdgeType::Hallucinated && !has_arc(*base, u, e.target, e.type);
+            // GRA-02: both input ranks of a derived k-NN arc; null where
+            // the graph does not know them (a committed store, other layers).
+            Cell rank_out, rank_in;
+            if (e.type == core::EdgeType::HNSW)
+                if (const auto r = s.arc_ranks(u, e.target)) {
+                    rank_out = static_cast<double>(r->first);
+                    rank_in = static_cast<double>(r->second);
+                }
             rows.emplace_back(u, e.target, static_cast<uint8_t>(e.type),
                               std::vector<Cell>{edge_key(u, e.target, e.type, sym), static_cast<double>(u),
                                                 static_cast<double>(e.target),
                                                 std::string(layer_name(e.type)), relation_name(e.type),
                                                 static_cast<double>(e.weight), static_cast<double>(e.length),
-                                                std::string(ov ? "overlay" : "evidence")});
+                                                std::string(ov ? "overlay" : "evidence"), rank_out, rank_in});
         });
         std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
             return std::tie(std::get<0>(a), std::get<1>(a), std::get<2>(a)) < std::tie(std::get<0>(b), std::get<1>(b), std::get<2>(b));

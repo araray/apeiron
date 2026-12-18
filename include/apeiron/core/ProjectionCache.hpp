@@ -19,14 +19,21 @@
 // ANN build digest (index parameters as searched), the effective neighbour
 // width, the tie policy and the graph codec.
 //
-// Codec "csr16/1" (little-endian):
+// Codec "csr24/2" (little-endian):
 //
-//   magic "APRNPRJ1" · u32 codec version (1) · u32 record size (16)
-//   key digest [32] · u64 N · u64 arc_count · u32 flags (bit 0 symmetric)
-//   u32 reserved (0) · u64 offset[N+1] · arc records · SHA-256 of all above
+//   magic "APRNPRJ1" · u32 codec version (2) · u32 record size (24)
+//   key digest [32] · u64 N · u64 arc_count · u32 flags (bit 0 symmetric,
+//   bit 1 ranked) · u32 reserved (0) · u64 offset[N+1] · arc records ·
+//   SHA-256 of all above
 //
-// An arc record is target:u32, affinity:f32, length:f32, edge_ordinal:u32
-// (16 bytes). Offsets are record ordinals with offset[0] = 0 and
+// An arc record is target:u32, affinity:f32, length:f32, edge_ordinal:u32,
+// rank_out:u32, rank_in:u32 (24 bytes). The ranks are the two input ranks
+// of spec GRA-02: rank_out is the target's 1-based place among the source
+// row's own k choices and rank_in the source's place among the target's,
+// 0 when that row did not choose the other. A union arc chosen from one
+// side only has one zero rank; a mutual arc has none. An unranked
+// projection (flag bit 1 clear) holds zero ranks throughout. A file of the
+// older codec "csr16/1" (version 1) is stale and derived again. Offsets are record ordinals with offset[0] = 0 and
 // offset[N] = arc_count. Within a row the records are sorted by target with
 // no repeat. An edge ordinal indexes the projection's evidence table — for a
 // derived k-NN projection, the order in which the derivation inserted the
@@ -50,7 +57,7 @@
 namespace apeiron::core {
 
 /// The codec name the key records.
-inline constexpr std::string_view kProjectionCodec = "csr16/1";
+inline constexpr std::string_view kProjectionCodec = "csr24/2";
 /// An edge ordinal that names no evidence.
 inline constexpr uint32_t kMissingOrdinal = std::numeric_limits<uint32_t>::max();
 
@@ -75,6 +82,8 @@ struct ProjectionArc {
     float affinity = 0.0f;
     float length = 0.0f;
     uint32_t edge_ordinal = kMissingOrdinal;
+    uint32_t rank_out = 0;  ///< Target's place among the source's choices; 0 = not chosen
+    uint32_t rank_in = 0;   ///< Source's place among the target's choices; 0 = not chosen
 };
 
 /// A projection in compressed sparse rows.
@@ -82,6 +91,7 @@ struct CsrProjection {
     std::vector<uint64_t> offsets;     ///< N + 1 record ordinals
     std::vector<ProjectionArc> arcs;   ///< Sorted by target within a row
     bool symmetric = false;
+    bool ranked = false;               ///< The arcs carry both input ranks
 
     [[nodiscard]] uint32_t rows() const noexcept {
         return offsets.empty() ? 0u : static_cast<uint32_t>(offsets.size() - 1);
@@ -94,6 +104,11 @@ struct CsrProjection {
 /// mirror with the same affinity and length.
 [[nodiscard]] CsrProjection projection_from_graph(const Graph& graph, EdgeType type);
 
+/// Record both input ranks on every arc of `projection` from each row's
+/// own choices (`choices[u]`: the rows u chose, best first) and mark it
+/// ranked.
+void rank_projection(CsrProjection& projection, const std::vector<std::vector<uint32_t>>& choices);
+
 /// Add the projection's arcs to `graph` (which must have rows() nodes) as
 /// directed relations of `type` with conductivity 1, each row in edge
 /// ordinal order (target order when the ordinals are missing).
@@ -103,8 +118,10 @@ void projection_into_graph(const CsrProjection& projection, Graph& graph, EdgeTy
 /// Checks the offsets (offset[0] = 0, offset[N] = arc_count, monotone), the
 /// target bounds, the order within each row, finite values (non-negative
 /// length), the edge ordinals (all missing in a row, or a permutation of the
-/// row's record ordinals), the codec's count limits and, when symmetric, the
-/// reverse arcs.
+/// row's record ordinals), the codec's count limits, when symmetric the
+/// reverse arcs (with swapped ranks), and the ranks: all zero unless
+/// ranked; when ranked, every arc chosen from at least one side and no
+/// rank_out repeated within a row.
 [[nodiscard]] std::optional<std::string> validate_projection(const CsrProjection& projection,
                                                              uint32_t rows);
 
