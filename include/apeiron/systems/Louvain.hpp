@@ -43,11 +43,26 @@
 #include "apeiron/core/Graph.hpp"
 
 #include <cstdint>
+#include <optional>
+#include <string_view>
 #include <vector>
 
 namespace apeiron::systems {
 
 // ---- Configuration ---------------------------------------------------------
+
+/// What to do with a relation of negative weight (spec Part 08, "Typed
+/// composition": "The ordinary positive-weight path and community
+/// operators reject signed projections unless a named transformation is
+/// supplied"). A disputing assertion is evidence, not a negative
+/// conductance: modularity over signed weights is not defined here.
+enum class SignedWeights : uint8_t {
+    Reject,        ///< Refuse the graph (the default)
+    DropNegative,  ///< Named transformation: leave negative arcs out
+    Absolute,      ///< Named transformation: use |w|
+};
+[[nodiscard]] const char* signed_weights_name(SignedWeights s) noexcept;
+[[nodiscard]] std::optional<SignedWeights> parse_signed_weights(std::string_view name) noexcept;
 
 /// Louvain hyperparameters.
 struct LouvainConfig {
@@ -74,6 +89,10 @@ struct LouvainConfig {
     /// local-moving pass. A stopped run sets stop_reason; its labels are
     /// not a result and callers must not apply them.
     core::OpControl control{};
+
+    /// Negative weights: refused unless a named transformation is given.
+    /// A non-finite weight is always refused.
+    SignedWeights signed_weights = SignedWeights::Reject;
 };
 
 // ---- Result -----------------------------------------------------------------
@@ -84,6 +103,8 @@ enum class LouvainEnd : uint8_t {
     PassCap,      ///< Some level used max_iterations passes and was still moving
     LevelCap,     ///< max_iterations aggregation levels were used
     NoRelations,  ///< m = 0: singleton labels, modularity undefined
+    SignedRelations,  ///< Negative weights under Reject: refused, singleton labels, undefined
+    InvalidWeights,   ///< A non-finite weight: refused, singleton labels, undefined
 };
 
 /// Output of the Louvain method.
@@ -112,6 +133,11 @@ struct LouvainResult {
 
     /// Aggregation levels performed (0 = one local-moving level sufficed).
     uint32_t levels = 0;
+
+    /// Arcs with a negative weight: refused under Reject, else transformed.
+    uint64_t negative_arcs = 0;
+    /// Arcs with a non-finite weight (the run is refused when any).
+    uint64_t invalid_arcs = 0;
 
     /// None unless config.control stopped the run.
     core::StopReason stop_reason = core::StopReason::None;

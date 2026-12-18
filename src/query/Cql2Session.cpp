@@ -2429,9 +2429,19 @@ std::expected<void, Failure> Session::Impl::exec_community(Exec& x) {
     systems::LouvainConfig cfg = s.executor_context().community;
     cfg.seed = uint_opt(x, "seed", 42);
     cfg.resolution = option(x, "resolution") ? option(x, "resolution")->number : 1.0;
+    cfg.signed_weights = systems::parse_signed_weights(text_opt(x, "signed", "reject")).value_or(systems::SignedWeights::Reject);
     cfg.control = x.control;
     const auto r = systems::louvain(*x.g, cfg);
     if (r.stop_reason != core::StopReason::None) return std::unexpected(stop_failure(r.stop_reason, "COMMUNITY"));
+    if (r.end == systems::LouvainEnd::InvalidWeights)
+        return std::unexpected(fail("INVALID_WEIGHTS", "COMMUNITY: " + std::to_string(r.invalid_arcs) +
+                                                           " relation(s) carry a non-finite weight; nothing computed"));
+    if (r.end == systems::LouvainEnd::SignedRelations)
+        return std::unexpected(fail("SIGNED_RELATIONS",
+                                    "COMMUNITY: " + std::to_string(r.negative_arcs) +
+                                        " relation(s) carry a negative weight, and modularity is defined over "
+                                        "nonnegative weights; choose a named transformation: signed=drop "
+                                        "or signed=absolute"));
     // Count the communities with a visible member: a masked row, cut off
     // from the graph, would otherwise add a singleton nobody can see.
     std::set<uint32_t> visible;
@@ -2461,7 +2471,14 @@ std::expected<void, Failure> Session::Impl::exec_community(Exec& x) {
         x.warnings.push_back("DISCONNECTED_COMMUNITIES: " + std::to_string(disconnected) +
                     " communit" + (disconnected == 1 ? "y is" : "ies are") + " not connected within itself");
     x.trail.push_back("Louvain on the symmetric projection (a relation weighs the larger of its two directions), "
-                      "resolution " + util::json_number(cfg.resolution) + ", seed " + std::to_string(cfg.seed) + ": " +
+                      "resolution " + util::json_number(cfg.resolution) + ", seed " + std::to_string(cfg.seed) +
+                      (r.negative_arcs > 0 ? std::string(", ") + std::to_string(r.negative_arcs) +
+                                                 " negative relation(s) " +
+                                                 (cfg.signed_weights == systems::SignedWeights::DropNegative
+                                                      ? "left out"
+                                                      : "taken at |weight|")
+                                           : std::string()) +
+                      ": " +
                       std::to_string(r.levels) + " level(s), ended " + end + ", modularity " +
                       (r.defined ? util::json_number(static_cast<double>(r.modularity)) : std::string("undefined")) +
                       ", " + std::to_string(community_count) + " communities with a visible member");
@@ -2473,6 +2490,8 @@ std::expected<void, Failure> Session::Impl::exec_community(Exec& x) {
     w.key("objective"); w.value("modularity");
     w.key("projection"); w.value("symmetric_max");
     w.key("resolution"); w.value(cfg.resolution);
+    w.key("signed"); w.value(systems::signed_weights_name(cfg.signed_weights));
+    w.key("negative_relations"); w.value(r.negative_arcs);
     w.key("modularity");
     if (r.defined) w.value(static_cast<double>(r.modularity));
     else w.null_value();

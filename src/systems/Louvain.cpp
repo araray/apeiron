@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <cmath>
 #include <numeric>
 #include <optional>
 #include <unordered_map>
@@ -285,12 +286,50 @@ LGraph aggregate(const LGraph& lg, const std::vector<uint32_t>& comm,
 
 // ---- Public API --------------------------------------------------------------
 
+const char* signed_weights_name(SignedWeights s) noexcept {
+    switch (s) {
+        case SignedWeights::Reject: return "reject";
+        case SignedWeights::DropNegative: return "drop";
+        case SignedWeights::Absolute: return "absolute";
+    }
+    return "reject";
+}
+
+std::optional<SignedWeights> parse_signed_weights(std::string_view name) noexcept {
+    for (const auto s : {SignedWeights::Reject, SignedWeights::DropNegative, SignedWeights::Absolute})
+        if (name == signed_weights_name(s)) return s;
+    return std::nullopt;
+}
+
 LouvainResult louvain(const core::Graph& graph, const LouvainConfig& cfg) {
     LouvainResult res;
     const uint32_t n = graph.num_nodes();
     res.community_ids.assign(n, 0u);
     std::iota(res.community_ids.begin(), res.community_ids.end(), 0u);
     res.num_communities = n;
+    // Signed and invalid weights are decided before anything is computed.
+    for (uint32_t u = 0; u < n; ++u)
+        for (const auto& e : graph.neighbors(u)) {
+            if (!std::isfinite(e.weight)) ++res.invalid_arcs;
+            else if (e.weight < 0.0f) ++res.negative_arcs;
+        }
+    if (res.invalid_arcs > 0 || (res.negative_arcs > 0 && cfg.signed_weights == SignedWeights::Reject)) {
+        res.defined = false;
+        res.end = res.invalid_arcs > 0 ? LouvainEnd::InvalidWeights : LouvainEnd::SignedRelations;
+        return res;
+    }
+    if (res.negative_arcs > 0) {
+        // The named transformation, on a copy: the input graph is not written.
+        core::Graph view(n);
+        for (uint32_t u = 0; u < n; ++u)
+            for (const auto& e : graph.neighbors(u)) {
+                if (e.weight < 0.0f && cfg.signed_weights == SignedWeights::DropNegative) continue;
+                (void)view.add_directed_edge(u, e.target, std::fabs(e.weight), e.length, e.type, e.conductivity);
+            }
+        auto out = louvain(view, cfg);
+        out.negative_arcs = res.negative_arcs;
+        return out;
+    }
     if (n == 0) {
         res.defined = false;
         res.end = LouvainEnd::NoRelations;

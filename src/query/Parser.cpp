@@ -983,12 +983,13 @@ ParseResult Parser::parse_community() {
 
     CommunityStmt stmt;
 
-    // Optional named parameters: iterations=N, seed=N
+    // Optional named parameters: iterations=N, seed=N, signed=reject|drop|absolute
     auto args = parse_named_args();
     if (!args) return std::unexpected(args.error());
     if (auto e = check_args("COMMUNITY", *args,
                             {{"iterations", ArgKind::Integer},
-                             {"seed", ArgKind::Integer}})) {
+                             {"seed", ArgKind::Integer},
+                             {"signed", ArgKind::Text}})) {
         return std::unexpected(*e);
     }
     stmt.params = std::move(*args);

@@ -709,6 +709,17 @@
           "type": "integer",
           "minimum": 0
         },
+        "signed": {
+          "enum": [
+            "reject",
+            "drop",
+            "absolute"
+          ]
+        },
+        "negative_relations": {
+          "type": "integer",
+          "minimum": 0
+        },
         "memberships": {
           "type": "array",
           "items": {

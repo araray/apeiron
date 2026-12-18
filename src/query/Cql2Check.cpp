@@ -227,7 +227,12 @@ std::vector<StatementSpec> build_registry() {
     add("COMMUNITY", "COMMUNITY options [AS name]", "communities", "compute",
         {enum_opt("method", {{"louvain", true, ""}}, "louvain", "partition method"),
          uint_opt("seed", 0, 18446744073709551615.0, "42", "visit order seed"),
-         num_opt("resolution", 0, HUGE_VAL, "1", "modularity resolution γ; higher favours smaller communities", true)},
+         num_opt("resolution", 0, HUGE_VAL, "1", "modularity resolution γ; higher favours smaller communities", true),
+         enum_opt("signed",
+                  {{"reject", true, "refuse a relation of negative weight"},
+                   {"drop", true, "named transformation: leave negative relations out"},
+                   {"absolute", true, "named transformation: use |weight|"}},
+                  "reject", "relations of negative weight (spec: rejected unless a named transformation is supplied)")},
         "Labels with the objective and memberships.");
     add("MAPPER", "MAPPER options [AS name]", "mapper", "compute",
         {enum_opt("lens",

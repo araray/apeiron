@@ -3025,7 +3025,28 @@ QueryResult Executor::exec_community(const CommunityStmt& stmt) {
     cfg.seed = static_cast<uint64_t>(seed);
     cfg.control = op_;
 
+    // Signed relations (spec "Typed composition"): refused unless a
+    // named transformation is given, `signed=drop` or `signed=absolute`.
+    const std::string signed_name = get_arg(stmt.params, "signed", std::string("reject"));
+    const auto signed_policy = systems::parse_signed_weights(signed_name);
+    if (!signed_policy) {
+        return QueryResult{.success = false,
+                           .message = "COMMUNITY: signed is reject, drop or absolute",
+                           .data = {}};
+    }
+    cfg.signed_weights = *signed_policy;
     auto result = systems::louvain(g, cfg);
+    if (result.end == systems::LouvainEnd::InvalidWeights || result.end == systems::LouvainEnd::SignedRelations) {
+        return QueryResult{.success = false,
+                           .message = result.end == systems::LouvainEnd::InvalidWeights
+                                          ? "COMMUNITY: " + std::to_string(result.invalid_arcs) +
+                                                " relation(s) carry a non-finite weight; labels unchanged"
+                                          : "COMMUNITY: " + std::to_string(result.negative_arcs) +
+                                                " relation(s) carry a negative weight; modularity needs "
+                                                "nonnegative weights: pass signed=drop or "
+                                                "signed=absolute; labels unchanged",
+                           .data = {}};
+    }
     if (result.stop_reason != core::StopReason::None) {
         return QueryResult{.success = false,
                            .message = std::string{"Louvain: stopped ("} +
