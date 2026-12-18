@@ -233,6 +233,15 @@ Modularity is defined over nonnegative weights. A relation of negative weight, s
 
 A non-finite weight is always refused.
 
+`layers="Type:coefficient,..."` runs on a **mixed-layer projection** instead of the precedence view (spec Part 08, "Typed composition"). The relation types are the layers: `Original`, `HNSW`, `Hallucinated`, `Physarum` and `Manual`. A bare name weighs 1.
+
+- Within a layer, parallel evidence on a pair (its two directions, visible or suppressed) aggregates by maximum weight.
+- Across the selected layers, a pair weighs Σ c·w / Σ c. The denominator is fixed over every selected coefficient, so a layer the pair lacks counts zero, not a renormalisation.
+- The composed relation takes the type and length of its winning witness: the layer with the largest contribution, ties going to the higher precedence.
+- The result's `layers` object reports `composition` (`arithmetic`), the `denominator`, each selected layer's `coefficient` and `pairs`, the composed `pairs`, the `unselected` arcs of layers not chosen and the `parallel` arcs that lost a maximum. These are the suppressed alternatives.
+
+This is an arithmetic projection, not a walk that picks a layer by what a node offers. Compare against single-layer runs (`layers="HNSW"`) before mixing. An unknown or repeated type, or a coefficient that is negative, not finite or all zero, fails with `RANGE`. A negative or non-finite weight in a selected layer fails with `INVALID_WEIGHTS`.
+
 ### MAPPER
 
 ```sql
