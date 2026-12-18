@@ -2598,9 +2598,14 @@ std::expected<void, Failure> Session::Impl::exec_community(Exec& x) {
     return {};
 }
 
+/// Membership triples a MAPPER nerve examines by default (max_triples).
+constexpr uint64_t kNerveTriples = 1'000'000;
+
 std::expected<void, Failure> Session::Impl::exec_mapper(Exec& x) {
     if (auto r = pin_view(x, false); !r) return r;
     const core::Graph& g = *x.g;
+    // One visibility rule for the summary, the sweep and the nerve.
+    const auto visible = [&x](uint32_t n) { return x.masked.count(n) == 0; };
     const std::string lens_name = text_opt(x, "lens", "degree");
     const auto make_lens = [&](const std::string& name) -> std::expected<systems::LensFunction, Failure> {
         if (name == "eccentricity") {
@@ -2671,6 +2676,51 @@ std::expected<void, Failure> Session::Impl::exec_mapper(Exec& x) {
         w.end_array();
     }
     w.end_array();
+    // The nerve by inverted memberships (spec Part 13): overlap count and
+    // Jaccard per linked pair, and a 2-simplex only for a common point.
+    const uint64_t max_triples = uint_opt(x, "max_triples", kNerveTriples);
+    const auto nerve = systems::mapper_nerve(*m, visible, max_triples);
+    w.key("overlaps");
+    w.begin_array();
+    for (const auto& l : nerve.links) {
+        w.begin_object();
+        w.key("clusters");
+        w.begin_array();
+        w.value(l.a);
+        w.value(l.b);
+        w.end_array();
+        w.key("shared"); w.value(l.shared);
+        w.key("jaccard"); w.value(l.jaccard);
+        w.end_object();
+    }
+    w.end_array();
+    w.key("simplices");
+    w.begin_object();
+    w.key("triangles");
+    w.begin_array();
+    for (const auto& t : nerve.triangles) {
+        w.begin_object();
+        w.key("clusters");
+        w.begin_array();
+        w.value(t.a);
+        w.value(t.b);
+        w.value(t.c);
+        w.end_array();
+        w.key("shared"); w.value(t.shared);
+        w.end_object();
+    }
+    w.end_array();
+    w.key("hollow_triples");
+    if (nerve.complete) w.value(nerve.hollow_triples);
+    else w.null_value();
+    w.key("complete"); w.value(nerve.complete);
+    w.end_object();
+    if (!nerve.complete)
+        partial(x, "NERVE_TRUNCATED: more than " + std::to_string(max_triples) +
+                       " membership triples; the triangles listed are a lower bound");
+    if (nerve.hollow_triples > 0)
+        x.trail.push_back(std::to_string(nerve.hollow_triples) +
+                          " triple(s) of clusters overlap pairwise with no common point: left unfilled");
     std::set<uint32_t> noise(m->noise_points.begin(), m->noise_points.end());
     w.key("noise");
     w.begin_array();
@@ -2684,7 +2734,6 @@ std::expected<void, Failure> Session::Impl::exec_mapper(Exec& x) {
     w.end_array();
     w.key("members_total"); w.value(total);
     // STR-02: what the cover did with the points (visible ones only).
-    const auto visible = [&x](uint32_t n) { return x.masked.count(n) == 0; };
     const auto write_summary = [&w](const systems::MapperSummary& s) {
         w.begin_object();
         w.key("points"); w.value(s.points);

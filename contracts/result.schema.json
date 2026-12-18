@@ -862,6 +862,40 @@
             "$ref": "#/$defs/cluster"
           }
         },
+        "overlaps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["clusters", "shared", "jaccard"],
+            "properties": {
+              "clusters": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2},
+              "shared": {"type": "integer", "minimum": 1},
+              "jaccard": {"type": "number", "minimum": 0, "maximum": 1}
+            }
+          }
+        },
+        "simplices": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["triangles", "hollow_triples", "complete"],
+          "properties": {
+            "triangles": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["clusters", "shared"],
+                "properties": {
+                  "clusters": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 3, "maxItems": 3},
+                  "shared": {"type": "integer", "minimum": 1}
+                }
+              }
+            },
+            "hollow_triples": {"type": ["integer", "null"], "minimum": 0},
+            "complete": {"type": "boolean"}
+          }
+        },
         "links": {
           "type": "array",
           "items": {

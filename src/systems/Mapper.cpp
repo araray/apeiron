@@ -16,6 +16,8 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <map>
+#include <tuple>
 #include <numeric>
 #include <queue>
 #include <stdexcept>
@@ -520,6 +522,54 @@ std::optional<double> co_membership_jaccard(const MapperResult& a, const MapperR
     const uint64_t either = pa->size() + pb->size() - both;
     if (either == 0) return std::nullopt;
     return static_cast<double>(both) / static_cast<double>(either);
+}
+
+MapperNerve mapper_nerve(const MapperResult& m, const std::function<bool(uint32_t)>& visible,
+                         uint64_t max_triples) {
+    MapperNerve out;
+    const auto k = static_cast<uint32_t>(m.nodes.size());
+    std::vector<uint64_t> size(k, 0);
+    std::map<std::pair<uint32_t, uint32_t>, uint64_t> pairs;
+    std::map<std::tuple<uint32_t, uint32_t, uint32_t>, uint64_t> triples;
+    uint64_t work = 0;
+    for (uint32_t p = 0; p < m.node_to_reeb.size(); ++p) {
+        if (!visible(p)) continue;
+        std::vector<uint32_t> cs(m.node_to_reeb[p]);
+        std::sort(cs.begin(), cs.end());
+        cs.erase(std::unique(cs.begin(), cs.end()), cs.end());
+        for (const auto c : cs)
+            if (c < k) ++size[c];
+        for (std::size_t i = 0; i < cs.size(); ++i)
+            for (std::size_t j = i + 1; j < cs.size(); ++j) {
+                ++pairs[{cs[i], cs[j]}];
+                for (std::size_t l = j + 1; l < cs.size(); ++l) {
+                    if (work >= max_triples) {
+                        out.complete = false;
+                        continue;
+                    }
+                    ++work;
+                    ++triples[{cs[i], cs[j], cs[l]}];
+                }
+            }
+    }
+    for (const auto& [ab, shared] : pairs) {
+        const uint64_t either = size[ab.first] + size[ab.second] - shared;
+        out.links.push_back({ab.first, ab.second, shared,
+                             either ? static_cast<double>(shared) / static_cast<double>(either) : 0.0});
+    }
+    for (const auto& [abc, shared] : triples)
+        out.triangles.push_back({std::get<0>(abc), std::get<1>(abc), std::get<2>(abc), shared});
+    // Hollow triples: every pair linked, no common point.
+    std::vector<std::vector<uint32_t>> adj(k);
+    for (const auto& l : out.links) adj[l.a].push_back(l.b);
+    for (uint32_t a = 0; a < k; ++a)
+        for (std::size_t i = 0; i < adj[a].size(); ++i)
+            for (std::size_t j = i + 1; j < adj[a].size(); ++j) {
+                const uint32_t b = adj[a][i], c = adj[a][j];
+                if (!pairs.count({b, c})) continue;
+                if (!triples.count({a, b, c})) ++out.hollow_triples;
+            }
+    return out;
 }
 
 } // namespace apeiron::systems

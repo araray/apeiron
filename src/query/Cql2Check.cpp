@@ -254,7 +254,9 @@ std::vector<StatementSpec> build_registry() {
          typed_opt("overlaps", OptType::Text,
                    "a sweep: overlaps separated by |, each in [0, 1), at most 8 (STR-02 sensitivity to overlap)"),
          typed_opt("lenses", OptType::Text,
-                   "a sweep: lenses separated by |, at most 4 (STR-02 changes under alternative lenses)")},
+                   "a sweep: lenses separated by |, at most 4 (STR-02 changes under alternative lenses)"),
+         uint_opt("max_triples", 0, 100000000, "1000000",
+                  "membership triples the nerve examines; past it the 2-simplices are a lower bound (PARTIAL)")},
         "Overlapping memberships and noise, with a summary of the cover and optional parameter sweeps.");
     add("CONSISTENCY", "CONSISTENCY options [AS name]", "consistency", "compute",
         {enum_opt("mode",

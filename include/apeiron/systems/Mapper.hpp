@@ -227,4 +227,30 @@ struct MapperSummary {
                                                           const std::function<bool(uint32_t)>& visible,
                                                           uint64_t max_pairs);
 
+/// The nerve of a cover, built by inverting memberships (spec Part 13): a
+/// pair of clusters is linked by the visible points they share, each point
+/// counted once; three clusters form a 2-simplex only when some visible
+/// point belongs to all three, never because the three pairs overlap.
+struct NerveLink {
+    uint32_t a = 0, b = 0;   ///< Cluster ids, a < b
+    uint64_t shared = 0;     ///< Visible points in both
+    double   jaccard = 0;    ///< shared / visible points in either
+};
+struct NerveTriangle {
+    uint32_t a = 0, b = 0, c = 0;  ///< Cluster ids, a < b < c
+    uint64_t shared = 0;           ///< Visible points in all three
+};
+struct MapperNerve {
+    std::vector<NerveLink> links;          ///< Ascending (a, b)
+    std::vector<NerveTriangle> triangles;  ///< Ascending (a, b, c)
+    /// Pairwise-overlapping triples with no common point: what a nerve
+    /// inferred from pairwise overlaps alone would wrongly fill.
+    uint64_t hollow_triples = 0;
+    /// False when the points' memberships passed `max_triples` triples in
+    /// all: triangles are then a lower bound and hollow_triples unknown.
+    bool complete = true;
+};
+[[nodiscard]] MapperNerve mapper_nerve(const MapperResult& m, const std::function<bool(uint32_t)>& visible,
+                                       uint64_t max_triples);
+
 } // namespace apeiron::systems
