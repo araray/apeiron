@@ -282,6 +282,46 @@ TEST(ProjectionCodec, TheKeyCoversEveryField) {
 
 // ---- The session ------------------------------------------------------------------
 
+/// A row's k distinct live non-self choices, recomputed independently of
+/// the session (recipe self/2): ask for k + 2, doubling while fewer than
+/// k + 1 usable candidates came back and the index had more (up to
+/// 8(k + 2)); order by analysis length, then entity id; trim to k. Returns
+/// (node, length) pairs and whether the k-th and the next candidate tie.
+struct OwnChoices {
+    std::vector<std::pair<uint32_t, float>> picks;
+    bool tie = false;
+    bool refilled = false;
+};
+[[maybe_unused]] static OwnChoices own_choices(const ArenaSession& s, uint32_t i, uint32_t k, std::size_t ef = 0,
+                                                const std::set<uint32_t>& skip = {}) {
+    const auto& live = s.live_entities();
+    std::map<EntityId, uint32_t> node;
+    for (uint32_t j = 0; j < live.size(); ++j) node[live[j]] = j;
+    const float* v = s.get_vector(live[i]);
+    OwnChoices out;
+    std::size_t want = k + 2;
+    const std::size_t budget = 8 * (static_cast<std::size_t>(k) + 2);
+    std::vector<std::tuple<float, EntityId, uint32_t>> got;
+    for (;;) {
+        got.clear();
+        const auto hits = s.hnsw().search(v, want, ef == 0 ? 0 : std::max(ef, want));
+        std::set<uint32_t> seen;
+        for (const auto& r : hits) {
+            const auto it = node.find(r.entity_id);
+            if (it == node.end() || it->second == i || skip.count(it->second) || !seen.insert(it->second).second)
+                continue;
+            got.emplace_back(s.hnsw().analysis_length(v, r.entity_id, r.distance), r.entity_id, it->second);
+        }
+        if (got.size() >= k + 1u || hits.size() < want || want >= budget) break;
+        want = std::min(budget, want * 2);
+        out.refilled = true;
+    }
+    std::sort(got.begin(), got.end());
+    out.tie = got.size() > k && std::get<0>(got[k - 1]) == std::get<0>(got[k]);
+    for (std::size_t j = 0; j < got.size() && j < k; ++j) out.picks.emplace_back(std::get<2>(got[j]), std::get<0>(got[j]));
+    return out;
+}
+
 class ProjectionSidecarTest : public ::testing::Test {
 protected:
     TempFile arena_file_;
@@ -961,13 +1001,8 @@ TEST_F(NamedProjectionTest, TheDensityKernelReweighsTheSameArcsFromLocalScales) 
         for (uint32_t i = 0; i < live.size(); ++i) {
             const float* v = s->get_vector(live[i]);
             ASSERT_NE(v, nullptr);
-            int taken = 0;  // new builds keep k = 4 distinct non-self choices
-            for (const auto& r : s->hnsw().search(v, 5)) {
-                if (r.entity_id == live[i] || taken == 4) continue;
-                ++taken;
-                const float l = s->hnsw().analysis_length(v, r.entity_id, r.distance);
+            for (const auto& [t, l] : own_choices(*s, i, 4).picks)  // k = 4 distinct non-self
                 if (l > 0.0f) scale[i] = std::max(scale[i], static_cast<double>(l));
-            }
         }
         std::vector<double> found;
         for (const double x : scale) if (x > 0.0) found.push_back(x);
@@ -1069,8 +1104,7 @@ TEST_F(NamedProjectionTest, EveryArcKnowsBothInputRanks) {
         for (uint32_t i = 0; i < live.size(); ++i) node[live[i]] = i;
         for (uint32_t i = 0; i < live.size(); ++i) {
             uint32_t place = 0;
-            for (const auto& r : s->hnsw().search(s->get_vector(live[i]), 5))  // k + 1: k distinct non-self
-                if (r.entity_id != live[i] && node.count(r.entity_id) && place < 4) rank[{i, node[r.entity_id]}] = ++place;
+            for (const auto& [t, l] : own_choices(*s, i, 4).picks) rank[{i, t}] = ++place;
         }
     }
     const auto expected = [&](uint32_t u, uint32_t v) {
@@ -1178,6 +1212,178 @@ TEST_F(NamedProjectionTest, EveryArcKnowsBothInputRanks) {
 // GRA-03: a low-quality region is rebuilt locally with a wider beam. The
 // arena is built with a deliberately weak index (small M, narrow beams), so
 // the default search misses true neighbours.
+// "Building a geometric layer": for each valid row request at least k+1,
+// exclude the same passage, refill for tombstones under budget, trim to k,
+// break ties by stable passage IDs, and record shortages, duplicates,
+// excluded zero vectors and approximate boundary ties.
+class GeometricLayerTest : public ::testing::Test {
+protected:
+    static constexpr uint32_t kGeoDim = 8;
+    TempFile arena_file_;
+    std::vector<EntityId> ids_;
+
+    void SetUp() override {
+        ::unsetenv("APRN_PROJECTION_CACHE");
+        core::ArenaOptions opts;
+        opts.path = arena_file_.path();
+        opts.size_mb = 8;
+        opts.entity_capacity = 256;
+        core::HyperArena arena(opts);
+        systems::IngestConfig cfg;
+        cfg.chunk.chunk_size = 256;
+        cfg.chunk.chunk_overlap = 0;
+        cfg.chunk.min_chunk_len = 4;
+        cfg.build_graph = false;
+        cfg.hnsw.dim = kGeoDim;
+        cfg.hnsw.seed = 3;
+        cfg.hnsw.metric = core::simd::Metric::L2;  // zero vectors have a place: next to the origin
+        std::mt19937 rng(9);
+        std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+        std::vector<std::vector<float>> vs;
+        for (int i = 0; i < 30; ++i) {  // rows 0-29: random
+            std::vector<float> v(kGeoDim);
+            for (auto& x : v) x = u(rng);
+            vs.push_back(v);
+        }
+        for (int i = 0; i < 3; ++i) vs.push_back(vs[0]);                    // rows 30-32: duplicates of row 0
+        for (int i = 0; i < 4; ++i) vs.push_back(std::vector<float>(kGeoDim, 0.0f));  // rows 33-36: zero
+        std::vector<float> p(kGeoDim);
+        for (auto& x : p) x = u(rng) * 0.001f;
+        for (int i = 0; i < 10; ++i) {  // rows 37-46: a cluster beside the origin
+            auto v = p;
+            v[static_cast<std::size_t>(i) % kGeoDim] += 0.001f * static_cast<float>(i + 1);
+            vs.push_back(v);
+        }
+        std::vector<systems::StructuredDocument> batch;
+        for (std::size_t i = 0; i < vs.size(); ++i)
+            batch.push_back({"Geometric row " + std::to_string(i) + ".", vs[i], ""});
+        systems::IngestPipeline pipeline(arena, std::make_unique<systems::StubEmbeddingProvider>(kGeoDim), cfg);
+        auto r = pipeline.ingest_structured(batch);
+        ASSERT_TRUE(r.has_value()) << r.error();
+        ids_ = pipeline.run_entity_ids();
+        ASSERT_EQ(ids_.size(), vs.size());
+        // Tombstones: 8 of the cluster's 10 rows (the index skips them).
+        // The two survivors' nearest are then the zero vectors, which are
+        // excluded: their first requests fall short and must be widened.
+        for (int i = 38; i < 46; ++i) ASSERT_TRUE(arena.entities().destroy(ids_[i]));
+        arena.flush();
+    }
+    void TearDown() override {
+        std::filesystem::remove_all(core::named_projection_dir(arena_file_.path()));
+        std::filesystem::remove(systems::provenance_log_path(arena_file_.path()));
+    }
+    std::optional<ArenaSession> build(const std::string& name, uint32_t k,
+                                      core::SelfPolicy self = core::SelfPolicy::Exclude) {
+        ArenaSession::Options o;
+        o.read_only = true;
+        o.graph_k = k;
+        o.projection_name = name;
+        o.projection_build = core::ProjectionRecipe::Directed;
+        o.projection_self = self;
+        return ArenaSession::open(arena_file_.string(), o);
+    }
+    std::optional<core::ProjectionDescriptor> descriptor(const std::string& name) {
+        std::string why;
+        auto d = core::read_projection_descriptor(core::named_projection_descriptor(arena_file_.path(), name), why);
+        EXPECT_TRUE(d.has_value()) << why;
+        return d;
+    }
+};
+
+TEST_F(GeometricLayerTest, RowsAreFilledTiedByPassageAndAccounted) {
+    constexpr uint32_t k = 2;
+    auto s = build("geo", k);
+    ASSERT_TRUE(s.has_value());
+    const auto& live = s->live_entities();
+    ASSERT_EQ(live.size(), 39u) << "47 rows, 8 destroyed";
+    std::map<EntityId, uint32_t> node;
+    for (uint32_t i = 0; i < live.size(); ++i) node[live[i]] = i;
+    const auto at = [&](int row) { return node.at(ids_[row]); };
+    const std::set<uint32_t> zero{at(33), at(34), at(35), at(36)};
+
+    // Independently: each row's choices, and what it met.
+    core::ProjectionAccounting want;
+    want.rows = static_cast<uint32_t>(live.size());
+    std::set<std::pair<uint32_t, uint32_t>> arcs;
+    for (uint32_t i = 0; i < live.size(); ++i) {
+        if (zero.count(i)) {
+            ++want.zero_vectors;
+            continue;
+        }
+        const auto o = own_choices(*s, i, k, 0, zero);
+        const auto& kept = o.picks;
+        ASSERT_EQ(kept.size(), k) << i;
+        want.boundary_ties += o.tie ? 1 : 0;
+        want.refilled_rows += o.refilled ? 1 : 0;
+        want.duplicate_rows += std::any_of(kept.begin(), kept.end(), [](const auto& c) { return c.second <= 0.0f; });
+        for (const auto& c : kept) arcs.insert({i, c.first});
+    }
+    std::set<std::pair<uint32_t, uint32_t>> got;
+    for (uint32_t u = 0; u < s->graph().num_nodes(); ++u)
+        for (const auto& e : s->graph().neighbors(u)) got.insert({u, e.target});
+    EXPECT_EQ(got, arcs);
+    for (const auto z : zero) EXPECT_TRUE(s->graph().neighbors(z).empty()) << "a zero vector has no choices";
+    for (const auto& [u, v] : got) EXPECT_FALSE(zero.count(v)) << "a zero vector is never chosen";
+
+    // Ties go to the smaller passage id: row 0's three duplicates all lie at
+    // length 0, so it keeps the two with the smallest ids.
+    std::vector<uint32_t> dup;
+    for (const auto& e : s->graph().neighbors(at(0))) dup.push_back(e.target);
+    std::sort(dup.begin(), dup.end());
+    EXPECT_EQ(dup, (std::vector<uint32_t>{at(30), at(31)}));
+
+    const auto d = descriptor("geo");
+    ASSERT_TRUE(d.has_value());
+    ASSERT_TRUE(d->accounting.has_value());
+    const auto& a = *d->accounting;
+    EXPECT_EQ(a.rows, want.rows);
+    EXPECT_EQ(a.zero_vectors, 4u);
+    EXPECT_EQ(a.shortage_rows, 0u);
+    EXPECT_EQ(a.duplicate_rows, want.duplicate_rows);
+    EXPECT_GE(a.duplicate_rows, 4u) << "row 0 and its three copies";
+    EXPECT_EQ(a.boundary_ties, want.boundary_ties);
+    EXPECT_GE(a.boundary_ties, 4u);
+    EXPECT_EQ(a.refilled_rows, want.refilled_rows);
+    EXPECT_GE(a.refilled_rows, 2u) << "the cluster's survivors meet the zero vectors first";
+}
+
+TEST_F(GeometricLayerTest, AWidthBeyondTheCorpusIsAShortageAndTheLegacyWindowKeepsNoAccount) {
+    // 35 usable rows: every one of them is short of k = 40.
+    auto s = build("wide", 40);
+    ASSERT_TRUE(s.has_value());
+    (void)s->graph();
+    const auto d = descriptor("wide");
+    ASSERT_TRUE(d.has_value() && d->accounting.has_value());
+    EXPECT_EQ(d->accounting->shortage_rows, 35u);
+    EXPECT_EQ(d->accounting->zero_vectors, 4u);
+    for (uint32_t u = 0; u < s->graph().num_nodes(); ++u)
+        EXPECT_LE(s->graph().neighbors(u).size(), 34u) << u;
+
+    // A repair measures against exact neighbours under the same rule: zero
+    // vectors are not neighbours there either, so a full beam is exact.
+    {
+        ArenaSession::Options o;
+        o.read_only = true;
+        o.graph_k = 2;
+        o.projection_name = "repaired";
+        o.projection_build = core::ProjectionRecipe::Directed;
+        o.projection_repair = core::ProjectionRepair{.ef = 200, .below = 1.0, .sample = 100};
+        auto r = ArenaSession::open(arena_file_.string(), o);
+        ASSERT_TRUE(r.has_value());
+        (void)r->graph();
+        const auto rd = descriptor("repaired");
+        ASSERT_TRUE(rd.has_value() && rd->repair_report.has_value());
+        EXPECT_EQ(rd->repair_report->sampled, 35u) << "every usable row; zero rows have no truth";
+        EXPECT_DOUBLE_EQ(rd->repair_report->recall_after, 1.0);
+    }
+    auto w = build("legacy", 2, core::SelfPolicy::Window);
+    ASSERT_TRUE(w.has_value());
+    (void)w->graph();
+    const auto l = descriptor("legacy");
+    ASSERT_TRUE(l.has_value());
+    EXPECT_FALSE(l->accounting.has_value()) << "the legacy window is reported as it always was";
+}
+
 class ProjectionRepairTest : public ::testing::Test {
 protected:
     static constexpr uint32_t kRepairDim = 16;
@@ -1258,8 +1464,8 @@ TEST_F(ProjectionRepairTest, LowRecallRowsAndTheirChoicesAreSearchedAgainWithThe
         return out;
     };
     const auto own = [&](uint32_t i, std::size_t ef) {  // k = 8 distinct non-self choices
-        auto out = rows(i, h.search(s->get_vector(live[i]), 9, ef == 0 ? 0 : std::max<std::size_t>(ef, 9)));
-        if (out.size() > 8) out.resize(8);
+        std::vector<uint32_t> out;
+        for (const auto& [t, l] : own_choices(*s, i, 8, ef).picks) out.push_back(t);
         return out;
     };
     std::vector<std::vector<uint32_t>> choice(n);
