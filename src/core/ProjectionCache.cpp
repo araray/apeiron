@@ -410,6 +410,21 @@ std::string projection_descriptor_json(const ProjectionDescriptor& d) {
     w.key("name"); w.value(d.name);
     w.key("recipe"); w.value(projection_recipe_name(d.recipe));
     w.key("kernel"); w.value(projection_kernel_name(d.kernel));
+    if (d.repair) {
+        w.key("repair");
+        w.begin_object();
+        w.key("ef"); w.value(d.repair->ef);
+        w.key("below"); w.value(d.repair->below);
+        w.key("sample"); w.value(d.repair->sample);
+        if (d.repair_report) {
+            w.key("sampled"); w.value(d.repair_report->sampled);
+            w.key("low_rows"); w.value(d.repair_report->low_rows);
+            w.key("rebuilt_rows"); w.value(d.repair_report->rebuilt_rows);
+            w.key("recall_before"); w.value(d.repair_report->recall_before);
+            w.key("recall_after"); w.value(d.repair_report->recall_after);
+        }
+        w.end_object();
+    }
     w.key("k"); w.value(d.k);
     w.key("key"); w.value(d.key);
     w.key("arcs"); w.value(d.arcs);
@@ -446,6 +461,27 @@ std::optional<ProjectionDescriptor> read_projection_descriptor(const std::filesy
                 return std::nullopt;
             }
             d.kernel = *kn;
+        }
+        if (v.contains("repair")) {
+            const auto& r = v.at("repair");
+            ProjectionRepair pr;
+            pr.ef = r.at("ef").get<uint32_t>();
+            pr.below = r.at("below").get<double>();
+            pr.sample = r.at("sample").get<uint32_t>();
+            if (pr.ef == 0 || pr.sample == 0 || !(pr.below > 0.0 && pr.below <= 1.0)) {
+                why = path.filename().string() + " names an invalid repair";
+                return std::nullopt;
+            }
+            d.repair = pr;
+            if (r.contains("sampled")) {
+                ProjectionRepairReport rr;
+                rr.sampled = r.at("sampled").get<uint32_t>();
+                rr.low_rows = r.at("low_rows").get<uint32_t>();
+                rr.rebuilt_rows = r.at("rebuilt_rows").get<uint32_t>();
+                rr.recall_before = r.at("recall_before").get<double>();
+                rr.recall_after = r.at("recall_after").get<double>();
+                d.repair_report = rr;
+            }
         }
         d.k = v.at("k").get<uint32_t>();
         d.key = v.at("key").get<std::string>();

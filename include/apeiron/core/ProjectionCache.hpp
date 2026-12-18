@@ -205,6 +205,26 @@ enum class ProjectionKernel : uint8_t {
 [[nodiscard]] std::filesystem::path named_projection_descriptor(const std::filesystem::path& arena,
                                                                 std::string_view name);
 
+/// A local rebuild of low-quality rows (spec GRA-03): exact recall@k is
+/// measured on an evenly spaced sample of at most `sample` rows (every
+/// ceil(N/sample)-th row from row 0); the sampled rows below `below` and
+/// their own choices are searched again with beam `ef`. The choice is part
+/// of the projection's recipe.
+struct ProjectionRepair {
+    uint32_t ef = 0;       ///< The wider beam
+    double below = 0.9;    ///< Recall a sampled row must reach
+    uint32_t sample = 200; ///< Most rows measured
+};
+
+/// What a repair found and did.
+struct ProjectionRepairReport {
+    uint32_t sampled = 0;        ///< Rows measured against the exact neighbours
+    uint32_t low_rows = 0;       ///< Of those, below the bar
+    uint32_t rebuilt_rows = 0;   ///< Rows searched again (low rows and their choices)
+    double recall_before = 0.0;  ///< Mean sampled recall@k before
+    double recall_after = 0.0;   ///< and after the rebuild
+};
+
 struct ProjectionDescriptor {
     std::string name;
     ProjectionRecipe recipe = ProjectionRecipe::Union;
@@ -213,6 +233,8 @@ struct ProjectionDescriptor {
     uint64_t arcs = 0;
     bool symmetric = false;
     ProjectionKernel kernel = ProjectionKernel::Inverse;  ///< Absent in older descriptors: inverse
+    std::optional<ProjectionRepair> repair;               ///< A local rebuild, when asked for
+    std::optional<ProjectionRepairReport> repair_report;  ///< Its outcome at build time
 };
 
 /// The descriptor as JSON (aprn.projection/1).

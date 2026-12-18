@@ -104,6 +104,9 @@ public:
         /// The affinity kernel of a projection built with projection_build
         /// (a named projection read back uses its descriptor's).
         core::ProjectionKernel projection_kernel = core::ProjectionKernel::Inverse;
+        /// A local rebuild of low-recall rows for a projection built with
+        /// projection_build (spec GRA-03).
+        std::optional<core::ProjectionRepair> projection_repair;
 
         /// Shell command for ExternalEmbeddingProvider (text in on stdin,
         /// floats out on stdout). Empty → StubEmbeddingProvider.
@@ -539,6 +542,8 @@ private:
         /// Both input ranks per arc (key u << 32 | v), from the derivation
         /// or a ranked projection file.
         std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> ranks;
+        std::optional<core::ProjectionRepair> repair;  ///< GRA-03 local rebuild
+        core::ProjectionRepairReport repair_report;    ///< Filled by a derivation that repaired
         void keep_ranks(const core::CsrProjection& projection);
         bool probed = false;
         std::optional<core::Sha256::Digest> key;

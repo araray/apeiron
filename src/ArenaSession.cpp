@@ -264,6 +264,7 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
     const bool named = !options.projection_name.empty();
     core::ProjectionRecipe named_recipe = core::ProjectionRecipe::Union;
     core::ProjectionKernel named_kernel = core::ProjectionKernel::Inverse;
+    std::optional<core::ProjectionRepair> named_repair;
     uint32_t named_k = options.graph_k;
     if (named) {
         if (!session.arena_->read_only())
@@ -274,6 +275,10 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
         if (options.projection_build) {
             named_recipe = *options.projection_build;
             named_kernel = options.projection_kernel;
+            named_repair = options.projection_repair;
+            if (named_repair && (named_repair->ef == 0 || named_repair->sample == 0 ||
+                                 !(named_repair->below > 0.0 && named_repair->below <= 1.0)))
+                throw std::invalid_argument("a repair needs a beam above 0, a sample above 0 and a recall bar in (0, 1]");
         } else {
             std::string why;
             const auto d = core::read_projection_descriptor(
@@ -284,6 +289,7 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
                                          options.projection_name);
             named_recipe = d->recipe;
             named_kernel = d->kernel;
+            named_repair = d->repair;
             named_k = d->k;
         }
         if (named_k == 0) throw std::invalid_argument("a projection needs a neighbour width above 0");
@@ -295,6 +301,9 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
                                        std::string(core::projection_recipe_name(named_recipe)) +
                                        " k-NN" +
                                        (named_kernel == core::ProjectionKernel::Density ? ", density kernel" : "") +
+                                       (named_repair ? ", low-recall rows repaired with ef " +
+                                                           std::to_string(named_repair->ef)
+                                                     : std::string()) +
                                        ", k=" + std::to_string(named_k) + ", from the HNSW index";
     } else switch (store_state) {
     case core::EdgeStore::State::Populated: {
@@ -366,6 +375,7 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
         d.name = named ? options.projection_name : std::string();
         d.recipe = named_recipe;
         d.kernel = named_kernel;
+        d.repair = named_repair;
         // Only a read-only session derives lazily, and only it may reuse a
         // disposable projection: a writable one commits the derived edges
         // to the arena's own store instead.
@@ -869,6 +879,14 @@ void ArenaSession::DeferredGraph::probe() {
             pk.recipe += "; density/1: affinity exp(-length^2/max(sigma_u*sigma_v,1e-12)), sigma = the "
                          "largest positive length among the row's own choices, else the median sigma, "
                          "else 1; a zero-length duplicate has affinity 1";
+        if (repair) {
+            char below[32];
+            std::snprintf(below, sizeof below, "%.17g", repair->below);
+            pk.recipe += "; repair/1: exact recall@k on every ceil(n/" + std::to_string(repair->sample) +
+                         ")-th row from row 0 (at most " + std::to_string(repair->sample) +
+                         "); sampled rows below " + below + " and their own choices searched again with ef " +
+                         std::to_string(repair->ef);
+        }
         {
             core::FramedDigest scope("aprn/projection-scope/1");
             scope.u64(n);
@@ -946,22 +964,66 @@ void ArenaSession::DeferredGraph::ensure() {
     };
     std::vector<std::vector<Choice>> choices(n);
     std::vector<std::vector<uint32_t>> chosen(n);  // the same choices, for the input ranks
-    std::set<std::pair<uint32_t, uint32_t>> chose;
-    for (uint32_t i = 0; i < n; ++i) {
-        const float* vec = vector(index->live[i]);
-        if (!vec) continue;
-        for (const auto& r : hnsw->search(vec, k)) {
-            // Translate the result's entity id to a graph node index —
-            // entity ids are not node indices in general.
+    // Translate result entity ids to graph node indices (entity ids are not
+    // node indices in general), skipping the row itself.
+    const auto rows_of = [&](uint32_t i, const std::vector<core::SearchResult>& results, const float* vec,
+                             std::vector<Choice>* with_length) {
+        std::vector<uint32_t> out;
+        for (const auto& r : results) {
             const auto it = index->to_node.find(r.entity_id);
             if (it == index->to_node.end()) continue;
             const uint32_t target = it->second;
             if (target == i || target >= n) continue;
-            choices[i].push_back({target, hnsw->analysis_length(vec, r.entity_id, r.distance)});
-            chosen[i].push_back(target);
-            chose.insert({i, target});
+            if (with_length) with_length->push_back({target, hnsw->analysis_length(vec, r.entity_id, r.distance)});
+            out.push_back(target);
         }
+        return out;
+    };
+    const auto search_row = [&](uint32_t i, std::size_t ef) {
+        choices[i].clear();
+        const float* vec = vector(index->live[i]);
+        chosen[i] = vec ? rows_of(i, hnsw->search(vec, k, ef), vec, &choices[i]) : std::vector<uint32_t>{};
+    };
+    for (uint32_t i = 0; i < n; ++i) search_row(i, 0);
+    if (repair) {
+        // GRA-03: measure exact recall@k on the sample, then search the
+        // low rows and their own choices again with the wider beam.
+        std::vector<std::pair<uint32_t, std::vector<uint32_t>>> exact;  // sampled row, its exact k
+        const uint32_t step = std::max<uint32_t>(1u, (n + repair->sample - 1) / repair->sample);
+        for (uint32_t i = 0; i < n && exact.size() < repair->sample; i += step) {
+            const float* vec = vector(index->live[i]);
+            if (!vec) continue;
+            auto truth = rows_of(i, hnsw->exact_search(vec, k + 1), vec, nullptr);
+            if (truth.size() > k) truth.resize(k);
+            if (!truth.empty()) exact.emplace_back(i, std::move(truth));
+        }
+        const auto recall = [&](uint32_t i, const std::vector<uint32_t>& truth) {
+            std::size_t hit = 0;
+            for (const uint32_t t : truth) hit += std::count(chosen[i].begin(), chosen[i].end(), t) ? 1u : 0u;
+            return static_cast<double>(hit) / static_cast<double>(truth.size());
+        };
+        std::set<uint32_t> region;
+        double before = 0.0;
+        for (const auto& [i, truth] : exact) {
+            const double r = recall(i, truth);
+            before += r;
+            if (r < repair->below) {
+                ++repair_report.low_rows;
+                region.insert(i);
+                for (const uint32_t t : chosen[i]) region.insert(t);
+            }
+        }
+        for (const uint32_t i : region) search_row(i, repair->ef);
+        double after = 0.0;
+        for (const auto& [i, truth] : exact) after += recall(i, truth);
+        repair_report.sampled = static_cast<uint32_t>(exact.size());
+        repair_report.rebuilt_rows = static_cast<uint32_t>(region.size());
+        repair_report.recall_before = exact.empty() ? 0.0 : before / static_cast<double>(exact.size());
+        repair_report.recall_after = exact.empty() ? 0.0 : after / static_cast<double>(exact.size());
     }
+    std::set<std::pair<uint32_t, uint32_t>> chose;
+    for (uint32_t i = 0; i < n; ++i)
+        for (const uint32_t t : chosen[i]) chose.insert({i, t});
     std::vector<double> sigma;
     if (kernel == core::ProjectionKernel::Density) {
         std::vector<std::vector<float>> lengths(n);
@@ -998,6 +1060,8 @@ void ArenaSession::DeferredGraph::ensure() {
             d.name = name;
             d.recipe = recipe;
             d.kernel = kernel;
+            d.repair = repair;
+            if (repair) d.repair_report = repair_report;
             d.k = k;
             d.key = cache_key;
             d.arcs = projection.arcs.size();

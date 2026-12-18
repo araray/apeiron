@@ -2142,7 +2142,8 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
     std::cerr << "Usage: aprn graph info ARENA [--json]\n"
                  "       aprn graph build ARENA [--neighbors K]\n"
                  "       aprn graph build ARENA --name NAME [--projection union|mutual|directed] "
-                 "[--kernel inverse|density] [--neighbors K] [--json]\n";
+                 "[--kernel inverse|density] [--neighbors K] [--json]\n"
+                 "             [--repair EF [--repair-below R] [--repair-sample M]]\n";
     return 1;
   };
   if (argc < 4) return usage();
@@ -2151,6 +2152,8 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
   bool json_out = false;
   int neighbors = 0;
   std::string name, recipe_name, kernel_name;
+  long repair_ef = -1, repair_sample = -1;
+  double repair_below = -1.0;
   for (int i = 4; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--json") {
@@ -2161,6 +2164,12 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
       recipe_name = argv[++i];
     } else if (arg == "--kernel" && i + 1 < argc) {
       kernel_name = argv[++i];
+    } else if (arg == "--repair" && i + 1 < argc) {
+      repair_ef = std::strtol(argv[++i], nullptr, 10);
+    } else if (arg == "--repair-below" && i + 1 < argc) {
+      repair_below = std::strtod(argv[++i], nullptr);
+    } else if (arg == "--repair-sample" && i + 1 < argc) {
+      repair_sample = std::strtol(argv[++i], nullptr, 10);
     } else if (arg == "--neighbors" && i + 1 < argc) {
       neighbors = std::atoi(argv[++i]);
     } else if (arg == "--config" && i + 1 < argc) {
@@ -2183,6 +2192,22 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
   }
   if (!kernel_name.empty() && name.empty()) {
     std::cerr << "Error: --kernel names the affinity of a named projection: add --name NAME\n";
+    return 2;
+  }
+  const bool repairing = repair_ef != -1 || repair_below != -1.0 || repair_sample != -1;
+  if (repairing && action != "build") return usage();
+  if (repairing && name.empty()) {
+    std::cerr << "Error: --repair rebuilds rows of a named projection: add --name NAME\n";
+    return 2;
+  }
+  if (repairing && repair_ef == -1) {
+    std::cerr << "Error: --repair-below and --repair-sample need --repair EF\n";
+    return 2;
+  }
+  if (repairing && (repair_ef < 1 || repair_ef > 65535 || (repair_sample != -1 && (repair_sample < 1 || repair_sample > 1000000)) ||
+                    (repair_below != -1.0 && !(repair_below > 0.0 && repair_below <= 1.0)))) {
+    std::cerr << "Error: --repair is a beam from 1 to 65535, --repair-below a recall in (0, 1], "
+                 "--repair-sample a row count from 1 to 1000000\n";
     return 2;
   }
   if (!name.empty()) {
@@ -2208,6 +2233,13 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
     popts.projection_name = name;
     popts.projection_build = *recipe;
     popts.projection_kernel = *kernel;
+    if (repairing) {
+      apeiron::core::ProjectionRepair pr;
+      pr.ef = static_cast<uint32_t>(repair_ef);
+      if (repair_below != -1.0) pr.below = repair_below;
+      if (repair_sample != -1) pr.sample = static_cast<uint32_t>(repair_sample);
+      popts.projection_repair = pr;
+    }
     std::string why;
     std::optional<apeiron::ArenaSession> ps;
     try {
@@ -2243,6 +2275,13 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
                 << (current ? "already current" : "written to " +
                                                        apeiron::core::named_projection_dir(arena_path).string())
                 << "\n";
+      if (d->repair && d->repair_report) {
+        const auto &r = *d->repair_report;
+        std::cout << "  Repair (GRA-03): " << r.low_rows << " of " << r.sampled << " sampled rows below recall "
+                  << d->repair->below << "; " << r.rebuilt_rows << " rows searched again with ef " << d->repair->ef
+                  << "; sample recall@" << d->k << " " << std::fixed << std::setprecision(4) << r.recall_before
+                  << " -> " << r.recall_after << std::defaultfloat << "\n";
+      }
     }
     return 0;
   }
