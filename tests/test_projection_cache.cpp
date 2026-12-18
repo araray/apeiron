@@ -26,6 +26,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <random>
 #include <set>
 #include <tuple>
 #include <optional>
@@ -935,6 +936,223 @@ TEST_F(NamedProjectionTest, EveryArcKnowsBothInputRanks) {
     ASSERT_GT(g.num_edges(), 0u);
     for (uint32_t u = 0; u < g.num_nodes(); ++u)
         for (const auto& e : g.neighbors(u)) EXPECT_FALSE(s->arc_ranks(u, e.target).has_value());
+}
+
+// GRA-03: a low-quality region is rebuilt locally with a wider beam. The
+// arena is built with a deliberately weak index (small M, narrow beams), so
+// the default search misses true neighbours.
+class ProjectionRepairTest : public ::testing::Test {
+protected:
+    static constexpr uint32_t kRepairDim = 16;
+    TempFile arena_file_;
+
+    void SetUp() override {
+        ::unsetenv("APRN_PROJECTION_CACHE");
+        core::ArenaOptions opts;
+        opts.path = arena_file_.path();
+        opts.size_mb = 16;
+        opts.entity_capacity = 2048;
+        core::HyperArena arena(opts);
+        systems::IngestConfig cfg;
+        cfg.chunk.chunk_size = 256;
+        cfg.chunk.chunk_overlap = 0;
+        cfg.chunk.min_chunk_len = 4;
+        cfg.build_graph = false;
+        cfg.hnsw.dim = kRepairDim;
+        cfg.hnsw.seed = 11;
+        cfg.hnsw.M = 4;
+        cfg.hnsw.ef_construction = 8;
+        cfg.hnsw.ef_search = 8;
+        std::mt19937 rng(5);
+        std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+        std::vector<systems::StructuredDocument> batch;
+        for (int i = 0; i < 600; ++i) {
+            std::vector<float> v(kRepairDim);
+            for (auto& x : v) x = u(rng);
+            batch.push_back({"Row " + std::to_string(i) + " of the repair fixture.", v, ""});
+        }
+        systems::IngestPipeline pipeline(arena, std::make_unique<systems::StubEmbeddingProvider>(kRepairDim), cfg);
+        auto r = pipeline.ingest_structured(batch);
+        ASSERT_TRUE(r.has_value()) << r.error();
+        arena.flush();
+    }
+    void TearDown() override {
+        std::filesystem::remove_all(core::named_projection_dir(arena_file_.path()));
+        std::filesystem::remove(systems::provenance_log_path(arena_file_.path()));
+    }
+    std::optional<ArenaSession> build(const std::string& name, std::optional<core::ProjectionRepair> repair) {
+        ArenaSession::Options o;
+        o.read_only = true;
+        o.graph_k = 8;
+        o.projection_name = name;
+        o.projection_build = core::ProjectionRecipe::Union;
+        o.projection_repair = repair;
+        return ArenaSession::open(arena_file_.string(), o);
+    }
+};
+
+TEST_F(ProjectionRepairTest, LowRecallRowsAndTheirChoicesAreSearchedAgainWithTheWiderBeam) {
+    // 600 rows over a sample of 70: the step is ceil(600/70) = 9, not 8.
+    // A bar of 7/8 is reachable by recall@8: a row at exactly 7/8 is not low.
+    const core::ProjectionRepair repair{.ef = 200, .below = 0.875, .sample = 70};
+    std::set<std::pair<uint32_t, uint32_t>> plain, fixed;
+    {
+        auto s = build("plain", std::nullopt);
+        ASSERT_TRUE(s.has_value());
+        plain = arcs_of(s->graph());
+    }
+    auto s = build("fixed", repair);
+    ASSERT_TRUE(s.has_value());
+    EXPECT_NE(s->graph_source_detail().find("low-recall rows repaired with ef 200"), std::string::npos)
+        << s->graph_source_detail();
+    fixed = arcs_of(s->graph());
+
+    // Independently: the same sample, recall, region and searches.
+    const auto& live = s->live_entities();
+    const auto n = static_cast<uint32_t>(live.size());
+    ASSERT_EQ(n, 600u);
+    std::map<EntityId, uint32_t> node;
+    for (uint32_t i = 0; i < n; ++i) node[live[i]] = i;
+    const auto& h = s->hnsw();
+    const auto rows = [&](uint32_t i, const std::vector<core::SearchResult>& rs) {
+        std::vector<uint32_t> out;
+        for (const auto& r : rs)
+            if (const auto it = node.find(r.entity_id); it != node.end() && it->second != i) out.push_back(it->second);
+        return out;
+    };
+    std::vector<std::vector<uint32_t>> choice(n);
+    for (uint32_t i = 0; i < n; ++i) choice[i] = rows(i, h.search(s->get_vector(live[i]), 8));
+    const uint32_t step = (n + 69) / 70;
+    std::vector<std::pair<uint32_t, std::vector<uint32_t>>> truth;
+    for (uint32_t i = 0; i < n && truth.size() < 70; i += step) {
+        auto t = rows(i, h.exact_search(s->get_vector(live[i]), 9));
+        t.resize(std::min<std::size_t>(t.size(), 8));
+        truth.emplace_back(i, t);
+    }
+    const auto recall = [&](uint32_t i, const std::vector<uint32_t>& t) {
+        double hit = 0;
+        for (const auto x : t) hit += std::count(choice[i].begin(), choice[i].end(), x) ? 1 : 0;
+        return hit / static_cast<double>(t.size());
+    };
+    std::set<uint32_t> region;
+    double before = 0;
+    uint32_t low = 0;
+    for (const auto& [i, t] : truth) {
+        const double r = recall(i, t);
+        before += r;
+        if (r < 0.875) {
+            ++low;
+            region.insert(i);
+            region.insert(choice[i].begin(), choice[i].end());
+        }
+    }
+    ASSERT_GT(low, 0u) << "the weak index should miss neighbours";
+    for (const auto i : region) choice[i] = rows(i, h.search(s->get_vector(live[i]), 8, 200));
+    double after = 0;
+    for (const auto& [i, t] : truth) after += recall(i, t);
+    std::set<std::pair<uint32_t, uint32_t>> want;
+    for (uint32_t i = 0; i < n; ++i)
+        for (const auto t : choice[i]) {
+            want.insert({i, t});
+            want.insert({t, i});
+        }
+    EXPECT_EQ(fixed, want);
+    EXPECT_NE(fixed, plain);
+
+    std::string why;
+    const auto d = core::read_projection_descriptor(core::named_projection_descriptor(arena_file_.path(), "fixed"), why);
+    ASSERT_TRUE(d.has_value()) << why;
+    ASSERT_TRUE(d->repair.has_value());
+    EXPECT_EQ(d->repair->ef, 200u);
+    EXPECT_EQ(d->repair->below, 0.875);
+    EXPECT_EQ(d->repair->sample, 70u);
+    ASSERT_TRUE(d->repair_report.has_value());
+    EXPECT_EQ(d->repair_report->sampled, truth.size());
+    EXPECT_EQ(d->repair_report->low_rows, low);
+    EXPECT_EQ(d->repair_report->rebuilt_rows, region.size());
+    EXPECT_NEAR(d->repair_report->recall_before, before / static_cast<double>(truth.size()), 1e-12);
+    EXPECT_NEAR(d->repair_report->recall_after, after / static_cast<double>(truth.size()), 1e-12);
+    EXPECT_GT(d->repair_report->recall_after, d->repair_report->recall_before);
+
+    // The repair is part of the recipe: its own key; reopened by name it loads.
+    const auto plain_d = core::read_projection_descriptor(core::named_projection_descriptor(arena_file_.path(), "plain"), why);
+    ASSERT_TRUE(plain_d.has_value());
+    EXPECT_FALSE(plain_d->repair.has_value());
+    EXPECT_NE(plain_d->key, d->key);
+    s.reset();
+    ArenaSession::Options o;
+    o.read_only = true;
+    o.projection_name = "fixed";
+    auto again = ArenaSession::open(arena_file_.string(), o);
+    ASSERT_TRUE(again.has_value());
+    EXPECT_EQ(again->probe_projection(), "hit");
+    EXPECT_EQ(arcs_of(again->graph()), want);
+    // Another beam is another recipe.
+    for (const auto& other : {core::ProjectionRepair{.ef = 300, .below = 0.875, .sample = 70},
+                              core::ProjectionRepair{.ef = 200, .below = 0.75, .sample = 70},
+                              core::ProjectionRepair{.ef = 200, .below = 0.875, .sample = 71}}) {
+        auto changed = build("fixed", other);
+        ASSERT_TRUE(changed.has_value());
+        EXPECT_NE(changed->probe_projection(), "hit") << other.ef << " " << other.below << " " << other.sample;
+    }
+}
+
+TEST_F(ProjectionRepairTest, AnInvalidRepairIsRefused) {
+    for (const auto& bad : {core::ProjectionRepair{.ef = 0, .below = 0.9, .sample = 10},
+                            core::ProjectionRepair{.ef = 50, .below = 0.0, .sample = 10},
+                            core::ProjectionRepair{.ef = 50, .below = 1.5, .sample = 10},
+                            core::ProjectionRepair{.ef = 50, .below = 0.9, .sample = 0}}) {
+        EXPECT_THROW((void)build("bad", bad), std::invalid_argument);
+    }
+    // A descriptor naming an invalid repair is refused too.
+    {
+        auto ok = build("ok", core::ProjectionRepair{.ef = 50, .below = 0.9, .sample = 10});
+        ASSERT_TRUE(ok.has_value());
+        (void)ok->graph();  // the build writes the projection and its descriptor
+    }
+    const auto desc = core::named_projection_descriptor(arena_file_.path(), "ok");
+    std::string text;
+    {
+        std::ifstream in(desc);
+        text.assign(std::istreambuf_iterator<char>(in), {});
+    }
+    const auto at = text.find("\"ef\":50");
+    ASSERT_NE(at, std::string::npos) << text;
+    std::ofstream(desc) << text.substr(0, at) + "\"ef\":0" + text.substr(at + 7);
+    std::string why;
+    EXPECT_FALSE(core::read_projection_descriptor(desc, why).has_value());
+    EXPECT_NE(why.find("invalid repair"), std::string::npos) << why;
+}
+
+TEST_F(ProjectionRepairTest, TheCliRepairsAndReports) {
+    if (apeiron::test::aprn_binary_path().empty()) GTEST_SKIP() << "build/bin/aprn not found";
+    const std::string a = "\"" + arena_file_.string() + "\"";
+    auto [code, out] = apeiron::test::run_aprn("graph build " + a +
+                                               " --neighbors 8 --name fixed --repair 200 --repair-below 0.99 --repair-sample 50");
+    EXPECT_EQ(code, 0) << out;
+    EXPECT_NE(out.find("Repair (GRA-03): "), std::string::npos) << out;
+    EXPECT_NE(out.find(" sampled rows below recall 0.99; "), std::string::npos) << out;
+    std::tie(code, out) = apeiron::test::run_aprn("graph build " + a + " --neighbors 8 --name fixed --repair 200 "
+                                                  "--repair-below 0.99 --repair-sample 50 --json");
+    EXPECT_EQ(code, 0);
+    EXPECT_NE(out.find("\"repair\":{\"ef\":200,\"below\":0.99,\"sample\":50,\"sampled\":50,"), std::string::npos) << out;
+    EXPECT_EQ(apeiron::test::run_aprn("graph build " + a + " --repair 200").first, 2);
+    EXPECT_EQ(apeiron::test::run_aprn("graph build " + a + " --name x --repair-below 0.5").first, 2);
+    {
+        // Its own reason, on standard error.
+        const std::string cmd = "\"" + apeiron::test::aprn_binary_path().string() + "\" graph build " + a +
+                                " --name x --repair-below 0.5 2>&1";
+        FILE* pipe = popen(cmd.c_str(), "r");
+        ASSERT_NE(pipe, nullptr);
+        std::string text;
+        char buf[512];
+        while (std::fgets(buf, sizeof buf, pipe)) text += buf;
+        pclose(pipe);
+        EXPECT_NE(text.find("need --repair EF"), std::string::npos) << text;
+    }
+    EXPECT_EQ(apeiron::test::run_aprn("graph build " + a + " --name x --repair 0").first, 2);
+    EXPECT_EQ(apeiron::test::run_aprn("graph build " + a + " --name x --repair 50 --repair-below 2").first, 2);
+    EXPECT_EQ(apeiron::test::run_aprn("graph info " + a + " --repair 50").first, 1);
 }
 
 // Spec v1.1 recovery guide, "Opening is slow: separate mapping,
