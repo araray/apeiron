@@ -276,6 +276,57 @@ std::optional<std::vector<core::EdgeType>> parse_edge_types(std::string_view tex
     return out;
 }
 
+const char* route_direction_name(RouteDirection d) noexcept {
+    switch (d) {
+        case RouteDirection::Out: return "out";
+        case RouteDirection::In: return "in";
+        case RouteDirection::Both: return "both";
+    }
+    return "out";
+}
+
+std::optional<RouteDirection> parse_route_direction(std::string_view name) noexcept {
+    for (const auto d : {RouteDirection::Out, RouteDirection::In, RouteDirection::Both})
+        if (name == route_direction_name(d)) return d;
+    return std::nullopt;
+}
+
+namespace {
+
+bool holds(const core::Graph& g, uint32_t u, uint32_t v, core::EdgeType t) {
+    if (u >= g.num_nodes()) return false;
+    for (const auto& e : g.neighbors(u))
+        if (e.target == v && e.type == t) return true;
+    for (const auto& e : g.suppressed(u, v))
+        if (e.type == t) return true;
+    return false;
+}
+
+}  // namespace
+
+core::Graph oriented_view(const core::Graph& graph, RouteDirection d) {
+    const uint32_t n = graph.num_nodes();
+    core::Graph view(n);
+    for (uint32_t u = 0; u < n; ++u) view.set_entity_map(u, graph.node_entity(u));
+    const auto put = [&](uint32_t s, const core::HalfEdge& e) {
+        if (d != RouteDirection::In)
+            (void)view.add_directed_edge(s, e.target, e.weight, e.length, e.type, e.conductivity);
+        if (d != RouteDirection::Out)
+            (void)view.add_directed_edge(e.target, s, e.weight, e.length, e.type, e.conductivity);
+    };
+    for (uint32_t u = 0; u < n; ++u)
+        for (const auto& e : graph.neighbors(u)) put(u, e);
+    graph.for_each_suppressed(put);
+    return view;
+}
+
+RouteStep stored_step(const core::Graph& original, RouteStep step) {
+    if (!holds(original, step.source, step.target, step.type)) std::swap(step.source, step.target);
+    step.symmetric = holds(original, step.source, step.target, step.type) &&
+                     holds(original, step.target, step.source, step.type);
+    return step;
+}
+
 std::vector<RouteStep> route_steps(const core::Graph& graph, const std::vector<uint32_t>& nodes) {
     const RouteConfig cfg;
     Budget b(cfg);

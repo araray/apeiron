@@ -434,6 +434,13 @@
           "type": "string",
           "minLength": 1
         },
+        "direction": {
+          "enum": [
+            "out",
+            "in",
+            "both"
+          ]
+        },
         "nodes": {
           "type": "array",
           "items": {
@@ -616,6 +623,13 @@
         "mode": {
           "type": "string",
           "minLength": 1
+        },
+        "direction": {
+          "enum": [
+            "out",
+            "in",
+            "both"
+          ]
         },
         "exact": {
           "type": "boolean"

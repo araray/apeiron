@@ -189,6 +189,11 @@ std::vector<StatementSpec> build_registry() {
                   "shortest", "route objective"),
          enum_opt("view", {{"current", true, "the active branch"}, {"baseline", true, "its pinned baseline"}},
                   "current", "graph the route runs on"),
+         enum_opt("direction",
+                  {{"out", true, "relations as stored"},
+                   {"in", true, "every relation reversed"},
+                   {"both", true, "explicit symmetrization: either way"}},
+                  "out", "how a directed relation may be followed (never reversed silently)"),
          when(uint_opt("iterations", 1, 100000, "200", "flow iterations"), "mode", {"flow"}),
          when(uint_opt("alternatives", 1, 64, "3", "routes to return"), "mode", {"alternatives"})},
         "A query-local path report; nothing is written.");

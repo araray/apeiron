@@ -712,6 +712,10 @@ struct Session::Impl {
     /// direction), if any: observed, or a prediction applied on the branch.
     std::optional<std::string> approved_arc(const core::Graph& g, uint32_t a, uint32_t b);
     std::expected<void, Failure> exec_pathfind(Exec& x);
+    /// While a PATHFIND walks an oriented view: the stored graph, so route
+    /// edges name the relations that exist; and the direction reported.
+    const core::Graph* route_original_ = nullptr;
+    std::string route_direction_ = "out";
     std::expected<void, Failure> exec_predict(Exec& x);
     std::expected<void, Failure> exec_homology(Exec& x);
     std::expected<void, Failure> exec_community(Exec& x);
@@ -1940,6 +1944,7 @@ void Session::Impl::write_route(JsonWriter& w, const core::Graph& g, const std::
     if (with_kind) {
         w.key("kind"); w.value("path");
         w.key("mode"); w.value(mode);
+        w.key("direction"); w.value(route_direction_);
     }
     w.key("nodes");
     w.begin_array();
@@ -1947,7 +1952,10 @@ void Session::Impl::write_route(JsonWriter& w, const core::Graph& g, const std::
     w.end_array();
     w.key("edges");
     w.begin_array();
-    for (const auto& st : systems::route_steps(g, nodes)) w.value(edge_key(st.source, st.target, st.type, st.symmetric));
+    for (auto st : systems::route_steps(g, nodes)) {
+        if (route_original_) st = systems::stored_step(*route_original_, st);
+        w.value(edge_key(st.source, st.target, st.type, st.symmetric));
+    }
     w.end_array();
     w.key("cost");
     if (nodes.empty()) w.null_value();
@@ -1970,7 +1978,27 @@ std::expected<void, Failure> Session::Impl::exec_pathfind(Exec& x) {
     if (!b) return std::unexpected(b.error());
     x.out.endpoints = std::pair{*a, *b};
     const std::string mode = text_opt(x, "mode", "shortest");
-    const core::Graph& g = *x.g;
+    // Direction (spec Part 08): out follows arcs as stored; in and both
+    // walk an oriented view, and the route still names stored relations.
+    const auto direction = systems::parse_route_direction(text_opt(x, "direction", "out")).value_or(systems::RouteDirection::Out);
+    std::optional<core::Graph> oriented;
+    if (direction != systems::RouteDirection::Out) oriented.emplace(systems::oriented_view(*x.g, direction));
+    const core::Graph& g = oriented ? *oriented : *x.g;
+    route_original_ = oriented ? x.g.get() : nullptr;
+    route_direction_ = systems::route_direction_name(direction);
+    struct Reset {
+        Impl& self;
+        ~Reset() {
+            self.route_original_ = nullptr;
+            self.route_direction_ = "out";
+        }
+    } reset{*this};
+    if (oriented)
+        x.trail.push_back(std::string("direction ") + route_direction_ +
+                          (direction == systems::RouteDirection::In
+                               ? ": every relation followed against its stored direction"
+                               : ": explicit symmetrization, a relation followed either way") +
+                          "; route edges name the stored relations");
     auto describe = [&](const std::vector<uint32_t>& nodes, double cost) {
         x.text << "  ";
         for (std::size_t i = 0; i < nodes.size(); ++i) x.text << (i ? " -> " : "") << nodes[i];
@@ -2037,6 +2065,7 @@ std::expected<void, Failure> Session::Impl::exec_pathfind(Exec& x) {
         w.begin_object();
         w.key("kind"); w.value("routes");
         w.key("mode"); w.value(mode);
+        w.key("direction"); w.value(route_direction_);
         w.key("exact"); w.value(r.exact);
         w.key("routes");
         w.begin_array();

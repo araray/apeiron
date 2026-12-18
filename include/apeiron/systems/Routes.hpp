@@ -121,6 +121,27 @@ struct RouteResult {
 [[nodiscard]] std::vector<RouteStep> route_steps(const core::Graph& graph,
                                                  const std::vector<uint32_t>& nodes);
 
+/// Which way a route may follow a directed relation (spec Part 08, "Typed
+/// composition": "Directed dependencies cannot be silently reversed.
+/// Require `out`, `in` or an explicit symmetrization policy").
+enum class RouteDirection : uint8_t {
+    Out,   ///< Arcs as stored (the default)
+    In,    ///< Every arc reversed: who reaches the source
+    Both,  ///< Explicit symmetrization: an arc may be followed either way
+};
+[[nodiscard]] const char* route_direction_name(RouteDirection d) noexcept;
+[[nodiscard]] std::optional<RouteDirection> parse_route_direction(std::string_view name) noexcept;
+
+/// The graph a route walks under `d`: In holds each relation (visible or
+/// suppressed) reversed, Both holds it both ways; precedence then picks the
+/// visible relation per arc as usual. Out is the graph itself (a copy).
+[[nodiscard]] core::Graph oriented_view(const core::Graph& graph, RouteDirection d);
+
+/// The stored relation a step of an oriented view stands for: the same
+/// arc when the original holds it with that type (visible or suppressed),
+/// else the reverse arc. `symmetric` is read from the original.
+[[nodiscard]] RouteStep stored_step(const core::Graph& original, RouteStep step);
+
 /// Parse "Hallucinated,Physarum" (type names, case-insensitive).
 [[nodiscard]] std::optional<std::vector<core::EdgeType>> parse_edge_types(std::string_view text);
 
