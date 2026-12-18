@@ -223,7 +223,19 @@ It also reports the graph's **effective recipe** (spec "A stored graph also has 
 
 `--self` sets how a row's k choices count the row itself (spec "A stored graph also has an effective recipe"):
 
-- `exclude` (the default): each row keeps k distinct live neighbours other than itself. The search asks for k + 1 and drops the row;
+- `exclude` (the default): each row keeps k distinct live neighbours other than itself (spec "Building a geometric layer"):
+  - the search asks for k + 2, one candidate beyond k, so a tie at the boundary can be seen;
+  - if all-zero vectors or rows outside the scope leave fewer than k + 1 usable candidates while the index has more, the request doubles, up to 8(k + 2). The index already skips destroyed rows;
+  - candidates are ordered by analysis length, then passage id, and trimmed to k;
+  - all-zero vectors get no choices and are never chosen.
+
+  The build prints a `Rows:` line, and the descriptor records an `accounting` object with these counts:
+  - `rows`: live rows;
+  - `zero_vectors`: all-zero rows, excluded;
+  - `refilled_rows`: rows whose request was widened;
+  - `shortage_rows`: rows still below k at the budget;
+  - `duplicate_rows`: rows keeping a zero-length neighbour;
+  - `boundary_ties`: rows whose k-th and next candidate share a length. These are approximate, since the search is approximate;
 - `window`: the legacy width, where k is the candidate window before the row is dropped, so a row usually keeps k − 1 choices. `union` with `window` is the graph a legacy arena derives, and its key is the default sidecar's.
 
 The policy is part of the key and is recorded in the descriptor as `"self_policy"`. A descriptor written before policies existed reads as `window`, so its projection stays current. `graph info` and the session's graph source detail name the policy.
