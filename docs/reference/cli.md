@@ -196,7 +196,7 @@ Only geometric relations take part; declared and curated links have no exact cou
 aprn graph info PATH [--json]
 aprn graph build PATH [--neighbors K] [--config FILE]
 aprn graph build PATH --name NAME [--projection union|mutual|directed] [--kernel inverse|density]
-                 [--neighbors K] [--json]
+                 [--neighbors K] [--json] [--repair EF [--repair-below R] [--repair-sample M]]
 ```
 
 `graph info` reports where the session graph comes from (`loaded`, `committed-empty`, `derived` or `withheld`), the store detail, the node count and the edge count. It never builds anything. For an arena without committed edges it says the k-NN graph is not built, and `--json` gives `"built":false,"edges":null`.
@@ -215,6 +215,8 @@ aprn graph build PATH --name NAME [--projection union|mutual|directed] [--kernel
 - `density`: exp(−ℓ²/max(σ_u·σ_v, 10⁻¹²)), a density-adjusted kernel. Each row's local scale σ is the largest positive length among its own k choices, which is its kth when it has k positive choices. A row with none takes the median of the other rows' scales; when no row has one, every scale is 1. A zero-length duplicate has affinity 1.
 
 Both kernels give the same arcs and lengths; only the weights differ. The kernel is part of the projection's key and is recorded in the descriptor (`"kernel"`; a descriptor written before kernels existed reads as `inverse`), and `graph info` lists it.
+
+`--repair EF` rebuilds a low-quality region locally with a wider search beam (spec GRA-03). After the usual derivation, it measures exact recall@k on an evenly spaced sample: every ⌈N/M⌉-th row from row 0, at most `--repair-sample M` rows (default 200). The sampled rows whose recall is below `--repair-below R` (default 0.9) form the region, together with their own choices. Every row in the region is then searched again with beam `EF`. The build reports the sampled rows, how many were below the bar, the rows searched again, and the sample's mean recall before and after. `--json` puts this under `"repair"` in the descriptor. The repair and its parameters are part of the recipe, and so of the key. A projection opened by name repeats the same repair when it must be derived again, and another beam or bar is another projection. `--repair-below` or `--repair-sample` without `--repair`, a beam outside 1–65535, a bar outside (0, 1] or a sample outside 1–1,000,000 exits 2.
 
 A name is a letter or `_`, then letters, digits, `_` or `-`, at most 64 characters. When the stored projection still matches the arena, the build says `already current` and writes nothing. `--json` prints the descriptor with a `state` of `built` or `current`. `--projection` or `--kernel` without `--name`, an unknown recipe or kernel, or an invalid name exits 2.
 
