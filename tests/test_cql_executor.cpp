@@ -16,6 +16,8 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
+
 #include <algorithm>
 #include <fstream>
 #include <map>
@@ -2202,4 +2204,30 @@ TEST(CQLProtectedRef, ParsesAndDumpsAndNeedsASession) {
     EXPECT_TRUE(exec.run("UPDATE 0 SET NOTE \"x\"").success);  // ordinal form unchanged
     EXPECT_FALSE(exec.run("UPDATE 0@ SET NOTE \"x\"").success);
     EXPECT_FALSE(exec.run("UPDATE 0@-1 SET NOTE \"x\"").success);
+}
+
+// Signed relations are refused unless a named transformation is supplied
+// (spec Part 08, "Typed composition").
+TEST_F(CQLExecutorTest, CommunityRefusesASignedRelationUnlessTransformed) {
+    graph.add_edge(1, 6, -1.0f, 1.0f, EdgeType::Original);
+    const auto before = communities;
+    Executor exec(ctx);
+    auto r = exec.run("COMMUNITY seed=7");
+    EXPECT_FALSE(r.success);
+    EXPECT_NE(r.message.find("2 relation(s) carry a negative weight"), std::string::npos) << r.message;
+    EXPECT_NE(r.message.find("signed=drop"), std::string::npos) << r.message;
+    EXPECT_EQ(communities, before) << "labels unchanged";
+    r = exec.run("COMMUNITY seed=7 signed=negate");
+    EXPECT_FALSE(r.success);
+    EXPECT_NE(r.message.find("signed is reject, drop or absolute"), std::string::npos) << r.message;
+    r = exec.run("COMMUNITY seed=7 signed=drop");
+    EXPECT_TRUE(r.success) << r.message;
+    const auto dropped = communities;
+    r = exec.run("COMMUNITY seed=7 signed=absolute");
+    EXPECT_TRUE(r.success) << r.message;
+    graph.add_directed_edge(3, 8, std::numeric_limits<float>::quiet_NaN(), 1.0f, EdgeType::Original);
+    r = exec.run("COMMUNITY seed=7 signed=drop");
+    EXPECT_FALSE(r.success);
+    EXPECT_NE(r.message.find("1 relation(s) carry a non-finite weight"), std::string::npos) << r.message;
+    (void)dropped;
 }

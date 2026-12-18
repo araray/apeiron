@@ -2532,3 +2532,18 @@ TEST(Cql2Cli, DialectOneSearchesNameTheFixtureEncoder) {
     EXPECT_TRUE(has(out, "  Profile:         unknown (no lineage companion)")) << out;
 }
 #endif
+
+TEST_F(Cql2Ring, CommunityRefusesASignedRelationUnlessTransformed) {
+    // A disputing relation as a negative weight between rows 0 and 10.
+    s_->graph().add_edge(0, 10, -1.0f, 1.0f, core::EdgeType::Original);
+    Session q(*s_, options());
+    const auto refused = last(q.run("COMMUNITY", false));
+    EXPECT_EQ(refused.code, "SIGNED_RELATIONS");
+    const auto r = ok(q, "COMMUNITY signed=drop; COMMUNITY signed=absolute");
+    EXPECT_TRUE(has(r.outcomes[0].json, "\"signed\":\"drop\",\"negative_relations\":2,")) << r.outcomes[0].json;
+    EXPECT_TRUE(has(r.outcomes[1].json, "\"signed\":\"absolute\",\"negative_relations\":2,")) << r.outcomes[1].json;
+    EXPECT_EQ(last(q.run("COMMUNITY signed=negate", false)).code, "RANGE");
+    expect_contract(jsons(r));
+    const auto plain = ok(q, "COMMUNITY signed=drop");
+    (void)plain;
+}

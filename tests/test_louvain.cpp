@@ -19,6 +19,8 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
+
 #include <algorithm>
 #include <cstdint>
 #include <map>
@@ -293,4 +295,77 @@ TEST(LouvainT09, OneRowWithALoopIsOneCommunityWithQOneMinusGamma) {
     EXPECT_TRUE(r.defined);
     EXPECT_EQ(r.num_communities, 1u);
     EXPECT_NEAR(r.modularity, 0.5, 1e-6);
+}
+
+// ============================================================================
+// Signed relations (spec Part 08, "Typed composition"): the ordinary
+// community operator rejects a signed projection unless a named
+// transformation is supplied.
+// ============================================================================
+
+TEST(LouvainCommunityTest, ANegativeRelationIsRefusedUnlessTransformed) {
+    // Two cliques joined by a negative bridge (a "disputes" relation).
+    Graph g = make_two_cliques();
+    ASSERT_TRUE(g.add_edge(4, 5, -2.0f, 1.0f));
+    LouvainConfig cfg;
+    cfg.seed = 3;
+    const auto refused = louvain(g, cfg);
+    EXPECT_EQ(refused.end, LouvainEnd::SignedRelations);
+    EXPECT_FALSE(refused.defined);
+    EXPECT_EQ(refused.negative_arcs, 2u) << "both arcs of the symmetric relation";
+    EXPECT_EQ(refused.num_communities, 10u) << "singleton labels: not a result";
+
+    // drop: the same as the graph without the relation.
+    cfg.signed_weights = SignedWeights::DropNegative;
+    const auto dropped = louvain(g, cfg);
+    const auto plain = louvain(make_two_cliques(), cfg);
+    EXPECT_TRUE(dropped.defined);
+    EXPECT_EQ(dropped.community_ids, plain.community_ids);
+    EXPECT_FLOAT_EQ(dropped.modularity, plain.modularity);
+    EXPECT_EQ(dropped.negative_arcs, 2u);
+    EXPECT_EQ(g.neighbors(4).back().weight, -2.0f) << "the input graph is not written";
+
+    // absolute: the same as the graph with |w|.
+    cfg.signed_weights = SignedWeights::Absolute;
+    const auto absolute = louvain(g, cfg);
+    Graph positive = make_two_cliques();
+    ASSERT_TRUE(positive.add_edge(4, 5, 2.0f, 1.0f));
+    const auto pos = louvain(positive, cfg);
+    EXPECT_TRUE(absolute.defined);
+    EXPECT_EQ(absolute.community_ids, pos.community_ids);
+    EXPECT_FLOAT_EQ(absolute.modularity, pos.modularity);
+
+    // A one-way negative arc counts once.
+    Graph one = make_two_cliques();
+    ASSERT_TRUE(one.add_directed_edge(4, 5, -1.0f, 1.0f));
+    cfg.signed_weights = SignedWeights::Reject;
+    EXPECT_EQ(louvain(one, cfg).negative_arcs, 1u);
+    // A zero weight is not signed.
+    Graph zero = make_two_cliques();
+    ASSERT_TRUE(zero.add_edge(4, 5, 0.0f, 1.0f));
+    EXPECT_EQ(louvain(zero, cfg).end, LouvainEnd::Converged);
+}
+
+TEST(LouvainCommunityTest, ANonFiniteWeightIsAlwaysRefused) {
+    for (const float bad : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
+                            -std::numeric_limits<float>::infinity()}) {
+        for (const auto policy : {SignedWeights::Reject, SignedWeights::DropNegative, SignedWeights::Absolute}) {
+            Graph g = make_two_cliques();
+            ASSERT_TRUE(g.add_directed_edge(0, 9, bad, 1.0f));
+            LouvainConfig cfg;
+            cfg.signed_weights = policy;
+            const auto r = louvain(g, cfg);
+            EXPECT_EQ(r.end, LouvainEnd::InvalidWeights) << bad << " " << signed_weights_name(policy);
+            EXPECT_EQ(r.invalid_arcs, 1u);
+            EXPECT_FALSE(r.defined);
+        }
+    }
+}
+
+TEST(LouvainCommunityTest, SignedPolicyNamesRoundTrip) {
+    for (const auto policy : {SignedWeights::Reject, SignedWeights::DropNegative, SignedWeights::Absolute})
+        EXPECT_EQ(parse_signed_weights(signed_weights_name(policy)), policy);
+    EXPECT_STREQ(signed_weights_name(SignedWeights::DropNegative), "drop");
+    EXPECT_STREQ(signed_weights_name(SignedWeights::Absolute), "absolute");
+    EXPECT_FALSE(parse_signed_weights("negate").has_value());
 }
