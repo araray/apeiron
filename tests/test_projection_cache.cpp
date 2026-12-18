@@ -597,13 +597,13 @@ TEST_F(NamedProjectionTest, TheCliBuildsListsAndUsesThem) {
     const std::string a = "\"" + arena_file_.string() + "\"";
     auto [code, out] = apeiron::test::run_aprn("graph build " + a + " --neighbors 3 --projection mutual --name local");
     EXPECT_EQ(code, 0) << out;
-    EXPECT_NE(out.find("Projection local: mutual k-NN, k=3"), std::string::npos) << out;
+    EXPECT_NE(out.find("Projection local: mutual k-NN, inverse kernel, k=3"), std::string::npos) << out;
     std::tie(code, out) = apeiron::test::run_aprn("graph build " + a + " --neighbors 3 --projection mutual --name local --json");
     EXPECT_EQ(code, 0);
     EXPECT_NE(out.find("{\"state\":\"current\",\"format\":\"aprn.projection/1\",\"name\":\"local\""), std::string::npos) << out;
     std::tie(code, out) = apeiron::test::run_aprn("graph info " + a + " --json");
     EXPECT_EQ(code, 0);
-    EXPECT_NE(out.find("\"projections\":[{\"name\":\"local\",\"recipe\":\"mutual\",\"k\":3,"), std::string::npos) << out;
+    EXPECT_NE(out.find("\"projections\":[{\"name\":\"local\",\"recipe\":\"mutual\",\"kernel\":\"inverse\",\"k\":3,"), std::string::npos) << out;
     EXPECT_NE(out.find("\"state\":\"current\""), std::string::npos) << out;
     std::tie(code, out) = apeiron::test::run_aprn("cql -f " + a + " --dialect 2 --graph local --format json STATS");
     EXPECT_EQ(code, 0) << out;
@@ -617,8 +617,142 @@ TEST_F(NamedProjectionTest, TheCliBuildsListsAndUsesThem) {
     // After any change to the arena the listing says stale.
     flip_last_byte();
     std::tie(code, out) = apeiron::test::run_aprn("graph info " + a);
-    EXPECT_NE(out.find("Projection local: mutual k-NN, k=3"), std::string::npos) << out;
+    EXPECT_NE(out.find("Projection local: mutual k-NN, inverse kernel, k=3"), std::string::npos) << out;
     EXPECT_NE(out.find(", stale ("), std::string::npos) << out;
+}
+
+// GRA-02: the optional density-adjusted kernel. Local scales come from
+// each row's largest positive choice length (its kth when it has k), a
+// row without one takes the median scale, and with none at all every
+// scale is 1. A zero-length duplicate has affinity 1.
+TEST(ProjectionKernel, ScalesFallBackToTheMedianAndDuplicatesHaveAffinityOne) {
+    const auto sigma = core::density_scales({{0.5f, 1.0f}, {0.0f, 0.0f}, {2.0f, 0.25f}, {}, {3.0f}});
+    EXPECT_EQ(sigma, (std::vector<double>{1.0, 2.0, 2.0, 2.0, 3.0}));  // median of 1, 2, 3
+    EXPECT_EQ(core::density_scales({{0.5f}, {}, {2.0f}})[1], 1.25);  // even count: mean of the middle two
+    EXPECT_EQ(core::density_scales({{}, {0.0f}}), (std::vector<double>{1.0, 1.0}));
+    EXPECT_EQ(core::density_affinity(0.0f, 1e-30, 1e-30), 1.0f);
+    EXPECT_FLOAT_EQ(core::density_affinity(1.0f, 1.0, 1.0), std::exp(-1.0f));
+    EXPECT_FLOAT_EQ(core::density_affinity(2.0f, 1.0, 4.0), std::exp(-1.0f));
+    EXPECT_FLOAT_EQ(core::density_affinity(2.0f, 4.0, 1.0), core::density_affinity(2.0f, 1.0, 4.0));
+    EXPECT_FLOAT_EQ(core::density_affinity(1e-6f, 0.0, 0.0), std::exp(-1e-12f / 1e-12f));  // epsilon floor
+    EXPECT_EQ(core::parse_projection_kernel("density"), core::ProjectionKernel::Density);
+    EXPECT_EQ(core::parse_projection_kernel("inverse"), core::ProjectionKernel::Inverse);
+    EXPECT_FALSE(core::parse_projection_kernel("gauss").has_value());
+}
+
+TEST_F(NamedProjectionTest, TheDensityKernelReweighsTheSameArcsFromLocalScales) {
+    using R = core::ProjectionRecipe;
+    std::vector<std::vector<std::tuple<uint32_t, float, float, float, int>>> plain;
+    {
+        auto s = named("plain", R::Union);
+        ASSERT_TRUE(s.has_value());
+        plain = lists(s->graph());
+    }
+    ArenaSession::Options o;
+    o.read_only = true;
+    o.graph_k = 4;
+    o.projection_name = "dense";
+    o.projection_build = R::Union;
+    o.projection_kernel = core::ProjectionKernel::Density;
+    std::vector<std::vector<std::tuple<uint32_t, float, float, float, int>>> dense;
+    {
+        auto s = ArenaSession::open(arena_file_.string(), o);
+        ASSERT_TRUE(s.has_value());
+        EXPECT_NE(s->graph_source_detail().find("union k-NN, density kernel, k=4"), std::string::npos)
+            << s->graph_source_detail();
+        dense = lists(s->graph());
+        // Independently: each row's own choices, its scale, every arc's affinity.
+        const auto& live = s->live_entities();
+        std::map<EntityId, uint32_t> node;
+        for (uint32_t i = 0; i < live.size(); ++i) node[live[i]] = i;
+        std::vector<double> scale(live.size(), 0.0);
+        for (uint32_t i = 0; i < live.size(); ++i) {
+            const float* v = s->get_vector(live[i]);
+            ASSERT_NE(v, nullptr);
+            for (const auto& r : s->hnsw().search(v, 4)) {
+                if (r.entity_id == live[i]) continue;
+                const float l = s->hnsw().analysis_length(v, r.entity_id, r.distance);
+                if (l > 0.0f) scale[i] = std::max(scale[i], static_cast<double>(l));
+            }
+        }
+        std::vector<double> found;
+        for (const double x : scale) if (x > 0.0) found.push_back(x);
+        ASSERT_FALSE(found.empty());
+        std::sort(found.begin(), found.end());
+        const double median = found.size() % 2 ? found[found.size() / 2]
+                                               : 0.5 * (found[found.size() / 2 - 1] + found[found.size() / 2]);
+        for (double& x : scale) if (x <= 0.0) x = median;
+        std::size_t checked = 0;
+        for (uint32_t u = 0; u < dense.size(); ++u)
+            for (const auto& [t, w, len, c, type] : dense[u]) {
+                const double want = len > 0.0f ? std::exp(-double(len) * len / std::max(scale[u] * scale[t], 1e-12)) : 1.0;
+                EXPECT_NEAR(w, want, 1e-6) << u << "->" << t;
+                ++checked;
+            }
+        EXPECT_GT(checked, 0u);
+    }
+    // The same arcs and lengths as the inverse kernel; only the weights differ.
+    ASSERT_EQ(dense.size(), plain.size());
+    bool differs = false;
+    for (std::size_t u = 0; u < dense.size(); ++u) {
+        ASSERT_EQ(dense[u].size(), plain[u].size()) << u;
+        for (std::size_t j = 0; j < dense[u].size(); ++j) {
+            EXPECT_EQ(std::get<0>(dense[u][j]), std::get<0>(plain[u][j]));
+            EXPECT_EQ(std::get<2>(dense[u][j]), std::get<2>(plain[u][j]));
+            differs |= std::get<1>(dense[u][j]) != std::get<1>(plain[u][j]);
+        }
+    }
+    EXPECT_TRUE(differs);
+    // The descriptor names the kernel; reopened by name it loads the same weights.
+    std::string why;
+    const auto d = core::read_projection_descriptor(core::named_projection_descriptor(arena_file_.path(), "dense"), why);
+    ASSERT_TRUE(d.has_value()) << why;
+    EXPECT_EQ(d->kernel, core::ProjectionKernel::Density);
+    {
+        auto s = named("dense");
+        ASSERT_TRUE(s.has_value());
+        EXPECT_EQ(s->probe_projection(), "hit");
+        EXPECT_EQ(lists(s->graph()), dense);
+    }
+    // The kernel is part of the key: rebuilding the name with the inverse
+    // kernel writes again instead of reusing density weights.
+    const auto plain_key = core::read_projection_descriptor(core::named_projection_descriptor(arena_file_.path(), "plain"), why)->key;
+    EXPECT_NE(d->key, plain_key);
+    {
+        auto s = named("dense", R::Union);
+        ASSERT_TRUE(s.has_value());
+        EXPECT_NE(s->probe_projection(), "hit");
+        EXPECT_EQ(lists(s->graph()), plain);
+    }
+    // A descriptor written before kernels existed reads as inverse; an
+    // unknown kernel is refused.
+    const auto desc = core::named_projection_descriptor(arena_file_.path(), "dense");
+    std::string text;
+    {
+        std::ifstream in(desc);
+        text.assign(std::istreambuf_iterator<char>(in), {});
+    }
+    const auto at = text.find("\"kernel\":\"inverse\",");
+    ASSERT_NE(at, std::string::npos) << text;
+    std::ofstream(desc) << text.substr(0, at) + text.substr(at + std::string("\"kernel\":\"inverse\",").size());
+    auto old = core::read_projection_descriptor(desc, why);
+    ASSERT_TRUE(old.has_value()) << why;
+    EXPECT_EQ(old->kernel, core::ProjectionKernel::Inverse);
+    std::ofstream(desc) << text.substr(0, at) + "\"kernel\":\"gauss\"," + text.substr(at + std::string("\"kernel\":\"inverse\",").size());
+    EXPECT_FALSE(core::read_projection_descriptor(desc, why).has_value());
+    EXPECT_NE(why.find("unknown kernel"), std::string::npos) << why;
+}
+
+TEST_F(NamedProjectionTest, TheCliBuildsADensityKernelProjection) {
+    if (apeiron::test::aprn_binary_path().empty()) GTEST_SKIP() << "build/bin/aprn not found";
+    const std::string a = "\"" + arena_file_.string() + "\"";
+    auto [code, out] = apeiron::test::run_aprn("graph build " + a + " --neighbors 3 --kernel density --name dense");
+    EXPECT_EQ(code, 0) << out;
+    EXPECT_NE(out.find("Projection dense: union k-NN, density kernel, k=3"), std::string::npos) << out;
+    std::tie(code, out) = apeiron::test::run_aprn("graph info " + a + " --json");
+    EXPECT_NE(out.find("\"name\":\"dense\",\"recipe\":\"union\",\"kernel\":\"density\""), std::string::npos) << out;
+    EXPECT_EQ(apeiron::test::run_aprn("graph build " + a + " --kernel density").first, 2);
+    EXPECT_EQ(apeiron::test::run_aprn("graph build " + a + " --kernel gauss --name x").first, 2);
 }
 
 // Spec v1.1 recovery guide, "Opening is slow: separate mapping,
