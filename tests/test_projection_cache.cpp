@@ -490,9 +490,10 @@ protected:
 
     std::optional<ArenaSession> named(const std::string& name,
                                       std::optional<core::ProjectionRecipe> build = std::nullopt, uint32_t k = 4,
-                                      Mode mode = Mode::Auto) {
+                                      Mode mode = Mode::Auto, core::SelfPolicy self = core::SelfPolicy::Exclude) {
         ArenaSession::Options o;
         o.read_only = true;
+        o.projection_self = self;
         o.graph_k = k;
         o.projection_cache = mode;
         o.projection_name = name;
@@ -518,7 +519,6 @@ TEST_F(NamedProjectionTest, EachRecipeFollowsFromTheSameChoices) {
         ASSERT_TRUE(s.has_value());
         EXPECT_EQ(s->graph_source(), ArenaSession::GraphSource::Projection);
         got[r] = arcs_of(s->graph());
-        if (r == R::Union) EXPECT_EQ(lists(s->graph()), fresh) << "union is the historical derivation";
         std::string why;
         const auto d = core::read_projection_descriptor(core::named_projection_descriptor(arena_file_.path(), name), why);
         ASSERT_TRUE(d.has_value()) << why;
@@ -540,13 +540,52 @@ TEST_F(NamedProjectionTest, EachRecipeFollowsFromTheSameChoices) {
     EXPECT_EQ(got[R::Union], want_union);
     EXPECT_EQ(got[R::Mutual], want_mutual);
     EXPECT_LT(got[R::Mutual].size(), got[R::Union].size());
-    // At most k choices per row; a named build leaves the default sidecar alone.
+    // New builds count k distinct non-self neighbours: every row keeps
+    // exactly k choices here (the fixture has more than k + 1 rows).
     std::map<uint32_t, int> out;
     for (const auto& [u, v] : directed) ++out[u];
-    for (const auto& [u, n] : out) EXPECT_LE(n, 4) << u;
+    ASSERT_EQ(out.size(), fresh.size());
+    for (const auto& [u, n] : out) EXPECT_EQ(n, 4) << u;
     EXPECT_FALSE(std::filesystem::exists(sidecar()));
     EXPECT_EQ(core::named_projections(arena_file_.path()),
               (std::vector<std::string>{"directed", "mutual", "union"}));
+    // The legacy window is the historical derivation: k includes the row's
+    // own place, so rows keep at most k - 1 choices of their own.
+    {
+        auto w = named("legacy", R::Union, 4, Mode::Auto, core::SelfPolicy::Window);
+        ASSERT_TRUE(w.has_value());
+        EXPECT_EQ(lists(w->graph()), fresh) << "union with the legacy window is the historical derivation";
+        EXPECT_NE(w->graph_source_detail().find("legacy window"), std::string::npos) << w->graph_source_detail();
+        auto d = named("directed-legacy", R::Directed, 4, Mode::Auto, core::SelfPolicy::Window);
+        ASSERT_TRUE(d.has_value());
+        for (uint32_t u = 0; u < d->graph().num_nodes(); ++u) EXPECT_LE(d->graph().neighbors(u).size(), 3u) << u;
+        std::string why;
+        const auto desc = core::read_projection_descriptor(core::named_projection_descriptor(arena_file_.path(), "legacy"), why);
+        ASSERT_TRUE(desc.has_value()) << why;
+        EXPECT_EQ(desc->self_policy, core::SelfPolicy::Window);
+        const auto union_desc = core::read_projection_descriptor(core::named_projection_descriptor(arena_file_.path(), "union"), why);
+        ASSERT_TRUE(union_desc.has_value()) << why;
+        EXPECT_EQ(union_desc->self_policy, core::SelfPolicy::Exclude);
+        EXPECT_NE(desc->key, union_desc->key) << "the self policy is part of the recipe";
+        // A descriptor written before self policies existed reads as the
+        // legacy window (its key is the old one); an unknown one is refused.
+        const auto path = core::named_projection_descriptor(arena_file_.path(), "union");
+        std::string text;
+        {
+            std::ifstream in(path);
+            text.assign(std::istreambuf_iterator<char>(in), {});
+        }
+        const std::string field = "\"self_policy\":\"exclude\",";
+        const auto at = text.find(field);
+        ASSERT_NE(at, std::string::npos) << text;
+        std::ofstream(path) << text.substr(0, at) + text.substr(at + field.size());
+        const auto old = core::read_projection_descriptor(path, why);
+        ASSERT_TRUE(old.has_value()) << why;
+        EXPECT_EQ(old->self_policy, core::SelfPolicy::Window);
+        std::ofstream(path) << text.substr(0, at) + "\"self_policy\":\"all\"," + text.substr(at + field.size());
+        EXPECT_FALSE(core::read_projection_descriptor(path, why).has_value());
+        EXPECT_NE(why.find("unknown self policy"), std::string::npos) << why;
+    }
 }
 
 TEST_F(NamedProjectionTest, AStoredProjectionIsLoadedAndAStaleOneIsDerivedAgain) {
@@ -563,7 +602,7 @@ TEST_F(NamedProjectionTest, AStoredProjectionIsLoadedAndAStaleOneIsDerivedAgain)
         EXPECT_EQ(s->probe_projection(), "hit");
         EXPECT_FALSE(s->graph_deferred());
         EXPECT_EQ(arcs_of(s->graph()), built);
-        EXPECT_NE(s->graph_source_detail().find("projection tight: mutual k-NN, k=3"), std::string::npos)
+        EXPECT_NE(s->graph_source_detail().find("projection tight: mutual k-NN, k distinct non-self, k=3"), std::string::npos)
             << s->graph_source_detail();
     }
     flip_last_byte();
@@ -659,13 +698,13 @@ TEST_F(NamedProjectionTest, TheCliBuildsListsAndUsesThem) {
     const std::string a = "\"" + arena_file_.string() + "\"";
     auto [code, out] = apeiron::test::run_aprn("graph build " + a + " --neighbors 3 --projection mutual --name local");
     EXPECT_EQ(code, 0) << out;
-    EXPECT_NE(out.find("Projection local: mutual k-NN, inverse kernel, k=3"), std::string::npos) << out;
+    EXPECT_NE(out.find("Projection local: mutual k-NN, inverse kernel, self exclude, k=3"), std::string::npos) << out;
     std::tie(code, out) = apeiron::test::run_aprn("graph build " + a + " --neighbors 3 --projection mutual --name local --json");
     EXPECT_EQ(code, 0);
     EXPECT_NE(out.find("{\"state\":\"current\",\"format\":\"aprn.projection/1\",\"name\":\"local\""), std::string::npos) << out;
     std::tie(code, out) = apeiron::test::run_aprn("graph info " + a + " --json");
     EXPECT_EQ(code, 0);
-    EXPECT_NE(out.find("\"projections\":[{\"name\":\"local\",\"recipe\":\"mutual\",\"kernel\":\"inverse\",\"k\":3,"), std::string::npos) << out;
+    EXPECT_NE(out.find("\"projections\":[{\"name\":\"local\",\"recipe\":\"mutual\",\"kernel\":\"inverse\",\"self_policy\":\"exclude\",\"k\":3,"), std::string::npos) << out;
     EXPECT_NE(out.find("\"state\":\"current\""), std::string::npos) << out;
     std::tie(code, out) = apeiron::test::run_aprn("cql -f " + a + " --dialect 2 --graph local --format json STATS");
     EXPECT_EQ(code, 0) << out;
@@ -679,7 +718,7 @@ TEST_F(NamedProjectionTest, TheCliBuildsListsAndUsesThem) {
     // After any change to the arena the listing says stale.
     flip_last_byte();
     std::tie(code, out) = apeiron::test::run_aprn("graph info " + a);
-    EXPECT_NE(out.find("Projection local: mutual k-NN, inverse kernel, k=3"), std::string::npos) << out;
+    EXPECT_NE(out.find("Projection local: mutual k-NN, inverse kernel, self exclude, k=3"), std::string::npos) << out;
     EXPECT_NE(out.find(", stale ("), std::string::npos) << out;
 }
 
@@ -720,7 +759,7 @@ TEST_F(NamedProjectionTest, TheDensityKernelReweighsTheSameArcsFromLocalScales) 
     {
         auto s = ArenaSession::open(arena_file_.string(), o);
         ASSERT_TRUE(s.has_value());
-        EXPECT_NE(s->graph_source_detail().find("union k-NN, density kernel, k=4"), std::string::npos)
+        EXPECT_NE(s->graph_source_detail().find("union k-NN, density kernel, k distinct non-self, k=4"), std::string::npos)
             << s->graph_source_detail();
         dense = lists(s->graph());
         // Independently: each row's own choices, its scale, every arc's affinity.
@@ -731,8 +770,10 @@ TEST_F(NamedProjectionTest, TheDensityKernelReweighsTheSameArcsFromLocalScales) 
         for (uint32_t i = 0; i < live.size(); ++i) {
             const float* v = s->get_vector(live[i]);
             ASSERT_NE(v, nullptr);
-            for (const auto& r : s->hnsw().search(v, 4)) {
-                if (r.entity_id == live[i]) continue;
+            int taken = 0;  // new builds keep k = 4 distinct non-self choices
+            for (const auto& r : s->hnsw().search(v, 5)) {
+                if (r.entity_id == live[i] || taken == 4) continue;
+                ++taken;
                 const float l = s->hnsw().analysis_length(v, r.entity_id, r.distance);
                 if (l > 0.0f) scale[i] = std::max(scale[i], static_cast<double>(l));
             }
@@ -810,11 +851,16 @@ TEST_F(NamedProjectionTest, TheCliBuildsADensityKernelProjection) {
     const std::string a = "\"" + arena_file_.string() + "\"";
     auto [code, out] = apeiron::test::run_aprn("graph build " + a + " --neighbors 3 --kernel density --name dense");
     EXPECT_EQ(code, 0) << out;
-    EXPECT_NE(out.find("Projection dense: union k-NN, density kernel, k=3"), std::string::npos) << out;
+    EXPECT_NE(out.find("Projection dense: union k-NN, density kernel, self exclude, k=3"), std::string::npos) << out;
     std::tie(code, out) = apeiron::test::run_aprn("graph info " + a + " --json");
     EXPECT_NE(out.find("\"name\":\"dense\",\"recipe\":\"union\",\"kernel\":\"density\""), std::string::npos) << out;
     EXPECT_EQ(apeiron::test::run_aprn("graph build " + a + " --kernel density").first, 2);
     EXPECT_EQ(apeiron::test::run_aprn("graph build " + a + " --kernel gauss --name x").first, 2);
+    std::tie(code, out) = apeiron::test::run_aprn("graph build " + a + " --neighbors 3 --self window --name legacy");
+    EXPECT_EQ(code, 0) << out;
+    EXPECT_NE(out.find("Projection legacy: union k-NN, inverse kernel, self window, k=3"), std::string::npos) << out;
+    EXPECT_EQ(apeiron::test::run_aprn("graph build " + a + " --self window").first, 2);
+    EXPECT_EQ(apeiron::test::run_aprn("graph build " + a + " --self all --name x").first, 2);
 }
 
 // GRA-02 "store both input ranks": every derived arc knows where each
@@ -832,8 +878,8 @@ TEST_F(NamedProjectionTest, EveryArcKnowsBothInputRanks) {
         for (uint32_t i = 0; i < live.size(); ++i) node[live[i]] = i;
         for (uint32_t i = 0; i < live.size(); ++i) {
             uint32_t place = 0;
-            for (const auto& r : s->hnsw().search(s->get_vector(live[i]), 4))
-                if (r.entity_id != live[i] && node.count(r.entity_id)) rank[{i, node[r.entity_id]}] = ++place;
+            for (const auto& r : s->hnsw().search(s->get_vector(live[i]), 5))  // k + 1: k distinct non-self
+                if (r.entity_id != live[i] && node.count(r.entity_id) && place < 4) rank[{i, node[r.entity_id]}] = ++place;
         }
     }
     const auto expected = [&](uint32_t u, uint32_t v) {
@@ -1020,8 +1066,13 @@ TEST_F(ProjectionRepairTest, LowRecallRowsAndTheirChoicesAreSearchedAgainWithThe
             if (const auto it = node.find(r.entity_id); it != node.end() && it->second != i) out.push_back(it->second);
         return out;
     };
+    const auto own = [&](uint32_t i, std::size_t ef) {  // k = 8 distinct non-self choices
+        auto out = rows(i, h.search(s->get_vector(live[i]), 9, ef == 0 ? 0 : std::max<std::size_t>(ef, 9)));
+        if (out.size() > 8) out.resize(8);
+        return out;
+    };
     std::vector<std::vector<uint32_t>> choice(n);
-    for (uint32_t i = 0; i < n; ++i) choice[i] = rows(i, h.search(s->get_vector(live[i]), 8));
+    for (uint32_t i = 0; i < n; ++i) choice[i] = own(i, 0);
     const uint32_t step = (n + 69) / 70;
     std::vector<std::pair<uint32_t, std::vector<uint32_t>>> truth;
     for (uint32_t i = 0; i < n && truth.size() < 70; i += step) {
@@ -1047,7 +1098,7 @@ TEST_F(ProjectionRepairTest, LowRecallRowsAndTheirChoicesAreSearchedAgainWithThe
         }
     }
     ASSERT_GT(low, 0u) << "the weak index should miss neighbours";
-    for (const auto i : region) choice[i] = rows(i, h.search(s->get_vector(live[i]), 8, 200));
+    for (const auto i : region) choice[i] = own(i, 200);
     double after = 0;
     for (const auto& [i, t] : truth) after += recall(i, t);
     std::set<std::pair<uint32_t, uint32_t>> want;
