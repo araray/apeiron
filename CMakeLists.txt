@@ -659,6 +659,7 @@ if(BUILD_TESTING)
         tests/test_arena_session.cpp
         # T1B-09: community detection + topology persistence tests
         tests/test_louvain.cpp
+        tests/test_layer_mix.cpp
         tests/test_topology_persistence.cpp
         # T1B-11: CH→HNSW feedback loop (graph rerank)
         tests/test_search_rerank.cpp

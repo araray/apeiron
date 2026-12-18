@@ -2547,3 +2547,35 @@ TEST_F(Cql2Ring, CommunityRefusesASignedRelationUnlessTransformed) {
     const auto plain = ok(q, "COMMUNITY signed=drop");
     (void)plain;
 }
+
+TEST_F(Cql2Ring, CommunityComposesSelectedLayersArithmetically) {
+    // The ring is all Original at weight 1: one selected layer reproduces
+    // the plain run, and a coefficient scales nothing (one layer).
+    Session q(*s_, options());
+    auto r = ok(q, "COMMUNITY seed=7; COMMUNITY seed=7 layers=\"Original:2\"");
+    const auto count = [](const std::string& j) { return std::stoi(j.substr(j.find("\"count\":") + 8)); };
+    const auto memberships = [](const std::string& j) { return j.substr(j.find("\"memberships\":")); };
+    EXPECT_EQ(memberships(r.outcomes[0].json), memberships(r.outcomes[1].json));
+    EXPECT_EQ(count(r.outcomes[0].json), count(r.outcomes[1].json));
+    EXPECT_TRUE(has(r.outcomes[1].json, "\"layers\":{\"composition\":\"arithmetic\",\"denominator\":2,\"selected\":"
+                                        "[{\"type\":\"Original\",\"coefficient\":2,\"pairs\":40}],\"pairs\":40,"
+                                        "\"unselected\":0,\"parallel\":40}"))
+        << r.outcomes[1].json;
+    EXPECT_FALSE(has(r.outcomes[0].json, "\"layers\":")) << "only when asked";
+    // A Manual relation: unselected when only Original is chosen; a
+    // selected layer that holds nothing contributes zero.
+    s_->graph().add_edge(0, 10, 1.0f, 1.0f, core::EdgeType::Manual);
+    Session q2(*s_, options());  // a session reads the graph as it was opened
+    r = ok(q2, "COMMUNITY layers=\"Original\"; COMMUNITY layers=\"Original:1,Manual:1\"; COMMUNITY layers=\"Physarum:1,Original:1\"");
+    EXPECT_TRUE(has(r.outcomes[0].json, "\"pairs\":40,\"unselected\":2,")) << r.outcomes[0].json;
+    EXPECT_TRUE(has(r.outcomes[1].json, "{\"type\":\"Manual\",\"coefficient\":1,\"pairs\":1}],\"pairs\":41,\"unselected\":0,"))
+        << r.outcomes[1].json;
+    EXPECT_TRUE(has(r.outcomes[2].json, "[{\"type\":\"Physarum\",\"coefficient\":1,\"pairs\":0},")) << r.outcomes[2].json;
+    expect_contract(jsons(r));
+    // The Manual layer alone holds one pair: rows 0 and 10 together, every
+    // other row alone, whatever the ring says.
+    const auto manual = ok(q2, "COMMUNITY layers=\"Manual\"");
+    EXPECT_EQ(count(manual.outcomes[0].json), 19) << manual.outcomes[0].json;
+    EXPECT_EQ(last(q.run("COMMUNITY layers=\"Bogus:1\"", false)).code, "RANGE");
+    EXPECT_EQ(last(q.run("COMMUNITY layers=\"Original:0\"", false)).code, "RANGE");
+}
