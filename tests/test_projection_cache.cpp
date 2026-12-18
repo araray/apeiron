@@ -1384,6 +1384,143 @@ TEST_F(GeometricLayerTest, AWidthBeyondTheCorpusIsAShortageAndTheLegacyWindowKee
     EXPECT_FALSE(l->accounting.has_value()) << "the legacy window is reported as it always was";
 }
 
+// The radius projection: "Declared distance is at most r", with
+// heterogeneous degrees.
+TEST_F(GeometricLayerTest, ARadiusProjectionKeepsEveryPairWithinR) {
+    // Brute force over a first session: every usable pair's analysis length.
+    std::map<std::pair<uint32_t, uint32_t>, float> length;
+    std::set<uint32_t> zero;
+    uint32_t n = 0;
+    {
+        auto s = build("probe", 2);
+        ASSERT_TRUE(s.has_value());
+        const auto& live = s->live_entities();
+        n = static_cast<uint32_t>(live.size());
+        std::map<EntityId, uint32_t> node;
+        for (uint32_t i = 0; i < n; ++i) node[live[i]] = i;
+        for (const int row : {33, 34, 35, 36}) zero.insert(node.at(ids_[static_cast<std::size_t>(row)]));
+        for (uint32_t i = 0; i < n; ++i) {
+            if (zero.count(i)) continue;
+            const float* v = s->get_vector(live[i]);
+            for (const auto& r : s->hnsw().exact_search(v, n + 8)) {
+                const auto it = node.find(r.entity_id);
+                if (it == node.end() || it->second == i || zero.count(it->second)) continue;
+                length[{i, it->second}] = s->hnsw().analysis_length(v, r.entity_id, r.distance);
+            }
+        }
+    }
+    std::vector<float> all;
+    for (const auto& [pair, l] : length) all.push_back(l);
+    std::sort(all.begin(), all.end());
+    const double r = all[all.size() / 10];  // about a tenth of the pairs
+    ArenaSession::Options o;
+    o.read_only = true;
+    o.graph_k = 2;
+    o.projection_name = "near";
+    o.projection_build = core::ProjectionRecipe::Radius;
+    o.projection_radius = r;
+    auto s = ArenaSession::open(arena_file_.string(), o);
+    ASSERT_TRUE(s.has_value());
+    EXPECT_NE(s->graph_source_detail().find("radius r="), std::string::npos) << s->graph_source_detail();
+    std::set<std::pair<uint32_t, uint32_t>> want, got;
+    for (const auto& [pair, l] : length)
+        if (l <= r) want.insert(pair);
+    for (uint32_t u = 0; u < s->graph().num_nodes(); ++u)
+        for (const auto& e : s->graph().neighbors(u)) got.insert({u, e.target});
+    EXPECT_EQ(got, want);
+    // Heterogeneous degrees, isolated rows among them, and some row above k.
+    std::map<uint32_t, std::size_t> degree;
+    for (const auto& [u, v] : want) ++degree[u];
+    std::size_t isolated = 0, most = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (zero.count(i)) continue;
+        const auto d = degree.count(i) ? degree[i] : 0u;
+        isolated += d == 0 ? 1 : 0;
+        most = std::max(most, d);
+    }
+    EXPECT_GT(most, 2u) << "a radius is not a width";
+    EXPECT_GT(isolated, 0u);
+    const auto d = descriptor("near");
+    ASSERT_TRUE(d.has_value());
+    ASSERT_TRUE(d->radius.has_value());
+    EXPECT_DOUBLE_EQ(*d->radius, r);
+    EXPECT_EQ(d->recipe, core::ProjectionRecipe::Radius);
+    ASSERT_TRUE(d->accounting.has_value());
+    EXPECT_EQ(d->accounting->shortage_rows, isolated) << "for a radius, a shortage is an isolated row";
+    EXPECT_EQ(d->accounting->zero_vectors, 4u);
+    EXPECT_GT(d->accounting->refilled_rows, 0u) << "rows with more than k + 2 pairs within r widen";
+    // Reloads by name; another radius is another key.
+    {
+        ArenaSession::Options again;
+        again.read_only = true;
+        again.projection_name = "near";
+        auto t = ArenaSession::open(arena_file_.string(), again);
+        ASSERT_TRUE(t.has_value());
+        EXPECT_EQ(t->probe_projection(), "hit");
+        std::set<std::pair<uint32_t, uint32_t>> reloaded;
+        for (uint32_t u = 0; u < t->graph().num_nodes(); ++u)
+            for (const auto& e : t->graph().neighbors(u)) reloaded.insert({u, e.target});
+        EXPECT_EQ(reloaded, want);
+    }
+    {
+        auto other = o;
+        other.projection_name = "nearer";
+        other.projection_radius = r / 2;
+        auto t = ArenaSession::open(arena_file_.string(), other);
+        ASSERT_TRUE(t.has_value());
+        (void)t->graph();
+        const auto od = descriptor("nearer");
+        ASSERT_TRUE(od.has_value());
+        EXPECT_NE(od->key, d->key);
+    }
+    // Refusals: a radius recipe without r, r on another recipe, r <= 0 or
+    // not finite, the legacy window, a repair.
+    const auto refused = [&](ArenaSession::Options bad) {
+        bad.projection_name = "bad";
+        EXPECT_THROW((void)ArenaSession::open(arena_file_.string(), bad), std::invalid_argument);
+    };
+    {
+        auto b = o; b.projection_radius.reset(); refused(b);
+        b = o; b.projection_build = core::ProjectionRecipe::Union; refused(b);
+        b = o; b.projection_radius = 0.0; refused(b);
+        b = o; b.projection_radius = std::numeric_limits<double>::infinity(); refused(b);
+        b = o; b.projection_self = core::SelfPolicy::Window; refused(b);
+        b = o; b.projection_repair = core::ProjectionRepair{.ef = 50}; refused(b);
+    }
+    // A descriptor whose radius does not fit its recipe is refused.
+    const auto path = core::named_projection_descriptor(arena_file_.path(), "near");
+    std::string text;
+    {
+        std::ifstream in(path);
+        text.assign(std::istreambuf_iterator<char>(in), {});
+    }
+    const auto at = text.find("\"radius\":");
+    ASSERT_NE(at, std::string::npos) << text;
+    const auto end = text.find(',', at);
+    std::ofstream(path) << text.substr(0, at) + text.substr(end + 1);
+    std::string why;
+    EXPECT_FALSE(core::read_projection_descriptor(path, why).has_value());
+    EXPECT_NE(why.find("invalid radius"), std::string::npos) << why;
+}
+
+TEST_F(GeometricLayerTest, TheCliBuildsARadiusProjection) {
+    if (apeiron::test::aprn_binary_path().empty()) GTEST_SKIP() << "build/bin/aprn not found";
+    const std::string a = "\"" + arena_file_.string() + "\"";
+    auto [code, out] = apeiron::test::run_aprn("graph build " + a + " --name ball --projection radius --radius 0.75");
+    EXPECT_EQ(code, 0) << out;
+    EXPECT_NE(out.find("Projection ball: radius r=0.75, inverse kernel, self exclude"), std::string::npos) << out;
+    EXPECT_NE(out.find("  Rows: 39 live, 4 zero vectors excluded"), std::string::npos) << out;
+    std::tie(code, out) = apeiron::test::run_aprn("graph build " + a + " --name ball --projection radius --radius 0.75 --json");
+    EXPECT_NE(out.find("\"recipe\":\"radius\""), std::string::npos) << out;
+    EXPECT_NE(out.find("\"radius\":0.75"), std::string::npos) << out;
+    for (const std::string bad : {" --name x --projection radius", " --name x --radius 0.5",
+                                  " --name x --projection radius --radius 0", " --name x --projection radius --radius nan",
+                                  " --name x --projection radius --radius 1x",
+                                  " --name x --projection radius --radius 1 --self window",
+                                  " --name x --projection radius --radius 1 --repair 40", " --radius 1"})
+        EXPECT_EQ(apeiron::test::run_aprn("graph build " + a + bad).first, 2) << bad;
+}
+
 class ProjectionRepairTest : public ::testing::Test {
 protected:
     static constexpr uint32_t kRepairDim = 16;
