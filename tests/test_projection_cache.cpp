@@ -15,10 +15,13 @@
 #include "apeiron/core/ProjectionCache.hpp"
 #include "apeiron/core/Trace.hpp"
 #include "apeiron/query/Cql2Session.hpp"
+#include "apeiron/systems/Lineage.hpp"
 
 #include "test_helpers.hpp"
 
 #include <gtest/gtest.h>
+
+#include <confy/Value.hpp>
 
 #include <cmath>
 #include <cstdlib>
@@ -465,6 +468,194 @@ TEST_F(ProjectionSidecarTest, AWritableSessionCommitsTheStoreAndWritesNoSidecar)
     EXPECT_EQ(r->graph_source(), ArenaSession::GraphSource::Loaded);
     EXPECT_EQ(r->projection_cache_json(), "null");
     EXPECT_FALSE(std::filesystem::exists(sidecar()));
+}
+
+// "A stored graph also has an effective recipe": graph_source,
+// requested_k, effective_k, self_policy, run_history and row_map_digest,
+// with null where a value cannot be reconstructed.
+TEST_F(ProjectionSidecarTest, TheEffectiveRecipeIsReportedAndNullWhereUnknown) {
+    // The ingest recorded its width beside its run.
+    const auto runs = systems::recorded_runs(arena_file_.path());
+    ASSERT_EQ(runs.size(), 1u);
+    ASSERT_TRUE(runs[0].graph_k.has_value());
+    EXPECT_EQ(*runs[0].graph_k, 4u);
+    EXPECT_EQ(runs[0].graph_self_policy, "window");
+
+    const auto digest_of_rows = [](const ArenaSession& s) {
+        core::FramedDigest d("aprn/projection-scope/1");
+        d.u64(s.live_entities().size());
+        for (const EntityId e : s.live_entities()) d.u64(e);
+        return core::to_hex(d.finish());
+    };
+    // Derived (legacy window): effective_k is unknown until built, then the
+    // most own choices any row kept, measured independently.
+    {
+        auto s = open(Mode::Off, 4);
+        ASSERT_TRUE(s.has_value());
+        auto r = confy::Value::parse(s->effective_recipe_json());
+        EXPECT_EQ(r["graph_source"].get<std::string>(), "derived");
+        EXPECT_EQ(r["requested_k"].get<int64_t>(), 4);
+        EXPECT_TRUE(r["effective_k"].is_null());
+        EXPECT_TRUE(s->graph_deferred()) << "reporting the recipe must not build the graph";
+        EXPECT_EQ(r["self_policy"].get<std::string>(), "window");
+        EXPECT_EQ(r["run_history"].size(), 1u);
+        EXPECT_EQ(r["run_history"][0]["run"].get<std::string>(), runs[0].run);
+        EXPECT_EQ(r["run_history"][0]["graph_k"].get<int64_t>(), 4);
+        EXPECT_EQ(r["row_map_digest"].get<std::string>(), digest_of_rows(*s));
+        (void)s->graph();
+        std::size_t most = 0;
+        for (const EntityId e : s->live_entities()) {
+            std::size_t own = 0;
+            for (const auto& h : s->hnsw().search(s->get_vector(e), 4)) own += h.entity_id != e ? 1u : 0u;
+            most = std::max(most, own);
+        }
+        r = confy::Value::parse(s->effective_recipe_json());
+        EXPECT_EQ(static_cast<std::size_t>(r["effective_k"].get<int64_t>()), most);
+        EXPECT_LE(most, 4u);
+    }
+    // A width-3 derivation over the same rows: another requested width,
+    // the same row map.
+    {
+        auto s = open(Mode::Off, 3);
+        ASSERT_TRUE(s.has_value());
+        (void)s->graph();
+        const auto r = confy::Value::parse(s->effective_recipe_json());
+        EXPECT_EQ(r["requested_k"].get<int64_t>(), 3);
+        EXPECT_LE(r["effective_k"].get<int64_t>(), 3);
+        EXPECT_EQ(r["row_map_digest"].get<std::string>(), digest_of_rows(*s));
+    }
+    // A loaded sidecar knows its effective width from its ranks.
+    {
+        auto w = open(Mode::ReadWrite, 4);
+        ASSERT_TRUE(w.has_value());
+        (void)w->graph();
+        const auto built = confy::Value::parse(w->effective_recipe_json())["effective_k"].get<int64_t>();
+        w.reset();
+        auto s = open(Mode::Read, 4);
+        ASSERT_TRUE(s.has_value());
+        EXPECT_EQ(s->probe_projection(), "hit");
+        EXPECT_EQ(confy::Value::parse(s->effective_recipe_json())["effective_k"].get<int64_t>(), built);
+    }
+    // A committed store keeps no per-row choices: effective_k is null; the
+    // requested width and policy come from the run that built it.
+    {
+        auto w = open(Mode::ReadWrite, 4, /*read_only=*/false);
+        ASSERT_TRUE(w.has_value());
+    }
+    auto s = open();
+    ASSERT_TRUE(s.has_value());
+    ASSERT_EQ(s->graph_source(), ArenaSession::GraphSource::Loaded);
+    const auto r = confy::Value::parse(s->effective_recipe_json());
+    EXPECT_EQ(r["graph_source"].get<std::string>(), "loaded");
+    EXPECT_EQ(r["requested_k"].get<int64_t>(), 4);
+    EXPECT_TRUE(r["effective_k"].is_null());
+    EXPECT_EQ(r["self_policy"].get<std::string>(), "window");
+    EXPECT_EQ(r["row_map_digest"].get<std::string>(), digest_of_rows(*s));
+}
+
+TEST_F(ProjectionSidecarTest, ARunWithoutARecordedWidthLeavesItNull) {
+    // Strip the width from the run record, as a run written before widths
+    // were recorded.
+    const auto lineage = systems::lineage_path(arena_file_.path());
+    std::string text;
+    {
+        std::ifstream in(lineage);
+        text.assign(std::istreambuf_iterator<char>(in), {});
+    }
+    const std::string field = "\"graph\":{\"k\":4,\"self_policy\":\"window\"},";
+    const auto at = text.find(field);
+    ASSERT_NE(at, std::string::npos) << text.substr(0, 400);
+    std::ofstream(lineage) << text.substr(0, at) + text.substr(at + field.size());
+    {
+        auto w = open(Mode::ReadWrite, 4, /*read_only=*/false);
+        ASSERT_TRUE(w.has_value());
+    }
+    auto s = open();
+    ASSERT_TRUE(s.has_value());
+    const auto r = confy::Value::parse(s->effective_recipe_json());
+    EXPECT_TRUE(r["requested_k"].is_null());
+    EXPECT_TRUE(r["self_policy"].is_null());
+    EXPECT_TRUE(r["effective_k"].is_null());
+    EXPECT_TRUE(r["run_history"][0]["graph_k"].is_null());
+}
+
+TEST_F(ProjectionSidecarTest, TheLatestRunThatBuiltTheGraphGivesItsRequestedWidth) {
+    // A merge ingest at another width rebuilds the graph: old arcs stay,
+    // the new rows get k-NN at this run's width. Every run keeps its own
+    // width in the history; the graph reports the latest.
+    TempFile more{".txt"};
+    {
+        std::ofstream out(more.path());
+        for (int i = 0; i < 30; ++i) out << "Another line " << i << " is about subject " << (i % 5) << ". ";
+    }
+    {
+        core::ArenaOptions opts;
+        opts.path = arena_file_.path();
+        opts.create_if_missing = false;
+        core::HyperArena arena(opts);
+        systems::IngestConfig cfg;
+        cfg.chunk.chunk_size = 64;
+        cfg.chunk.chunk_overlap = 8;
+        cfg.chunk.min_chunk_len = 16;
+        cfg.build_graph = true;
+        cfg.graph_k = 6;
+        cfg.hnsw.dim = kDim;
+        cfg.hnsw.seed = 7;
+        systems::IngestPipeline pipeline(
+            arena, std::make_unique<systems::StubEmbeddingProvider>(kDim, 7), cfg);
+        auto r = pipeline.ingest_file(more.path());
+        ASSERT_TRUE(r.has_value()) << r.error();
+        ASSERT_GT(r->entities_stored, 0u);
+        arena.flush();
+    }
+    const auto runs = systems::recorded_runs(arena_file_.path());
+    ASSERT_EQ(runs.size(), 2u);
+    {
+        auto w = open(Mode::ReadWrite, 4, /*read_only=*/false);
+        ASSERT_TRUE(w.has_value());
+    }
+    auto s = open();
+    ASSERT_TRUE(s.has_value());
+    ASSERT_NE(s->graph_source(), ArenaSession::GraphSource::Derived);
+    const auto r = confy::Value::parse(s->effective_recipe_json());
+    EXPECT_EQ(r["requested_k"].get<int64_t>(), 6);
+    ASSERT_EQ(r["run_history"].size(), 2u);
+    EXPECT_EQ(r["run_history"][0]["run"].get<std::string>(), runs[0].run);
+    EXPECT_EQ(r["run_history"][0]["graph_k"].get<int64_t>(), 4);
+    EXPECT_EQ(r["run_history"][1]["run"].get<std::string>(), runs[1].run);
+    EXPECT_EQ(r["run_history"][1]["graph_k"].get<int64_t>(), 6);
+}
+
+TEST_F(ProjectionSidecarTest, GraphInfoReportsTheRecipeAndDisclosesAWidthItCannotApply) {
+    if (apeiron::test::aprn_binary_path().empty()) GTEST_SKIP() << "build/bin/aprn not found";
+    {
+        auto w = open(Mode::ReadWrite, 4, /*read_only=*/false);
+        ASSERT_TRUE(w.has_value());
+    }
+    const std::string a = "\"" + arena_file_.string() + "\"";
+    auto [code, out] = apeiron::test::run_aprn("graph info " + a);
+    EXPECT_EQ(code, 0) << out;
+    EXPECT_NE(out.find("  Recipe: requested k=4, self policy window, effective k=unknown (not kept by a stored graph); "
+                       "1 recorded run(s); rows "),
+              std::string::npos)
+        << out;
+    std::tie(code, out) = apeiron::test::run_aprn("graph info " + a + " --neighbors 6 --json");
+    EXPECT_EQ(code, 0) << out;
+    EXPECT_NE(out.find("\"effective_recipe\":{\"graph_source\":\"loaded\",\"requested_k\":4,\"effective_k\":null,"
+                       "\"self_policy\":\"window\",\"run_history\":[{\"run\":\""),
+              std::string::npos)
+        << out;
+    EXPECT_NE(out.find("\"width_request\":{\"k\":6,\"applied\":false,\"note\":\"width 6 requested; the stored graph "
+                       "(k=4) is reused as it is"),
+              std::string::npos)
+        << out;
+    std::tie(code, out) = apeiron::test::run_aprn("graph info " + a + " --neighbors 4 --json");
+    EXPECT_NE(out.find("\"width_request\":{\"k\":4,\"applied\":true,\"note\":null}"), std::string::npos) << out;
+    // The arena is not rewritten to honour a read option.
+    const auto before = std::filesystem::file_size(arena_file_.path());
+    std::tie(code, out) = apeiron::test::run_aprn("graph info " + a + " --neighbors 6");
+    EXPECT_NE(out.find("  Note: width 6 requested; the stored graph (k=4) is reused as it is"), std::string::npos) << out;
+    EXPECT_EQ(std::filesystem::file_size(arena_file_.path()), before);
 }
 
 // ---- Named disposable projections (`aprn graph build --name`, `--graph`) ---------------
