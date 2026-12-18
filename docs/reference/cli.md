@@ -195,7 +195,7 @@ Only geometric relations take part; declared and curated links have no exact cou
 ```text
 aprn graph info PATH [--neighbors K] [--json]
 aprn graph build PATH [--neighbors K] [--config FILE]
-aprn graph build PATH --name NAME [--projection union|mutual|directed] [--kernel inverse|density]
+aprn graph build PATH --name NAME [--projection union|mutual|directed|radius [--radius R]] [--kernel inverse|density]
                  [--self exclude|window] [--neighbors K] [--json]
                  [--repair EF [--repair-below R] [--repair-sample M]]
 ```
@@ -219,7 +219,8 @@ It also reports the graph's **effective recipe** (spec "A stored graph also has 
 
 - `union` (the default): a relation for every pair where either row lists the other among its k nearest (with `--self window`, the graph a legacy arena derives);
 - `mutual`: only pairs where each row lists the other;
-- `directed`: each row's own choices, as one-way arcs.
+- `directed`: each row's own choices, as one-way arcs;
+- `radius` (with `--radius R`): a relation for every pair of usable rows whose analysis length is at most R. Degrees vary from row to row (spec "Building a geometric layer"). Each row asks for k + 2 candidates (`--neighbors` sets k) and doubles the request until a candidate lies beyond R or the index has no more. Zero vectors and the row itself are excluded, ties go to the smaller passage id, and the pairs are undirected. R is part of the key and is recorded in the descriptor as `"radius"`. In its `accounting`, a shortage is an isolated row. A radius projection takes no `--repair` and no `--self window`.
 
 `--self` sets how a row's k choices count the row itself (spec "A stored graph also has an effective recipe"):
 
@@ -249,7 +250,7 @@ Both kernels give the same arcs and lengths; only the weights differ. The kernel
 
 `--repair EF` rebuilds a low-quality region locally with a wider search beam (spec GRA-03). After the usual derivation, it measures exact recall@k on an evenly spaced sample: every ⌈N/M⌉-th row from row 0, at most `--repair-sample M` rows (default 200). The sampled rows whose recall is below `--repair-below R` (default 0.9) form the region, together with their own choices. Every row in the region is then searched again with beam `EF`. The build reports the sampled rows, how many were below the bar, the rows searched again, and the sample's mean recall before and after. `--json` puts this under `"repair"` in the descriptor. The repair and its parameters are part of the recipe, and so of the key. A projection opened by name repeats the same repair when it must be derived again, and another beam or bar is another projection. `--repair-below` or `--repair-sample` without `--repair`, a beam outside 1–65535, a bar outside (0, 1] or a sample outside 1–1,000,000 exits 2.
 
-A name is a letter or `_`, then letters, digits, `_` or `-`, at most 64 characters. When the stored projection still matches the arena, the build says `already current` and writes nothing. `--json` prints the descriptor with a `state` of `built` or `current`. `--projection`, `--kernel` or `--self` without `--name`, an unknown recipe, kernel or policy, or an invalid name exits 2.
+A name is a letter or `_`, then letters, digits, `_` or `-`, at most 64 characters. When the stored projection still matches the arena, the build says `already current` and writes nothing. `--json` prints the descriptor with a `state` of `built` or `current`. `--projection`, `--kernel`, `--self` or `--radius` without `--name`, an unknown recipe, kernel or policy, `radius` without `--radius` (or `--radius` with another recipe), a radius that is not a finite number above 0, or an invalid name exits 2.
 
 ```bash
 aprn graph build notes.aprn --neighbors 3 --projection union --name local
