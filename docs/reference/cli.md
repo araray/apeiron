@@ -195,7 +195,8 @@ Only geometric relations take part; declared and curated links have no exact cou
 ```text
 aprn graph info PATH [--json]
 aprn graph build PATH [--neighbors K] [--config FILE]
-aprn graph build PATH --name NAME [--projection union|mutual|directed] [--neighbors K] [--json]
+aprn graph build PATH --name NAME [--projection union|mutual|directed] [--kernel inverse|density]
+                 [--neighbors K] [--json]
 ```
 
 `graph info` reports where the session graph comes from (`loaded`, `committed-empty`, `derived` or `withheld`), the store detail, the node count and the edge count. It never builds anything. For an arena without committed edges it says the k-NN graph is not built, and `--json` gives `"built":false,"edges":null`.
@@ -208,7 +209,14 @@ aprn graph build PATH --name NAME [--projection union|mutual|directed] [--neighb
 - `mutual`: only pairs where each row lists the other;
 - `directed`: each row's own choices, as one-way arcs.
 
-A name is a letter or `_`, then letters, digits, `_` or `-`, at most 64 characters. When the stored projection still matches the arena, the build says `already current` and writes nothing. `--json` prints the descriptor with a `state` of `built` or `current`. `--projection` without `--name`, an unknown recipe or an invalid name exits 2.
+`--kernel` sets how an arc's affinity (its weight) follows from its analysis length ℓ (spec GRA-02):
+
+- `inverse` (the default): 1/(1+ℓ), the affinity every derived graph uses;
+- `density`: exp(−ℓ²/max(σ_u·σ_v, 10⁻¹²)), a density-adjusted kernel. Each row's local scale σ is the largest positive length among its own k choices, which is its kth when it has k positive choices. A row with none takes the median of the other rows' scales; when no row has one, every scale is 1. A zero-length duplicate has affinity 1.
+
+Both kernels give the same arcs and lengths; only the weights differ. The kernel is part of the projection's key and is recorded in the descriptor (`"kernel"`; a descriptor written before kernels existed reads as `inverse`), and `graph info` lists it.
+
+A name is a letter or `_`, then letters, digits, `_` or `-`, at most 64 characters. When the stored projection still matches the arena, the build says `already current` and writes nothing. `--json` prints the descriptor with a `state` of `built` or `current`. `--projection` or `--kernel` without `--name`, an unknown recipe or kernel, or an invalid name exits 2.
 
 ```bash
 aprn graph build notes.aprn --neighbors 3 --projection union --name local
