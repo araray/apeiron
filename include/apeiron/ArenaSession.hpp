@@ -107,6 +107,9 @@ public:
         /// A local rebuild of low-recall rows for a projection built with
         /// projection_build (spec GRA-03).
         std::optional<core::ProjectionRepair> projection_repair;
+        /// How a projection built with projection_build counts its k
+        /// choices: new builds count k distinct non-self neighbours.
+        core::SelfPolicy projection_self = core::SelfPolicy::Exclude;
 
         /// Shell command for ExternalEmbeddingProvider (text in on stdin,
         /// floats out on stdout). Empty → StubEmbeddingProvider.
@@ -543,6 +546,7 @@ private:
         /// or a ranked projection file.
         std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> ranks;
         std::optional<core::ProjectionRepair> repair;  ///< GRA-03 local rebuild
+        core::SelfPolicy self = core::SelfPolicy::Window;  ///< The default derivation is legacy
         core::ProjectionRepairReport repair_report;    ///< Filled by a derivation that repaired
         void keep_ranks(const core::CsrProjection& projection);
         bool probed = false;

@@ -342,6 +342,16 @@ std::string_view projection_recipe_name(ProjectionRecipe r) noexcept {
     return "union";
 }
 
+std::string_view self_policy_name(SelfPolicy p) noexcept {
+    return p == SelfPolicy::Exclude ? "exclude" : "window";
+}
+
+std::optional<SelfPolicy> parse_self_policy(std::string_view name) noexcept {
+    for (const auto p : {SelfPolicy::Window, SelfPolicy::Exclude})
+        if (self_policy_name(p) == name) return p;
+    return std::nullopt;
+}
+
 std::string_view projection_kernel_name(ProjectionKernel k) noexcept {
     return k == ProjectionKernel::Density ? "density" : "inverse";
 }
@@ -410,6 +420,7 @@ std::string projection_descriptor_json(const ProjectionDescriptor& d) {
     w.key("name"); w.value(d.name);
     w.key("recipe"); w.value(projection_recipe_name(d.recipe));
     w.key("kernel"); w.value(projection_kernel_name(d.kernel));
+    w.key("self_policy"); w.value(self_policy_name(d.self_policy));
     if (d.repair) {
         w.key("repair");
         w.begin_object();
@@ -461,6 +472,14 @@ std::optional<ProjectionDescriptor> read_projection_descriptor(const std::filesy
                 return std::nullopt;
             }
             d.kernel = *kn;
+        }
+        if (v.contains("self_policy")) {
+            const auto sp = parse_self_policy(v.at("self_policy").get<std::string>());
+            if (!sp) {
+                why = path.filename().string() + " names an unknown self policy";
+                return std::nullopt;
+            }
+            d.self_policy = *sp;
         }
         if (v.contains("repair")) {
             const auto& r = v.at("repair");

@@ -2142,7 +2142,7 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
     std::cerr << "Usage: aprn graph info ARENA [--json]\n"
                  "       aprn graph build ARENA [--neighbors K]\n"
                  "       aprn graph build ARENA --name NAME [--projection union|mutual|directed] "
-                 "[--kernel inverse|density] [--neighbors K] [--json]\n"
+                 "[--kernel inverse|density] [--self exclude|window] [--neighbors K] [--json]\n"
                  "             [--repair EF [--repair-below R] [--repair-sample M]]\n";
     return 1;
   };
@@ -2151,7 +2151,7 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
   const std::string arena_path = argv[3];
   bool json_out = false;
   int neighbors = 0;
-  std::string name, recipe_name, kernel_name;
+  std::string name, recipe_name, kernel_name, self_name;
   long repair_ef = -1, repair_sample = -1;
   double repair_below = -1.0;
   for (int i = 4; i < argc; ++i) {
@@ -2164,6 +2164,8 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
       recipe_name = argv[++i];
     } else if (arg == "--kernel" && i + 1 < argc) {
       kernel_name = argv[++i];
+    } else if (arg == "--self" && i + 1 < argc) {
+      self_name = argv[++i];
     } else if (arg == "--repair" && i + 1 < argc) {
       repair_ef = std::strtol(argv[++i], nullptr, 10);
     } else if (arg == "--repair-below" && i + 1 < argc) {
@@ -2185,7 +2187,12 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
     return 1;
   }
   const confy::Config cfg = load_config(config_path);
-  if ((!name.empty() || !recipe_name.empty() || !kernel_name.empty()) && action != "build") return usage();
+  if ((!name.empty() || !recipe_name.empty() || !kernel_name.empty() || !self_name.empty()) && action != "build")
+    return usage();
+  if (!self_name.empty() && name.empty()) {
+    std::cerr << "Error: --self sets how a named projection counts its choices: add --name NAME\n";
+    return 2;
+  }
   if (!recipe_name.empty() && name.empty()) {
     std::cerr << "Error: --projection names the recipe of a named projection: add --name NAME\n";
     return 2;
@@ -2228,11 +2235,17 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
       std::cerr << "Error: --kernel is inverse or density\n";
       return 2;
     }
+    const auto self_policy = apeiron::core::parse_self_policy(self_name.empty() ? "exclude" : self_name);
+    if (!self_policy) {
+      std::cerr << "Error: --self is exclude (k distinct non-self neighbours) or window (the legacy width)\n";
+      return 2;
+    }
     auto popts = session_options_from(cfg, "", /*writable=*/false);
     if (neighbors > 0) popts.graph_k = static_cast<uint32_t>(neighbors);
     popts.projection_name = name;
     popts.projection_build = *recipe;
     popts.projection_kernel = *kernel;
+    popts.projection_self = *self_policy;
     if (repairing) {
       apeiron::core::ProjectionRepair pr;
       pr.ef = static_cast<uint32_t>(repair_ef);
@@ -2270,7 +2283,8 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
                 << "\n";
     } else {
       std::cout << "Projection " << name << ": " << apeiron::core::projection_recipe_name(d->recipe)
-                << " k-NN, " << apeiron::core::projection_kernel_name(d->kernel) << " kernel, k=" << d->k << ", " << d->arcs << " arcs"
+                << " k-NN, " << apeiron::core::projection_kernel_name(d->kernel) << " kernel, self "
+                << apeiron::core::self_policy_name(d->self_policy) << ", k=" << d->k << ", " << d->arcs << " arcs"
                 << (d->symmetric ? " (symmetric)" : "") << "; "
                 << (current ? "already current" : "written to " +
                                                        apeiron::core::named_projection_dir(arena_path).string())
@@ -2304,7 +2318,7 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
 
   // The named projections beside the arena and whether each still matches it.
   struct Named {
-    std::string name, recipe, kernel, state, detail;
+    std::string name, recipe, kernel, self_policy, state, detail;
     uint32_t k = 0;
     uint64_t arcs = 0;
   };
@@ -2324,6 +2338,7 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
       }
       n.recipe = std::string(apeiron::core::projection_recipe_name(d->recipe));
       n.kernel = std::string(apeiron::core::projection_kernel_name(d->kernel));
+      n.self_policy = std::string(apeiron::core::self_policy_name(d->self_policy));
       n.k = d->k;
       n.arcs = d->arcs;
       auto popts = session_options_from(cfg, "", /*writable=*/false);
@@ -2377,6 +2392,8 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
         if (n.recipe.empty()) w.null_value(); else w.value(n.recipe);
         w.key("kernel");
         if (n.kernel.empty()) w.null_value(); else w.value(n.kernel);
+        w.key("self_policy");
+        if (n.self_policy.empty()) w.null_value(); else w.value(n.self_policy);
         w.key("k"); w.value(n.k);
         w.key("arcs"); w.value(n.arcs);
         w.key("state"); w.value(n.state);
@@ -2403,7 +2420,8 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
         std::cout << n.state << " (" << n.detail << ")\n";
         continue;
       }
-      std::cout << n.recipe << " k-NN, " << n.kernel << " kernel, k=" << n.k << ", " << n.arcs << " arcs, "
+      std::cout << n.recipe << " k-NN, " << n.kernel << " kernel, self " << n.self_policy << ", k=" << n.k << ", "
+                << n.arcs << " arcs, "
                 << n.state;
       if (n.state != "current") std::cout << " (" << n.detail << "; rebuilt on use)";
       std::cout << "\n";

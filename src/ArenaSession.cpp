@@ -265,6 +265,7 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
     core::ProjectionRecipe named_recipe = core::ProjectionRecipe::Union;
     core::ProjectionKernel named_kernel = core::ProjectionKernel::Inverse;
     std::optional<core::ProjectionRepair> named_repair;
+    core::SelfPolicy named_self = core::SelfPolicy::Window;
     uint32_t named_k = options.graph_k;
     if (named) {
         if (!session.arena_->read_only())
@@ -276,6 +277,7 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
             named_recipe = *options.projection_build;
             named_kernel = options.projection_kernel;
             named_repair = options.projection_repair;
+            named_self = options.projection_self;
             if (named_repair && (named_repair->ef == 0 || named_repair->sample == 0 ||
                                  !(named_repair->below > 0.0 && named_repair->below <= 1.0)))
                 throw std::invalid_argument("a repair needs a beam above 0, a sample above 0 and a recall bar in (0, 1]");
@@ -290,6 +292,7 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
             named_recipe = d->recipe;
             named_kernel = d->kernel;
             named_repair = d->repair;
+            named_self = d->self_policy;
             named_k = d->k;
         }
         if (named_k == 0) throw std::invalid_argument("a projection needs a neighbour width above 0");
@@ -301,6 +304,8 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
                                        std::string(core::projection_recipe_name(named_recipe)) +
                                        " k-NN" +
                                        (named_kernel == core::ProjectionKernel::Density ? ", density kernel" : "") +
+                                       (named_self == core::SelfPolicy::Exclude ? ", k distinct non-self"
+                                                                                : ", legacy window") +
                                        (named_repair ? ", low-recall rows repaired with ef " +
                                                            std::to_string(named_repair->ef)
                                                      : std::string()) +
@@ -376,6 +381,7 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
         d.recipe = named_recipe;
         d.kernel = named_kernel;
         d.repair = named_repair;
+        d.self = named_self;
         // Only a read-only session derives lazily, and only it may reuse a
         // disposable projection: a writable one commits the derived edges
         // to the arena's own store instead.
@@ -875,6 +881,8 @@ void ArenaSession::DeferredGraph::probe() {
             pk.recipe += "; mutual/1: a pair is kept only when each row lists the other";
         else if (recipe == core::ProjectionRecipe::Directed)
             pk.recipe += "; directed/1: each row keeps only its own choices, as one-way arcs";
+        if (self == core::SelfPolicy::Exclude)
+            pk.recipe += "; self/1: k distinct live non-self neighbours (search k + 1, then drop the row)";
         if (kernel == core::ProjectionKernel::Density)
             pk.recipe += "; density/1: affinity exp(-length^2/max(sigma_u*sigma_v,1e-12)), sigma = the "
                          "largest positive length among the row's own choices, else the median sigma, "
@@ -982,7 +990,22 @@ void ArenaSession::DeferredGraph::ensure() {
     const auto search_row = [&](uint32_t i, std::size_t ef) {
         choices[i].clear();
         const float* vec = vector(index->live[i]);
-        chosen[i] = vec ? rows_of(i, hnsw->search(vec, k, ef), vec, &choices[i]) : std::vector<uint32_t>{};
+        if (!vec) {
+            chosen[i].clear();
+            return;
+        }
+        if (self == core::SelfPolicy::Window) {
+            chosen[i] = rows_of(i, hnsw->search(vec, k, ef), vec, &choices[i]);
+            return;
+        }
+        // k distinct live non-self neighbours: the row itself takes one of
+        // k + 1 places (or none, when a duplicate outranks it).
+        chosen[i] = rows_of(i, hnsw->search(vec, k + 1, ef == 0 ? 0 : std::max<std::size_t>(ef, k + 1)), vec,
+                            &choices[i]);
+        if (chosen[i].size() > k) {
+            chosen[i].resize(k);
+            choices[i].resize(k);
+        }
     };
     for (uint32_t i = 0; i < n; ++i) search_row(i, 0);
     if (repair) {
@@ -1062,6 +1085,7 @@ void ArenaSession::DeferredGraph::ensure() {
             d.kernel = kernel;
             d.repair = repair;
             if (repair) d.repair_report = repair_report;
+            d.self_policy = self;
             d.k = k;
             d.key = cache_key;
             d.arcs = projection.arcs.size();

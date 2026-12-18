@@ -184,6 +184,18 @@ enum class ProjectionKernel : uint8_t {
     Density,  ///< exp(-l^2 / max(sigma_u*sigma_v, 1e-12)), sigma from local scales
 };
 
+/// How a row's own k choices treat the row itself (spec "A stored graph
+/// also has an effective recipe"): the legacy width searches k candidates
+/// and drops the row, so a row usually keeps k - 1; new recipes count k
+/// distinct live non-self neighbours.
+enum class SelfPolicy : uint8_t {
+    Window,   ///< Legacy: k is the candidate window before self filtering
+    Exclude,  ///< k distinct live non-self neighbours (the search asks for k + 1)
+};
+
+[[nodiscard]] std::string_view self_policy_name(SelfPolicy p) noexcept;
+[[nodiscard]] std::optional<SelfPolicy> parse_self_policy(std::string_view name) noexcept;
+
 [[nodiscard]] std::string_view projection_kernel_name(ProjectionKernel k) noexcept;
 [[nodiscard]] std::optional<ProjectionKernel> parse_projection_kernel(std::string_view name) noexcept;
 
@@ -235,6 +247,7 @@ struct ProjectionDescriptor {
     ProjectionKernel kernel = ProjectionKernel::Inverse;  ///< Absent in older descriptors: inverse
     std::optional<ProjectionRepair> repair;               ///< A local rebuild, when asked for
     std::optional<ProjectionRepairReport> repair_report;  ///< Its outcome at build time
+    SelfPolicy self_policy = SelfPolicy::Window;          ///< Absent in older descriptors: window
 };
 
 /// The descriptor as JSON (aprn.projection/1).
