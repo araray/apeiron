@@ -882,7 +882,10 @@ void ArenaSession::DeferredGraph::probe() {
         else if (recipe == core::ProjectionRecipe::Directed)
             pk.recipe += "; directed/1: each row keeps only its own choices, as one-way arcs";
         if (self == core::SelfPolicy::Exclude)
-            pk.recipe += "; self/1: k distinct live non-self neighbours (search k + 1, then drop the row)";
+            pk.recipe += "; self/2: k distinct live non-self neighbours: search k + 2, doubling while tombstones "
+                         "or filters leave fewer than k + 1 and the index has more, up to 8(k + 2); order by "
+                         "analysis length, then passage id; trim to k; all-zero vectors excluded as rows and "
+                         "as choices";
         if (kernel == core::ProjectionKernel::Density)
             pk.recipe += "; density/1: affinity exp(-length^2/max(sigma_u*sigma_v,1e-12)), sigma = the "
                          "largest positive length among the row's own choices, else the median sigma, "
@@ -1018,6 +1021,20 @@ void ArenaSession::DeferredGraph::ensure() {
     };
     std::vector<std::vector<Choice>> choices(n);
     std::vector<std::vector<uint32_t>> chosen(n);  // the same choices, for the input ranks
+    // Exclude builds account for what each row met (zero vectors, refills,
+    // shortages, duplicates, boundary ties); filled by search_row.
+    const bool exclude = self == core::SelfPolicy::Exclude;
+    std::vector<uint8_t> zero(exclude ? n : 0, 0);
+    std::vector<uint8_t> refilled(exclude ? n : 0, 0), tied(exclude ? n : 0, 0);
+    if (exclude) {
+        for (uint32_t i = 0; i < n; ++i) {
+            const float* vec = vector(index->live[i]);
+            if (!vec) continue;
+            bool all_zero = true;
+            for (uint32_t d = 0; d < hnsw->dim() && all_zero; ++d) all_zero = vec[d] == 0.0f;
+            zero[i] = all_zero ? 1 : 0;
+        }
+    }
     // Translate result entity ids to graph node indices (entity ids are not
     // node indices in general), skipping the row itself.
     const auto rows_of = [&](uint32_t i, const std::vector<core::SearchResult>& results, const float* vec,
@@ -1027,7 +1044,7 @@ void ArenaSession::DeferredGraph::ensure() {
             const auto it = index->to_node.find(r.entity_id);
             if (it == index->to_node.end()) continue;
             const uint32_t target = it->second;
-            if (target == i || target >= n) continue;
+            if (target == i || target >= n || (exclude && zero[target])) continue;
             if (with_length) with_length->push_back({target, hnsw->analysis_length(vec, r.entity_id, r.distance)});
             out.push_back(target);
         }
@@ -1036,22 +1053,44 @@ void ArenaSession::DeferredGraph::ensure() {
     const auto search_row = [&](uint32_t i, std::size_t ef) {
         choices[i].clear();
         const float* vec = vector(index->live[i]);
-        if (!vec) {
+        if (!vec || (exclude && zero[i])) {
             chosen[i].clear();
             return;
         }
-        if (self == core::SelfPolicy::Window) {
+        if (!exclude) {
             chosen[i] = rows_of(i, hnsw->search(vec, k, ef), vec, &choices[i]);
             return;
         }
-        // k distinct live non-self neighbours: the row itself takes one of
-        // k + 1 places (or none, when a duplicate outranks it).
-        chosen[i] = rows_of(i, hnsw->search(vec, k + 1, ef == 0 ? 0 : std::max<std::size_t>(ef, k + 1)), vec,
-                            &choices[i]);
-        if (chosen[i].size() > k) {
-            chosen[i].resize(k);
-            choices[i].resize(k);
+        // k distinct live non-self neighbours plus one candidate beyond, to
+        // see a tie at the boundary. Tombstones, zero vectors and rows
+        // outside the scope leave fewer: widen while the index has more.
+        const std::size_t budget = 8 * (static_cast<std::size_t>(k) + 2);
+        std::size_t want = k + 2;
+        std::vector<Choice> got;
+        for (;;) {
+            got.clear();
+            const auto hits = hnsw->search(vec, want, ef == 0 ? 0 : std::max<std::size_t>(ef, want));
+            std::set<uint32_t> seen;
+            for (const auto& r : hits) {
+                const auto it = index->to_node.find(r.entity_id);
+                if (it == index->to_node.end()) continue;
+                const uint32_t target = it->second;
+                if (target == i || target >= n || zero[target] || !seen.insert(target).second) continue;
+                got.push_back({target, hnsw->analysis_length(vec, r.entity_id, r.distance)});
+            }
+            if (got.size() >= static_cast<std::size_t>(k) + 1 || hits.size() < want || want >= budget) break;
+            want = std::min(budget, want * 2);
+            refilled[i] = 1;
         }
+        std::stable_sort(got.begin(), got.end(), [&](const Choice& a, const Choice& b) {
+            if (a.length != b.length) return a.length < b.length;
+            return index->live[a.target] < index->live[b.target];
+        });
+        tied[i] = got.size() > k && got[k - 1].length == got[k].length ? 1 : 0;
+        if (got.size() > k) got.resize(k);
+        choices[i] = got;
+        chosen[i].clear();
+        for (const auto& c : got) chosen[i].push_back(c.target);
     };
     for (uint32_t i = 0; i < n; ++i) search_row(i, 0);
     if (repair) {
@@ -1061,9 +1100,25 @@ void ArenaSession::DeferredGraph::ensure() {
         const uint32_t step = std::max<uint32_t>(1u, (n + repair->sample - 1) / repair->sample);
         for (uint32_t i = 0; i < n && exact.size() < repair->sample; i += step) {
             const float* vec = vector(index->live[i]);
-            if (!vec) continue;
-            auto truth = rows_of(i, hnsw->exact_search(vec, k + 1), vec, nullptr);
-            if (truth.size() > k) truth.resize(k);
+            if (!vec || (exclude && zero[i])) continue;
+            // The exact truth follows the row's own rule: excluded rows
+            // widen the request, ties go to the smaller passage id.
+            std::size_t want = k + 1;
+            std::vector<Choice> found;
+            for (;;) {
+                found.clear();
+                const auto hits = hnsw->exact_search(vec, want);
+                (void)rows_of(i, hits, vec, &found);
+                if (!exclude || found.size() >= k || hits.size() < want) break;
+                want *= 2;
+            }
+            std::stable_sort(found.begin(), found.end(), [&](const Choice& a, const Choice& b) {
+                if (a.length != b.length) return a.length < b.length;
+                return index->live[a.target] < index->live[b.target];
+            });
+            std::vector<uint32_t> truth;
+            for (const auto& c : found)
+                if (truth.size() < k) truth.push_back(c.target);
             if (!truth.empty()) exact.emplace_back(i, std::move(truth));
         }
         const auto recall = [&](uint32_t i, const std::vector<uint32_t>& truth) {
@@ -1097,6 +1152,25 @@ void ArenaSession::DeferredGraph::ensure() {
         for (const uint32_t t : chosen[i]) chose.insert({i, t});
     }
     effective_k = most;
+    if (exclude) {
+        core::ProjectionAccounting a;
+        a.rows = n;
+        for (uint32_t i = 0; i < n; ++i) {
+            if (zero[i]) {
+                ++a.zero_vectors;
+                continue;
+            }
+            a.refilled_rows += refilled[i];
+            a.boundary_ties += tied[i];
+            if (chosen[i].size() < k) ++a.shortage_rows;
+            for (const auto& c : choices[i])
+                if (c.length <= 0.0f) {
+                    ++a.duplicate_rows;
+                    break;
+                }
+        }
+        accounting = a;
+    }
     std::vector<double> sigma;
     if (kernel == core::ProjectionKernel::Density) {
         std::vector<std::vector<float>> lengths(n);
@@ -1136,6 +1210,7 @@ void ArenaSession::DeferredGraph::ensure() {
             d.repair = repair;
             if (repair) d.repair_report = repair_report;
             d.self_policy = self;
+            d.accounting = accounting;
             d.k = k;
             d.key = cache_key;
             d.arcs = projection.arcs.size();

@@ -559,6 +559,7 @@ private:
         core::SelfPolicy self = core::SelfPolicy::Window;  ///< The default derivation is legacy
         std::optional<uint32_t> effective_k;  ///< Most own choices any row kept; set once built
         core::ProjectionRepairReport repair_report;    ///< Filled by a derivation that repaired
+        std::optional<core::ProjectionAccounting> accounting;  ///< Filled by an exclude derivation
         void keep_ranks(const core::CsrProjection& projection);
         bool probed = false;
         std::optional<core::Sha256::Digest> key;

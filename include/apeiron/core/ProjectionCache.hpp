@@ -237,6 +237,18 @@ struct ProjectionRepairReport {
     double recall_after = 0.0;   ///< and after the rebuild
 };
 
+/// What a k-distinct-non-self build met (spec "Building a geometric
+/// layer": "Record shortages, duplicates, excluded zero vectors and
+/// approximate boundary ties").
+struct ProjectionAccounting {
+    uint32_t rows = 0;            ///< Live rows
+    uint32_t zero_vectors = 0;    ///< Rows with an all-zero vector: no choices, never chosen
+    uint32_t refilled_rows = 0;   ///< Rows whose first request fell short and was widened
+    uint32_t shortage_rows = 0;   ///< Rows still below k at the budget (zero vectors not counted)
+    uint32_t duplicate_rows = 0;  ///< Rows keeping a zero-length (duplicate) neighbour
+    uint32_t boundary_ties = 0;   ///< Rows whose k-th and next candidate share a length (approximate)
+};
+
 struct ProjectionDescriptor {
     std::string name;
     ProjectionRecipe recipe = ProjectionRecipe::Union;
@@ -248,6 +260,7 @@ struct ProjectionDescriptor {
     std::optional<ProjectionRepair> repair;               ///< A local rebuild, when asked for
     std::optional<ProjectionRepairReport> repair_report;  ///< Its outcome at build time
     SelfPolicy self_policy = SelfPolicy::Window;          ///< Absent in older descriptors: window
+    std::optional<ProjectionAccounting> accounting;       ///< Exclude builds: what the rows met
 };
 
 /// The descriptor as JSON (aprn.projection/1).

@@ -436,6 +436,18 @@ std::string projection_descriptor_json(const ProjectionDescriptor& d) {
         }
         w.end_object();
     }
+    if (d.accounting) {
+        const auto& a = *d.accounting;
+        w.key("accounting");
+        w.begin_object();
+        w.key("rows"); w.value(a.rows);
+        w.key("zero_vectors"); w.value(a.zero_vectors);
+        w.key("refilled_rows"); w.value(a.refilled_rows);
+        w.key("shortage_rows"); w.value(a.shortage_rows);
+        w.key("duplicate_rows"); w.value(a.duplicate_rows);
+        w.key("boundary_ties"); w.value(a.boundary_ties);
+        w.end_object();
+    }
     w.key("k"); w.value(d.k);
     w.key("key"); w.value(d.key);
     w.key("arcs"); w.value(d.arcs);
@@ -501,6 +513,17 @@ std::optional<ProjectionDescriptor> read_projection_descriptor(const std::filesy
                 rr.recall_after = r.at("recall_after").get<double>();
                 d.repair_report = rr;
             }
+        }
+        if (v.contains("accounting")) {
+            const auto& a = v.at("accounting");
+            ProjectionAccounting pa;
+            pa.rows = a.at("rows").get<uint32_t>();
+            pa.zero_vectors = a.at("zero_vectors").get<uint32_t>();
+            pa.refilled_rows = a.at("refilled_rows").get<uint32_t>();
+            pa.shortage_rows = a.at("shortage_rows").get<uint32_t>();
+            pa.duplicate_rows = a.at("duplicate_rows").get<uint32_t>();
+            pa.boundary_ties = a.at("boundary_ties").get<uint32_t>();
+            d.accounting = pa;
         }
         d.k = v.at("k").get<uint32_t>();
         d.key = v.at("key").get<std::string>();

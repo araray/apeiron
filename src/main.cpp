@@ -2289,6 +2289,13 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
                 << (current ? "already current" : "written to " +
                                                        apeiron::core::named_projection_dir(arena_path).string())
                 << "\n";
+      if (d->accounting) {
+        const auto &a = *d->accounting;
+        std::cout << "  Rows: " << a.rows << " live, " << a.zero_vectors << " zero vectors excluded, "
+                  << a.refilled_rows << " refilled, " << a.shortage_rows << " short of k=" << d->k << ", "
+                  << a.duplicate_rows << " with a duplicate neighbour, " << a.boundary_ties
+                  << " with a tie at the boundary (approximate)\n";
+      }
       if (d->repair && d->repair_report) {
         const auto &r = *d->repair_report;
         std::cout << "  Repair (GRA-03): " << r.low_rows << " of " << r.sampled << " sampled rows below recall "
