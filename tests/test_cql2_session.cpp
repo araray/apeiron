@@ -521,7 +521,8 @@ TEST_F(Cql2Ring, SelectHasNullLogicLimitsAndStableRows) {
     EXPECT_EQ(count(r.outcomes[2].json, ",null]"), 3u);
     EXPECT_TRUE(has(r.outcomes[3].json, "\"columns\":[\"id\",\"passage_id\",\"degree\",\"community\"],\"rows\":[],\"total\":20,\"limit\":0"));
     EXPECT_TRUE(has(r.outcomes[4].json, "\"total\":40"));  // one row per logical edge
-    EXPECT_EQ(count(r.outcomes[4].json, "\"evidence\"]"), 40u);
+    // A committed store does not know the input ranks (GRA-02): null.
+    EXPECT_EQ(count(r.outcomes[4].json, "\"evidence\",null,null]"), 40u);
     // After COMMUNITY on this branch and head, labels are known.
     r = ok(q, "COMMUNITY; SELECT * FROM nodes WHERE missing(\"community\"); SELECT * FROM nodes WHERE connected_to(0) "
               "AND NOT isolated()");

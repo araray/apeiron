@@ -14,6 +14,7 @@
 #include "apeiron/core/Metrics.hpp"
 #include "apeiron/core/ProjectionCache.hpp"
 #include "apeiron/core/Trace.hpp"
+#include "apeiron/query/Cql2Session.hpp"
 
 #include "test_helpers.hpp"
 
@@ -139,6 +140,57 @@ TEST(ProjectionCodec, ValidationNamesEveryDefect) {
       EXPECT_EQ(why(p), ""); }
 }
 
+// GRA-02: both input ranks travel with each arc, and the reader holds
+// them to the derivation's shape.
+TEST(ProjectionCodec, InputRanksRoundTripAndAreValidated) {
+    auto p = small();  // 0-1, 0-2, symmetric
+    // Row 0 chose 2 then 1; row 1 chose 0; row 2 chose nothing.
+    core::rank_projection(p, {{2, 1}, {0}, {}});
+    ASSERT_TRUE(p.ranked);
+    EXPECT_EQ(p.arcs[0].rank_out, 2u);  // 0 -> 1: 1 is row 0's second choice
+    EXPECT_EQ(p.arcs[0].rank_in, 1u);   // and row 1 chose 0 first
+    EXPECT_EQ(p.arcs[1].rank_out, 1u);  // 0 -> 2
+    EXPECT_EQ(p.arcs[1].rank_in, 0u);   // row 2 did not choose 0
+    EXPECT_EQ(p.arcs[3].rank_out, 0u);  // 2 -> 0, the mirror
+    EXPECT_EQ(p.arcs[3].rank_in, 1u);
+    EXPECT_FALSE(core::validate_projection(p, 3).has_value());
+
+    TempFile file(".projection");
+    const auto key = key_of("ranked");
+    ASSERT_FALSE(core::write_projection_sidecar(file.path(), key, p).has_value());
+    const auto r = core::read_projection_sidecar(file.path(), key, 3);
+    ASSERT_EQ(r.state, SidecarState::Hit) << r.reason;
+    EXPECT_TRUE(r.projection.ranked);
+    for (std::size_t i = 0; i < p.arcs.size(); ++i) {
+        EXPECT_EQ(r.projection.arcs[i].rank_out, p.arcs[i].rank_out) << i;
+        EXPECT_EQ(r.projection.arcs[i].rank_in, p.arcs[i].rank_in) << i;
+    }
+
+    const auto why = [](const CsrProjection& q) { return core::validate_projection(q, 3).value_or(""); };
+    {
+        auto q = small();
+        q.arcs[0].rank_out = 1;
+        EXPECT_NE(why(q).find("not ranked"), std::string::npos) << why(q);
+    }
+    {
+        auto q = p;
+        q.arcs[1].rank_out = 0;
+        q.arcs[3].rank_in = 0;
+        EXPECT_NE(why(q).find("chosen by neither row"), std::string::npos) << why(q);
+    }
+    {
+        auto q = p;
+        q.symmetric = false;
+        q.arcs[1].rank_out = 2;  // row 0 ranks both its choices second
+        EXPECT_NE(why(q).find("repeats rank 2"), std::string::npos) << why(q);
+    }
+    {
+        auto q = p;
+        q.arcs[2].rank_in = 1;  // 1 -> 0 should mirror 0 -> 1 (rank_in 2)
+        EXPECT_NE(why(q).find("no equal reverse arc"), std::string::npos) << why(q);
+    }
+}
+
 TEST(ProjectionCodec, ReadingSaysMissingStaleOrInvalidAndNeverHandsOutArcs) {
     TempFile file{".projection"};
     const auto key = key_of("k");
@@ -158,7 +210,7 @@ TEST(ProjectionCodec, ReadingSaysMissingStaleOrInvalidAndNeverHandsOutArcs) {
         std::ifstream in(file.path(), std::ios::binary);
         bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
     }
-    ASSERT_EQ(bytes.size(), 72u + 8u * 4u + 16u * 4u + 32u);
+    ASSERT_EQ(bytes.size(), 72u + 8u * 4u + 24u * 4u + 32u);
     const auto with = [&](std::string b) {
         std::ofstream out(file.path(), std::ios::binary | std::ios::trunc);
         out << b;
@@ -172,11 +224,20 @@ TEST(ProjectionCodec, ReadingSaysMissingStaleOrInvalidAndNeverHandsOutArcs) {
         EXPECT_TRUE(r.projection.arcs.empty());
     };
     invalid(bytes.substr(0, 40), "truncated header");
-    invalid(bytes.substr(0, bytes.size() - 1), "size 199 bytes, expected 200");
+    invalid(bytes.substr(0, bytes.size() - 1), "size 231 bytes, expected 232");
     { auto b = bytes; b[0] = 'X'; invalid(b, "not a projection sidecar"); }
-    { auto b = bytes; b[8] = 2; invalid(b, "codec version 2"); }
+    { auto b = bytes; b[8] = 3; invalid(b, "codec version 3"); }
+    {
+        // The older codec has no ranks: stale, derived again.
+        auto b = bytes;
+        b[8] = 1;
+        const auto r = with(b);
+        EXPECT_EQ(r.state, SidecarState::Stale);
+        EXPECT_NE(r.reason.find("csr16/1"), std::string::npos) << r.reason;
+        EXPECT_TRUE(r.projection.arcs.empty());
+    }
     { auto b = bytes; b[12] = 20; invalid(b, "record size"); }
-    { auto b = bytes; b[64] = 2; invalid(b, "unknown flags"); }
+    { auto b = bytes; b[64] = 4; invalid(b, "unknown flags"); }
     { auto b = bytes; b[72 + 32 + 5] ^= 0x01; invalid(b, "checksum mismatch"); }  // inside an arc
     { auto b = bytes; b[bytes.size() - 1] ^= 0x01; invalid(b, "checksum mismatch"); }
 
@@ -753,6 +814,127 @@ TEST_F(NamedProjectionTest, TheCliBuildsADensityKernelProjection) {
     EXPECT_NE(out.find("\"name\":\"dense\",\"recipe\":\"union\",\"kernel\":\"density\""), std::string::npos) << out;
     EXPECT_EQ(apeiron::test::run_aprn("graph build " + a + " --kernel density").first, 2);
     EXPECT_EQ(apeiron::test::run_aprn("graph build " + a + " --kernel gauss --name x").first, 2);
+}
+
+// GRA-02 "store both input ranks": every derived arc knows where each
+// endpoint placed the other, through a reload, in dialect 2's edges table,
+// and not at all for a committed store.
+TEST_F(NamedProjectionTest, EveryArcKnowsBothInputRanks) {
+    using R = core::ProjectionRecipe;
+    // Each row's own choices, independently from HNSW search.
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> rank;
+    {
+        auto s = named("union", R::Union);
+        ASSERT_TRUE(s.has_value());
+        const auto& live = s->live_entities();
+        std::map<EntityId, uint32_t> node;
+        for (uint32_t i = 0; i < live.size(); ++i) node[live[i]] = i;
+        for (uint32_t i = 0; i < live.size(); ++i) {
+            uint32_t place = 0;
+            for (const auto& r : s->hnsw().search(s->get_vector(live[i]), 4))
+                if (r.entity_id != live[i] && node.count(r.entity_id)) rank[{i, node[r.entity_id]}] = ++place;
+        }
+    }
+    const auto expected = [&](uint32_t u, uint32_t v) {
+        const auto a = rank.find({u, v}), b = rank.find({v, u});
+        return std::pair<uint32_t, uint32_t>{a == rank.end() ? 0u : a->second, b == rank.end() ? 0u : b->second};
+    };
+    std::size_t one_sided = 0, both = 0;
+    for (const auto r : {R::Union, R::Mutual, R::Directed}) {
+        const std::string name(core::projection_recipe_name(r));
+        for (const bool reload : {false, true}) {
+            auto s = reload ? named(name) : named(name, r);
+            ASSERT_TRUE(s.has_value());
+            if (reload) EXPECT_EQ(s->probe_projection(), "hit") << name;
+            const auto& g = s->graph();
+            for (uint32_t u = 0; u < g.num_nodes(); ++u)
+                for (const auto& e : g.neighbors(u)) {
+                    const auto got = s->arc_ranks(u, e.target);
+                    ASSERT_TRUE(got.has_value()) << name << " " << u << "->" << e.target;
+                    EXPECT_EQ(*got, expected(u, e.target)) << name << " " << u << "->" << e.target;
+                    if (r == R::Mutual) EXPECT_TRUE(got->first > 0 && got->second > 0);
+                    if (r == R::Directed) EXPECT_GT(got->first, 0u);
+                    if (r == R::Union && !reload) (got->first && got->second ? both : one_sided) += 1;
+                }
+            EXPECT_FALSE(s->arc_ranks(0, 0).has_value());
+        }
+    }
+    EXPECT_GT(one_sided, 0u) << "the fixture should have one-sided union arcs";
+    EXPECT_GT(both, 0u);
+
+    // Dialect 2: the edges table carries the two ranks; a symmetric
+    // relation is listed once from its lower endpoint.
+    {
+        auto s = named("union");
+        ASSERT_TRUE(s.has_value());
+        std::size_t rows = 0, unchosen = 0;
+        const auto& g = s->graph();
+        for (uint32_t u = 0; u < g.num_nodes(); ++u)
+            for (const auto& e : g.neighbors(u))
+                if (u < e.target) {
+                    ++rows;
+                    unchosen += expected(u, e.target).first == 0 ? 1u : 0u;
+                }
+        ASSERT_GT(unchosen, 0u);
+        query::cql2::Session q(*s);
+        const auto all = q.run("SELECT * FROM edges LIMIT 1000", false);
+        ASSERT_FALSE(all.outcomes.empty());
+        const std::string& j = all.outcomes.back().json;
+        EXPECT_NE(j.find("\"disposition\",\"rank_out\",\"rank_in\"]"), std::string::npos) << j.substr(0, 400);
+        const auto count_rows = [](const std::string& text) {
+            std::size_t n = 0;
+            for (auto at = text.find("[\"edge:"); at != std::string::npos; at = text.find("[\"edge:", at + 1)) ++n;
+            return n;
+        };
+        EXPECT_EQ(count_rows(j), rows);
+        const auto none = q.run("SELECT * FROM edges WHERE rank_out = 0 LIMIT 1000", false);
+        EXPECT_EQ(count_rows(none.outcomes.back().json), unchosen) << none.outcomes.back().json.substr(0, 400);
+    }
+
+    // A projection file without ranks (written by another producer) loads
+    // its arcs, but they report no ranks.
+    {
+        std::string why;
+        const auto d = core::read_projection_descriptor(core::named_projection_descriptor(arena_file_.path(), "union"), why);
+        ASSERT_TRUE(d.has_value()) << why;
+        core::Sha256::Digest key{};
+        for (std::size_t i = 0; i < key.size(); ++i)
+            key[i] = static_cast<uint8_t>(std::stoul(d->key.substr(2 * i, 2), nullptr, 16));
+        const auto csr = core::named_projection_csr(arena_file_.path(), "union");
+        auto s = named("union");
+        ASSERT_TRUE(s.has_value());
+        auto read = core::read_projection_sidecar(csr, key, static_cast<uint32_t>(s->live_entities().size()));
+        ASSERT_EQ(read.state, SidecarState::Hit) << read.reason;
+        auto bare = read.projection;
+        bare.ranked = false;
+        for (auto& a : bare.arcs) a.rank_out = a.rank_in = 0;
+        ASSERT_FALSE(core::write_projection_sidecar(csr, key, bare).has_value());
+        auto t = named("union");
+        ASSERT_TRUE(t.has_value());
+        EXPECT_EQ(t->probe_projection(), "hit");
+        const auto& g = t->graph();
+        ASSERT_GT(g.num_edges(), 0u);
+        for (uint32_t u = 0; u < g.num_nodes(); ++u)
+            for (const auto& e : g.neighbors(u)) EXPECT_FALSE(t->arc_ranks(u, e.target).has_value());
+    }
+
+    // A committed store carries no ranks.
+    {
+        ArenaSession::Options o;
+        o.graph_k = 4;
+        auto w = ArenaSession::open(arena_file_.string(), o);
+        ASSERT_TRUE(w.has_value());
+        (void)w->graph();
+    }
+    ArenaSession::Options ro;
+    ro.read_only = true;
+    auto s = ArenaSession::open(arena_file_.string(), ro);
+    ASSERT_TRUE(s.has_value());
+    ASSERT_NE(s->graph_source(), ArenaSession::GraphSource::Derived);
+    const auto& g = s->graph();
+    ASSERT_GT(g.num_edges(), 0u);
+    for (uint32_t u = 0; u < g.num_nodes(); ++u)
+        for (const auto& e : g.neighbors(u)) EXPECT_FALSE(s->arc_ranks(u, e.target).has_value());
 }
 
 // Spec v1.1 recovery guide, "Opening is slow: separate mapping,
