@@ -2579,3 +2579,35 @@ TEST_F(Cql2Ring, CommunityComposesSelectedLayersArithmetically) {
     EXPECT_EQ(last(q.run("COMMUNITY layers=\"Bogus:1\"", false)).code, "RANGE");
     EXPECT_EQ(last(q.run("COMMUNITY layers=\"Original:0\"", false)).code, "RANGE");
 }
+
+TEST_F(Cql2Ring, PathfindFollowsDirectedRelationsOnlyAsAsked) {
+    // A one-way Manual relation 12 → 3 beside the symmetric ring.
+    s_->graph().add_directed_edge(12, 3, 1.0f, 1.0f, core::EdgeType::Manual);
+    Session q(*s_, options());
+    const auto r = ok(q, "PATHFIND 3 TO 12 mode=hops; PATHFIND 3 TO 12 mode=hops direction=in; "
+                         "PATHFIND 3 TO 12 mode=hops direction=both; PATHFIND 12 TO 3 mode=hops; "
+                         "SELECT * FROM edges WHERE relation = \"manual\"");
+    const auto hops = [](const std::string& j) { return std::stoi(j.substr(j.find("\"hops\":") + 7)); };
+    EXPECT_TRUE(has(r.outcomes[0].json, "\"mode\":\"hops\",\"direction\":\"out\",")) << r.outcomes[0].json;
+    EXPECT_GT(hops(r.outcomes[0].json), 1) << "out never takes 12 → 3 backwards";
+    EXPECT_TRUE(has(r.outcomes[1].json, "\"direction\":\"in\",")) << r.outcomes[1].json;
+    EXPECT_EQ(hops(r.outcomes[1].json), 1);
+    EXPECT_EQ(hops(r.outcomes[2].json), 1);
+    EXPECT_EQ(hops(r.outcomes[3].json), 1) << "out follows it forward";
+    // Every route names the stored relation: the same edge id as the
+    // forward route and the edges table.
+    const auto edge = [](const std::string& j) {
+        const auto at = j.find("\"edges\":[\"") + 10;
+        return j.substr(at, j.find('"', at) - at);
+    };
+    const std::string id = edge(r.outcomes[3].json);
+    EXPECT_EQ(edge(r.outcomes[1].json), id);
+    EXPECT_EQ(edge(r.outcomes[2].json), id);
+    EXPECT_TRUE(has(r.outcomes[4].json, id)) << r.outcomes[4].json;
+    // Alternatives report the direction; an unknown one is refused.
+    const auto alt = ok(q, "PATHFIND 3 TO 12 mode=alternatives direction=in alternatives=2");
+    EXPECT_TRUE(has(alt.outcomes[0].json, "\"kind\":\"routes\",\"mode\":\"alternatives\",\"direction\":\"in\",")) << alt.outcomes[0].json;
+    EXPECT_EQ(last(q.run("PATHFIND 3 TO 12 direction=reverse", false)).code, "RANGE");
+    expect_contract(jsons(r));
+    expect_contract(jsons(alt));
+}

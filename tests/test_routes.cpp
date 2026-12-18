@@ -514,3 +514,83 @@ TEST(RoutesCql, FlowStaysTheDialectOneDefaultAndNowReportsItsSteps) {
     EXPECT_EQ(p.steps.size(), p.hops);
     EXPECT_DOUBLE_EQ(p.cost, p.length);
 }
+
+// Direction (spec Part 08, "Typed composition"): a directed relation is
+// never reversed silently; in and both are explicit views.
+TEST(Routes, OrientedViewsReverseOrSymmetrizeEveryRelationExplicitly) {
+    core::Graph g(4);
+    ASSERT_TRUE(g.add_directed_edge(0, 1, 0.5f, 2.0f, core::EdgeType::Original));   // one way
+    ASSERT_TRUE(g.add_edge(1, 2, 0.7f, 1.0f, core::EdgeType::HNSW));                // both ways
+    ASSERT_TRUE(g.add_directed_edge(2, 3, 0.9f, 1.0f, core::EdgeType::Manual));     // one way, visible
+    ASSERT_TRUE(g.add_directed_edge(2, 3, 0.4f, 3.0f, core::EdgeType::HNSW));       // suppressed under it
+    ASSERT_EQ(g.num_suppressed(), 1u);
+    const auto arcs = [](const core::Graph& v, uint32_t u) {
+        std::vector<std::pair<uint32_t, core::EdgeType>> out;
+        for (const auto& e : v.neighbors(u)) out.push_back({e.target, e.type});
+        std::sort(out.begin(), out.end());
+        return out;
+    };
+    using P = std::pair<uint32_t, core::EdgeType>;
+    const auto in = systems::oriented_view(g, systems::RouteDirection::In);
+    EXPECT_TRUE(arcs(in, 0).empty());
+    EXPECT_EQ(arcs(in, 1), (std::vector<P>{{0, core::EdgeType::Original}, {2, core::EdgeType::HNSW}}));
+    EXPECT_EQ(arcs(in, 3), (std::vector<P>{{2, core::EdgeType::Manual}}));
+    EXPECT_EQ(in.suppressed(3, 2).size(), 1u) << "the suppressed relation is reversed too";
+    EXPECT_TRUE(arcs(in, 2).size() == 1u) << "2 keeps only the reversed HNSW arc to 1";
+    const auto both = systems::oriented_view(g, systems::RouteDirection::Both);
+    EXPECT_EQ(arcs(both, 0), (std::vector<P>{{1, core::EdgeType::Original}}));
+    EXPECT_EQ(arcs(both, 1), (std::vector<P>{{0, core::EdgeType::Original}, {2, core::EdgeType::HNSW}}));
+    EXPECT_EQ(both.num_edges(), 6u) << "three relations, two arcs each";
+    for (const auto& e : both.neighbors(0)) EXPECT_FLOAT_EQ(e.weight, 0.5f) << "a forward arc keeps its weight";
+    for (const auto& e : both.neighbors(1))
+        if (e.target == 0) {
+            EXPECT_FLOAT_EQ(e.weight, 0.5f);
+            EXPECT_FLOAT_EQ(e.length, 2.0f);
+        }
+    const auto out = systems::oriented_view(g, systems::RouteDirection::Out);
+    EXPECT_EQ(arcs(out, 0), arcs(g, 0));
+    EXPECT_EQ(out.num_edges(), g.num_edges());
+
+    // A step of the view names the stored relation.
+    systems::RouteStep st;
+    st.source = 1;
+    st.target = 0;
+    st.type = core::EdgeType::Original;
+    auto s = systems::stored_step(g, st);
+    EXPECT_EQ(s.source, 0u);
+    EXPECT_EQ(s.target, 1u);
+    EXPECT_FALSE(s.symmetric);
+    st = {};
+    st.source = 2;
+    st.target = 1;
+    st.type = core::EdgeType::HNSW;
+    s = systems::stored_step(g, st);
+    EXPECT_EQ(s.source, 2u) << "a symmetric relation keeps the step's way";
+    EXPECT_TRUE(s.symmetric);
+    st = {};
+    st.source = 3;
+    st.target = 2;
+    st.type = core::EdgeType::HNSW;
+    s = systems::stored_step(g, st);
+    EXPECT_EQ(s.source, 2u) << "a suppressed relation is found too";
+    EXPECT_FALSE(s.symmetric);
+    st = {};
+    st.source = 2;
+    st.target = 3;
+    st.type = core::EdgeType::HNSW;
+    s = systems::stored_step(g, st);
+    EXPECT_EQ(s.source, 2u) << "the suppressed relation in the step's own direction is not reversed";
+    EXPECT_EQ(s.target, 3u);
+
+    for (const auto d : {systems::RouteDirection::Out, systems::RouteDirection::In, systems::RouteDirection::Both})
+        EXPECT_EQ(systems::parse_route_direction(systems::route_direction_name(d)), d);
+    EXPECT_FALSE(systems::parse_route_direction("reverse").has_value());
+
+    // A route from 3 to 0 exists only against the stored direction.
+    systems::RouteConfig cfg;
+    cfg.mode = systems::RouteMode::Hops;
+    EXPECT_EQ(systems::find_routes(g, 3, 0, cfg).routes.size(), 0u);
+    const auto r = systems::find_routes(in, 3, 0, cfg);
+    ASSERT_EQ(r.routes.size(), 1u);
+    EXPECT_EQ(r.routes[0].nodes, (std::vector<uint32_t>{3, 2, 1, 0}));
+}
