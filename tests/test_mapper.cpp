@@ -609,3 +609,60 @@ TEST(MapperSummary, CoMembershipIsTheJaccardIndexOfSharedPairs) {
     EXPECT_FALSE(co_membership_jaccard(a, b, all, 3).has_value());
     EXPECT_TRUE(co_membership_jaccard(a, b, all, 4).has_value());
 }
+
+// Spec Part 13: the nerve by inverted memberships. Shared points are
+// counted once; a 2-simplex needs a point common to all three clusters.
+TEST(MapperNerve, InvertsMembershipsAndFillsOnlyTrueTriples) {
+    MapperResult m;
+    m.nodes.resize(6);
+    // Clusters 0,1,2 overlap pairwise through distinct points: hollow.
+    // Clusters 3,4,5 share point 7: a 2-simplex. Point 8 is hidden.
+    m.node_to_reeb = {
+        {0},       // 0
+        {0, 1},    // 1
+        {1, 2},    // 2
+        {2, 0},    // 3
+        {3},       // 4
+        {3, 4},    // 5
+        {4},       // 6
+        {3, 4, 5}, // 7
+        {3, 4, 5}, // 8 (hidden)
+        {5, 5},    // 9: a repeated membership counts once
+        {0, 3},    // 10: links 0 to 3, which neither 1 nor 2 reaches
+        {3, 4, 5}, // 11
+    };
+    const auto visible = [](uint32_t p) { return p != 8; };
+    const auto n = mapper_nerve(m, visible, 1000);
+    ASSERT_EQ(n.links.size(), 7u);
+    // (0,1): shared {1}; |0| = {0,1,3,10} = 4, |1| = {1,2} = 2: jaccard 1/5.
+    EXPECT_EQ(n.links[0].a, 0u);
+    EXPECT_EQ(n.links[0].b, 1u);
+    EXPECT_EQ(n.links[0].shared, 1u);
+    EXPECT_DOUBLE_EQ(n.links[0].jaccard, 0.2);
+    // (3,4): shared {5,7,11}; |3| = {4,5,7,10,11} = 5, |4| = {5,6,7,11} = 4: 3/6.
+    const auto l34 = std::find_if(n.links.begin(), n.links.end(), [](const NerveLink& l) { return l.a == 3 && l.b == 4; });
+    ASSERT_NE(l34, n.links.end());
+    EXPECT_EQ(l34->shared, 3u) << "the hidden point is not counted";
+    EXPECT_DOUBLE_EQ(l34->jaccard, 0.5);
+    // (4,5): shared {7,11}; |4| = 4, |5| = {7,9,11} = 3: 2/5.
+    const auto l45 = std::find_if(n.links.begin(), n.links.end(), [](const NerveLink& l) { return l.a == 4 && l.b == 5; });
+    ASSERT_NE(l45, n.links.end());
+    EXPECT_DOUBLE_EQ(l45->jaccard, 0.4);
+    ASSERT_EQ(n.triangles.size(), 1u);
+    EXPECT_EQ(n.triangles[0].a, 3u);
+    EXPECT_EQ(n.triangles[0].b, 4u);
+    EXPECT_EQ(n.triangles[0].c, 5u);
+    EXPECT_EQ(n.triangles[0].shared, 2u);
+    EXPECT_EQ(n.hollow_triples, 1u) << "0,1,2 overlap pairwise with no common point; 0 with 1 and 3 does not";
+    EXPECT_TRUE(n.complete);
+
+    // A budget too small for the triples reports a lower bound.
+    const auto cut = mapper_nerve(m, visible, 0);
+    EXPECT_FALSE(cut.complete);
+    EXPECT_TRUE(cut.triangles.empty());
+    EXPECT_EQ(cut.links.size(), 7u) << "links are always complete";
+    // With every point hidden there is no nerve.
+    const auto none = mapper_nerve(m, [](uint32_t) { return false; }, 1000);
+    EXPECT_TRUE(none.links.empty());
+    EXPECT_EQ(none.hollow_triples, 0u);
+}

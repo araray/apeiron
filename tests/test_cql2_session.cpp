@@ -488,6 +488,9 @@ TEST_F(Cql2Ring, CommunityMapperAndConsistencyReport) {
     EXPECT_EQ(count(r.outcomes[0].json, "\"community\":"), 20u);
     EXPECT_EQ(token(r.outcomes[0].json, "total"), "20");
     EXPECT_TRUE(has(r.outcomes[1].json, "\"min_affinity\":0.5,\"min_pts\":2"));
+    EXPECT_TRUE(has(r.outcomes[1].json, "\"overlaps\":[")) << r.outcomes[1].json;
+    EXPECT_TRUE(has(r.outcomes[1].json, "\"simplices\":{\"triangles\":[")) << r.outcomes[1].json;
+    EXPECT_TRUE(has(r.outcomes[1].json, "\"complete\":true")) << r.outcomes[1].json;
     EXPECT_TRUE(has(r.outcomes[2].json, "\"threshold\":0.5"));
     EXPECT_TRUE(has(r.outcomes[2].json, "\"without_inconsistency\":null"));
     EXPECT_TRUE(has(r.outcomes[3].json, "\"degree\":{\"min\":4,\"max\":4,\"mean\":4}"));
@@ -2610,4 +2613,32 @@ TEST_F(Cql2Ring, PathfindFollowsDirectedRelationsOnlyAsAsked) {
     EXPECT_EQ(last(q.run("PATHFIND 3 TO 12 direction=reverse", false)).code, "RANGE");
     expect_contract(jsons(r));
     expect_contract(jsons(alt));
+}
+
+TEST_F(Cql2Ring, MapperNerveFillsTrianglesFromCommonPointsAndReportsItsBudget) {
+    // Chords give the degree lens three values, so with a wide overlap the
+    // middle points fall in all three cells: each is a membership triple.
+    s_->graph().add_edge(0, 10, 1.0f, 1.0f, core::EdgeType::Original);
+    s_->graph().add_edge(0, 5, 1.0f, 1.0f, core::EdgeType::Original);
+    s_->graph().add_edge(1, 11, 1.0f, 1.0f, core::EdgeType::Original);
+    Session q(*s_, options());
+    const std::string m = "MAPPER intervals=3 overlap=0.95 min_pts=1 min_affinity=0";
+    const auto r = ok(q, m + "; " + m + " max_triples=0");
+    const auto& full = r.outcomes[0].json;
+    EXPECT_TRUE(has(full, "\"status\":\"OK\"")) << full;
+    EXPECT_TRUE(has(full, "\"simplices\":{\"triangles\":[{\"clusters\":[")) << full;
+    EXPECT_TRUE(has(full, "\"hollow_triples\":0,\"complete\":true")) << full;
+    const auto& cut = r.outcomes[1].json;
+    EXPECT_TRUE(has(cut, "\"status\":\"PARTIAL\"")) << cut;
+    EXPECT_TRUE(has(cut, "NERVE_TRUNCATED")) << cut;
+    EXPECT_TRUE(has(cut, "\"simplices\":{\"triangles\":[],\"hollow_triples\":null,\"complete\":false}")) << cut;
+    // An excluded passage leaves the nerve with the summary.
+    const auto x = ok(q, "FORK m FROM base; USE m; EXCLUDE PASSAGE \"1\"; " + m);
+    EXPECT_TRUE(has(full, "\"triangles\":[{\"clusters\":[0,1,2],\"shared\":20}]")) << full;
+    EXPECT_TRUE(has(full, "{\"clusters\":[0,1],\"shared\":20,\"jaccard\":1}")) << full;
+    const auto& cut_one = x.outcomes[3].json;
+    EXPECT_TRUE(has(cut_one, "\"shared\":19}]")) << cut_one;
+    EXPECT_FALSE(has(cut_one, "\"shared\":20")) << cut_one;
+    expect_contract(jsons(r));
+    expect_contract(jsons(x));
 }
