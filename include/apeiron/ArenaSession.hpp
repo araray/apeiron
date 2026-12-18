@@ -110,6 +110,9 @@ public:
         /// How a projection built with projection_build counts its k
         /// choices: new builds count k distinct non-self neighbours.
         core::SelfPolicy projection_self = core::SelfPolicy::Exclude;
+        /// The radius recipe's r: every pair whose analysis length is at
+        /// most r. Required by ProjectionRecipe::Radius, refused otherwise.
+        std::optional<double> projection_radius;
 
         /// Shell command for ExternalEmbeddingProvider (text in on stdin,
         /// floats out on stdout). Empty → StubEmbeddingProvider.
@@ -556,6 +559,7 @@ private:
         /// or a ranked projection file.
         std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> ranks;
         std::optional<core::ProjectionRepair> repair;  ///< GRA-03 local rebuild
+        std::optional<double> radius;                  ///< The radius recipe's r
         core::SelfPolicy self = core::SelfPolicy::Window;  ///< The default derivation is legacy
         std::optional<uint32_t> effective_k;  ///< Most own choices any row kept; set once built
         core::ProjectionRepairReport repair_report;    ///< Filled by a derivation that repaired

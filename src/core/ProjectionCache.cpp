@@ -338,6 +338,7 @@ std::string_view projection_recipe_name(ProjectionRecipe r) noexcept {
     case ProjectionRecipe::Union: return "union";
     case ProjectionRecipe::Mutual: return "mutual";
     case ProjectionRecipe::Directed: return "directed";
+    case ProjectionRecipe::Radius: return "radius";
     }
     return "union";
 }
@@ -388,7 +389,8 @@ float density_affinity(float length, double sigma_u, double sigma_v) noexcept {
 }
 
 std::optional<ProjectionRecipe> parse_projection_recipe(std::string_view name) noexcept {
-    for (const auto r : {ProjectionRecipe::Union, ProjectionRecipe::Mutual, ProjectionRecipe::Directed})
+    for (const auto r : {ProjectionRecipe::Union, ProjectionRecipe::Mutual, ProjectionRecipe::Directed,
+                         ProjectionRecipe::Radius})
         if (projection_recipe_name(r) == name) return r;
     return std::nullopt;
 }
@@ -421,6 +423,9 @@ std::string projection_descriptor_json(const ProjectionDescriptor& d) {
     w.key("recipe"); w.value(projection_recipe_name(d.recipe));
     w.key("kernel"); w.value(projection_kernel_name(d.kernel));
     w.key("self_policy"); w.value(self_policy_name(d.self_policy));
+    if (d.radius) {
+        w.key("radius"); w.value(*d.radius);
+    }
     if (d.repair) {
         w.key("repair");
         w.begin_object();
@@ -513,6 +518,12 @@ std::optional<ProjectionDescriptor> read_projection_descriptor(const std::filesy
                 rr.recall_after = r.at("recall_after").get<double>();
                 d.repair_report = rr;
             }
+        }
+        if (v.contains("radius")) d.radius = v.at("radius").get<double>();
+        if ((d.recipe == ProjectionRecipe::Radius) != d.radius.has_value() ||
+            (d.radius && !(std::isfinite(*d.radius) && *d.radius > 0.0))) {
+            why = path.filename().string() + " names an invalid radius";
+            return std::nullopt;
         }
         if (v.contains("accounting")) {
             const auto& a = v.at("accounting");

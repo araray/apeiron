@@ -173,6 +173,7 @@ enum class ProjectionRecipe : uint8_t {
                ///< among its k nearest (the historical derivation; symmetric)
     Mutual,    ///< Only pairs where each row lists the other (symmetric)
     Directed,  ///< Each row's own k choices, as one-way arcs
+    Radius,    ///< Every pair whose analysis length is at most r (symmetric)
 };
 
 [[nodiscard]] std::string_view projection_recipe_name(ProjectionRecipe r) noexcept;
@@ -261,6 +262,7 @@ struct ProjectionDescriptor {
     std::optional<ProjectionRepairReport> repair_report;  ///< Its outcome at build time
     SelfPolicy self_policy = SelfPolicy::Window;          ///< Absent in older descriptors: window
     std::optional<ProjectionAccounting> accounting;       ///< Exclude builds: what the rows met
+    std::optional<double> radius;                         ///< The radius recipe's r
 };
 
 /// The descriptor as JSON (aprn.projection/1).

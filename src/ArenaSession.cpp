@@ -25,6 +25,7 @@
 #include <confy/Value.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -266,6 +267,7 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
     core::ProjectionKernel named_kernel = core::ProjectionKernel::Inverse;
     std::optional<core::ProjectionRepair> named_repair;
     core::SelfPolicy named_self = core::SelfPolicy::Window;
+    std::optional<double> named_radius;
     uint32_t named_k = options.graph_k;
     if (named) {
         if (!session.arena_->read_only())
@@ -278,6 +280,12 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
             named_kernel = options.projection_kernel;
             named_repair = options.projection_repair;
             named_self = options.projection_self;
+            named_radius = options.projection_radius;
+            if ((named_recipe == core::ProjectionRecipe::Radius) != named_radius.has_value() ||
+                (named_radius && !(std::isfinite(*named_radius) && *named_radius > 0.0)))
+                throw std::invalid_argument("the radius recipe needs a finite radius above 0, and only it takes one");
+            if (named_radius && (named_repair || named_self != core::SelfPolicy::Exclude))
+                throw std::invalid_argument("a radius projection counts distinct non-self rows and takes no repair");
             if (named_repair && (named_repair->ef == 0 || named_repair->sample == 0 ||
                                  !(named_repair->below > 0.0 && named_repair->below <= 1.0)))
                 throw std::invalid_argument("a repair needs a beam above 0, a sample above 0 and a recall bar in (0, 1]");
@@ -293,6 +301,7 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
             named_kernel = d->kernel;
             named_repair = d->repair;
             named_self = d->self_policy;
+            named_radius = d->radius;
             named_k = d->k;
         }
         if (named_k == 0) throw std::invalid_argument("a projection needs a neighbour width above 0");
@@ -300,9 +309,11 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
     if (named) {
         derive = true;
         session.graph_source_ = GraphSource::Projection;
+        char rtext[32] = "";
+        if (named_radius) std::snprintf(rtext, sizeof rtext, " r=%g", *named_radius);
         session.graph_source_detail_ = "projection " + options.projection_name + ": " +
                                        std::string(core::projection_recipe_name(named_recipe)) +
-                                       " k-NN" +
+                                       (named_radius ? std::string(rtext) : std::string(" k-NN")) +
                                        (named_kernel == core::ProjectionKernel::Density ? ", density kernel" : "") +
                                        (named_self == core::SelfPolicy::Exclude ? ", k distinct non-self"
                                                                                 : ", legacy window") +
@@ -382,6 +393,7 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
         d.kernel = named_kernel;
         d.repair = named_repair;
         d.self = named_self;
+        d.radius = named_radius;
         // Only a read-only session derives lazily, and only it may reuse a
         // disposable projection: a writable one commits the derived edges
         // to the arena's own store instead.
@@ -881,6 +893,13 @@ void ArenaSession::DeferredGraph::probe() {
             pk.recipe += "; mutual/1: a pair is kept only when each row lists the other";
         else if (recipe == core::ProjectionRecipe::Directed)
             pk.recipe += "; directed/1: each row keeps only its own choices, as one-way arcs";
+        else if (recipe == core::ProjectionRecipe::Radius && radius) {
+            char r[32];
+            std::snprintf(r, sizeof r, "%.17g", *radius);
+            pk.recipe += std::string("; radius/1: every pair whose analysis length is at most ") + r +
+                         ": search k + 2, doubling until a candidate lies beyond r or the index has no more; "
+                         "order by analysis length, then passage id; undirected";
+        }
         if (self == core::SelfPolicy::Exclude)
             pk.recipe += "; self/2: k distinct live non-self neighbours: search k + 2, doubling while tombstones "
                          "or filters leave fewer than k + 1 and the index has more, up to 8(k + 2); order by "
@@ -1061,6 +1080,37 @@ void ArenaSession::DeferredGraph::ensure() {
             chosen[i] = rows_of(i, hnsw->search(vec, k, ef), vec, &choices[i]);
             return;
         }
+        if (radius) {
+            // Every usable row within r: widen until a candidate lies beyond.
+            std::size_t want = k + 2;
+            std::vector<Choice> got;
+            for (;;) {
+                got.clear();
+                const auto hits = hnsw->search(vec, want, ef == 0 ? 0 : std::max<std::size_t>(ef, want));
+                std::set<uint32_t> seen;
+                float far = 0.0f;
+                for (const auto& r : hits) {
+                    const float len = hnsw->analysis_length(vec, r.entity_id, r.distance);
+                    far = std::max(far, len);
+                    const auto it = index->to_node.find(r.entity_id);
+                    if (it == index->to_node.end()) continue;
+                    const uint32_t target = it->second;
+                    if (target == i || target >= n || zero[target] || !seen.insert(target).second) continue;
+                    if (len <= *radius) got.push_back({target, len});
+                }
+                if (far > *radius || hits.size() < want) break;
+                want *= 2;
+                refilled[i] = 1;
+            }
+            std::stable_sort(got.begin(), got.end(), [&](const Choice& a, const Choice& b) {
+                if (a.length != b.length) return a.length < b.length;
+                return index->live[a.target] < index->live[b.target];
+            });
+            choices[i] = got;
+            chosen[i].clear();
+            for (const auto& c : got) chosen[i].push_back(c.target);
+            return;
+        }
         // k distinct live non-self neighbours plus one candidate beyond, to
         // see a tie at the boundary. Tombstones, zero vectors and rows
         // outside the scope leave fewer: widen while the index has more.
@@ -1162,7 +1212,7 @@ void ArenaSession::DeferredGraph::ensure() {
             }
             a.refilled_rows += refilled[i];
             a.boundary_ties += tied[i];
-            if (chosen[i].size() < k) ++a.shortage_rows;
+            if (radius ? chosen[i].empty() : chosen[i].size() < k) ++a.shortage_rows;
             for (const auto& c : choices[i])
                 if (c.length <= 0.0f) {
                     ++a.duplicate_rows;
@@ -1211,6 +1261,7 @@ void ArenaSession::DeferredGraph::ensure() {
             if (repair) d.repair_report = repair_report;
             d.self_policy = self;
             d.accounting = accounting;
+            d.radius = radius;
             d.k = k;
             d.key = cache_key;
             d.arcs = projection.arcs.size();

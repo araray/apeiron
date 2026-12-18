@@ -45,6 +45,7 @@
 #include "apeiron/ipc/IpcServer.hpp"
 #include "apeiron/core/OwnerLane.hpp"
 
+#include <cmath>
 #include <confy/Loader.hpp>
 #include <confy/Config.hpp>
 
@@ -2141,8 +2142,8 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
   const auto usage = [] {
     std::cerr << "Usage: aprn graph info ARENA [--json]\n"
                  "       aprn graph build ARENA [--neighbors K]\n"
-                 "       aprn graph build ARENA --name NAME [--projection union|mutual|directed] "
-                 "[--kernel inverse|density] [--self exclude|window] [--neighbors K] [--json]\n"
+                 "       aprn graph build ARENA --name NAME [--projection union|mutual|directed|radius] "
+                 "[--radius R] [--kernel inverse|density] [--self exclude|window] [--neighbors K] [--json]\n"
                  "             [--repair EF [--repair-below R] [--repair-sample M]]\n";
     return 1;
   };
@@ -2154,6 +2155,7 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
   std::string name, recipe_name, kernel_name, self_name;
   long repair_ef = -1, repair_sample = -1;
   double repair_below = -1.0;
+  std::string radius_text;
   for (int i = 4; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--json") {
@@ -2166,6 +2168,8 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
       kernel_name = argv[++i];
     } else if (arg == "--self" && i + 1 < argc) {
       self_name = argv[++i];
+    } else if (arg == "--radius" && i + 1 < argc) {
+      radius_text = argv[++i];
     } else if (arg == "--repair" && i + 1 < argc) {
       repair_ef = std::strtol(argv[++i], nullptr, 10);
     } else if (arg == "--repair-below" && i + 1 < argc) {
@@ -2187,7 +2191,8 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
     return 1;
   }
   const confy::Config cfg = load_config(config_path);
-  if ((!name.empty() || !recipe_name.empty() || !kernel_name.empty() || !self_name.empty()) && action != "build")
+  if ((!name.empty() || !recipe_name.empty() || !kernel_name.empty() || !self_name.empty() ||
+       !radius_text.empty()) && action != "build")
     return usage();
   if (!self_name.empty() && name.empty()) {
     std::cerr << "Error: --self sets how a named projection counts its choices: add --name NAME\n";
@@ -2195,6 +2200,10 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
   }
   if (!recipe_name.empty() && name.empty()) {
     std::cerr << "Error: --projection names the recipe of a named projection: add --name NAME\n";
+    return 2;
+  }
+  if (!radius_text.empty() && name.empty()) {
+    std::cerr << "Error: --radius is the reach of a named radius projection: add --name NAME\n";
     return 2;
   }
   if (!kernel_name.empty() && name.empty()) {
@@ -2227,7 +2236,25 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
     }
     const auto recipe = apeiron::core::parse_projection_recipe(recipe_name.empty() ? "union" : recipe_name);
     if (!recipe) {
-      std::cerr << "Error: --projection is union, mutual or directed\n";
+      std::cerr << "Error: --projection is union, mutual, directed or radius\n";
+      return 2;
+    }
+    std::optional<double> radius;
+    if (!radius_text.empty()) {
+      char *end = nullptr;
+      const double r = std::strtod(radius_text.c_str(), &end);
+      if (end == radius_text.c_str() || *end != '\0' || !std::isfinite(r) || r <= 0.0) {
+        std::cerr << "Error: --radius is a finite analysis length above 0\n";
+        return 2;
+      }
+      radius = r;
+    }
+    if ((*recipe == apeiron::core::ProjectionRecipe::Radius) != radius.has_value()) {
+      std::cerr << "Error: --projection radius needs --radius R, and --radius needs --projection radius\n";
+      return 2;
+    }
+    if (radius && (repairing || self_name == "window")) {
+      std::cerr << "Error: a radius projection counts distinct non-self rows and takes no --repair\n";
       return 2;
     }
     const auto kernel = apeiron::core::parse_projection_kernel(kernel_name.empty() ? "inverse" : kernel_name);
@@ -2246,6 +2273,7 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
     popts.projection_build = *recipe;
     popts.projection_kernel = *kernel;
     popts.projection_self = *self_policy;
+    popts.projection_radius = radius;
     if (repairing) {
       apeiron::core::ProjectionRepair pr;
       pr.ef = static_cast<uint32_t>(repair_ef);
@@ -2283,7 +2311,13 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
                 << "\n";
     } else {
       std::cout << "Projection " << name << ": " << apeiron::core::projection_recipe_name(d->recipe)
-                << " k-NN, " << apeiron::core::projection_kernel_name(d->kernel) << " kernel, self "
+                << (d->radius ? [&] {
+                     char r[32];
+                     std::snprintf(r, sizeof r, " r=%g", *d->radius);
+                     return std::string(r);
+                   }()
+                              : std::string(" k-NN"))
+                << ", " << apeiron::core::projection_kernel_name(d->kernel) << " kernel, self "
                 << apeiron::core::self_policy_name(d->self_policy) << ", k=" << d->k << ", " << d->arcs << " arcs"
                 << (d->symmetric ? " (symmetric)" : "") << "; "
                 << (current ? "already current" : "written to " +
