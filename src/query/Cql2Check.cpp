@@ -232,7 +232,10 @@ std::vector<StatementSpec> build_registry() {
                   {{"reject", true, "refuse a relation of negative weight"},
                    {"drop", true, "named transformation: leave negative relations out"},
                    {"absolute", true, "named transformation: use |weight|"}},
-                  "reject", "relations of negative weight (spec: rejected unless a named transformation is supplied)")},
+                  "reject", "relations of negative weight (spec: rejected unless a named transformation is supplied)"),
+         typed_opt("layers", OptType::Text,
+                  "mixed layers: Type:coefficient,... (e.g. Manual:1,HNSW:0.5); within a layer the maximum per pair, "
+                  "across layers a fixed denominator with missing layers as zero")},
         "Labels with the objective and memberships.");
     add("MAPPER", "MAPPER options [AS name]", "mapper", "compute",
         {enum_opt("lens",

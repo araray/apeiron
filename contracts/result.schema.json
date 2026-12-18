@@ -709,6 +709,32 @@
           "type": "integer",
           "minimum": 0
         },
+        "layers": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["composition", "denominator", "selected", "pairs", "unselected", "parallel"],
+          "properties": {
+            "composition": {"const": "arithmetic"},
+            "denominator": {"type": "number", "exclusiveMinimum": 0},
+            "selected": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["type", "coefficient", "pairs"],
+                "properties": {
+                  "type": {"type": "string", "minLength": 1},
+                  "coefficient": {"type": "number", "minimum": 0},
+                  "pairs": {"type": "integer", "minimum": 0}
+                }
+              }
+            },
+            "pairs": {"type": "integer", "minimum": 0},
+            "unselected": {"type": "integer", "minimum": 0},
+            "parallel": {"type": "integer", "minimum": 0}
+          }
+        },
         "signed": {
           "enum": [
             "reject",

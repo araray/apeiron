@@ -25,6 +25,7 @@
 #include "apeiron/systems/Families.hpp"
 #include "apeiron/systems/LinkScores.hpp"
 #include "apeiron/systems/Lineage.hpp"
+#include "apeiron/systems/LayerMix.hpp"
 #include "apeiron/systems/Louvain.hpp"
 #include "apeiron/systems/Mapper.hpp"
 #include "apeiron/systems/PersistentHomology.hpp"
@@ -2431,7 +2432,20 @@ std::expected<void, Failure> Session::Impl::exec_community(Exec& x) {
     cfg.resolution = option(x, "resolution") ? option(x, "resolution")->number : 1.0;
     cfg.signed_weights = systems::parse_signed_weights(text_opt(x, "signed", "reject")).value_or(systems::SignedWeights::Reject);
     cfg.control = x.control;
-    const auto r = systems::louvain(*x.g, cfg);
+    // Mixed layers (spec Part 08, "Typed composition"): the arithmetic
+    // projection over the selected relation types replaces the graph.
+    std::optional<systems::LayerComposition> mix;
+    std::vector<systems::LayerWeight> selected;
+    if (const std::string spec = text_opt(x, "layers", ""); !spec.empty()) {
+        auto layers = systems::parse_layer_weights(spec);
+        if (!layers) return std::unexpected(fail("RANGE", "COMMUNITY " + layers.error()));
+        selected = std::move(*layers);
+        auto composed = systems::compose_layers(*x.g, selected);
+        if (!composed) return std::unexpected(fail("INVALID_WEIGHTS", "COMMUNITY layers: " + composed.error()));
+        mix = std::move(*composed);
+    }
+    const core::Graph& walked = mix ? mix->graph : *x.g;
+    const auto r = systems::louvain(walked, cfg);
     if (r.stop_reason != core::StopReason::None) return std::unexpected(stop_failure(r.stop_reason, "COMMUNITY"));
     if (r.end == systems::LouvainEnd::InvalidWeights)
         return std::unexpected(fail("INVALID_WEIGHTS", "COMMUNITY: " + std::to_string(r.invalid_arcs) +
@@ -2460,7 +2474,7 @@ std::expected<void, Failure> Session::Impl::exec_community(Exec& x) {
     systems::Partition part(x.g->num_nodes());
     for (uint32_t n = 0; n < x.g->num_nodes() && n < labels.size(); ++n)
         if (!x.masked.count(n)) part[n] = labels[n];
-    const uint64_t disconnected = systems::disconnected_communities(*x.g, part);
+    const uint64_t disconnected = systems::disconnected_communities(walked, part);
     const char* end = r.end == systems::LouvainEnd::NoRelations ? "no_relations"
                       : r.end == systems::LouvainEnd::LevelCap  ? "level_cap"
                       : r.end == systems::LouvainEnd::PassCap   ? "pass_cap"
@@ -2470,6 +2484,13 @@ std::expected<void, Failure> Session::Impl::exec_community(Exec& x) {
     if (disconnected > 0)
         x.warnings.push_back("DISCONNECTED_COMMUNITIES: " + std::to_string(disconnected) +
                     " communit" + (disconnected == 1 ? "y is" : "ies are") + " not connected within itself");
+    if (mix)
+        x.trail.push_back("arithmetic layer projection over " + text_opt(x, "layers", "") +
+                          ": per pair, each layer's largest weight; their weighted sum over the fixed denominator " +
+                          util::json_number(mix->denominator) + ", a missing layer counting zero; " +
+                          std::to_string(mix->pairs.size()) + " pairs, " + std::to_string(mix->unselected) +
+                          " arc(s) of unselected layers and " + std::to_string(mix->parallel) +
+                          " parallel arc(s) suppressed");
     x.trail.push_back("Louvain on the symmetric projection (a relation weighs the larger of its two directions), "
                       "resolution " + util::json_number(cfg.resolution) + ", seed " + std::to_string(cfg.seed) +
                       (r.negative_arcs > 0 ? std::string(", ") + std::to_string(r.negative_arcs) +
@@ -2490,6 +2511,27 @@ std::expected<void, Failure> Session::Impl::exec_community(Exec& x) {
     w.key("objective"); w.value("modularity");
     w.key("projection"); w.value("symmetric_max");
     w.key("resolution"); w.value(cfg.resolution);
+    if (mix) {
+        w.key("layers");
+        w.begin_object();
+        w.key("composition"); w.value("arithmetic");
+        w.key("denominator"); w.value(mix->denominator);
+        w.key("selected");
+        w.begin_array();
+        for (const auto& l : selected) {
+            w.begin_object();
+            w.key("type"); w.value(util::edge_type_name(static_cast<uint8_t>(l.type)));
+            w.key("coefficient"); w.value(l.coefficient);
+            const auto it = mix->pairs_per_layer.find(l.type);
+            w.key("pairs"); w.value(static_cast<uint64_t>(it == mix->pairs_per_layer.end() ? 0 : it->second));
+            w.end_object();
+        }
+        w.end_array();
+        w.key("pairs"); w.value(static_cast<uint64_t>(mix->pairs.size()));
+        w.key("unselected"); w.value(mix->unselected);
+        w.key("parallel"); w.value(mix->parallel);
+        w.end_object();
+    }
     w.key("signed"); w.value(systems::signed_weights_name(cfg.signed_weights));
     w.key("negative_relations"); w.value(r.negative_arcs);
     w.key("modularity");
