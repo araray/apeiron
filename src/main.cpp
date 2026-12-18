@@ -2366,6 +2366,25 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
   if (action == "info") {
     // Never derives: a deferred projection is reported as not built.
     const bool deferred = session->graph_deferred();
+    // The effective recipe, and a width request the stored graph cannot
+    // honour: reused as it is, disclosed, never rewritten (spec "A stored
+    // graph also has an effective recipe").
+    const auto recipe = confy::Value::parse(session->effective_recipe_json());
+    const bool stored = session->graph_source() != apeiron::ArenaSession::GraphSource::Derived;
+    std::optional<std::string> width_note;
+    if (neighbors > 0) {
+      const auto &rk = recipe["requested_k"];
+      const bool same = !rk.is_null() && rk.get<int64_t>() == neighbors;
+      if (stored && !same)
+        width_note = "width " + std::to_string(neighbors) + " requested; the stored graph (k=" +
+                     (rk.is_null() ? std::string("unknown") : std::to_string(rk.get<int64_t>())) +
+                     ") is reused as it is: `aprn graph build " + arena_path + " --name NAME --neighbors " +
+                     std::to_string(neighbors) + "` derives width " + std::to_string(neighbors);
+      else if (!stored && !same)
+        width_note = "width " + std::to_string(neighbors) + " requested; this session derives k=" +
+                     (rk.is_null() ? std::string("unknown") : std::to_string(rk.get<int64_t>())) +
+                     " from its configuration: pass --neighbors to graph build to derive another width";
+    }
     const std::size_t nodes = session->node_count();
     const std::size_t edges = deferred ? 0 : undirected_edges();
     const char *source =
@@ -2382,6 +2401,16 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
         w.raw("null");
       } else {
         w.value(static_cast<uint64_t>(edges));
+      }
+      w.key("effective_recipe"); w.raw(session->effective_recipe_json());
+      if (neighbors > 0) {
+        w.key("width_request");
+        w.begin_object();
+        w.key("k"); w.value(static_cast<uint64_t>(neighbors));
+        w.key("applied"); w.value(!width_note.has_value());
+        w.key("note");
+        if (width_note) w.value(*width_note); else w.null_value();
+        w.end_object();
       }
       w.key("projections");
       w.begin_array();
@@ -2413,6 +2442,20 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
                    "statement needs it; `aprn graph build` commits it)\n";
     } else {
       std::cout << "  Edges: " << edges << "\n";
+    }
+    {
+      const auto num = [](const confy::Value &v) {
+        return v.is_null() ? std::string("unknown") : std::to_string(v.get<int64_t>());
+      };
+      std::cout << "  Recipe: requested k=" << num(recipe["requested_k"]) << ", self policy "
+                << (recipe["self_policy"].is_null() ? std::string("unknown")
+                                                     : recipe["self_policy"].get<std::string>())
+                << ", effective k=" << num(recipe["effective_k"])
+                << (recipe["effective_k"].is_null() ? (deferred ? " (not built)" : " (not kept by a stored graph)")
+                                                    : std::string())
+                << "; " << recipe["run_history"].size() << " recorded run(s); rows "
+                << recipe["row_map_digest"].get<std::string>().substr(0, 16) << "\n";
+      if (width_note) std::cout << "  Note: " << *width_note << "\n";
     }
     for (const auto &n : projections) {
       std::cout << "Projection " << n.name << ": ";

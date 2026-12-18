@@ -927,6 +927,11 @@ void ArenaSession::DeferredGraph::probe() {
             loading.count("arcs", read.projection.arcs.size());
             core::projection_into_graph(read.projection, *graph, core::EdgeType::HNSW);
             keep_ranks(read.projection);
+            if (read.projection.ranked) {
+                uint32_t most = 0;
+                for (const auto& a : read.projection.arcs) most = std::max(most, a.rank_out);
+                effective_k = most;
+            }
             cache_detail = std::to_string(read.projection.arcs.size()) + " arcs loaded from " +
                            sidecar.filename().string();
             pending = false;
@@ -942,6 +947,47 @@ void ArenaSession::DeferredGraph::keep_ranks(const core::CsrProjection& projecti
             const auto& a = projection.arcs[i];
             ranks[(static_cast<uint64_t>(u) << 32) | a.target] = {a.rank_out, a.rank_in};
         }
+}
+
+std::string ArenaSession::effective_recipe_json() const {
+    const auto runs = systems::recorded_runs(arena_path_);
+    const systems::RecordedRunSources* last_graph = nullptr;
+    for (const auto& r : runs)
+        if (r.graph_k) last_graph = &r;
+    util::JsonWriter w;
+    w.begin_object();
+    w.key("graph_source"); w.value(graph_source_name(graph_source_));
+    w.key("requested_k");
+    if (deferred_) w.value(deferred_->k);
+    else if (last_graph) w.value(*last_graph->graph_k);
+    else w.null_value();
+    w.key("effective_k");
+    if (deferred_ && deferred_->effective_k) w.value(*deferred_->effective_k);
+    else w.null_value();
+    w.key("self_policy");
+    if (deferred_) w.value(core::self_policy_name(deferred_->self));
+    else if (last_graph) w.value(last_graph->graph_self_policy);
+    else w.null_value();
+    w.key("run_history");
+    w.begin_array();
+    for (const auto& r : runs) {
+        w.begin_object();
+        w.key("run"); w.value(r.run);
+        w.key("graph_k");
+        if (r.graph_k) w.value(*r.graph_k); else w.null_value();
+        w.end_object();
+    }
+    w.end_array();
+    w.key("row_map_digest");
+    {
+        core::FramedDigest rows("aprn/projection-scope/1");
+        const auto& live = live_entities();
+        rows.u64(live.size());
+        for (const EntityId e : live) rows.u64(e);
+        w.value(core::to_hex(rows.finish()));
+    }
+    w.end_object();
+    return w.take();
 }
 
 std::optional<std::pair<uint32_t, uint32_t>> ArenaSession::arc_ranks(uint32_t u, uint32_t v) const {
@@ -1045,8 +1091,12 @@ void ArenaSession::DeferredGraph::ensure() {
         repair_report.recall_after = exact.empty() ? 0.0 : after / static_cast<double>(exact.size());
     }
     std::set<std::pair<uint32_t, uint32_t>> chose;
-    for (uint32_t i = 0; i < n; ++i)
+    uint32_t most = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        most = std::max(most, static_cast<uint32_t>(chosen[i].size()));
         for (const uint32_t t : chosen[i]) chose.insert({i, t});
+    }
+    effective_k = most;
     std::vector<double> sigma;
     if (kernel == core::ProjectionKernel::Density) {
         std::vector<std::vector<float>> lengths(n);

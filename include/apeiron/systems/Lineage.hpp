@@ -150,6 +150,8 @@ struct RecordedRunSources {
     uint32_t min_chunk_len = 0;
     std::optional<RepresentationProfile> profile;
     std::vector<std::string> source_digests;  ///< Source revisions, in source order
+    std::optional<uint32_t> graph_k;           ///< The run's k-NN width, when it recorded one
+    std::string graph_self_policy;             ///< How that width counted the row itself
 };
 
 /// Every run in `<arena>.lineage.jsonl` with its configuration and source
@@ -208,6 +210,10 @@ struct LineageRun {
     /// The representation profile (ING-04). A declared model joins the
     /// run key; runs without one keep their earlier keys.
     std::optional<RepresentationProfile> profile;
+    /// The width the run's k-NN graph was built with, when it built one
+    /// (spec "A stored graph also has an effective recipe"). Recorded
+    /// beside the run, never in its key; runs before this record none.
+    std::optional<uint32_t> graph_k;
 };
 
 /// The passage key for a byte range of a stream (hex).

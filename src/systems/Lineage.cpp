@@ -238,6 +238,10 @@ std::vector<RecordedRunSources> recorded_runs(const std::filesystem::path& arena
                 r.chunk_size = c.at("size").get<uint32_t>();
                 r.chunk_overlap = c.at("overlap").get<uint32_t>();
                 r.min_chunk_len = c.at("min").get<uint32_t>();
+                if (v.contains("graph")) {
+                    r.graph_k = v.at("graph").at("k").get<uint32_t>();
+                    r.graph_self_policy = v.at("graph").value("self_policy", std::string("window"));
+                }
                 if (v.contains("profile")) {
                     const auto& p = v.at("profile");
                     RepresentationProfile pr;
@@ -334,6 +338,15 @@ bool append_lineage(const std::filesystem::path& arena_path, const LineageRun& r
     head.key("dim");      head.value(run.dim);
     head.key("sources");  head.value(static_cast<uint64_t>(run.sources.size()));
     head.key("passages"); head.value(static_cast<uint64_t>(run.passages.size()));
+    if (run.graph_k) {
+        // Ingest's k-NN graph searches k candidates and drops the row: the
+        // legacy window.
+        head.key("graph");
+        head.begin_object();
+        head.key("k");           head.value(*run.graph_k);
+        head.key("self_policy"); head.value("window");
+        head.end_object();
+    }
     if (run.partial) {
         head.key("partial");  head.value(true);
         head.key("rejected"); head.value(static_cast<uint64_t>(run.rejections.size()));

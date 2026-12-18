@@ -228,6 +228,16 @@ public:
     /// file without ranks) or holds no such arc. Builds a pending graph.
     [[nodiscard]] std::optional<std::pair<uint32_t, uint32_t>> arc_ranks(uint32_t u, uint32_t v) const;
 
+    /// The graph's effective recipe (spec "A stored graph also has an
+    /// effective recipe"), as JSON: graph_source, requested_k, effective_k,
+    /// self_policy, run_history ([{run, graph_k}] from the lineage
+    /// companion) and row_map_digest (the live rows in node order). Null
+    /// where a value cannot be reconstructed: a stored symmetric graph
+    /// keeps no per-row choices, so its effective_k is null, and a run
+    /// recorded before widths were recorded gives a null graph_k. Never
+    /// builds a pending graph (its effective_k is null until it is built).
+    [[nodiscard]] std::string effective_recipe_json() const;
+
     [[nodiscard]] bool graph_deferred() const noexcept {
         return deferred_ && deferred_->pending;
     }
@@ -547,6 +557,7 @@ private:
         std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> ranks;
         std::optional<core::ProjectionRepair> repair;  ///< GRA-03 local rebuild
         core::SelfPolicy self = core::SelfPolicy::Window;  ///< The default derivation is legacy
+        std::optional<uint32_t> effective_k;  ///< Most own choices any row kept; set once built
         core::ProjectionRepairReport repair_report;    ///< Filled by a derivation that repaired
         void keep_ranks(const core::CsrProjection& projection);
         bool probed = false;
