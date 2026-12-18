@@ -193,7 +193,7 @@ Only geometric relations take part; declared and curated links have no exact cou
 ## graph
 
 ```text
-aprn graph info PATH [--json]
+aprn graph info PATH [--neighbors K] [--json]
 aprn graph build PATH [--neighbors K] [--config FILE]
 aprn graph build PATH --name NAME [--projection union|mutual|directed] [--kernel inverse|density]
                  [--self exclude|window] [--neighbors K] [--json]
@@ -201,6 +201,17 @@ aprn graph build PATH --name NAME [--projection union|mutual|directed] [--kernel
 ```
 
 `graph info` reports where the session graph comes from (`loaded`, `committed-empty`, `derived` or `withheld`), the store detail, the node count and the edge count. It never builds anything. For an arena without committed edges it says the k-NN graph is not built, and `--json` gives `"built":false,"edges":null`.
+
+It also reports the graph's **effective recipe** (spec "A stored graph also has an effective recipe"), as the `Recipe:` line or `--json`'s `"effective_recipe"`:
+
+- `graph_source`;
+- `requested_k`: the width the graph was built with. For a derived graph or a projection this is the session's; for a stored graph it comes from the run that built it, which ingest records beside its run in the lineage companion;
+- `effective_k`: the most own choices any row kept. A built derivation measures it, and a ranked projection file keeps it. A stored symmetric graph keeps no per-row choices, so it is null there, as it is before a deferred graph is built;
+- `self_policy`: `window` for the legacy width (ingest and the default derivation), `exclude` for new named builds;
+- `run_history`: each recorded run with its `graph_k`. Runs recorded before widths were recorded give null;
+- `row_map_digest`: the SHA-256 of the live rows in node order (`aprn/projection-scope/1`), the same scope a projection key binds.
+
+`--neighbors K` asks for a width. A stored graph built with another width is reused as it is and the difference is disclosed in `Note:` (`"width_request":{"k","applied","note"}`), with the `graph build --name … --neighbors K` command that derives width K. Reading never rewrites the arena to honour it.
 
 `graph build` is the explicit way to commit a derived graph. It opens the arena for writing, derives the k-NN graph with `--neighbors` (default `ingest.graph_k`) and commits it to the edge store. An arena whose store already holds committed edges is left as it is (exit 0), except that a store holding symmetric records under format version 1 is resaved to stamp version 2 (see [storage](../design/storage.md#edge-store)). A store that failed verification is never overwritten (exit 1). See [store states](../design/storage.md#store-states).
 
