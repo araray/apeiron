@@ -161,6 +161,24 @@ enum class ProjectionRecipe : uint8_t {
 [[nodiscard]] std::string_view projection_recipe_name(ProjectionRecipe r) noexcept;
 [[nodiscard]] std::optional<ProjectionRecipe> parse_projection_recipe(std::string_view name) noexcept;
 
+/// How an arc's affinity follows from its analysis length l (spec GRA-02).
+enum class ProjectionKernel : uint8_t {
+    Inverse,  ///< 1/(1+l), the default analytic affinity
+    Density,  ///< exp(-l^2 / max(sigma_u*sigma_v, 1e-12)), sigma from local scales
+};
+
+[[nodiscard]] std::string_view projection_kernel_name(ProjectionKernel k) noexcept;
+[[nodiscard]] std::optional<ProjectionKernel> parse_projection_kernel(std::string_view name) noexcept;
+
+/// Each row's local scale for the density kernel. `lengths[u]` holds the
+/// analysis lengths of row u's own k choices. sigma_u is the largest
+/// positive one, which is the kth when the row has k positive choices.
+/// A row with none takes the median of the other rows' scales, and when
+/// no row has one, every scale is 1.
+[[nodiscard]] std::vector<double> density_scales(const std::vector<std::vector<float>>& lengths);
+/// The density kernel's affinity; a zero-length duplicate has affinity 1.
+[[nodiscard]] float density_affinity(float length, double sigma_u, double sigma_v) noexcept;
+
 /// A projection name: a letter or _, then letters, digits, _ or -, at most 64.
 [[nodiscard]] bool valid_projection_name(std::string_view name) noexcept;
 
@@ -177,6 +195,7 @@ struct ProjectionDescriptor {
     std::string key;        ///< Hex key digest the arcs were built for
     uint64_t arcs = 0;
     bool symmetric = false;
+    ProjectionKernel kernel = ProjectionKernel::Inverse;  ///< Absent in older descriptors: inverse
 };
 
 /// The descriptor as JSON (aprn.projection/1).

@@ -263,6 +263,7 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
     // derivation as the session's graph (read-only sessions only).
     const bool named = !options.projection_name.empty();
     core::ProjectionRecipe named_recipe = core::ProjectionRecipe::Union;
+    core::ProjectionKernel named_kernel = core::ProjectionKernel::Inverse;
     uint32_t named_k = options.graph_k;
     if (named) {
         if (!session.arena_->read_only())
@@ -272,6 +273,7 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
                                         "': a letter or _, then letters, digits, _ or -, at most 64");
         if (options.projection_build) {
             named_recipe = *options.projection_build;
+            named_kernel = options.projection_kernel;
         } else {
             std::string why;
             const auto d = core::read_projection_descriptor(
@@ -281,6 +283,7 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
                                          "); build it with: aprn graph build " + path + " --name " +
                                          options.projection_name);
             named_recipe = d->recipe;
+            named_kernel = d->kernel;
             named_k = d->k;
         }
         if (named_k == 0) throw std::invalid_argument("a projection needs a neighbour width above 0");
@@ -290,7 +293,9 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
         session.graph_source_ = GraphSource::Projection;
         session.graph_source_detail_ = "projection " + options.projection_name + ": " +
                                        std::string(core::projection_recipe_name(named_recipe)) +
-                                       " k-NN, k=" + std::to_string(named_k) + ", from the HNSW index";
+                                       " k-NN" +
+                                       (named_kernel == core::ProjectionKernel::Density ? ", density kernel" : "") +
+                                       ", k=" + std::to_string(named_k) + ", from the HNSW index";
     } else switch (store_state) {
     case core::EdgeStore::State::Populated: {
         auto store = core::EdgeStore::attach(*session.arena_);
@@ -360,6 +365,7 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
         d.k = named ? named_k : options.graph_k;
         d.name = named ? options.projection_name : std::string();
         d.recipe = named_recipe;
+        d.kernel = named_kernel;
         // Only a read-only session derives lazily, and only it may reuse a
         // disposable projection: a writable one commits the derived edges
         // to the arena's own store instead.
@@ -859,6 +865,10 @@ void ArenaSession::DeferredGraph::probe() {
             pk.recipe += "; mutual/1: a pair is kept only when each row lists the other";
         else if (recipe == core::ProjectionRecipe::Directed)
             pk.recipe += "; directed/1: each row keeps only its own choices, as one-way arcs";
+        if (kernel == core::ProjectionKernel::Density)
+            pk.recipe += "; density/1: affinity exp(-length^2/max(sigma_u*sigma_v,1e-12)), sigma = the "
+                         "largest positive length among the row's own choices, else the median sigma, "
+                         "else 1; a zero-length duplicate has affinity 1";
         {
             core::FramedDigest scope("aprn/projection-scope/1");
             scope.u64(n);
@@ -907,35 +917,47 @@ void ArenaSession::DeferredGraph::ensure() {
     deriving.count("rows", n);
     core::MetricTimer timer("aprn_projection_build_seconds", {{"recipe", "knn_derive"}});
 
-    // Historical path: rebuild the k-NN graph from HNSW search. Mutual first
-    // collects every row's choices, then keeps the reciprocal ones.
+    // Historical path: rebuild the k-NN graph from HNSW search. Every row's
+    // own choices are collected first (in search order, with their analysis
+    // lengths): Mutual keeps only the reciprocal ones, and the density
+    // kernel needs every row's local scale before any affinity.
+    struct Choice {
+        uint32_t target;
+        float length;
+    };
+    std::vector<std::vector<Choice>> choices(n);
     std::set<std::pair<uint32_t, uint32_t>> chose;
-    if (recipe == core::ProjectionRecipe::Mutual)
-        for (uint32_t i = 0; i < n; ++i) {
-            const float* vec = vector(index->live[i]);
-            if (!vec) continue;
-            for (const auto& r : hnsw->search(vec, k)) {
-                const auto it = index->to_node.find(r.entity_id);
-                if (it != index->to_node.end() && it->second != i && it->second < n) chose.insert({i, it->second});
-            }
-        }
     for (uint32_t i = 0; i < n; ++i) {
         const float* vec = vector(index->live[i]);
         if (!vec) continue;
-        const auto results = hnsw->search(vec, k);
-        for (const auto& r : results) {
+        for (const auto& r : hnsw->search(vec, k)) {
             // Translate the result's entity id to a graph node index —
             // entity ids are not node indices in general.
             const auto it = index->to_node.find(r.entity_id);
             if (it == index->to_node.end()) continue;
             const uint32_t target = it->second;
             if (target == i || target >= n) continue;
-            const float len = hnsw->analysis_length(vec, r.entity_id, r.distance);
+            choices[i].push_back({target, hnsw->analysis_length(vec, r.entity_id, r.distance)});
+            chose.insert({i, target});
+        }
+    }
+    std::vector<double> sigma;
+    if (kernel == core::ProjectionKernel::Density) {
+        std::vector<std::vector<float>> lengths(n);
+        for (uint32_t i = 0; i < n; ++i)
+            for (const auto& c : choices[i]) lengths[i].push_back(c.length);
+        sigma = core::density_scales(lengths);
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        for (const auto& [target, len] : choices[i]) {
             if (recipe == core::ProjectionRecipe::Mutual && !chose.count({target, i})) continue;
+            const float affinity = kernel == core::ProjectionKernel::Density
+                                       ? core::density_affinity(len, sigma[i], sigma[target])
+                                       : 1.0f / (1.0f + len);
             if (recipe == core::ProjectionRecipe::Directed)
-                graph->add_directed_edge(i, target, 1.0f / (1.0f + len), len, core::EdgeType::HNSW);
+                graph->add_directed_edge(i, target, affinity, len, core::EdgeType::HNSW);
             else
-                graph->add_edge(i, target, 1.0f / (1.0f + len), len, core::EdgeType::HNSW);
+                graph->add_edge(i, target, affinity, len, core::EdgeType::HNSW);
         }
     }
 
@@ -952,6 +974,7 @@ void ArenaSession::DeferredGraph::ensure() {
             core::ProjectionDescriptor d;
             d.name = name;
             d.recipe = recipe;
+            d.kernel = kernel;
             d.k = k;
             d.key = cache_key;
             d.arcs = projection.arcs.size();

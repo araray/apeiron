@@ -101,6 +101,9 @@ public:
         /// Build (or rebuild) the named projection with this recipe and
         /// graph_k, writing its file and descriptor.
         std::optional<core::ProjectionRecipe> projection_build;
+        /// The affinity kernel of a projection built with projection_build
+        /// (a named projection read back uses its descriptor's).
+        core::ProjectionKernel projection_kernel = core::ProjectionKernel::Inverse;
 
         /// Shell command for ExternalEmbeddingProvider (text in on stdin,
         /// floats out on stdout). Empty → StubEmbeddingProvider.
@@ -525,6 +528,7 @@ private:
         // A named projection (Options::projection_name).
         std::string name;                  ///< Empty: the default sidecar
         core::ProjectionRecipe recipe = core::ProjectionRecipe::Union;
+        core::ProjectionKernel kernel = core::ProjectionKernel::Inverse;
         bool probed = false;
         std::optional<core::Sha256::Digest> key;
         std::filesystem::path sidecar;

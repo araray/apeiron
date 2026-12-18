@@ -2142,7 +2142,7 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
     std::cerr << "Usage: aprn graph info ARENA [--json]\n"
                  "       aprn graph build ARENA [--neighbors K]\n"
                  "       aprn graph build ARENA --name NAME [--projection union|mutual|directed] "
-                 "[--neighbors K] [--json]\n";
+                 "[--kernel inverse|density] [--neighbors K] [--json]\n";
     return 1;
   };
   if (argc < 4) return usage();
@@ -2150,7 +2150,7 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
   const std::string arena_path = argv[3];
   bool json_out = false;
   int neighbors = 0;
-  std::string name, recipe_name;
+  std::string name, recipe_name, kernel_name;
   for (int i = 4; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--json") {
@@ -2159,6 +2159,8 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
       name = argv[++i];
     } else if (arg == "--projection" && i + 1 < argc) {
       recipe_name = argv[++i];
+    } else if (arg == "--kernel" && i + 1 < argc) {
+      kernel_name = argv[++i];
     } else if (arg == "--neighbors" && i + 1 < argc) {
       neighbors = std::atoi(argv[++i]);
     } else if (arg == "--config" && i + 1 < argc) {
@@ -2174,9 +2176,13 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
     return 1;
   }
   const confy::Config cfg = load_config(config_path);
-  if ((!name.empty() || !recipe_name.empty()) && action != "build") return usage();
+  if ((!name.empty() || !recipe_name.empty() || !kernel_name.empty()) && action != "build") return usage();
   if (!recipe_name.empty() && name.empty()) {
     std::cerr << "Error: --projection names the recipe of a named projection: add --name NAME\n";
+    return 2;
+  }
+  if (!kernel_name.empty() && name.empty()) {
+    std::cerr << "Error: --kernel names the affinity of a named projection: add --name NAME\n";
     return 2;
   }
   if (!name.empty()) {
@@ -2192,10 +2198,16 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
       std::cerr << "Error: --projection is union, mutual or directed\n";
       return 2;
     }
+    const auto kernel = apeiron::core::parse_projection_kernel(kernel_name.empty() ? "inverse" : kernel_name);
+    if (!kernel) {
+      std::cerr << "Error: --kernel is inverse or density\n";
+      return 2;
+    }
     auto popts = session_options_from(cfg, "", /*writable=*/false);
     if (neighbors > 0) popts.graph_k = static_cast<uint32_t>(neighbors);
     popts.projection_name = name;
     popts.projection_build = *recipe;
+    popts.projection_kernel = *kernel;
     std::string why;
     std::optional<apeiron::ArenaSession> ps;
     try {
@@ -2226,7 +2238,7 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
                 << "\n";
     } else {
       std::cout << "Projection " << name << ": " << apeiron::core::projection_recipe_name(d->recipe)
-                << " k-NN, k=" << d->k << ", " << d->arcs << " arcs"
+                << " k-NN, " << apeiron::core::projection_kernel_name(d->kernel) << " kernel, k=" << d->k << ", " << d->arcs << " arcs"
                 << (d->symmetric ? " (symmetric)" : "") << "; "
                 << (current ? "already current" : "written to " +
                                                        apeiron::core::named_projection_dir(arena_path).string())
@@ -2253,7 +2265,7 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
 
   // The named projections beside the arena and whether each still matches it.
   struct Named {
-    std::string name, recipe, state, detail;
+    std::string name, recipe, kernel, state, detail;
     uint32_t k = 0;
     uint64_t arcs = 0;
   };
@@ -2272,6 +2284,7 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
         continue;
       }
       n.recipe = std::string(apeiron::core::projection_recipe_name(d->recipe));
+      n.kernel = std::string(apeiron::core::projection_kernel_name(d->kernel));
       n.k = d->k;
       n.arcs = d->arcs;
       auto popts = session_options_from(cfg, "", /*writable=*/false);
@@ -2323,6 +2336,8 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
         w.key("name"); w.value(n.name);
         w.key("recipe");
         if (n.recipe.empty()) w.null_value(); else w.value(n.recipe);
+        w.key("kernel");
+        if (n.kernel.empty()) w.null_value(); else w.value(n.kernel);
         w.key("k"); w.value(n.k);
         w.key("arcs"); w.value(n.arcs);
         w.key("state"); w.value(n.state);
@@ -2349,7 +2364,8 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
         std::cout << n.state << " (" << n.detail << ")\n";
         continue;
       }
-      std::cout << n.recipe << " k-NN, k=" << n.k << ", " << n.arcs << " arcs, " << n.state;
+      std::cout << n.recipe << " k-NN, " << n.kernel << " kernel, k=" << n.k << ", " << n.arcs << " arcs, "
+                << n.state;
       if (n.state != "current") std::cout << " (" << n.detail << "; rebuilt on use)";
       std::cout << "\n";
     }

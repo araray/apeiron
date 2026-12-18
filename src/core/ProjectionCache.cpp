@@ -305,6 +305,41 @@ std::string_view projection_recipe_name(ProjectionRecipe r) noexcept {
     return "union";
 }
 
+std::string_view projection_kernel_name(ProjectionKernel k) noexcept {
+    return k == ProjectionKernel::Density ? "density" : "inverse";
+}
+
+std::optional<ProjectionKernel> parse_projection_kernel(std::string_view name) noexcept {
+    for (const auto k : {ProjectionKernel::Inverse, ProjectionKernel::Density})
+        if (projection_kernel_name(k) == name) return k;
+    return std::nullopt;
+}
+
+std::vector<double> density_scales(const std::vector<std::vector<float>>& lengths) {
+    std::vector<double> sigma(lengths.size(), 0.0);
+    std::vector<double> found;
+    for (std::size_t u = 0; u < lengths.size(); ++u) {
+        for (const float l : lengths[u])
+            if (l > 0.0f && std::isfinite(l)) sigma[u] = std::max(sigma[u], static_cast<double>(l));
+        if (sigma[u] > 0.0) found.push_back(sigma[u]);
+    }
+    double fallback = 1.0;
+    if (!found.empty()) {
+        std::sort(found.begin(), found.end());
+        const std::size_t m = found.size() / 2;
+        fallback = found.size() % 2 ? found[m] : 0.5 * (found[m - 1] + found[m]);
+    }
+    for (double& s : sigma)
+        if (s <= 0.0) s = fallback;
+    return sigma;
+}
+
+float density_affinity(float length, double sigma_u, double sigma_v) noexcept {
+    if (!(length > 0.0f)) return 1.0f;
+    const double l = static_cast<double>(length);
+    return static_cast<float>(std::exp(-(l * l) / std::max(sigma_u * sigma_v, 1e-12)));
+}
+
 std::optional<ProjectionRecipe> parse_projection_recipe(std::string_view name) noexcept {
     for (const auto r : {ProjectionRecipe::Union, ProjectionRecipe::Mutual, ProjectionRecipe::Directed})
         if (projection_recipe_name(r) == name) return r;
@@ -337,6 +372,7 @@ std::string projection_descriptor_json(const ProjectionDescriptor& d) {
     w.key("format"); w.value("aprn.projection/1");
     w.key("name"); w.value(d.name);
     w.key("recipe"); w.value(projection_recipe_name(d.recipe));
+    w.key("kernel"); w.value(projection_kernel_name(d.kernel));
     w.key("k"); w.value(d.k);
     w.key("key"); w.value(d.key);
     w.key("arcs"); w.value(d.arcs);
@@ -366,6 +402,14 @@ std::optional<ProjectionDescriptor> read_projection_descriptor(const std::filesy
             return std::nullopt;
         }
         d.recipe = *r;
+        if (v.contains("kernel")) {
+            const auto kn = parse_projection_kernel(v.at("kernel").get<std::string>());
+            if (!kn) {
+                why = path.filename().string() + " names an unknown kernel";
+                return std::nullopt;
+            }
+            d.kernel = *kn;
+        }
         d.k = v.at("k").get<uint32_t>();
         d.key = v.at("key").get<std::string>();
         d.arcs = v.at("arcs").get<uint64_t>();
