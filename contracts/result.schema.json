@@ -1090,6 +1090,7 @@
         "nodes",
         "relations",
         "active_rows",
+        "quantity",
         "metadata_fields",
         "flagged",
         "inconsistent_relations",
@@ -1279,6 +1280,25 @@
               }
             }
           }
+        },
+        "quantity": {
+          "anyOf": [
+            {"type": "null"},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["field", "dimension", "canonical_unit", "rows", "unparsed", "compared", "incomparable"],
+              "properties": {
+                "field": {"type": "string", "minLength": 1},
+                "dimension": {"enum": ["time", "length", "mass", "data", "mixed", null]},
+                "canonical_unit": {"enum": ["s", "m", "kg", "B", null]},
+                "rows": {"type": "integer", "minimum": 0},
+                "unparsed": {"type": "integer", "minimum": 0},
+                "compared": {"type": "integer", "minimum": 0},
+                "incomparable": {"type": "integer", "minimum": 0}
+              }
+            }
+          ]
         },
         "evaluated_relations": {"type": "integer", "minimum": 0},
         "excluded_relations": {"type": "integer", "minimum": 0},

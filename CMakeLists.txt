@@ -363,6 +363,7 @@ add_library(apeiron_core_obj OBJECT
     src/systems/GraphComparison.cpp
     src/systems/TopologyPersistence.cpp
     src/systems/SheafConsistency.cpp
+    src/systems/UnitSheaf.cpp
 
     # Phase 5: Data Pipeline (Ingestion)
     src/systems/Ingest.cpp
@@ -618,6 +619,7 @@ if(BUILD_TESTING)
         tests/test_mapper.cpp
         tests/test_persistent_homology.cpp
         tests/test_sheaf_consistency.cpp
+        tests/test_unit_sheaf.cpp
         tests/test_cql_lexer.cpp
         tests/test_cql_parser.cpp
         tests/test_cql_executor.cpp

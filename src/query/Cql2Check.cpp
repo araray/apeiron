@@ -279,9 +279,14 @@ std::vector<StatementSpec> build_registry() {
         {enum_opt("mode",
                   {{"identity", true, "vectors with identity restriction maps"},
                    {"coordinates", true, "vectors with a host-bound coordinate restriction map (maps=)"},
-                   {"metadata", true, "metadata fields over Z2"}},
+                   {"metadata", true, "metadata fields over Z2"},
+                   {"units", true, "a metadata field read as quantities, each end scaled into its canonical unit"}},
                   "identity", "stalks and maps"),
          when(typed_opt("maps", OptType::Text, "a host-bound restriction map by name"), "mode", {"coordinates"}),
+         when(typed_opt("field", OptType::Text,
+                        "mode=units: the metadata field holding a quantity (\"3000 ms\", or a number with "
+                        "<field>_unit)"),
+              "mode", {"units"}),
          num_opt("threshold", 0, HUGE_VAL, "", "residual above which a relation is flagged")},
         "A residual report with units and coverage.");
     add("STATS", "STATS options [AS name]", "stats", "read",
@@ -896,6 +901,11 @@ std::optional<Diagnostic> validate(const Statement& s, Checked& out) {
         out.options.at("mode").text == "coordinates" && !out.options.count("maps"))
         return diag("REQUIRED", "validate", "mode=coordinates needs maps=, a host-bound restriction map",
                     out.options.at("mode").span, "maps=\"<name>\"");
+    if (s.operation && s.operation->op == Op::Consistency && out.options.count("mode") &&
+        out.options.at("mode").text == "units" &&
+        (!out.options.count("field") || out.options.at("field").text.empty()))
+        return diag("REQUIRED", "validate", "mode=units needs field=, the metadata field holding a quantity",
+                    out.options.at("mode").span, "field=\"<name>\"");
     if (s.kind == Kind::Compare) {
         const auto& m = out.options.at("measures").list;
         const auto& values = spec.options[0].values;

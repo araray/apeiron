@@ -33,6 +33,7 @@
 #include "apeiron/systems/Proposals.hpp"
 #include "apeiron/systems/Routes.hpp"
 #include "apeiron/systems/SheafConsistency.hpp"
+#include "apeiron/systems/UnitSheaf.hpp"
 #include "apeiron/util/Json.hpp"
 
 #include <algorithm>
@@ -3127,6 +3128,8 @@ std::expected<void, Failure> Session::Impl::exec_consistency(Exec& x) {
     const std::string mode = text_opt(x, "mode", "identity");
     const bool metadata = mode == "metadata";
     const bool coordinates = mode == "coordinates";
+    const bool units = mode == "units";
+    const std::string quantity_field = text_opt(x, "field", "");
     auto& ctx = s.executor_context();
     const systems::RestrictionSpec* map = nullptr;
     std::string map_name;
@@ -3140,8 +3143,10 @@ std::expected<void, Failure> Session::Impl::exec_consistency(Exec& x) {
                                         m ? std::optional(m->span) : std::nullopt));
         map = &it->second;
     }
-    if (!metadata && s.embed_dim() == 0) return std::unexpected(fail("UNAVAILABLE", "no stored vectors to compare"));
-    if (metadata && !ctx.get_metadata) return std::unexpected(fail("UNAVAILABLE", "this session reads no metadata"));
+    if (!metadata && !units && s.embed_dim() == 0)
+        return std::unexpected(fail("UNAVAILABLE", "no stored vectors to compare"));
+    if ((metadata || units) && !ctx.get_metadata)
+        return std::unexpected(fail("UNAVAILABLE", "this session reads no metadata"));
     systems::SheafConfig cfg;
     cfg.mode = metadata ? systems::SheafMode::Metadata : systems::SheafMode::Embedding;
     if (map) {
@@ -3157,24 +3162,47 @@ std::expected<void, Failure> Session::Impl::exec_consistency(Exec& x) {
     }
     if (const auto* t = option(x, "threshold"); t && t->explicit_value) cfg.threshold = static_cast<float>(t->number);
     cfg.control = x.control;
-    const auto result = systems::compute_consistency(
-        [this](uint32_t n) { return s.get_node_vector(n); },
-        [&g](uint32_t n) {
-            std::vector<std::pair<uint32_t, float>> out;
-            if (n < g.num_nodes())
-                for (const auto& e : g.neighbors(n)) out.emplace_back(e.target, e.weight);
-            return out;
-        },
-        g.num_nodes(), s.embed_dim(), cfg,
-        // A masked row holds no metadata: it adds no field, value or row.
-        [&ctx, &x](uint32_t n) {
-            return ctx.get_metadata && !x.masked.count(n) ? ctx.get_metadata(n) : std::string();
-        },
-        nullptr);
+    const auto neighbors = [&g](uint32_t n) {
+        std::vector<std::pair<uint32_t, float>> out;
+        if (n < g.num_nodes())
+            for (const auto& e : g.neighbors(n)) out.emplace_back(e.target, e.weight);
+        return out;
+    };
+    // A masked row holds no metadata: it adds no field, value or row.
+    const auto blob = [&ctx, &x](uint32_t n) {
+        return ctx.get_metadata && !x.masked.count(n) ? ctx.get_metadata(n) : std::string();
+    };
+    systems::UnitFieldReport quantity;
+    const auto result =
+        units
+            ? systems::compute_unit_consistency(
+                  // Spec STR-03, unit-aware typed maps: "3000 ms" as written,
+                  // or a number with its unit in <field>_unit.
+                  [&](uint32_t n, bool* present) -> std::optional<systems::Quantity> {
+                      const std::string b = blob(n);
+                      if (b.empty()) return std::nullopt;
+                      const auto v = metadata_value(b, quantity_field);
+                      if (!v) return std::nullopt;
+                      *present = true;
+                      if (const auto* text = std::get_if<std::string>(&*v)) return systems::parse_quantity(*text);
+                      const double number = std::holds_alternative<int64_t>(*v)
+                                                ? static_cast<double>(std::get<int64_t>(*v))
+                                                : std::get<double>(*v);
+                      const auto unit = metadata_value(b, quantity_field + "_unit");
+                      if (!unit || !std::holds_alternative<std::string>(*unit)) return std::nullopt;
+                      return systems::make_quantity(number, std::get<std::string>(*unit));
+                  },
+                  neighbors, g.num_nodes(), quantity_field,
+                  option(x, "threshold") && option(x, "threshold")->explicit_value ? option(x, "threshold")->number : 0.0,
+                  x.control, &quantity)
+            : systems::compute_consistency([this](uint32_t n) { return s.get_node_vector(n); }, neighbors,
+                                           g.num_nodes(), s.embed_dim(), cfg, blob, nullptr);
     if (result.stop_reason != core::StopReason::None) return std::unexpected(stop_failure(result.stop_reason, "CONSISTENCY"));
     if (!result.error.empty()) return std::unexpected(fail("INVALID_INPUT", result.error));
     x.trail.push_back(std::string("stalks: ") +
                       (metadata ? "metadata fields over Z2"
+                       : units  ? "quantities of field " + quantity_field + ", each end scaled into the canonical unit "
+                                                                         "of its dimension"
                                 : coordinates ? "stored vectors, coordinate map " + map_name + " (" +
                                                     std::to_string(map->source_indices.size()) + " compared coordinates)"
                                               : "stored vectors, identity maps") +
@@ -3189,10 +3217,13 @@ std::expected<void, Failure> Session::Impl::exec_consistency(Exec& x) {
     w.key("base_space"); w.value("graph: passages as vertices, relations as edges, no faces");
     w.key("normalization");
     w.value(metadata ? "none: exact equality per shared field, numbers by value, text and booleans by bytes"
+            : units    ? "unit conversion: each value multiplied by its unit's exact factor into the canonical unit"
             : coordinates ? "none: the selected coordinates as stored, scaled by the map's weights"
                           : "none: stored vectors as stored");
     w.key("units");
     w.value(metadata ? "fields that disagree on a relation"
+            : units    ? "absolute difference in " +
+                          (quantity.canonical_unit.empty() ? std::string("the canonical unit") : quantity.canonical_unit)
             : coordinates ? "Euclidean norm of the weighted difference of the selected coordinates"
                           : "Euclidean norm of the difference of stored vectors");
     w.key("threshold");
@@ -3345,6 +3376,28 @@ std::expected<void, Failure> Session::Impl::exec_consistency(Exec& x) {
             w.value(map->weights.empty() ? 1.0 : static_cast<double>(map->weights[i]));
         w.end_array();
         w.end_object();
+    } else {
+        w.null_value();
+    }
+    // STR-03, unit-aware typed maps: how the field read as quantities.
+    w.key("quantity");
+    if (units) {
+        w.begin_object();
+        w.key("field"); w.value(quantity.field);
+        w.key("dimension");
+        if (quantity.dimension.empty()) w.null_value();
+        else w.value(quantity.dimension);
+        w.key("canonical_unit");
+        if (quantity.canonical_unit.empty()) w.null_value();
+        else w.value(quantity.canonical_unit);
+        w.key("rows"); w.value(quantity.rows);
+        w.key("unparsed"); w.value(quantity.unparsed);
+        w.key("compared"); w.value(quantity.compared);
+        w.key("incomparable"); w.value(quantity.incomparable);
+        w.end_object();
+        if (quantity.incomparable > 0)
+            x.warnings.push_back("INCOMPARABLE_UNITS: " + std::to_string(quantity.incomparable) +
+                                 " relation(s) join quantities of different dimensions and were not compared");
     } else {
         w.null_value();
     }
