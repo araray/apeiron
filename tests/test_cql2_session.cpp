@@ -2670,3 +2670,35 @@ TEST_F(Cql2Ring, MapperReportsTheLensFormulaDomainAndExclusions) {
     EXPECT_TRUE(has(r.outcomes[1].json, "\"lens_formula\":\"degree / largest degree\",\"lens_domain\":[1,1]")) << r.outcomes[1].json;
     expect_contract(jsons(r));
 }
+
+TEST_F(Cql2Ring, CommunitySeedsReportStabilityByMembershipAndMarkUnstableCommunities) {
+    Session q(*s_, options());
+    const auto r = ok(q, "COMMUNITY seed=7; COMMUNITY seed=7 seeds=3 stability_threshold=0; "
+                         "COMMUNITY seed=7 seeds=3 stability_threshold=1");
+    EXPECT_FALSE(has(r.outcomes[0].json, "\"stability\"")) << "one seed: no stability block";
+    const auto& lax = r.outcomes[1].json;
+    EXPECT_TRUE(has(lax, "\"stability\":{\"seeds\":[7,8,9],\"ari\":{\"mean\":")) << lax;
+    EXPECT_TRUE(has(lax, "\"threshold\":0,\"unstable\":0,\"communities\":[{\"community\":0,\"size\":")) << lax;
+    EXPECT_FALSE(has(lax, "UNSTABLE_COMMUNITIES")) << lax;
+    // The base partition is the same whatever the extra runs.
+    EXPECT_EQ(token(lax, "modularity"), token(r.outcomes[0].json, "modularity"));
+    const auto& strict = r.outcomes[2].json;
+    // At threshold 1 a community is unstable unless every run reproduces it.
+    // Seeded Louvain on the ring moves members between runs: ARI and NMI
+    // stay below 1 and three communities are marked.
+    EXPECT_TRUE(has(strict, "\"threshold\":1,\"unstable\":3,")) << strict;
+    EXPECT_TRUE(has(strict, "UNSTABLE_COMMUNITIES: 3 of ")) << strict;
+    EXPECT_TRUE(has(strict, "{\"community\":1,\"size\":4,\"jaccard_mean\":0.5,\"jaccard_min\":0.5,\"unstable\":true}"))
+        << strict;
+    EXPECT_TRUE(has(strict, "\"ari\":{\"mean\":0.4254032258064515,\"min\":0.23387096774193544}")) << strict;
+    // At the default 0.5, community 1 (a mean of exactly 0.5) is stable.
+    const auto mid = ok(q, "COMMUNITY seed=7 seeds=3");
+    EXPECT_TRUE(has(last(mid).json, "{\"community\":1,\"size\":4,\"jaccard_mean\":0.5,\"jaccard_min\":0.5,\"unstable\":false}"))
+        << last(mid).json;
+    // With a passage excluded every run covers the same visible rows.
+    const auto cut = ok(q, "FORK m FROM base; USE m; EXCLUDE PASSAGE \"3\"; COMMUNITY seed=7 seeds=2");
+    EXPECT_TRUE(has(last(cut).json, "\"stability\":{\"seeds\":[7,8]")) << last(cut).json;
+    EXPECT_TRUE(has(last(cut).json, "\"total\":19")) << last(cut).json;
+    EXPECT_EQ(last(q.run("COMMUNITY seeds=65", false)).code, "RANGE");
+    expect_contract(jsons(r));
+}

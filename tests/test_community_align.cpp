@@ -97,3 +97,33 @@ TEST(AlignCommunities, EqualOverlapsPreferTheHigherJaccard) {
     EXPECT_DOUBLE_EQ(a.matches[1].jaccard, 0.5);
     EXPECT_EQ(a.moved, 2u);  // nodes 0 and 2
 }
+
+// Spec Part 13 (STR-01): stability compares memberships, never labels.
+TEST(SeedStability, RelabelledRunsAgreeAndMovedMembersLowerTheMatchedOverlap) {
+    const std::vector<uint32_t> base{0, 0, 1, 1};
+    const std::vector<uint32_t> relabelled{5, 5, 7, 7};
+    const std::vector<uint32_t> crossed{0, 1, 0, 1};
+    const auto same = apeiron::systems::seed_stability(base, {relabelled});
+    ASSERT_EQ(same.ari.size(), 1u);
+    EXPECT_DOUBLE_EQ(same.ari[0], 1.0);
+    EXPECT_NEAR(same.nmi[0], 1.0, 1e-12);
+    EXPECT_EQ(same.size, (std::vector<uint64_t>{2, 2}));
+    EXPECT_DOUBLE_EQ(same.jaccard_mean[0], 1.0);
+    EXPECT_DOUBLE_EQ(same.jaccard_min[1], 1.0);
+    const auto mixed = apeiron::systems::seed_stability(base, {crossed, relabelled});
+    // Against `crossed`, {0,1} best matches {0,2} or {1,3}: Jaccard 1/3.
+    EXPECT_DOUBLE_EQ(mixed.jaccard_mean[0], (1.0 + 1.0 / 3.0) / 2.0);
+    EXPECT_DOUBLE_EQ(mixed.jaccard_min[0], 1.0 / 3.0);
+    EXPECT_LT(mixed.ari[0], 0.0) << "crossed agrees less than chance";
+    EXPECT_NEAR(mixed.nmi[0], 0.0, 1e-12);
+    // The best match, not the last one visited: {0,1,2} meets {0,1} (2/3)
+    // and {2,3} (1/4).
+    const auto uneven = apeiron::systems::seed_stability({0, 0, 0, 1}, {{0, 0, 1, 1}});
+    EXPECT_DOUBLE_EQ(uneven.jaccard_mean[0], 2.0 / 3.0);
+    EXPECT_DOUBLE_EQ(uneven.jaccard_mean[1], 0.5);
+    EXPECT_THROW((void)apeiron::systems::seed_stability(base, {{0, 0, 1}}), std::invalid_argument);
+    const auto none = apeiron::systems::seed_stability(base, {});
+    EXPECT_TRUE(none.ari.empty());
+    EXPECT_DOUBLE_EQ(none.jaccard_mean[0], 1.0);
+    EXPECT_DOUBLE_EQ(none.jaccard_min[0], 1.0);
+}
