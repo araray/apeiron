@@ -3103,6 +3103,42 @@ std::expected<void, Failure> Session::Impl::exec_consistency(Exec& x) {
         w.end_object();
     }
     w.end_array();
+    // Spec Part 13: every relation once whichever way it points, what was
+    // left out, and per node the weighted RMS residual (null without valid
+    // weight) beside the legacy unweighted mean.
+    w.key("evaluated_relations"); w.value(result.evaluated_relations);
+    w.key("excluded_relations"); w.value(result.excluded_relations);
+    {
+        std::vector<const systems::NodeConsistency*> scored;
+        uint64_t unscored = 0;
+        for (const auto& nc : result.node_scores) {
+            if (x.masked.count(nc.node_id)) continue;
+            if (std::isnan(nc.rms)) ++unscored;
+            else scored.push_back(&nc);
+        }
+        std::stable_sort(scored.begin(), scored.end(), [](const auto* a, const auto* b) {
+            return a->rms != b->rms ? a->rms > b->rms : a->node_id < b->node_id;
+        });
+        w.key("node_scores");
+        w.begin_object();
+        w.key("score"); w.value("weighted_rms");
+        w.key("scored"); w.value(static_cast<uint64_t>(scored.size()));
+        w.key("unscored"); w.value(unscored);
+        w.key("highest");
+        w.begin_array();
+        for (std::size_t i = 0; i < scored.size() && i < 10; ++i) {
+            const auto& nc = *scored[i];
+            w.begin_object();
+            w.key("passage_id"); w.value(node_key(nc.node_id));
+            w.key("rms"); w.value(static_cast<double>(nc.rms));
+            w.key("mean_norm"); w.value(static_cast<double>(nc.score));
+            w.key("relations"); w.value(nc.degree);
+            w.key("weight"); w.value(nc.valid_weight);
+            w.end_object();
+        }
+        w.end_array();
+        w.end_object();
+    }
     w.key("parity_classes"); w.value(result.parity_classes);
     w.key("parity_fields");
     w.begin_array();

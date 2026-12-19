@@ -478,6 +478,7 @@ struct EdgeChunk {
     double sum_delta  = 0.0;             ///< Σ δ
     float  max_delta  = 0.0f;
     uint32_t inconsistent = 0;
+    uint64_t excluded = 0;               ///< Relations with an end lacking a stalk
 };
 
 /// Order-preserving combine: b's edges follow a's; statistics fold.
@@ -492,6 +493,7 @@ struct EdgeChunkMonoid {
         a.sum_delta += b.sum_delta;
         a.max_delta = std::max(a.max_delta, b.max_delta);
         a.inconsistent += b.inconsistent;
+        a.excluded += b.excluded;
         return a;
     }
 };
@@ -670,6 +672,32 @@ ConsistencyResult compute_consistency(
         result.selected_coordinates = restriction.src;
     }
 
+    // -- Relations, each once whichever way it points (spec Part 13:
+    //    "Swapping orientation flips residual sign but preserves energy").
+    //    lower[u] holds (v, weight) for u < v, the weight the larger of
+    //    the two directions; a relation with an inactive end is excluded.
+    std::vector<std::vector<std::pair<uint32_t, float>>> lower(num_nodes);
+    for (uint32_t uid : active_nodes) {
+        for (const auto& [vid, w] : get_neighbors(uid)) {
+            if (vid == uid) continue;
+            if (vid >= num_nodes || !is_active[vid]) {
+                ++result.excluded_relations;
+                continue;
+            }
+            const float weight = std::isfinite(w) && w > 0.0f ? w : 0.0f;
+            lower[std::min(uid, vid)].emplace_back(std::max(uid, vid), weight);
+        }
+    }
+    for (auto& l : lower) {
+        std::sort(l.begin(), l.end());
+        std::vector<std::pair<uint32_t, float>> merged;
+        for (const auto& [v, w] : l) {
+            if (!merged.empty() && merged.back().first == v) merged.back().second = std::max(merged.back().second, w);
+            else merged.emplace_back(v, w);
+        }
+        l = std::move(merged);
+    }
+
     // -- Collect edge coboundaries (undirected: source < target) --
     std::vector<EdgeCoboundary> all_edges;
     double sum_sq = 0.0;  // For Frobenius norm
@@ -690,17 +718,17 @@ ConsistencyResult compute_consistency(
                 for (uint32_t i = begin; i < end; ++i) {
                     const uint32_t uid = active_nodes[i];
                     const float* vec_u = get_vector(uid);
-                    if (!vec_u) continue;
+                    if (!vec_u) {
+                        part.excluded += lower[uid].size();
+                        continue;
+                    }
 
-                    auto neighbors = get_neighbors(uid);
-                    for (auto& [vid, _weight] : neighbors) {
-                        // Undirected: only process each edge once (u < v)
-                        if (uid >= vid) continue;
-                        // Only count edges where both endpoints are active
-                        if (vid >= num_nodes || !is_active[vid]) continue;
-
+                    for (const auto& [vid, weight] : lower[uid]) {
                         const float* vec_v = get_vector(vid);
-                        if (!vec_v) continue;
+                        if (!vec_v) {
+                            ++part.excluded;
+                            continue;
+                        }
 
                         const float delta =
                             restricted_delta(vec_u, vec_v, embed_dim,
@@ -710,6 +738,7 @@ ConsistencyResult compute_consistency(
                             .source = uid,
                             .target = vid,
                             .delta = delta,
+                            .weight = weight,
                             .consistent = consistent});
                         part.sum_sq += static_cast<double>(delta) *
                                        static_cast<double>(delta);
@@ -725,6 +754,7 @@ ConsistencyResult compute_consistency(
         sum_delta = merged.sum_delta;
         global_max = merged.max_delta;
         inconsistent_count = merged.inconsistent;
+        result.excluded_relations += merged.excluded;
     } else {
         // Metadata sheaf over Z₂.
         // 1) Parallel per-chunk parse of the metadata blobs.
@@ -796,10 +826,7 @@ ConsistencyResult compute_consistency(
         core::OpMeter meter(config.control);
         for (uint32_t uid : active_nodes) {
             if (meter.tick()) break;
-            auto neighbors = get_neighbors(uid);
-            for (auto& [vid, _weight] : neighbors) {
-                if (uid >= vid) continue;
-                if (vid >= num_nodes || !is_active[vid]) continue;
+            for (const auto& [vid, weight] : lower[uid]) {
 
                 const MetaMap* mu = find_meta(metas, uid);
                 const MetaMap* mv = find_meta(metas, vid);
@@ -834,6 +861,7 @@ ConsistencyResult compute_consistency(
                     .source = uid,
                     .target = vid,
                     .delta = delta,
+                    .weight = weight,
                     .consistent = consistent});
 
                 sum_sq += static_cast<double>(delta) *
@@ -941,6 +969,8 @@ ConsistencyResult compute_consistency(
         double sum_delta     = 0.0;
         float  max_delta     = 0.0f;
         uint32_t edge_count  = 0;
+        double sum_w_sq      = 0.0;  ///< Σ w_e δ_e²
+        double sum_w         = 0.0;  ///< Σ w_e
     };
     std::vector<NodeAcc> node_accs(num_nodes);
 
@@ -954,7 +984,15 @@ ConsistencyResult compute_consistency(
         node_accs[e.target].max_delta =
             std::max(node_accs[e.target].max_delta, e.delta);
         node_accs[e.target].edge_count++;
+
+        const double w = static_cast<double>(e.weight);
+        const double wd2 = w * static_cast<double>(e.delta) * static_cast<double>(e.delta);
+        for (const uint32_t end : {e.source, e.target}) {
+            node_accs[end].sum_w_sq += wd2;
+            node_accs[end].sum_w += w;
+        }
     }
+    result.evaluated_relations = all_edges.size();
 
     result.node_scores.reserve(n);
     for (uint32_t nid : active_nodes) {
@@ -966,6 +1004,8 @@ ConsistencyResult compute_consistency(
             ? static_cast<float>(acc.sum_delta / static_cast<double>(acc.edge_count))
             : 0.0f;
         nc.max_edge_delta = acc.max_delta;
+        nc.valid_weight = acc.sum_w;
+        if (acc.sum_w > 0.0) nc.rms = static_cast<float>(std::sqrt(acc.sum_w_sq / acc.sum_w));
         // Embedding mode flags by threshold; metadata mode flags any node
         // incident to a disagreeing edge (zero-disagreement rule).
         nc.flagged = meta_mode ? (nc.score > 0.0f)

@@ -80,6 +80,7 @@
 #include "apeiron/core/OpControl.hpp"
 
 #include <cstdint>
+#include <limits>
 #include <functional>
 #include <string>
 #include <vector>
@@ -183,7 +184,12 @@ struct SheafConfig {
 /// Per-node consistency information.
 struct NodeConsistency {
     uint32_t node_id       = 0;
-    float    score          = 0.0f;    ///< Mean coboundary norm (0 = perfectly consistent)
+    float    score          = 0.0f;    ///< Legacy mean coboundary norm, unweighted (0 = perfectly consistent)
+    /// Spec Part 13: the weighted RMS residual, sqrt(Σ w_e ‖r_e‖² / Σ w_e)
+    /// over the evaluated incident relations; NaN (null) when their valid
+    /// weight is zero.
+    float    rms            = std::numeric_limits<float>::quiet_NaN();
+    double   valid_weight   = 0.0;     ///< Σ w_e over the evaluated incident relations
     float    max_edge_delta = 0.0f;    ///< Worst-case edge disagreement
     uint32_t degree         = 0;       ///< Number of edges contributing
     bool     flagged        = false;   ///< score > threshold (embedding) / score > 0 (metadata)
@@ -194,6 +200,7 @@ struct EdgeCoboundary {
     uint32_t source = 0;
     uint32_t target = 0;
     float    delta  = 0.0f;           ///< ‖ρ_u·F(u) − ρ_v·F(v)‖₂ (metadata: 0/1 disagreement indicator)
+    float    weight = 0.0f;           ///< The relation's weight, the larger of its two directions (0 when negative or non-finite)
     bool     consistent = true;       ///< delta <= threshold (embedding) / zero disagreement (metadata)
 };
 
@@ -263,6 +270,10 @@ struct ConsistencyResult {
 
     // -- Top-K worst edges (for diagnostics) --
     std::vector<EdgeCoboundary> worst_edges; ///< Up to 10 highest-delta edges
+    /// Relations evaluated, each once whichever way it points (both ends
+    /// active, with a stalk); and relations left out because an end is not.
+    uint64_t evaluated_relations = 0;
+    uint64_t excluded_relations = 0;
 
     // -- Restriction-map provenance (T2-20) --
     /// "identity", "identity (fallback: invalid restriction spec)",

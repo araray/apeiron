@@ -1223,6 +1223,34 @@
             }
           }
         },
+        "evaluated_relations": {"type": "integer", "minimum": 0},
+        "excluded_relations": {"type": "integer", "minimum": 0},
+        "node_scores": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["score", "scored", "unscored", "highest"],
+          "properties": {
+            "score": {"const": "weighted_rms"},
+            "scored": {"type": "integer", "minimum": 0},
+            "unscored": {"type": "integer", "minimum": 0},
+            "highest": {
+              "type": "array",
+              "maxItems": 10,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["passage_id", "rms", "mean_norm", "relations", "weight"],
+                "properties": {
+                  "passage_id": {"type": "string", "minLength": 1},
+                  "rms": {"type": "number", "minimum": 0},
+                  "mean_norm": {"type": "number", "minimum": 0},
+                  "relations": {"type": "integer", "minimum": 0},
+                  "weight": {"type": "number", "exclusiveMinimum": 0}
+                }
+              }
+            }
+          }
+        },
         "parity_classes": {
           "type": "integer",
           "minimum": 0
