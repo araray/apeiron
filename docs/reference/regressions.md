@@ -11,12 +11,11 @@ Names are cited as follows:
 - `rust:file::name` is a Rust test in `bindings/rust/tests/`;
 - `ctest:name` is a ctest registered in `CMakeLists.txt`.
 
-There are 92 clauses. 86 are covered, 7 of them with a stated limit; 6 are open gaps. A gap may still cite the nearest tests.
+There are 92 clauses. 87 are covered, 8 of them with a stated limit; 5 are open gaps. A gap may still cite the nearest tests.
 
 ## Open gaps
 
 - **T14**, Partial store: No test names or distinguishes a partial store state; the nearest is a header whose used-bytes overstates the records, which is treated as invalid (withheld), not as partial.
-- **T15**, Check every adapter: Only the core index, session, `aprn query` CLI and nanobind are checked; no deleted-row query test runs through the C ABI, ctypes, Rust, CQL/agent or graph expansion.
 - **T16**, Validate source spans: The 6+6 comparison checks ids, texts, vectors and HNSW hits only; no test compares lineage source spans between the single batch and the split append.
 - **T16**, Validate generation: No test checks the generation (or receipt/run record) after a 6+6 append against the single-batch result.
 - **T18**, Exercise owner queue, UI, IPC capture, callback and cancellation concurrently: The race test runs the owner lane, a UI thread, IPC commands and heartbeat captures together, but cancellation is exercised only in separate tests, so no single run combines cancellation with the concurrent traffic.
@@ -302,7 +301,12 @@ Contracts: ID-04, RET-03.
 - **Check every adapter**
   - `DeletedHitsSessionTest.CliQueryExcludesTheDeletedRow`
   - `py:test_hnsw.py::test_search_skips_destroyed_entities`
-  - Gap: Only the core index, session, `aprn query` CLI and nanobind are checked; no deleted-row query test runs through the C ABI, ctypes, Rust, CQL/agent or graph expansion.
+  - `DeletedHitsSessionTest.TheCAbiAttachedIndexExcludesTheDeletedRow`
+  - `DeletedHitsSessionTest.TheV2AbiLeavesTheDeletedRowOut`
+  - `DeletedHitsSessionTest.EveryCql2RetrievalLeavesTheDeletedRowOut`
+  - `py:test_ctypes_layer.py::test_a_deleted_row_stays_out_of_the_ctypes_search`
+  - `rust:hnsw_search.rs::a_deleted_row_stays_out_of_the_search`
+  - Limit: The agent reaches the arena through CQL text, covered by the CQL 2 statements (NEAREST, SEARCH in every mode, EXPLORE); it has no search path of its own.
 - **Recycle its slot**
   - `DeletedHitsSessionTest.RecycledSlotIsNotAnsweredByTheOldNode`
   - `DeletedHitsIndexTest.RetiredNodeIsNeverEmittedAfterRecycle`
