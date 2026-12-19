@@ -3238,3 +3238,71 @@ TEST_F(Cql2Ring, FragilityRemovesEachWitnessFamilyAndFindsTheSmallestSufficientS
     // Options belong to the mode.
     EXPECT_EQ(last(q.run("PATHFIND 0 TO 7 ceiling=3", false)).status, "ERROR");
 }
+
+TEST_F(Cql2Ring, AThreeWayCompareReportsBothSidesAgainstOneReferenceAndTheMissingRoots) {
+    Session q(*s_, options());
+    // b applies the top bridge; find a route that rests on it.
+    auto r = ok(q, "PREDICT max=10 AS p; FORK b FROM base; USE b; APPLY p max=1");
+    std::string root, from, to;
+    for (uint32_t a = 0; a < 20 && root.empty(); ++a)
+        for (uint32_t z = a + 1; z < 20 && root.empty(); ++z) {
+            const std::string nm = "r" + std::to_string(a) + "_" + std::to_string(z);
+            const auto c = ok(q, "PATHFIND " + std::to_string(a) + " TO " + std::to_string(z) + " AS " + nm +
+                                 "; COMPARE b WITH base measures=\"paths,source_coverage\" reference=" + nm);
+            const auto v = confy::Value::parse(last(c).json)["result"]["source_coverage"]["left"]["inferred_roots"];
+            if (!v.empty()) {
+                root = v[0].get<std::string>();
+                from = std::to_string(a);
+                to = std::to_string(z);
+            }
+        }
+    ASSERT_FALSE(root.empty()) << "no route rests on the applied bridge";
+    // c excludes the bridge's root family; both are compared with base.
+    r = ok(q, "PATHFIND " + from + " TO " + to + " AS ref; FORK c FROM base; USE c; EXCLUDE FAMILY \"" + root +
+                  "\"; EXCLUDE EDGE \"2-3\"; FORK d FROM base; USE d; EXCLUDE EDGE \"2-3\"; "
+                  "COMPARE b WITH c measures=\"paths,source_coverage\" reference=ref against=base; "
+                  "COMPARE c WITH d against=base; COMPARE b WITH c");
+    const auto three = confy::Value::parse(r.outcomes[8].json)["result"]["three_way"];
+    EXPECT_EQ(three["reference"].get<std::string>(), "base");
+    EXPECT_EQ(three["left"]["branch"].get<std::string>(), "b");
+    EXPECT_EQ(three["right"]["branch"].get<std::string>(), "c");
+    ASSERT_EQ(three["left"]["changes"].size(), 1u) << r.outcomes[8].json;
+    EXPECT_EQ(three["left"]["changes"][0]["op"].get<std::string>(), "apply");
+    EXPECT_EQ(three["left"]["changes"][0]["in"].get<std::string>(), "branch");
+    EXPECT_EQ(three["right"]["changes"].size(), 2u);
+    EXPECT_TRUE(three["left"]["path"]["changed"].get<bool>()) << "b's route rests on the bridge";
+    ASSERT_EQ(three["missing_roots"].size(), 1u) << r.outcomes[8].json;
+    EXPECT_EQ(three["missing_roots"][0]["route_on"].get<std::string>(), "b");
+    EXPECT_EQ(three["missing_roots"][0]["root"].get<std::string>(), root);
+    EXPECT_EQ(three["missing_roots"][0]["excluded_on"].get<std::string>(), "c");
+    EXPECT_TRUE(has(r.outcomes[8].json, "MISSING_ROOT: 1 bridge")) << r.outcomes[8].json;
+    // c and d made the same edge exclusion separately: shared, matched by
+    // content; c's family exclusion is its own. No route: no missing roots.
+    const auto cd = confy::Value::parse(r.outcomes[9].json)["result"]["three_way"];
+    std::size_t shared = 0;
+    for (std::size_t i = 0; i < cd["left"]["changes"].size(); ++i)
+        shared += cd["left"]["changes"][i]["shared"].get<bool>();
+    EXPECT_EQ(shared, 1u) << r.outcomes[9].json;
+    ASSERT_EQ(cd["right"]["changes"].size(), 1u);
+    EXPECT_TRUE(cd["right"]["changes"][0]["shared"].get<bool>());
+    EXPECT_TRUE(cd["missing_roots"].is_null());
+    EXPECT_TRUE(cd["right"]["path"].is_null());
+    EXPECT_TRUE(has(r.outcomes[10].json, "\"three_way\":null")) << r.outcomes[10].json;
+    expect_contract(jsons(r));
+    // Against b, whose bridge neither c nor d has: each side lists it as
+    // missing from the branch (in the reference), never shared.
+    r = ok(q, "COMPARE c WITH d against=b", false);
+    const auto vb = confy::Value::parse(last(r).json)["result"]["three_way"];
+    for (const auto* sd : {"left", "right"}) {
+        std::size_t in_reference = 0;
+        for (std::size_t i = 0; i < vb[sd]["changes"].size(); ++i)
+            if (vb[sd]["changes"][i]["in"].get<std::string>() == "reference") {
+                ++in_reference;
+                EXPECT_EQ(vb[sd]["changes"][i]["op"].get<std::string>(), "apply");
+                EXPECT_FALSE(vb[sd]["changes"][i]["shared"].get<bool>());
+            }
+        EXPECT_EQ(in_reference, 1u) << sd << ": " << last(r).json;
+    }
+    EXPECT_EQ(last(q.run("COMPARE b WITH c against=b", false)).status, "ERROR");
+    EXPECT_EQ(last(q.run("COMPARE b WITH c against=nope", false)).status, "ERROR");
+}
