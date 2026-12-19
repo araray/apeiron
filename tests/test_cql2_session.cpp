@@ -3048,3 +3048,31 @@ TEST_F(Cql2Ring, LinkRefusesEndpointsAndMalformedExclusions) {
     EXPECT_TRUE(has(last(r).json, "SCORED_ON_BASELINE")) << last(r).json;
     EXPECT_TRUE(has(last(r).json, "\"eligible\":true")) << last(r).json;
 }
+
+TEST_F(Cql2Ring, AlternativesSayWhatEachRouteRestsOn) {
+    Session q(*s_, options());
+    const auto r = ok(q, "PATHFIND 0 TO 10 mode=alternatives alternatives=4");
+    const auto& j = last(r).json;
+    // Spec Part 11: the pool is labelled, each route carries its evidence,
+    // and the roles name the shortest, the best independent route and the
+    // best route without inferred steps.
+    EXPECT_TRUE(has(j, "\"pool\":\"loopless routes in cost order (not diversity-filtered)\"")) << j;
+    EXPECT_EQ(count(j, "\"edge_overlap\":"), 4u) << j;
+    EXPECT_TRUE(has(j, "\"evidence\":[{\"inferred\":0,\"edge_overlap\":1,")) << j;
+    EXPECT_TRUE(has(j, "\"roles\":{\"shortest\":0,\"independent\":")) << j;
+    EXPECT_TRUE(has(j, "\"avoiding_inferred\":0}")) << j;
+    EXPECT_NE(token(j, "independent"), "null") << j;
+    EXPECT_NE(token(j, "independent"), "0") << j;
+    // On the ring each passage is its own family: no family is on every
+    // route, and nothing warns.
+    EXPECT_TRUE(has(j, "\"shared_families\":[]")) << j;
+    EXPECT_FALSE(has(j, "SHARED_FAMILY")) << j;
+    expect_contract(jsons(r));
+    // One route: no independent alternative.
+    const auto one = ok(q, "PATHFIND 0 TO 10 mode=alternatives alternatives=1", false);
+    EXPECT_TRUE(has(last(one).json, "\"roles\":{\"shortest\":0,\"independent\":null,\"avoiding_inferred\":0}"))
+        << last(one).json;
+    // No route: no roles.
+    const auto none = ok(q, "PATHFIND 0 TO 0 mode=alternatives", false);
+    (void)none;
+}

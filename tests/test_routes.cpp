@@ -594,3 +594,74 @@ TEST(Routes, OrientedViewsReverseOrSymmetrizeEveryRelationExplicitly) {
     ASSERT_EQ(r.routes.size(), 1u);
     EXPECT_EQ(r.routes[0].nodes, (std::vector<uint32_t>{3, 2, 1, 0}));
 }
+
+namespace {
+systems::Route route_through(std::vector<uint32_t> nodes, double overlap, uint32_t inferred = 0) {
+    systems::Route r;
+    r.nodes = std::move(nodes);
+    r.overlap = overlap;
+    r.inferred = inferred;
+    return r;
+}
+}  // namespace
+
+TEST(RouteEvidence, FamiliesComeFromInternalPassagesAndTheIndependentRouteSharesFewest) {
+    // Rows 10.. are internal; 0 and 9 are the endpoints. Families by row:
+    // 10, 11 -> A; 12 -> B; 13 -> C; 14 has none; the endpoints are Z.
+    const auto family = [](uint32_t n) -> std::optional<std::string> {
+        if (n == 0 || n == 9) return std::string("Z");
+        if (n == 10 || n == 11) return std::string("A");
+        if (n == 12) return std::string("B");
+        if (n == 13) return std::string("C");
+        return std::nullopt;
+    };
+    // Route 1 shares one family (A) but no relation with route 0; route 2
+    // shares none but more relations. Families decide before relations.
+    const std::vector<systems::Route> routes = {
+        route_through({0, 10, 12, 9}, 1.0, 1),
+        route_through({0, 11, 9}, 0.0, 1),
+        route_through({0, 13, 14, 9}, 0.5, 0),
+        route_through({0, 13, 9}, 0.5, 0),
+    };
+    const auto ev = systems::route_evidence(routes, family);
+    ASSERT_EQ(ev.routes.size(), 4u);
+    EXPECT_EQ(ev.routes[0].families, (std::vector<std::string>{"A", "B"}));  // not Z
+    EXPECT_EQ(ev.routes[0].shared_with_shortest, 2u);
+    EXPECT_EQ(ev.routes[1].shared_with_shortest, 1u);
+    EXPECT_EQ(ev.routes[2].families, (std::vector<std::string>{"C"}));
+    EXPECT_EQ(ev.routes[2].unknown, 1u);
+    EXPECT_EQ(ev.routes[0].unknown, 0u);
+    EXPECT_EQ(ev.independent, std::optional<std::size_t>(2));  // ties with 3 keep cost order
+    EXPECT_EQ(ev.avoiding_inferred, std::optional<std::size_t>(2));
+    EXPECT_TRUE(ev.shared_families.empty());
+}
+
+TEST(RouteEvidence, EqualFamilySharingFallsBackToEdgeOverlap) {
+    const auto family = [](uint32_t n) -> std::optional<std::string> { return "F" + std::to_string(n % 2); };
+    const std::vector<systems::Route> routes = {
+        route_through({0, 2, 9}, 1.0),
+        route_through({0, 4, 9}, 0.6),
+        route_through({0, 6, 9}, 0.2),
+        route_through({0, 8, 9}, 0.4),
+    };
+    const auto ev = systems::route_evidence(routes, family);
+    EXPECT_EQ(ev.independent, std::optional<std::size_t>(2));
+    // Every route rests on F0: it is the bottleneck.
+    EXPECT_EQ(ev.shared_families, (std::vector<std::string>{"F0"}));
+    EXPECT_EQ(ev.avoiding_inferred, std::optional<std::size_t>(0));
+}
+
+TEST(RouteEvidence, OneRouteHasNoIndependentAlternativeAndNoneHaveNoRoles) {
+    const auto family = [](uint32_t) -> std::optional<std::string> { return std::string("F"); };
+    auto ev = systems::route_evidence({route_through({0, 5, 9}, 1.0, 2)}, family);
+    EXPECT_FALSE(ev.independent);
+    EXPECT_FALSE(ev.avoiding_inferred);
+    EXPECT_EQ(ev.shared_families, (std::vector<std::string>{"F"}));
+    ev = systems::route_evidence({}, family);
+    EXPECT_TRUE(ev.routes.empty());
+    EXPECT_TRUE(ev.shared_families.empty());
+    // A single edge has no internal passages, so no families at all.
+    ev = systems::route_evidence({route_through({0, 9}, 1.0)}, family);
+    EXPECT_TRUE(ev.routes[0].families.empty());
+    EXPECT_EQ(ev.routes[0].unknown, 0u);
+}
