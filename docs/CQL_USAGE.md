@@ -242,6 +242,15 @@ A non-finite weight is always refused.
 - A community is `unstable` when its `jaccard_mean` falls below `stability_threshold` (default 0.5). Any unstable community adds the warning `UNSTABLE_COMMUNITIES`.
 - The reported partition is always the one at `seed`.
 
+`split=components` also reports `split`: every community cut into its connected parts (spec Part 13), with modularity recomputed on the same projection and signed policy.
+
+- `count`: the communities after the split.
+- `split`: how many communities were cut.
+- `modularity`: the recomputed modularity.
+- `memberships`: the new labels, numbered by community and then by smallest member.
+
+The unmodified partition, with its `disconnected` count, stays in the result for comparison. A relation joins its ends in either direction, both for this split and for `disconnected`, as in the symmetric projection Louvain reads.
+
 - Within a layer, parallel evidence on a pair (its two directions, visible or suppressed) aggregates by maximum weight.
 - Across the selected layers, a pair weighs Σ c·w / Σ c. The denominator is fixed over every selected coefficient, so a layer the pair lacks counts zero, not a renormalisation.
 - The composed relation takes the type and length of its winning witness: the layer with the largest contribution, ties going to the higher precedence.
