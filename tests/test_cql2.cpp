@@ -481,7 +481,7 @@ TEST(Cql2, HelpTopicsAndTheRegistryAgree) {
     std::set<std::string> keywords;
     for (std::size_t i = 0; i < j["statements"].size(); ++i)
         keywords.insert(j["statements"][i]["keyword"].get<std::string>());
-    EXPECT_EQ(keywords, (std::set<std::string>{"SEARCH", "NEAREST", "EXPLORE", "PATHFIND", "PREDICT", "HOMOLOGY",
+    EXPECT_EQ(keywords, (std::set<std::string>{"SEARCH", "NEAREST", "EXPLORE", "PATHFIND", "LINK", "PREDICT", "HOMOLOGY",
                                                "COMMUNITY", "MAPPER", "CONSISTENCY", "STATS", "HELP", "SELECT", "PACKET", "RERANK",
                                                "EXPLAIN", "FORK", "USE", "DISCARD", "APPLY", "EXCLUDE", "COMPARE",
                                                "SAVE", "RESTORE", "UNDO", "REDO"}));

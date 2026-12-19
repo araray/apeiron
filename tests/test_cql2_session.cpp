@@ -2980,3 +2980,71 @@ TEST_F(Cql2Ring, PredictStatesItsTargetUniverseProjectionAndWork) {
     EXPECT_TRUE(has(last(rr).json, "\"population\":\"the pairs of proposal result top\"")) << last(rr).json;
     EXPECT_TRUE(has(last(rr).json, "\"universe\":\"rerank\"")) << last(rr).json;
 }
+
+TEST_F(Cql2Ring, LinkExplainsAPairAndRecomputesWithoutAWitness) {
+    Session q(*s_, options());
+    // On the ring, 0 and 2 meet only through row 1.
+    auto r = ok(q, "LINK 0 TO 2 AS one");
+    const std::string j = last(r).json;
+    EXPECT_TRUE(has(j, "\"kind\":\"link\"")) << j;
+    EXPECT_TRUE(has(j, "\"method\":\"ch3_l2_v1\"")) << j;
+    EXPECT_TRUE(has(j, "\"adjacent\":false")) << j;
+    EXPECT_TRUE(has(j, "\"eligible\":true")) << j;
+    EXPECT_EQ(count(j, "\"d_internal\":"), 1u) << j;
+    EXPECT_TRUE(has(j, "\"excluded\":{\"passages\":[],\"relations\":[]},\"baseline\":null,\"decision_changed\":null"))
+        << j;
+    const std::string score = token(j, "score");
+    EXPECT_NE(score, "0") << j;
+    // Under L2 the single internal passage carries the whole score.
+    EXPECT_TRUE(has(j, "],\"contribution\":" + score + "}")) << j;
+    // A witness can be named by its passage key as well as its row.
+    const std::string witness = token(j, "passage_id");
+    ASSERT_EQ(witness.rfind("\"passage:", 0), 0u) << witness;
+    auto byKey = ok(q, "LINK 0 TO 2 exclude=" + witness, false);
+    EXPECT_TRUE(has(last(byKey).json, "\"decision_changed\":true")) << last(byKey).json;
+    // LNK-03: without its only witness the pair has no score, and the
+    // record says the decision changed against the baseline.
+    r = ok(q, "LINK 0 TO 2 exclude=\"1\"", false);
+    const std::string e = last(r).json;
+    EXPECT_TRUE(has(e, "\"score\":0,")) << e;
+    EXPECT_TRUE(has(e, "\"eligible\":false")) << e;
+    EXPECT_TRUE(has(e, "\"baseline\":{\"score\":" + score + ",\"eligible\":true},\"decision_changed\":true")) << e;
+    EXPECT_EQ(count(e, "\"d_internal\":"), 0u) << e;
+    // Leaving out one relation of the path does the same.
+    r = ok(q, "LINK 0 TO 2 exclude_edges=\"1-2\"", false);
+    EXPECT_TRUE(has(last(r).json, "\"decision_changed\":true")) << last(r).json;
+    EXPECT_EQ(count(last(r).json, "\"relations\":[[\"passage:"), 1u) << last(r).json;
+    // An exclusion off every path changes nothing.
+    r = ok(q, "LINK 0 TO 2 exclude=\"10\"", false);
+    EXPECT_TRUE(has(last(r).json, "\"score\":" + score + ",")) << last(r).json;
+    EXPECT_TRUE(has(last(r).json, "\"decision_changed\":false")) << last(r).json;
+    // A threshold above the score keeps the explanation but not the pair.
+    r = ok(q, "LINK 0 TO 2 threshold=1000", false);
+    EXPECT_TRUE(has(last(r).json, "\"eligible\":false")) << last(r).json;
+    // L3: 0 and 3 are joined by four three-step paths.
+    r = ok(q, "LINK 0 TO 3 method=ch3_l3_v1", false);
+    EXPECT_EQ(count(last(r).json, "\"contribution\":"), 4u) << last(r).json;
+    // A linked pair is explained but is not a candidate.
+    r = ok(q, "LINK 0 TO 1", false);
+    EXPECT_TRUE(has(last(r).json, "\"adjacent\":true")) << last(r).json;
+    EXPECT_TRUE(has(last(r).json, "\"eligible\":false")) << last(r).json;
+    // Even with three-step paths (0-5-6-1): a linked pair scores nothing.
+    r = ok(q, "LINK 0 TO 1 method=ch3_l3_v1", false);
+    EXPECT_TRUE(has(last(r).json, "\"adjacent\":true,\"score\":0,")) << last(r).json;
+    EXPECT_TRUE(has(last(r).json, "\"eligible\":false")) << last(r).json;
+    expect_contract(jsons(r));
+}
+
+TEST_F(Cql2Ring, LinkRefusesEndpointsAndMalformedExclusions) {
+    Session q(*s_, options());
+    for (const auto* bad : {"LINK 0 TO 0", "LINK 0 TO 2 exclude=\"2\"", "LINK 0 TO 2 exclude=\"99\"",
+                            "LINK 0 TO 2 exclude_edges=\"1\"", "LINK 0 TO 2 method=nope"}) {
+        const auto r = q.run(bad, false);
+        EXPECT_EQ(last(r).status, "ERROR") << bad << ": " << last(r).json;
+    }
+    EXPECT_TRUE(has(last(q.run("LINK 0 TO 2 exclude=\"2\"", false)).json, "cannot exclude an endpoint"));
+    // A branch's own edits do not change the score; the record says so.
+    const auto r = ok(q, "FORK f FROM base; USE f; EXCLUDE PASSAGE \"1\"; LINK 0 TO 2");
+    EXPECT_TRUE(has(last(r).json, "SCORED_ON_BASELINE")) << last(r).json;
+    EXPECT_TRUE(has(last(r).json, "\"eligible\":true")) << last(r).json;
+}
