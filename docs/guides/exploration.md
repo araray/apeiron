@@ -133,7 +133,7 @@ From the command pane, `:export [path]` writes the session graph — CSV to `<ar
 
 ## Background prediction
 
-`aprn tui -f FILE --automata` runs periodic scans using the [automata settings](../reference/configuration.md#analysis-and-display). While the dashboard is up, no worker thread runs: the redraw tick at `[tui].refresh_rate_ms` also fires the runner at `[automata].scan_interval_ms`, so scans and typed commands take turns on one thread. Fresh proposals flash on the map and fade over the next few ticks. With `auto_insert=true` a scan writes to the live graph. Keep this experimental mode separate from manual mutation, including `PREDICT` and `PATHFIND`. For reproducible analysis, omit `--automata` and submit one bounded prediction at a time.
+`aprn tui -f FILE --automata` runs periodic scans using the [automata settings](../reference/configuration.md#analysis-and-display). While the dashboard is up, no worker thread runs: the redraw tick at `[tui].refresh_rate_ms` also fires the runner at `[automata].scan_interval_ms`, so scans and typed commands take turns on one thread. Fresh proposals flash on the map and fade over the next few ticks. By default a scan only proposes. A scan of an unchanged graph abstains: the last result stands, and the wait doubles, up to eight intervals, until the graph changes (spec Part 10). `auto_insert=true` is a compatibility setting, warned at start, under which a scan writes to the live graph. Keep this experimental mode separate from manual mutation, including `PREDICT` and `PATHFIND`. For reproducible analysis, omit `--automata` and submit one bounded prediction at a time.
 
 ## Export a view
 

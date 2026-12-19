@@ -72,7 +72,7 @@ An attached HNSW index uses the persisted header. Rebuild into a fresh arena to 
 | `community.seed` | 0 | Node visit order seed |
 | `automata.ch_threshold` | 0.3 | Background `legacy_cn_v1` score cutoff with `tui --automata` (the CQL `PREDICT` default is 0.1) |
 | `automata.scan_interval_ms` | 1000 | Background scan interval in milliseconds |
-| `automata.auto_insert` | true | Insert proposals in the session graph |
+| `automata.auto_insert` | false | Proposals only (spec EVO-03). `true` is a compatibility setting that inserts proposals in the session graph and warns at start. |
 | `query.snippet_max_len` | 120 | `SEARCH` byte budget including ellipsis. Values below 3 skip truncation. |
 | `query.homology_sample_cap` | 500 | Maximum automatic sample. A positive explicit `sample` uses its own clamp. |
 | `query.graph_rerank_weight` | 0.15 | Bonus strength for index-backed `NEAREST`. Use 0 to disable. |
