@@ -11,13 +11,11 @@ Names are cited as follows:
 - `rust:file::name` is a Rust test in `bindings/rust/tests/`;
 - `ctest:name` is a ctest registered in `CMakeLists.txt`.
 
-There are 92 clauses. 87 are covered, 8 of them with a stated limit; 5 are open gaps. A gap may still cite the nearest tests.
+There are 92 clauses. 89 are covered, 9 of them with a stated limit; 3 are open gaps. A gap may still cite the nearest tests.
 
 ## Open gaps
 
-- **T14**, Partial store: No test names or distinguishes a partial store state; the nearest is a header whose used-bytes overstates the records, which is treated as invalid (withheld), not as partial.
-- **T16**, Validate source spans: The 6+6 comparison checks ids, texts, vectors and HNSW hits only; no test compares lineage source spans between the single batch and the split append.
-- **T16**, Validate generation: No test checks the generation (or receipt/run record) after a 6+6 append against the single-batch result.
+- **T14**, Partial store: The current format has no partial state: a save writes records before it flips the counters, so an interrupted save leaves the previous store, and a store whose records fail verification is withheld and reported as invalid ("N of M records invalid"). STO-04 places presence and validity in an upgraded descriptor, not yet specified; until then "partial" cannot be told apart from "invalid".
 - **T18**, Exercise owner queue, UI, IPC capture, callback and cancellation concurrently: The race test runs the owner lane, a UI thread, IPC commands and heartbeat captures together, but cancellation is exercised only in separate tests, so no single run combines cancellation with the concurrent traffic.
 - **T22**, Minimal and optional builds: No test builds or runs minimal versus optional build profiles; BuildInfo only describes the one build under test.
 
@@ -278,7 +276,7 @@ Contracts: STO-04, GRA-04.
   - `StoreStatesTest.NoteOnCommittedEmptyKeepsItEmpty`
 - **Partial store**
   - `Corruptions/WithheldStoreTest.ViewIsWithheldAndNoWriterOverwritesTheStore/InconsistentHeader`
-  - Gap: No test names or distinguishes a partial store state; the nearest is a header whose used-bytes overstates the records, which is treated as invalid (withheld), not as partial.
+  - Gap: The current format has no partial state: a save writes records before it flips the counters, so an interrupted save leaves the previous store, and a store whose records fail verification is withheld and reported as invalid ("N of M records invalid"). STO-04 places presence and validity in an upgraded descriptor, not yet specified; until then "partial" cannot be told apart from "invalid".
 - **Invalid store**
   - `Corruptions/WithheldStoreTest.ViewIsWithheldAndNoWriterOverwritesTheStore/NonFiniteWeight`
   - `Corruptions/WithheldStoreTest.VerificationIsTracedAsWithheld/UnknownType`
@@ -325,9 +323,10 @@ Contracts: ING-04, STO-01.
   - `AppendGate.SixPlusSixMatchesOneBatchOfTwelve`
   - `AppendGate.TailDeletionsInAnyOrderStillAppendContiguously`
 - **Validate source spans**
-  - Gap: The 6+6 comparison checks ids, texts, vectors and HNSW hits only; no test compares lineage source spans between the single batch and the split append.
+  - `AppendGate.SixPlusSixRecordsTheSameSpansAndTwoGenerations`
 - **Validate generation**
-  - Gap: No test checks the generation (or receipt/run record) after a 6+6 append against the single-batch result.
+  - `AppendGate.SixPlusSixRecordsTheSameSpansAndTwoGenerations`
+  - Limit: Generation here is the superblock epoch and the lineage run: STO-03's objects, generations and CURRENT layout is not implemented.
 - **Validate policy**
   - `RepresentationProfile.AppendUnderAnotherEncoderIsRefusedBeforeAnyWrite`
   - `AppendGate.IngestIntoAGappedArenaWritesNothing`
