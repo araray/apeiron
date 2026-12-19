@@ -2877,3 +2877,46 @@ TEST_F(Cql2Ring, ConsistencyReportsItsBaseSpaceNormalizationAndEachMetadataField
     EXPECT_TRUE(has(k, "{\"field\":\"label\",\"rows\":12,\"coverage\":0.9230769230769231,")) << k;
     EXPECT_TRUE(has(k, "\"cardinality\":2,")) << k;
 }
+
+TEST_F(Cql2Ring, ConsistencyUnitsComparesQuantitiesInTheirCanonicalUnit) {
+    Session q(*s_, options());
+    EXPECT_EQ(last(q.run("CONSISTENCY mode=units", false)).code, "REQUIRED");
+    EXPECT_EQ(last(q.run("CONSISTENCY mode=units field=t", false)).code, "UNAVAILABLE") << "no metadata";
+    // Every row 3 s, as "3000 ms", "3 s" or a number with its unit; row 0
+    // says 5 s, row 18 cannot be read, row 19 is a length.
+    s_->executor_context().get_metadata = [](uint32_t n) -> std::string {
+        if (n == 0) return R"({"t":"5 s"})";
+        if (n == 18) return R"({"t":"fast"})";
+        if (n == 19) return R"({"t":"3 m"})";
+        if (n % 3 == 0) return R"({"t":3000,"t_unit":"ms"})";
+        return n % 2 ? R"({"t":"3000 ms"})" : R"({"t":"3 s"})";
+    };
+    const auto r = ok(q, "CONSISTENCY mode=units field=t");
+    const auto& j = last(r).json;
+    EXPECT_TRUE(has(j, "\"units\":\"absolute difference in the canonical unit\"")) << j;
+    EXPECT_TRUE(has(j, "\"threshold\":0,")) << j;
+    EXPECT_TRUE(has(j, "\"relations\":33,")) << j;
+    EXPECT_TRUE(has(j, "\"inconsistent_relations\":3,")) << j;
+    EXPECT_TRUE(has(j, "\"max\":2,")) << j;
+    EXPECT_TRUE(has(j, "\"evaluated_relations\":33,\"excluded_relations\":7,")) << j;
+    EXPECT_TRUE(has(j, "\"quantity\":{\"field\":\"t\",\"dimension\":\"mixed\",\"canonical_unit\":null,\"rows\":19,"
+                       "\"unparsed\":1,\"compared\":33,\"incomparable\":3}")) << j;
+    EXPECT_TRUE(has(j, "INCOMPARABLE_UNITS: 3 relation(s)")) << j;
+    EXPECT_EQ(count(j.substr(j.find("\"flagged\":["), j.find(']', j.find("\"flagged\":[")) - j.find("\"flagged\":[")),
+                    "passage:"),
+              4u)
+        << "row 0 and its three time neighbours" << j;
+    expect_contract(jsons(r));
+    // Within 2 s everything agrees; dropping the length row leaves one dimension.
+    const auto loose = ok(q, "FORK cut FROM base; USE cut; EXCLUDE PASSAGE \"19\"; "
+                             "CONSISTENCY mode=units field=t threshold=2");
+    const auto& k = last(loose).json;
+    EXPECT_TRUE(has(k, "\"inconsistent_relations\":0,")) << k;
+    EXPECT_TRUE(has(k, "\"units\":\"absolute difference in s\"")) << k;
+    EXPECT_TRUE(has(k, "\"dimension\":\"time\",\"canonical_unit\":\"s\",\"rows\":18,")) << k;
+    // Other modes report no quantity.
+    EXPECT_TRUE(has(last(ok(q, "CONSISTENCY")).json, "\"quantity\":null")) << "identity";
+    // A unit that is not a string cannot be read.
+    s_->executor_context().get_metadata = [](uint32_t) -> std::string { return R"({"t":3,"t_unit":1})"; };
+    EXPECT_TRUE(has(last(ok(q, "USE base; CONSISTENCY mode=units field=t")).json, "\"rows\":0,\"unparsed\":20,"));
+}
