@@ -606,6 +606,20 @@ python3 scripts/check_result.py out.jsonl
     - the best `independent` route, which shares the fewest families with the shortest, then the fewest relations;
     - the first route `avoiding_inferred` steps.
   - `shared_families` are the families every route needs. When there is one, the alternatives do not escape it, and the warning `SHARED_FAMILY` says so. Excluding that family is the decisive experiment.
+- `STATS scope=graph` adds `monitors` (spec Part 10, "Monitors and interventions"), which is null under the default scope. `current` measures the visible graph:
+  - its rows and distinct relations (loops excluded);
+  - `density`;
+  - `isolates` and `components`;
+  - `degree_gini` and `degree_entropy` (bits);
+  - `cross_family_share`: of the relations whose two ends both have a source family, the share joining different families;
+  - `nonfinite`: half-edges with a weight, length or conductivity that is not finite.
+
+  On a branch, `base` measures the base graph the same way. `signals` lists what the table names, each also as a `MONITOR` warning marked as a hypothesis to evaluate:
+  - `redundant_shortcuts`: denser than the base with a lower cross-family share;
+  - `fragmentation`: more isolates than the base;
+  - `same_origin`: under half of the known relations cross families.
+
+  A non-finite value is the hard invariant `nonfinite_weights`, warned as `INVARIANT`.
 - `PREDICT` scores candidate links and returns a report, never recorded. On a branch with operations it still scores the base evidence and says so (`SCORED_ON_BASELINE`).
 - `LINK a TO b` is the complete record behind one pair's score (spec LNK-03), as `link`. It reads the same projection as `PREDICT`, and lists:
   - each internal passage with its degree, `d_internal`, `d_external` and the external neighbours (under the L2 methods, also its contribution);
