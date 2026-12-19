@@ -2725,3 +2725,29 @@ TEST_F(Cql2Ring, CommunitySplitReportsComponentsBesideTheUnmodifiedPartition) {
     expect_contract(jsons(r));
     expect_contract(jsons(cut));
 }
+
+TEST_F(Cql2Ring, ConsistencyEvaluatesEveryRelationOnceAndScoresNodesByWeightedRms) {
+    // A one-way relation from a higher row to a lower one joins the ring's
+    // 40 symmetric relations: it is evaluated, once.
+    s_->graph().add_directed_edge(12, 3, 1.0f, 1.0f, core::EdgeType::Manual);
+    Session q(*s_, options());
+    const auto r = ok(q, "CONSISTENCY");
+    const auto& j = r.outcomes[0].json;
+    EXPECT_TRUE(has(j, "\"evaluated_relations\":41,\"excluded_relations\":0,")) << j;
+    EXPECT_TRUE(has(j, "\"node_scores\":{\"score\":\"weighted_rms\",\"scored\":20,\"unscored\":0,\"highest\":[{\"passage_id\":"))
+        << j;
+    EXPECT_EQ(count(j.substr(j.find("\"highest\":[")), "\"rms\":"), 10u) << j;
+    double last = 1e300;
+    for (auto at = j.find("\"rms\":"); at != std::string::npos; at = j.find("\"rms\":", at + 1)) {
+        const double v = std::stod(j.substr(at + 6));
+        EXPECT_LE(v, last) << "highest first: " << j;
+        last = v;
+    }
+    expect_contract(jsons(r));
+    // Passage 0's four neighbours (1, 19, 5, 15) are excluded: it stays
+    // visible without a valid weight (unscored); the excluded are not counted.
+    const auto e = ok(q, "FORK cut FROM base; USE cut; EXCLUDE PASSAGE \"1\"; EXCLUDE PASSAGE \"19\"; "
+                         "EXCLUDE PASSAGE \"5\"; EXCLUDE PASSAGE \"15\"; CONSISTENCY");
+    const auto& k = e.outcomes.back().json;
+    EXPECT_TRUE(has(k, "\"scored\":15,\"unscored\":1,")) << k;
+}

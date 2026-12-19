@@ -1618,3 +1618,88 @@ TEST(SheafConsistency, TrivialInputsRecordNothing) {
         tg.make_vec_accessor(), tg.make_nbr_accessor(), 4, 0, cfg, {}, &log);
     EXPECT_TRUE(log.events().empty());
 }
+
+// Spec Part 13: every relation is evaluated once whichever way it points
+// ("Swapping orientation flips residual sign but preserves energy"); the
+// per-node score is the weighted RMS, the unweighted mean kept apart.
+TEST(SheafConsistency, OneWayRelationsCountOnceAndNodesScoreByWeightedRms) {
+    // 1 → 0 one way (weight 2) used to be skipped: neither end saw it as
+    // its own lower relation. 1 → 2 weighs 1, 2 → 1 weighs 3: the larger
+    // counts. 2 → 3 reaches a node without a vector: excluded.
+    Graph g(4);
+    g.add_directed_edge(1, 0, 2.0f, 1.0f, EdgeType::Original);
+    g.add_directed_edge(1, 2, 3.0f, 1.0f, EdgeType::Original);
+    g.add_directed_edge(2, 1, 1.0f, 1.0f, EdgeType::Original);
+    g.add_directed_edge(2, 3, 1.0f, 1.0f, EdgeType::Original);
+    g.add_directed_edge(3, 0, 1.0f, 1.0f, EdgeType::Original);  // from a row without a vector
+    g.add_directed_edge(2, 2, 9.0f, 1.0f, EdgeType::Original);  // a loop compares nothing
+    const std::vector<std::vector<float>> v{{0.0f}, {1.0f}, {3.0f}};
+    const VectorAccessor vec = [&](uint32_t n) -> const float* { return n < v.size() ? v[n].data() : nullptr; };
+    const auto r = compute_consistency(vec, graph_nbr_accessor(&g), 4, 1, SheafConfig{});
+    EXPECT_EQ(r.evaluated_relations, 2u);
+    EXPECT_EQ(r.total_edges, 2u);
+    EXPECT_EQ(r.excluded_relations, 2u);
+    const auto at = [&](uint32_t id) {
+        for (const auto& nc : r.node_scores)
+            if (nc.node_id == id) return nc;
+        ADD_FAILURE() << "no score for " << id;
+        return NodeConsistency{};
+    };
+    // (0,1): residual 1, weight 2; (1,2): residual 2, weight 3.
+    EXPECT_FLOAT_EQ(at(0).rms, 1.0f);
+    EXPECT_FLOAT_EQ(at(1).rms, std::sqrt((2.0f * 1.0f + 3.0f * 4.0f) / 5.0f));
+    EXPECT_FLOAT_EQ(at(1).score, 1.5f) << "the legacy unweighted mean";
+    EXPECT_DOUBLE_EQ(at(1).valid_weight, 5.0);
+    EXPECT_FLOAT_EQ(at(2).rms, 2.0f);
+    EXPECT_TRUE(std::isnan(at(3).rms)) << "no evaluated relation: null";
+    // Reversing every relation changes nothing.
+    Graph rev(4);
+    rev.add_directed_edge(0, 1, 2.0f, 1.0f, EdgeType::Original);
+    rev.add_directed_edge(2, 1, 3.0f, 1.0f, EdgeType::Original);
+    rev.add_directed_edge(1, 2, 1.0f, 1.0f, EdgeType::Original);
+    rev.add_directed_edge(3, 2, 1.0f, 1.0f, EdgeType::Original);
+    rev.add_directed_edge(0, 3, 1.0f, 1.0f, EdgeType::Original);
+    const auto q = compute_consistency(vec, graph_nbr_accessor(&rev), 4, 1, SheafConfig{});
+    EXPECT_EQ(q.evaluated_relations, 2u);
+    EXPECT_EQ(q.excluded_relations, 2u);
+    EXPECT_FLOAT_EQ(q.mean_delta, r.mean_delta);
+    EXPECT_EQ(q.h1_dimension, r.h1_dimension);
+    // A zero or negative weight evaluates the relation but adds no weight.
+    Graph z(2);
+    z.add_directed_edge(1, 0, -1.0f, 1.0f, EdgeType::Original);
+    const auto zr = compute_consistency(vec, graph_nbr_accessor(&z), 2, 1, SheafConfig{});
+    EXPECT_EQ(zr.evaluated_relations, 1u);
+    EXPECT_TRUE(std::isnan(zr.node_scores[0].rms));
+    // Beside a positive relation a negative one weighs nothing: node 1's
+    // RMS is that of (1,2) alone.
+    Graph m(3);
+    m.add_directed_edge(1, 0, -4.0f, 1.0f, EdgeType::Original);
+    m.add_directed_edge(1, 2, 1.0f, 1.0f, EdgeType::Original);
+    const auto mr = compute_consistency(vec, graph_nbr_accessor(&m), 3, 1, SheafConfig{});
+    EXPECT_FLOAT_EQ(mr.node_scores[1].rms, 2.0f);
+    EXPECT_DOUBLE_EQ(mr.node_scores[1].valid_weight, 1.0);
+    // Sampling leaves a row inactive: its relations are excluded.
+    SheafConfig sampled;
+    sampled.sample = 2;  // rows 0 and 2 of 4
+    const auto sr = compute_consistency(vec, graph_nbr_accessor(&g), 4, 1, sampled);
+    EXPECT_EQ(sr.evaluated_relations, 0u);
+    EXPECT_EQ(sr.excluded_relations, 2u) << "2 -> 1 and 2 -> 3 reach inactive rows";
+    // The lower end without a vector excludes the relation too.
+    const VectorAccessor no_zero = [&](uint32_t n) -> const float* { return n > 0 && n < v.size() ? v[n].data() : nullptr; };
+    Graph lo(3);
+    lo.add_directed_edge(2, 0, 1.0f, 1.0f, EdgeType::Original);
+    lo.add_directed_edge(1, 2, 1.0f, 1.0f, EdgeType::Original);
+    const auto lr = compute_consistency(no_zero, graph_nbr_accessor(&lo), 3, 1, SheafConfig{});
+    EXPECT_EQ(lr.evaluated_relations, 1u);
+    EXPECT_EQ(lr.excluded_relations, 1u);
+}
+
+TEST(SheafMetadata, AOneWayRelationIsComparedOnce) {
+    Graph g(2);
+    g.add_directed_edge(1, 0, 1.0f, 1.0f, EdgeType::Original);
+    const std::vector<std::string> blobs{R"({"author":"A"})", R"({"author":"B"})"};
+    const auto r = compute_consistency(null_vec_accessor(), graph_nbr_accessor(&g), 2, 0, metadata_config(),
+                                       blob_accessor(&blobs));
+    EXPECT_EQ(r.total_edges, 1u) << "the relation from the higher row is compared";
+    EXPECT_EQ(r.inconsistent_edges, 1u);
+}
