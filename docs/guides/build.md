@@ -85,6 +85,18 @@ python3 -m pytest -q bindings/python/tests
 cargo test --locked --manifest-path bindings/rust/Cargo.toml
 ```
 
+### Hostile CQL input
+
+`Cql2Fuzz.*` mutates every golden request (contracts/golden/fieldnotes.cql) with seeded deletions, insertions of tokens and broken UTF-8, byte changes, duplications, truncations and splices, and adds hand-made extremes: deep nesting, oversized statements, scripts past the statement limit, a NUL byte, a BOM, an encoded surrogate. Each input checks within a second, without throwing, to a checked script or one diagnostic with a documented code and stage and a span inside the text. A script that checks must normalize to text that checks again to the same statements.
+
+`Cql2Ring.ExecutionUnderSeededOptionValuesGivesTypedRecords` runs every statement kind with option values from their edges (zero, one, the population, above it, the integer extremes, fractions) and validates each record against the result contract.
+
+The suite runs 20,000 mutations with a fixed seed. For a wider local search, set the rounds and the seed:
+
+```sh
+APRN_FUZZ_ROUNDS=1000000 APRN_FUZZ_SEED=7 ./build/apeiron_tests --gtest_filter='Cql2Fuzz.*'
+```
+
 ### Reference barcodes
 
 `HomologyOracle.*` compares the engine's barcodes with reference barcodes from Ripser.py and GUDHI, stored in `tests/data/homology_oracle.json`. The file holds seven point sets: complete Euclidean fixtures (circles, a 3-D cloud, a 120-point line in both orders) and two complexes truncated at a radius.
