@@ -3568,3 +3568,121 @@ TEST_F(Cql2Ring, ExecutionUnderSeededOptionValuesGivesTypedRecords) {
               200u);
     EXPECT_GE(codes.size(), 3u);
 }
+
+TEST_F(Cql2Ring, ADamagedSavedRecordRestoresOrIsRefusedWithATypedError) {
+    // Hardening (spec EXP-02, BRN-03): RESTORE reads a file a person may have
+    // edited or a disk may have damaged. Seeded byte flips, truncations and
+    // JSON edits of a saved record give a typed outcome: the branch is
+    // restored (the record still describes a valid experiment) or the
+    // statement fails with a documented code, never an internal failure.
+    ScratchDir dir;
+    {
+        Session q(*s_, options(dir.path()));
+        ok(q, "FORK b FROM base; USE b; EXCLUDE PASSAGE \"3\"; EXCLUDE EDGE \"5-6\"; SAVE b AS \"b.json\"");
+    }
+    const std::string record = [&] {
+        std::ifstream in(dir.path() / "b.json", std::ios::binary);
+        std::ostringstream body;
+        body << in.rdbuf();
+        return body.str();
+    }();
+    ASSERT_FALSE(record.empty());
+    // Restore checks each rebuilt operation against its recorded digest and
+    // the rebuilt head against the record's: a damaged record that restores
+    // rebuilt the same experiment (its damage was outside what replays).
+    const std::string head = "snapshot:" + confy::Value::parse(record)["head"].get<std::string>();
+    std::mt19937_64 rng(1220);
+    const std::vector<std::string> values = {"null", "0", "-1", "1e400", "\"\"", "[]", "{}", "true",
+                                             "\"sha256:00\"", "18446744073709551616", "\"base\""};
+    std::map<std::string, int> outcomes;
+    Session q(*s_, options(dir.path()));
+    for (int round = 0; round < 60; ++round) {
+        std::string body = record;
+        switch (round % 4) {
+            case 0:  // flip a byte
+                body[rng() % body.size()] ^= static_cast<char>(1 + rng() % 255);
+                break;
+            case 1:  // truncate
+                body.resize(rng() % body.size());
+                break;
+            case 2: {  // replace a JSON value after a key
+                std::size_t at = body.find("\":", rng() % body.size());
+                if (at == std::string::npos) at = body.find("\":");
+                const std::size_t from = at + 2;
+                std::size_t to = from;
+                int depth = 0;
+                bool str = false;
+                for (; to < body.size(); ++to) {
+                    const char c = body[to];
+                    if (str) {
+                        if (c == '\\') ++to;
+                        else if (c == '"') str = false;
+                        continue;
+                    }
+                    if (c == '"') str = true;
+                    else if (c == '{' || c == '[') ++depth;
+                    else if (c == '}' || c == ']') {
+                        if (depth == 0) break;
+                        --depth;
+                    } else if (c == ',' && depth == 0) break;
+                }
+                body.replace(from, to - from, values[rng() % values.size()]);
+                break;
+            }
+            default: {  // duplicate a slice
+                const auto a = rng() % body.size();
+                body.insert(rng() % body.size(), body.substr(a, 1 + rng() % 40));
+                break;
+            }
+        }
+        const std::string file = "d" + std::to_string(round) + ".json";
+        {
+            std::ofstream out(dir.path() / file, std::ios::binary);
+            out << body;
+        }
+        RunReport r;
+        try {
+            r = q.run("RESTORE r" + std::to_string(round) + " FROM \"" + file + "\"", true);
+        } catch (const std::exception& e) {
+            FAIL() << "run threw " << e.what() << " on round " << round;
+        }
+        ASSERT_EQ(r.outcomes.size(), 1u);
+        const auto& o = r.outcomes[0];
+        EXPECT_FALSE(has(o.json, "internal failure")) << "round " << round << ": " << o.json.substr(0, 400);
+        if (o.status == "ERROR") {
+            EXPECT_FALSE(o.code.empty());
+            EXPECT_NE(o.code, "INTERNAL") << o.json.substr(0, 400);
+            ++outcomes[o.code];
+        } else {
+            ++outcomes[o.status];
+            expect_contract({o.json});
+            EXPECT_EQ(field(o.json, "head"), head) << "round " << round;
+            // A restored branch is usable.
+            const auto use = q.run("USE r" + std::to_string(round) + "; STATS; USE base", true);
+            EXPECT_EQ(last(use).status, "OK") << last(use).json.substr(0, 400);
+        }
+    }
+    std::string mix;
+    for (const auto& [k, v] : outcomes) mix += k + "=" + std::to_string(v) + " ";
+    EXPECT_GT(outcomes.size(), 2u) << mix;  // restored, and refused in more than one way
+
+    // Each digest that replay checks, edited alone, is named.
+    const auto edited = [&](const std::string& key, const std::string& name) {
+        std::string body = record;
+        const auto at = body.find("\"" + key + "\":\"");
+        EXPECT_NE(at, std::string::npos) << key;
+        const auto v = at + key.size() + 4;
+        body[v] = body[v] == '0' ? '1' : '0';
+        {
+            std::ofstream out(dir.path() / (name + ".json"), std::ios::binary);
+            out << body;
+        }
+        return q.run("RESTORE " + name + " FROM \"" + name + ".json\"", true);
+    };
+    auto r = edited("head", "edited_head");
+    EXPECT_EQ(last(r).code, "RECORD_MISMATCH") << last(r).json.substr(0, 400);
+    EXPECT_TRUE(has(last(r).json, "the rebuilt head is")) << last(r).json.substr(0, 400);
+    r = edited("digest", "edited_op");
+    EXPECT_EQ(last(r).code, "RECORD_MISMATCH") << last(r).json.substr(0, 400);
+    EXPECT_TRUE(has(last(r).json, "operation 0 rebuilds to digest")) << last(r).json.substr(0, 400);
+}

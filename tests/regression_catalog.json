@@ -205,7 +205,8 @@
           "tests": [
             "Migrate.EveryFailedCheckpointKeepsTheOldFileAndNamesNothing",
             "Migrate.AFileDamagedBetweenWritingAndCheckingFailsAndIsRemoved",
-            "FormatV2Writer.PublishingIsWholeAndNeverReplacesAFile"
+            "FormatV2Writer.PublishingIsWholeAndNeverReplacesAFile",
+            "FormatV2Snapshot.EveryFlippedBitOutsideAlignmentPaddingAndEveryTruncationIsRefused"
           ],
           "gap": null,
           "limit": "The checkpoints are those of the file-level migration (the old file stays byte-identical); the STO-03 objects, generations and CURRENT layout is not implemented."
@@ -419,6 +420,7 @@
             "Cql2Ring.RestoreReopensASavedBranchInAnotherSession",
             "RingBranches.ASavedExperimentReopensInAFreshSessionWithTheSameHeadViewAndWitnesses",
             "Bundle.AReviewBundleHoldsTheWitnessesARecipeAndOnlySharedText",
+            "Cql2Ring.ADamagedSavedRecordRestoresOrIsRefusedWithATypedError",
             "py:test_cql2.py::test_a_terminal_and_a_notebook_reopen_the_same_experiment"
           ],
           "gap": null,

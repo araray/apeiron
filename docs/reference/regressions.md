@@ -114,6 +114,7 @@ Contracts: STO-01, STO-02, STO-03.
   - `Migrate.EveryFailedCheckpointKeepsTheOldFileAndNamesNothing`
   - `Migrate.AFileDamagedBetweenWritingAndCheckingFailsAndIsRemoved`
   - `FormatV2Writer.PublishingIsWholeAndNeverReplacesAFile`
+  - `FormatV2Snapshot.EveryFlippedBitOutsideAlignmentPaddingAndEveryTruncationIsRefused`
   - Limit: The checkpoints are those of the file-level migration (the old file stays byte-identical); the STO-03 objects, generations and CURRENT layout is not implemented.
 
 ## T07
@@ -205,6 +206,7 @@ Contracts: CQL-01, CQL-02, API-01, API-02, EXP-01, EXP-02.
   - `Cql2Ring.RestoreReopensASavedBranchInAnotherSession`
   - `RingBranches.ASavedExperimentReopensInAFreshSessionWithTheSameHeadViewAndWitnesses`
   - `Bundle.AReviewBundleHoldsTheWitnessesARecipeAndOnlySharedText`
+  - `Cql2Ring.ADamagedSavedRecordRestoresOrIsRefusedWithATypedError`
   - `py:test_cql2.py::test_a_terminal_and_a_notebook_reopen_the_same_experiment`
 
 ## T11

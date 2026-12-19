@@ -774,3 +774,74 @@ TEST(FormatV2Snapshot, EqualDistancesRankByRow) {
         if (r % 4 != 0) want.push_back(r);                     // then the tied rest, by row
     EXPECT_EQ(got, want);
 }
+
+TEST(FormatV2Snapshot, EveryFlippedBitOutsideAlignmentPaddingAndEveryTruncationIsRefused) {
+    // Hardening (spec Part 05, STO-02): a written image with any single bit
+    // flipped, or cut at any length, is refused by full verification with an
+    // Error diagnostic, and opening it fails with a message, never a crash.
+    // The one exception is the external alignment padding between sections:
+    // the spec hashes "the exact stored section bytes excluding external
+    // alignment padding" and gives padding no value, so a flip there leaves
+    // the data intact and the file is read as before. The writer pads with
+    // zeros.
+    const auto image = v2::encode(small_snapshot());
+    ASSERT_TRUE(image.has_value()) << image.error();
+    const auto clean = v2::verify(*image, v2::Level::Full);
+    ASSERT_TRUE(clean.ok);
+    std::vector<bool> padding(image->size(), false);
+    for (std::size_t k = 0; k < clean.entries.size(); ++k) {
+        const auto end = clean.entries[k].offset + clean.entries[k].stored_bytes;
+        const auto next = k + 1 < clean.entries.size() ? clean.entries[k + 1].offset : image->size();
+        for (auto b = end; b < next; ++b) padding[b] = true;
+    }
+    std::size_t gap = 0;
+    for (std::size_t b = 0; b < image->size(); ++b)
+        if (padding[b]) {
+            ++gap;
+            EXPECT_EQ((*image)[b], std::byte{0}) << "padding byte " << b;
+        }
+    ASSERT_GT(gap, 0u);  // the fixture has gaps to exercise
+
+    const auto refused = [](const v2::Verification& v) {
+        return !v.ok && v.errors() > 0 && !v.diagnostics.empty() && !v.diagnostics.front().message.empty();
+    };
+    std::vector<std::string> wrong;
+    for (std::size_t at = 0; at < image->size(); ++at)
+        for (int bit = 0; bit < 8; ++bit) {
+            auto damaged = *image;
+            damaged[at] ^= static_cast<std::byte>(1u << bit);
+            const auto v = v2::verify(damaged, v2::Level::Full);
+            if (padding[at] ? !v.ok : !refused(v))
+                wrong.push_back((padding[at] ? "padding byte " : "byte ") + std::to_string(at) + " bit " +
+                                std::to_string(bit));
+            // Opening the same image (sampled: one bit a byte) agrees.
+            if (bit == static_cast<int>(at % 8)) {
+                const auto s = v2::Snapshot::from_image(damaged, v2::Level::Full, "damaged");
+                if (s.has_value() != padding[at]) wrong.push_back("open: byte " + std::to_string(at));
+                else if (!s.has_value() && s.error().empty()) wrong.push_back("no message: byte " + std::to_string(at));
+            }
+        }
+    EXPECT_TRUE(wrong.empty()) << wrong.size() << " of " << image->size() * 8 << " flips misjudged, first "
+                               << (wrong.empty() ? "" : wrong.front());
+
+    // Padding of any value reads the same snapshot.
+    auto filled = *image;
+    for (std::size_t b = 0; b < filled.size(); ++b)
+        if (padding[b]) filled[b] = std::byte{0xff};
+    const auto a = v2::Snapshot::from_image(*image, v2::Level::Full, "clean");
+    const auto f = v2::Snapshot::from_image(filled, v2::Level::Full, "filled");
+    ASSERT_TRUE(a.has_value() && f.has_value());
+    EXPECT_EQ(f->verification().entries.size(), a->verification().entries.size());
+    EXPECT_EQ(f->verification().checked, a->verification().checked);
+
+    for (std::size_t len = 0; len < image->size(); ++len) {
+        const std::vector<std::byte> cut(image->begin(), image->begin() + static_cast<std::ptrdiff_t>(len));
+        EXPECT_TRUE(refused(v2::verify(cut, v2::Level::Lazy))) << "cut at " << len << " of " << image->size();
+        EXPECT_FALSE(v2::Snapshot::from_image(cut, v2::Level::Lazy, "cut").has_value()) << "cut at " << len;
+    }
+    // A byte appended after the sealed length is refused: the header names
+    // the exact length.
+    auto longer = *image;
+    longer.push_back(std::byte{0});
+    EXPECT_TRUE(refused(v2::verify(longer, v2::Level::Lazy)));
+}
