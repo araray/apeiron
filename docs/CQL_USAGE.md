@@ -235,6 +235,13 @@ A non-finite weight is always refused.
 
 `layers="Type:coefficient,..."` runs on a **mixed-layer projection** instead of the precedence view (spec Part 08, "Typed composition"). The relation types are the layers: `Original`, `HNSW`, `Hallucinated`, `Physarum` and `Manual`. A bare name weighs 1.
 
+`seeds=K` (1–64, default 1) also runs Louvain at seeds seed+1 … seed+K−1 and reports `stability` (spec Part 13, STR-01). Memberships are compared over the visible rows; numeric labels are never compared.
+
+- `ari` and `nmi`: the adjusted Rand index and normalized mutual information of each run against the reported one, given as `mean` and `min`.
+- `communities`: for each reported community, its `size`, and its matched overlap with each other run (the Jaccard of its best match) as `jaccard_mean` and `jaccard_min`.
+- A community is `unstable` when its `jaccard_mean` falls below `stability_threshold` (default 0.5). Any unstable community adds the warning `UNSTABLE_COMMUNITIES`.
+- The reported partition is always the one at `seed`.
+
 - Within a layer, parallel evidence on a pair (its two directions, visible or suppressed) aggregates by maximum weight.
 - Across the selected layers, a pair weighs Σ c·w / Σ c. The denominator is fixed over every selected coefficient, so a layer the pair lacks counts zero, not a renormalisation.
 - The composed relation takes the type and length of its winning witness: the layer with the largest contribution, ties going to the higher precedence.
