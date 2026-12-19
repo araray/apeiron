@@ -1137,3 +1137,96 @@ TEST_F(ProposalTest, EveryDecisionIsCountedByItsOutcome) {
     EXPECT_EQ(n("accepted"), 1u);
     core::metrics_reset();
 }
+
+TEST(RetrievalWeight, HalvesPerHalfLifeAndNeverGrowsBeforeTheReference) {
+    EXPECT_DOUBLE_EQ(retrieval_weight(0, 10), 1.0);
+    EXPECT_DOUBLE_EQ(retrieval_weight(10, 10), 0.5);
+    EXPECT_DOUBLE_EQ(retrieval_weight(30, 10), 0.125);
+    EXPECT_DOUBLE_EQ(retrieval_weight(-5, 10), 1.0);  // a time before the validation
+    EXPECT_DOUBLE_EQ(retrieval_weight(1, 0.5), 0.25);
+}
+
+TEST_F(ProposalTest, ARankGrantDecaysFromItsLatestValidation) {
+    std::string id;
+    const auto at = [this](ProposalState st, const char* when, uint8_t grants = 0) {
+        auto t = to(st, "checked");
+        t.now = when;
+        t.grants = grants;
+        return t;
+    };
+    {
+        auto s = open(false);
+        auto rep = propose(*s, ch3());
+        ASSERT_TRUE(rep.has_value());
+        id = about(*rep->set, ent_[0], ent_[1])->id;
+        ASSERT_TRUE(review(*s, id, at(ProposalState::InReview, "2026-01-01T00:00:00Z")).has_value());
+        ASSERT_TRUE(review(*s, id, at(ProposalState::Accepted, "2026-01-02T00:00:00Z", kGrantRank)).has_value());
+        auto store = load_proposals(*s);
+        ASSERT_TRUE(store.has_value());
+        const auto grants = rank_grants(*store, session_incarnations(*s), utc_now());
+        ASSERT_EQ(grants.size(), 1u);
+        EXPECT_EQ(grants[0].validated_at, "2026-01-02T00:00:00Z");
+        // A fresh review resets the reference time; reading it does not.
+        ASSERT_TRUE(review(*s, id, at(ProposalState::Suspended, "2026-02-01T00:00:00Z")).has_value());
+        ASSERT_TRUE(review(*s, id, at(ProposalState::InReview, "2026-02-02T00:00:00Z")).has_value());
+        ASSERT_TRUE(review(*s, id, at(ProposalState::Accepted, "2026-03-01T00:00:00Z", kGrantRank)).has_value());
+        store = load_proposals(*s);
+        ASSERT_TRUE(store.has_value());
+        EXPECT_EQ(rank_grants(*store, session_incarnations(*s), utc_now()).at(0).validated_at,
+                  "2026-03-01T00:00:00Z");
+    }
+    // NEAREST rerank=approved adds bonus × w to a granted row; observed
+    // relations keep their whole bonus. Summing the scores isolates w.
+    const auto total = [this](const std::string& extra) {
+        auto s = open();
+        query::cql2::Session q(*s);
+        const auto r = q.run("NEAREST 0 k=20 rerank=approved" + extra, false);
+        const std::string& j = r.outcomes.back().json;
+        EXPECT_EQ(r.outcomes.back().status, "OK") << j;
+        double sum = 0.0;
+        const std::regex score("\"score\":(-?[0-9.eE+-]+)");
+        for (auto it = std::sregex_iterator(j.begin(), j.end(), score); it != std::sregex_iterator(); ++it)
+            sum += std::stod((*it)[1].str());
+        return sum;
+    };
+    const double full = total("");
+    const double none = total(" half_life=1 as_of=\"2126-03-01T00:00:00Z\"");
+    const double bonus = full - none;
+    ASSERT_GT(bonus, 0.0) << "the grant carried a bonus";
+    EXPECT_NEAR(total(" half_life=10 as_of=\"2026-03-11T00:00:00Z\""), none + bonus / 2, 1e-9);
+    EXPECT_NEAR(total(" half_life=10 as_of=\"2026-03-21T00:00:00Z\""), none + bonus / 4, 1e-9);
+    // Before the validation, or with no half-life, nothing decays.
+    EXPECT_NEAR(total(" half_life=10 as_of=\"2025-01-01T00:00:00Z\""), full, 1e-12);
+    EXPECT_NEAR(total(" as_of=\"2126-03-01T00:00:00Z\""), full, 1e-12);
+    // SEARCH sums the weights as support. Rows 4 and 5 support each other
+    // by an observed relation (weight 1); rows 0 and 1 only by the grant.
+    // Undecayed the four tie and keep the channel order; decayed, the
+    // granted pair falls behind.
+    const auto order = [this](const std::string& extra) {
+        auto s = open();
+        query::cql2::Session q(*s);
+        const auto r = q.run("SEARCH \"0 1 4 5\" mode=lexical k=4 rerank=approved" + extra, true);
+        const std::string& j = r.outcomes.back().json;
+        EXPECT_EQ(r.outcomes.back().status, "OK") << j;
+        // Observed relations are dated by nothing and never warn.
+        EXPECT_EQ(j.find("UNDATED_GRANT"), std::string::npos) << j;
+        std::vector<std::string> keys;
+        const std::regex key("\"passage_id\":\"(passage:[0-9a-f]{64})\"");
+        for (auto it = std::sregex_iterator(j.begin(), j.end(), key); it != std::sregex_iterator(); ++it)
+            keys.push_back((*it)[1].str());
+        return keys;
+    };
+    const auto plain = order("");
+    const auto faded = order(" half_life=1 as_of=\"2126-03-01T00:00:00Z\"");
+    ASSERT_EQ(plain.size(), 4u);
+    EXPECT_NE(plain, faded);
+    EXPECT_EQ(order(" half_life=1 as_of=\"2026-03-01T00:00:00Z\""), plain);  // at its validation
+    // A zone is required; half_life is for rerank=approved only and positive.
+    auto s = open();
+    query::cql2::Session q(*s);
+    for (const auto* bad : {"NEAREST 0 rerank=approved half_life=1 as_of=\"2026-03-01T00:00:00\"",
+                            "NEAREST 0 half_life=1", "NEAREST 0 rerank=approved half_life=0"}) {
+        const auto r = q.run(bad, false);
+        EXPECT_EQ(r.outcomes.back().status, "ERROR") << bad << ": " << r.outcomes.back().json;
+    }
+}

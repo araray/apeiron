@@ -336,7 +336,7 @@ TEST(Cql2, StatementBytesAndTokensAreLimited) {
 TEST(Cql2, OptionsAreClosedAndTyped) {
     const auto d = fails("NEAREST 3 radius=2");
     EXPECT_EQ(d.code, "UNKNOWN_OPTION");
-    EXPECT_EQ(d.expected, "k, ef, rerank");
+    EXPECT_EQ(d.expected, "k, ef, rerank, half_life, as_of");
     EXPECT_EQ(fails("STATS x=1").code, "UNKNOWN_OPTION");
     EXPECT_EQ(fails("UNDO max=1").code, "SYNTAX");  // UNDO takes no options
     EXPECT_EQ(fails("NEAREST -3").code, "TYPE");
