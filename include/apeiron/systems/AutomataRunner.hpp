@@ -60,8 +60,15 @@ struct AutomataRunnerConfig {
     /// CH parameters forwarded to CannistraciHebbSystem.
     CannistraciHebbConfig ch = {};
 
-    /// If true, predicted links are automatically inserted into the graph.
-    bool auto_insert = true;
+    /// If true, predicted links are inserted into the graph. Off by default
+    /// (spec EVO-03: new sessions default to proposals); true is the old
+    /// behaviour, kept for compatibility.
+    bool auto_insert = false;
+
+    /// Longest wait, as a multiple of scan_interval_ms, while scans keep
+    /// finding the graph unchanged (spec Part 10, "skip compute and back
+    /// off"). 1 never backs off.
+    uint32_t max_backoff = 8;
 };
 
 // ---------------------------------------------------------------------------
@@ -72,6 +79,7 @@ struct AutomataSnapshot {
     CannistraciHebbResult result;   ///< Most recent CH result.
     uint64_t              scan_id = 0;  ///< Monotonically increasing scan counter.
     std::chrono::steady_clock::time_point timestamp;
+    uint64_t              revision = 0; ///< Graph revision the result scored
 };
 
 // ---------------------------------------------------------------------------
@@ -125,11 +133,20 @@ public:
     /// Total number of completed scans since construction (atomic read).
     [[nodiscard]] uint64_t scan_count() const noexcept;
 
+    /// Scans abstained from because the graph was unchanged since the last
+    /// completed one: its result stands (spec Part 10, coalescing runner).
+    [[nodiscard]] uint64_t skipped_count() const noexcept;
+
+    /// The current wait between background scans: scan_interval_ms, doubled
+    /// after each abstention up to max_backoff times it, reset by a change.
+    [[nodiscard]] uint32_t current_interval_ms() const noexcept;
+
     // -----------------------------------------------------------------------
     // Callbacks
     // -----------------------------------------------------------------------
 
-    /// Register a callback invoked on the runner thread after each scan.
+    /// Register a callback invoked on the runner thread after each
+    /// completed scan (not after an abstention).
     void set_callback(AutomataScanCallback cb);
 
     // -----------------------------------------------------------------------
@@ -170,6 +187,9 @@ private:
     mutable std::mutex    mu_;
     AutomataSnapshot      snapshot_;
     std::atomic<uint64_t> scan_count_{0};
+    std::atomic<uint64_t> skipped_{0};
+    std::atomic<uint32_t> interval_ms_{0};
+    bool                  scanned_{false};  ///< guarded by mu_
     std::atomic<bool>     running_{false};
     AutomataScanCallback  callback_;
 

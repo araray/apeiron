@@ -133,7 +133,7 @@ confy::Config load_config(const std::string& config_path = {}) {
       {"hnsw", {{"M", 16}, {"ef_construction", 200}, {"ef_search", 50}, {"max_layers", 6},
                {"seed", 42}}},
       {"physarum", {{"iterations", 200}, {"eta", 0.2}}},
-      {"automata", {{"ch_threshold", 0.3}, {"scan_interval_ms", 1000}, {"auto_insert", true}}},
+      {"automata", {{"ch_threshold", 0.3}, {"scan_interval_ms", 1000}, {"auto_insert", false}}},
       {"community", {{"algorithm", "louvain"}, {"max_iterations", 20}, {"convergence_theta", 1e-7}, {"seed", 0}}},
       {"tui", {{"braille_enabled", true}, {"color_mode", "truecolor"}, {"refresh_rate_ms", 16},
                {"command_history_lines", 4}}},
@@ -5531,7 +5531,12 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
           cfg.get<int>("automata.scan_interval_ms", 1000));
       rcfg.ch.threshold = static_cast<float>(
           cfg.get<double>("automata.ch_threshold", 0.3));
-      rcfg.auto_insert = cfg.get<bool>("automata.auto_insert", true);
+      rcfg.auto_insert = cfg.get<bool>("automata.auto_insert", false);
+      // Spec EVO-03: proposals by default; inserting is the old behaviour.
+      if (rcfg.auto_insert)
+        std::cerr << "Warning: automata.auto_insert=true is a compatibility setting: background scans write "
+                     "predicted links into the session graph. New sessions default to proposals "
+                     "(spec EVO-03); remove the setting to keep the graph to its evidence.\n";
       automata = std::make_unique<apeiron::systems::AutomataRunner>(graph, rcfg);
       // §5.5: route background CH mutations into the session's event
       // log so replay shows them alongside executor-driven ones.
