@@ -786,6 +786,16 @@ if(BUILD_TESTING)
     add_test(NAME c_abi_v2_layout COMMAND c_abi_v2_layout)
 endif()
 
+# T22 (spec Part 20): each configured tree checks that it is the profile it
+# was configured as (doctor's build report, the optional artifacts, and a
+# disabled feature refused by name). See scripts/check_build_profile.py.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND AND BUILD_TESTING)
+    add_test(NAME build_profile
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_build_profile.py
+                     ${CMAKE_BINARY_DIR})
+endif()
+
 # ==== Begin Plugins (T2-16) ================================================
 #
 # Example plugins for the drop-in loader (spec v1r1 §Plug-in Mechanisms).

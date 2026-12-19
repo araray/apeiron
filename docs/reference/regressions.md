@@ -11,12 +11,11 @@ Names are cited as follows:
 - `rust:file::name` is a Rust test in `bindings/rust/tests/`;
 - `ctest:name` is a ctest registered in `CMakeLists.txt`.
 
-There are 92 clauses. 90 are covered, 9 of them with a stated limit; 2 are open gaps. A gap may still cite the nearest tests.
+There are 92 clauses. 91 are covered, 10 of them with a stated limit; 1 is an open gap. A gap may still cite the nearest tests.
 
 ## Open gaps
 
 - **T14**, Partial store: The current format has no partial state: a save writes records before it flips the counters, so an interrupted save leaves the previous store, and a store whose records fail verification is withheld and reported as invalid ("N of M records invalid"). STO-04 places presence and validity in an upgraded descriptor, not yet specified; until then "partial" cannot be told apart from "invalid".
-- **T22**, Minimal and optional builds: No test builds or runs minimal versus optional build profiles; BuildInfo only describes the one build under test.
 
 ## T01
 
@@ -454,7 +453,8 @@ Contracts: OPS-02, UX-01.
 
 - **Minimal and optional builds**
   - `BuildInfo.DescribesThisBuild`
-  - Gap: No test builds or runs minimal versus optional build profiles; BuildInfo only describes the one build under test.
+  - `ctest:build_profile`
+  - Limit: Each configured tree checks its own profile (ctest build_profile): the default, minimal (TUI and plugins off) and visualizer builds are checked where those trees are built; other operating systems are not built here
 - **Available SIMD paths**
   - `SimdVec.BackendSupportFollowsTheCpuNotTheSelection`
   - `SimdVec.ForcedBackend_ScalarVsAvx2_Equivalence`

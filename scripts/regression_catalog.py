@@ -47,7 +47,8 @@ def render(cat: dict) -> str:
         "- `ctest:name` is a ctest registered in `CMakeLists.txt`.",
         "",
         f"There are {len(clauses)} clauses. {len(clauses) - len(gaps)} are covered, "
-        f"{len(limits)} of them with a stated limit; {len(gaps)} are open gaps. "
+        f"{len(limits)} of them with a stated limit; "
+        f"{len(gaps)} {'is an open gap' if len(gaps) == 1 else 'are open gaps'}. "
         "A gap may still cite the nearest tests.",
         "",
     ]

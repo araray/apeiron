@@ -1027,10 +1027,11 @@
         {
           "clause": "Minimal and optional builds",
           "tests": [
-            "BuildInfo.DescribesThisBuild"
+            "BuildInfo.DescribesThisBuild",
+            "ctest:build_profile"
           ],
-          "gap": "No test builds or runs minimal versus optional build profiles; BuildInfo only describes the one build under test.",
-          "limit": null
+          "gap": null,
+          "limit": "Each configured tree checks its own profile (ctest build_profile): the default, minimal (TUI and plugins off) and visualizer builds are checked where those trees are built; other operating systems are not built here"
         },
         {
           "clause": "Available SIMD paths",
