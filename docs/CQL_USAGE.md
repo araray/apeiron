@@ -676,6 +676,12 @@ python3 scripts/check_result.py out.jsonl
 
 `CONSISTENCY mode=units field=NAME` is the unit-aware typed sheaf of STR-03. It reads the metadata field as a quantity: either a string such as `"3000 ms"`, `"3 s"` or `"2.5 GiB"`, or a number whose unit is in `NAME_unit`.
 
+- `COMPARE a WITH b against=r` adds `three_way` (spec Part 14: "a three-way report is two pairwise comparisons with the same original reference"); without `against` it is null. `left` and `right` each compare one side with `r`:
+  - `changes`: its operations beyond `r` (`in: branch`) or missing from it (`in: reference`), each `shared` when the other side made the same operation by content;
+  - the `added` and `removed` relation counts;
+  - with `measures` paths or source_coverage and a `reference` path, the `path` status, cost, hops and whether it `changed`.
+
+  `missing_roots` lists every bridge that one side's route rests on (an inferred root of an applied proposal) whose family the other side excludes. Such a proposal must be recomputed before it is eligible there, and the warning is `MISSING_ROOT`. `r` must be a third branch.
 - **Restriction maps.** Each end of a relation is scaled by its unit's exact factor into the canonical unit of its dimension: s for time, m for length, kg for mass, B for data. As in the spec's worked comparison, 3,000 ms against 3 s leaves a residual of 0, and 5 s against 3,000 ms leaves 2.
 - **Supported units.** ns, us, µs, ms, s, sec, min, h, d; mm, cm, m, km; mg, g, kg, t; B, kB, KB, MB, GB, TB, KiB, MiB, GiB, TiB. Symbols are case-sensitive.
 - **Threshold.** The default is 0, plus a relative tolerance of 1e-12, so exact conversions agree.
