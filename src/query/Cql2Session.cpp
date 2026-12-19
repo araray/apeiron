@@ -1059,7 +1059,7 @@ std::expected<void, Failure> Session::Impl::exec_search(Exec& x) {
         std::vector<Ranked> rows;
         for (const auto& h : ordered) {
             if (rows.size() == k) break;
-            rows.push_back({h.doc, h.score, "bm25", std::nullopt});
+            rows.push_back({h.doc, h.score, "bm25", std::nullopt, {}, {}});
         }
         return write_hits(x, rows, lex.size());
     }
@@ -1109,7 +1109,7 @@ std::expected<void, Failure> Session::Impl::exec_search(Exec& x) {
     std::vector<Ranked> rows;
     for (const auto& h : fused) {
         if (rows.size() == k) break;
-        Ranked row{h.doc, h.score, "rrf", std::nullopt};
+        Ranked row{h.doc, h.score, "rrf", std::nullopt, {}, {}};
         if (const auto it = dense_distance.find(h.doc); it != dense_distance.end()) row.distance = it->second;
         rows.push_back(row);
         std::string line = "row " + std::to_string(h.doc) + ": fused " + util::json_number(h.score);
@@ -2981,7 +2981,8 @@ std::expected<void, Failure> Session::Impl::exec_homology(Exec& x) {
             uint64_t given = 0;
             std::map<std::string, uint64_t> take;
             for (const auto& [name, members] : strata) {
-                const double exact = static_cast<double>(sample) * members.size() / eligible.size();
+                const double exact = static_cast<double>(sample) * static_cast<double>(members.size()) /
+                                      static_cast<double>(eligible.size());
                 take[name] = static_cast<uint64_t>(exact);
                 given += take[name];
                 share.emplace_back(-(exact - std::floor(exact)), name, 0);
@@ -4137,7 +4138,7 @@ std::expected<void, Failure> Session::Impl::exec_consistency(Exec& x) {
     w.key("metadata_fields");
     w.begin_array();
     uint64_t active = 0;
-    for (uint32_t n = 0; n < g.num_nodes(); ++n) active += x.masked.count(n) ? 0 : 1;
+    for (uint32_t n = 0; n < g.num_nodes(); ++n) active += x.masked.count(n) ? 0u : 1u;
     for (const auto& f : result.metadata_field_reports) {
         w.begin_object();
         w.key("field"); w.value(f.field);

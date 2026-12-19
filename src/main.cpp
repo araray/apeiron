@@ -497,7 +497,7 @@ int cmd_info(const std::string &path_str) {
       if (auto store = apeiron::core::EdgeStore::attach(arena)) {
         uint64_t symmetric = 0;
         for (const auto &r : store->records()) {
-          symmetric += apeiron::core::EdgeStore::record_symmetric(r) ? 1 : 0;
+          symmetric += apeiron::core::EdgeStore::record_symmetric(r) ? 1u : 0u;
         }
         if (symmetric > 0) {
           std::cout << "  Note: " << symmetric
@@ -2876,7 +2876,7 @@ public:
     target_ = target;
     staged_ = target + ".staging." + std::to_string(::getpid());
     std::error_code ec;
-    for (const std::string suffix : {std::string{}, std::string(kCompanions[0]),
+    for (const std::string& suffix : {std::string{}, std::string(kCompanions[0]),
                                      std::string(kCompanions[1])}) {
       if (!suffix.empty() && !std::filesystem::exists(target + suffix)) continue;
       std::filesystem::copy_file(target + suffix, staged_ + suffix,
@@ -7893,7 +7893,9 @@ int main(int argc, char *argv[]) {  if (argc < 2) {
   auto& plugin_manager = apeiron::systems::PluginManager::process();
   try {
     const confy::Config cfg = load_config(global_config_path);
-    plugin_manager.autoload_from_config(cfg);
+    // The count is not needed: each library that fails to load is
+    // warned by the manager itself.
+    (void)plugin_manager.autoload_from_config(cfg);
   } catch (const std::exception &e) {
     // Plugins are optional machinery: a malformed config must not take
     // down commands that never read it.

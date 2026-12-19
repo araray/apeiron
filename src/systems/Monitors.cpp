@@ -48,7 +48,7 @@ GraphMonitors graph_monitors(const core::Graph& g,
     }
     m.nodes = d.size();
     m.relations = pairs.size();
-    if (m.nodes >= 2) m.density = static_cast<double>(m.relations) / (static_cast<double>(m.nodes) * (m.nodes - 1) / 2.0);
+    if (m.nodes >= 2) m.density = static_cast<double>(m.relations) / (static_cast<double>(m.nodes) * static_cast<double>(m.nodes - 1) / 2.0);
     const double total = 2.0 * static_cast<double>(m.relations);
     if (total > 0) {
         // Gini of the degrees: sum_i (2i - n - 1) x_(i) / (n sum x).

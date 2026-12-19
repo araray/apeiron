@@ -83,7 +83,7 @@ struct GraphSnapshot {
         // "embedding" float array in BOTH formats (the file formats share
         // key names) — readers skip unknown keys, so the field rides the
         // existing version 1.
-        std::vector<float> embedding;
+        std::vector<float> embedding{};
     };
     std::vector<Node> nodes;
 

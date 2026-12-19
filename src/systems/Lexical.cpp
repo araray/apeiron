@@ -72,7 +72,7 @@ std::vector<LexicalHit> LexicalIndex::search(std::string_view query, const std::
         const auto it = postings_.find(t);
         if (it == postings_.end()) continue;
         uint64_t df = 0;
-        for (const auto& [d, f] : it->second) df += ok(d) ? 1 : 0;
+        for (const auto& [d, f] : it->second) df += ok(d) ? 1u : 0u;
         if (df == 0) continue;
         const double nt = static_cast<double>(df);
         const double idf = std::log(1.0 + (n - nt + 0.5) / (nt + 0.5));

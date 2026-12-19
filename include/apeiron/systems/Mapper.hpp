@@ -73,7 +73,7 @@ struct MapperConfig {
     /// clustered on stored vectors of `point_dim` components, with
     /// dbscan.epsilon the largest L2 distance between neighbors, instead of
     /// on relations of affinity at least dbscan.epsilon.
-    std::function<const float*(uint32_t)> point_vector;
+    std::function<const float*(uint32_t)> point_vector{};
     uint32_t point_dim = 0;
 
     /// Legacy behavior: a cover cell whose members are all noise becomes one

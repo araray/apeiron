@@ -400,7 +400,7 @@ uint64_t ledger_digest(const std::filesystem::path& arena_path)
     const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     const auto digest = core::Sha256::of(bytes);
     uint64_t v = 0;
-    for (int i = 0; i < 8; ++i) v = (v << 8) | static_cast<uint8_t>(digest[i]);
+    for (std::size_t i = 0; i < 8; ++i) v = (v << 8) | static_cast<uint8_t>(digest[i]);
     return v == 0 ? 1 : v;
 }
 

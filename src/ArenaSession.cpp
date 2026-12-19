@@ -735,7 +735,9 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
     // in a process receives the components (the CLI opens one arena per
     // run; see PluginManager::bind_registry).
     if (!options.read_only) {
-        systems::PluginManager::process().bind_registry(
+        // The count is not needed: conflicts are logged by the manager and
+        // stay pending.
+        (void)systems::PluginManager::process().bind_registry(
             &session.arena_->components());
     }
 

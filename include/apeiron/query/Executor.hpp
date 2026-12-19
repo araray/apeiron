@@ -386,7 +386,7 @@ struct ExecutorContext {
     /// precedence over the caller-supplied mapper_result pointer.
     /// shared_ptr (not unique_ptr) so ExecutorContext stays destructible
     /// with only a forward declaration of systems::MapperResult.
-    std::shared_ptr<const systems::MapperResult> mapper_result_owned;
+    std::shared_ptr<const systems::MapperResult> mapper_result_owned{};
 
     /// Where the published results came from, for EXPORT SNAPSHOT (spec
     /// v1.1 TDA-01 provenance): the statement as run, the rows it covered,
@@ -398,19 +398,19 @@ struct ExecutorContext {
         uint32_t rows = 0;
         uint64_t generation = 0;
     };
-    ResultProvenance mapper_provenance;
+    ResultProvenance mapper_provenance{};
 
     /// The most recent HOMOLOGY report of this session (all statuses), with
     /// its provenance and the radius it asked for (negative = full range).
-    std::shared_ptr<const systems::PersistenceReport> homology_report_owned;
-    ResultProvenance homology_provenance;
+    std::shared_ptr<const systems::PersistenceReport> homology_report_owned{};
+    ResultProvenance homology_provenance{};
     float homology_radius = -1.0f;
 
     /// Optional: callback for HNSW nearest-neighbor search on a node.
     /// (node_id, k) → vector of (neighbor_node_id, distance) pairs.
     using NNCallback = std::function<
         std::vector<std::pair<uint32_t, float>>(uint32_t node_id, uint32_t k)>;
-    NNCallback nn_search;
+    NNCallback nn_search{};
 
     /// Optional: HNSW index for direct vector search.
     /// Used by SEARCH command to query by embedding vector.
@@ -419,21 +419,21 @@ struct ExecutorContext {
     /// Optional: callback to embed text into a vector.
     /// Returns true on success (output written to the span), false on failure.
     using EmbedCallback = std::function<bool(std::string_view text, std::span<float> out)>;
-    EmbedCallback embed_text;
+    EmbedCallback embed_text{};
 
     /// Why text cannot be embedded for this context when embed_text is
     /// unset on purpose (spec ING-04, RET-01): the query encoder does not
     /// match the profile the stored vectors were produced under. SEARCH
     /// reports it as `encoder_unavailable` instead of ranking with another
     /// representation.
-    std::string embed_unavailable;
+    std::string embed_unavailable{};
 
     /// The deterministic test encoder behind this context's vectors, the
     /// stored ones or the query's (spec v1.1, Embedding profile: "fixture
     /// … Results display a fixture badge"); empty when neither is one.
     /// SEARCH and NEAREST results then carry a FIXTURE warning, because
     /// their rankings measure the test encoder, not meaning.
-    std::string fixture_encoder;
+    std::string fixture_encoder{};
 
     /// Optional: embedding dimension (needed to allocate temp vector for SEARCH).
     uint32_t embed_dim = 0;
@@ -441,13 +441,13 @@ struct ExecutorContext {
     /// Optional: callback to read text for a node (blob heap text lookup).
     /// (node_id) → text string, or empty if not available.
     using TextCallback = std::function<std::string(uint32_t node_id)>;
-    TextCallback get_text;
+    TextCallback get_text{};
 
     /// Optional: callback to read a node's metadata JSON blob (the entity's
     /// MetadataRef target, or empty when the node carries no metadata).
     /// Powers WHERE metadata["key"] predicates and CONTAINS on metadata.
     using MetadataCallback = std::function<std::string(uint32_t node_id)>;
-    MetadataCallback get_metadata;
+    MetadataCallback get_metadata{};
 
     /// Optional: component registry for DESCRIBE schema introspection.
     /// Arena-backed sessions populate it from the HyperArena; graph-only
@@ -457,12 +457,12 @@ struct ExecutorContext {
     /// Optional: entity census for DESCRIBE — returns {live, capacity}.
     using CensusCallback =
         std::function<std::pair<uint64_t, uint64_t>()>;
-    CensusCallback entity_census;
+    CensusCallback entity_census{};
 
     /// Optional: callback to read a node's raw vector (for homology).
     /// (node_id) → pointer to dim floats, or nullptr.
     using VectorCallback = std::function<const float*(uint32_t node_id)>;
-    VectorCallback get_vector;
+    VectorCallback get_vector{};
 
     /// Optional: entity → graph-node translation for HNSW search results.
     /// core::HNSWIndex reports real arena entity ids, which are not graph
@@ -471,12 +471,12 @@ struct ExecutorContext {
     /// entity without a graph node); when unset it falls back to treating
     /// the entity id as the node id (graph-only / test contexts).
     using EntityToNodeCallback = std::function<uint32_t(EntityId)>;
-    EntityToNodeCallback entity_to_node;
+    EntityToNodeCallback entity_to_node{};
 
     /// Base Physarum config for PATHFIND (wired from config/CLI by the
     /// caller). CQL named args (iterations=, eta=) override the matching
     /// fields per query; the remaining fields apply as-is.
-    systems::PhysarumConfig physarum;
+    systems::PhysarumConfig physarum{};
 
     /// Optional: writable arena for TopologyComponent persistence triggers
     /// (MAPPER clusters, HOMOLOGY merge heights, COMMUNITY labels).
@@ -485,22 +485,22 @@ struct ExecutorContext {
 
     /// Optional: graph node → arena entity translation, used with `arena`
     /// by the persistence triggers. Return kInvalidEntity for unmapped nodes.
-    systems::NodeEntityFn node_entity;
+    systems::NodeEntityFn node_entity{};
 
     /// Optional: an entity's incarnation (spec ID-04, RET-03): how many
     /// earlier rows held its id, counted from the vector index's retired
     /// nodes. nullopt when the entity is not alive or has no indexed
     /// vector. Resolves the protected `E@I` reference of the DML
     /// statements and fills NodeRow::ref (review 7fea3c6 finding 07).
-    std::function<std::optional<uint32_t>(EntityId)> entity_incarnation;
+    std::function<std::optional<uint32_t>(EntityId)> entity_incarnation{};
     /// Optional: graph node → arena entity, the reverse of a protected
     /// reference (the node a resolved `E@I` row sits at). Null = identity.
-    std::function<std::optional<uint32_t>(EntityId)> entity_node;
+    std::function<std::optional<uint32_t>(EntityId)> entity_node{};
 
     /// Base Louvain config for COMMUNITY (wired from config/CLI by the
     /// caller). CQL named args (iterations=, seed=) override the matching
     /// fields per query; the remaining fields apply as-is.
-    systems::LouvainConfig community;
+    systems::LouvainConfig community{};
 
     /// Max text snippet length in SEARCH results (spec §13 default).
     /// A later CLI/config wave may override this.
@@ -530,11 +530,11 @@ struct ExecutorContext {
     /// The generation of the state a statement reads (spec ARC-01), read
     /// at admission and stamped on QueryResult::generation. Sessions and
     /// pinned views set it; unset leaves results at 0 ("unknown").
-    std::function<uint64_t()> generation;
+    std::function<uint64_t()> generation{};
 
     /// The arena's identity, 32 hex digits (spec ID-04), stamped on
     /// QueryResult::arena; empty when the context has none.
-    std::string arena_id;
+    std::string arena_id{};
 
     /// Graph-structure rerank weight for NEAREST (T1B-11 CH→HNSW feedback
     /// loop): adjusted score = distance − weight·bonus(edge type from
@@ -552,7 +552,7 @@ struct ExecutorContext {
     /// Called with each statement before admission (S1-12): a session
     /// fills a deferred graph here, so a statement that needs the graph
     /// never sees it half built. Optional.
-    std::function<void(const Statement&)> prepare;
+    std::function<void(const Statement&)> prepare{};
 
     // -- Mutation hooks (--write sessions) ----------------------------------
     //

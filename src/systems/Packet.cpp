@@ -187,7 +187,7 @@ struct Selector {
             for (std::size_t i = 0; i < c.size(); ++i) {
                 if (state[i] != State::Open || (budgeted && !fits(i))) continue;
                 std::size_t gain = 0;
-                for (const auto f : uncovered) gain += supports(i, f) ? 1 : 0;
+                for (const auto f : uncovered) gain += supports(i, f) ? 1u : 0u;
                 if (gain == 0) continue;
                 if (best == SIZE_MAX || gain > best_gain ||
                     (gain == best_gain && (c[i].tokens < c[best].tokens ||

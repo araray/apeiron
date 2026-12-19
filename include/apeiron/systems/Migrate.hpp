@@ -46,7 +46,7 @@ struct MigrateOptions {
     std::size_t queries = 64;   ///< Rows sampled for the top-k comparison (evenly spaced)
     /// Called between publishing and reopening (fault injection for tests:
     /// a file damaged at that boundary must fail the migration).
-    std::function<void(const std::filesystem::path&)> after_write;
+    std::function<void(const std::filesystem::path&)> after_write{};
 };
 
 struct MigrateReport {

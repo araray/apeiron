@@ -148,7 +148,7 @@ std::map<uint32_t, std::vector<std::vector<uint32_t>>> community_parts(const cor
 
 uint64_t disconnected_communities(const core::Graph& graph, const Partition& p) {
     uint64_t out = 0;
-    for (const auto& [label, parts] : community_parts(graph, p)) out += parts.size() > 1 ? 1 : 0;
+    for (const auto& [label, parts] : community_parts(graph, p)) out += parts.size() > 1 ? 1u : 0u;
     return out;
 }
 

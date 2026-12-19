@@ -78,12 +78,6 @@ OptionSpec when(OptionSpec o, std::string option, std::vector<std::string> value
     return o;
 }
 
-OptionSpec unsupported(OptionSpec o, std::string note) {
-    o.supported = false;
-    o.note = std::move(note);
-    return o;
-}
-
 constexpr double kMaxK = 10000;
 
 std::vector<StatementSpec> build_registry() {

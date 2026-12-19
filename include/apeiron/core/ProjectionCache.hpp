@@ -258,11 +258,11 @@ struct ProjectionDescriptor {
     uint64_t arcs = 0;
     bool symmetric = false;
     ProjectionKernel kernel = ProjectionKernel::Inverse;  ///< Absent in older descriptors: inverse
-    std::optional<ProjectionRepair> repair;               ///< A local rebuild, when asked for
-    std::optional<ProjectionRepairReport> repair_report;  ///< Its outcome at build time
+    std::optional<ProjectionRepair> repair{};               ///< A local rebuild, when asked for
+    std::optional<ProjectionRepairReport> repair_report{};  ///< Its outcome at build time
     SelfPolicy self_policy = SelfPolicy::Window;          ///< Absent in older descriptors: window
-    std::optional<ProjectionAccounting> accounting;       ///< Exclude builds: what the rows met
-    std::optional<double> radius;                         ///< The radius recipe's r
+    std::optional<ProjectionAccounting> accounting{};       ///< Exclude builds: what the rows met
+    std::optional<double> radius{};                         ///< The radius recipe's r
 };
 
 /// The descriptor as JSON (aprn.projection/1).
