@@ -485,6 +485,7 @@ statement  = query | "EXPLAIN", options, query | "FORK", name, "FROM", name
            | "USE", name | "DISCARD", name | "APPLY", name, options
            | "EXCLUDE", kind, string, options
            | "COMPARE", name, "WITH", name, options
+           | "SUBSTITUTE", name, option
            | "SAVE", name, "AS", string | "RESTORE", name, "FROM", string
            | "UNDO" | "REDO" ;
 query      = operation, [ "AS", name ] ;
@@ -529,6 +530,7 @@ value      = number | string | name | "TRUE" | "FALSE" | "NULL" ;
 | `APPLY name` | `max` (1), `edge` (`"A-B"`) |
 | `EXCLUDE EDGE\|PASSAGE\|FAMILY "target"` | `mode` (mask, recompute; recompute is for a passage or a family), `max_work` (recompute only) |
 | `COMPARE a WITH b` | `measures` (`"edges"`; paths and source_coverage need `reference` = a named path result; ranks needs `reference` = a named hits result, so it is compared in its own statement; communities needs none; topology takes an optional `reference` = a named homology result) |
+| `SUBSTITUTE name option` | exactly one option of the named hits result's statement, checked against that statement |
 
 A dialect 2 PREDICT result states what its scores answer and how they were obtained (spec Part 09, LNK-01, LNK-02):
 
@@ -682,6 +684,15 @@ python3 scripts/check_result.py out.jsonl
   - with `measures` paths or source_coverage and a `reference` path, the `path` status, cost, hops and whether it `changed`.
 
   `missing_roots` lists every bridge that one side's route rests on (an inferred root of an applied proposal) whose family the other side excludes. Such a proposal must be recomputed before it is eligible there, and the warning is `MISSING_ROOT`. `r` must be a third branch.
+- `SUBSTITUTE name option=value` is spec Part 14's third intervention: it replaces one declared parameter of a named hits result's question (`SEARCH`, `NEAREST`, `EXPLORE`, `RERANK`) and keeps the evaluation cohort matched. Both the original and the substituted question run now, on the result's branch at one head, so they differ only in that parameter. The option is checked against the original statement's own options: an unknown one is `UNKNOWN_OPTION` and a value out of its domain is refused there. A result whose branch was discarded is `UNDEFINED_NAME`. Nothing is written and no result is named. The `substitution` result gives:
+  - `parameter`: `name`, and `from` and `to` as effective values (a default counts), with `SAME_VALUE` warned when they are equal;
+  - `original` and `substituted`: both statements, normalized;
+  - `head` and `same_head`: whether the branch is still where it was when the result was named;
+  - `dependencies`: the trail lines of one run that the other lacks (`removed` from the original, `added` by the substitution), naming what the parameter changed, such as a channel or a search beam (lines about a single row are left out: the rows are compared on their own);
+  - `left` and `right`: each run's status and ranked rows;
+  - `entered`, `dropped`, `moved` (with both ranks) and `kept`.
+
+  A warning both runs raise is said once; one raised by one run alone is prefixed `original:` or `substituted:`. Like masking and recomputing, a substitution reveals a computational dependency, not a cause in the world.
 - **Restriction maps.** Each end of a relation is scaled by its unit's exact factor into the canonical unit of its dimension: s for time, m for length, kg for mass, B for data. As in the spec's worked comparison, 3,000 ms against 3 s leaves a residual of 0, and 5 s against 3,000 ms leaves 2.
 - **Supported units.** ns, us, µs, ms, s, sec, min, h, d; mm, cm, m, km; mg, g, kg, t; B, kB, KB, MB, GB, TB, KiB, MiB, GiB, TiB. Symbols are case-sensitive.
 - **Threshold.** The default is 0, plus a relative tolerance of 1e-12, so exact conversions agree.
