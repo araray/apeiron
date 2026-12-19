@@ -653,7 +653,11 @@
         "kind",
         "mode",
         "exact",
-        "routes"
+        "routes",
+        "pool",
+        "evidence",
+        "roles",
+        "shared_families"
       ],
       "properties": {
         "kind": {
@@ -678,7 +682,34 @@
           "items": {
             "$ref": "#/$defs/route"
           }
-        }
+        },
+        "pool": {"type": "string", "minLength": 1},
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["inferred", "edge_overlap", "families", "unknown_family_rows", "shared_with_shortest"],
+            "properties": {
+              "inferred": {"type": "integer", "minimum": 0},
+              "edge_overlap": {"type": "number", "minimum": 0, "maximum": 1},
+              "families": {"type": "array", "items": {"type": "string", "pattern": "^family:[0-9a-f]{64}$"}},
+              "unknown_family_rows": {"type": "integer", "minimum": 0},
+              "shared_with_shortest": {"type": "integer", "minimum": 0}
+            }
+          }
+        },
+        "roles": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["shortest", "independent", "avoiding_inferred"],
+          "properties": {
+            "shortest": {"type": ["integer", "null"], "minimum": 0},
+            "independent": {"type": ["integer", "null"], "minimum": 0},
+            "avoiding_inferred": {"type": ["integer", "null"], "minimum": 0}
+          }
+        },
+        "shared_families": {"type": "array", "items": {"type": "string", "pattern": "^family:[0-9a-f]{64}$"}}
       }
     },
     "communities": {

@@ -269,6 +269,28 @@ def semantics(record):
                 assert side["hops"] == max(0, len(side["nodes"]) - 1)
                 assert (side["cost"] is None) == (not side["nodes"])
         assert r["conditional"] == (r["conditional_reason"] is not None)
+    elif kind == "routes":
+        ev, routes = r["evidence"], r["routes"]
+        assert len(ev) == len(routes)
+        roles = r["roles"]
+        assert (roles["shortest"] is None) == (not routes)
+        assert (roles["independent"] is None) == (len(routes) < 2)
+        for name in ("independent", "avoiding_inferred"):
+            assert roles[name] is None or roles[name] < len(routes)
+        if roles["avoiding_inferred"] is not None:
+            assert ev[roles["avoiding_inferred"]]["inferred"] == 0
+            assert all(e["inferred"] > 0 for e in ev[:roles["avoiding_inferred"]])
+        else:
+            assert all(e["inferred"] > 0 for e in ev)
+        for e in ev:
+            assert e["families"] == sorted(set(e["families"]))
+            assert e["shared_with_shortest"] == len(set(e["families"]) & set(ev[0]["families"]))
+        shared = set(ev[0]["families"]) if ev else set()
+        for e in ev[1:]:
+            shared &= set(e["families"])
+        assert r["shared_families"] == sorted(shared)
+        if ev:
+            assert ev[0]["edge_overlap"] == 1 or not routes[0]["edges"]
     elif kind == "link":
         # LNK-03: the record recomputes its score, and an exclusion is
         # read against the baseline it reports.

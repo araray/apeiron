@@ -50,6 +50,7 @@
 #include "apeiron/systems/PhysarumSolver.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <string>
@@ -141,6 +142,27 @@ enum class RouteDirection : uint8_t {
 /// arc when the original holds it with that type (visible or suppressed),
 /// else the reverse arc. `symmetric` is read from the original.
 [[nodiscard]] RouteStep stored_step(const core::Graph& original, RouteStep step);
+
+/// What alternative routes rest on (spec Part 11, "Alternatives that
+/// actually differ"). A route's families are those of its internal
+/// passages: the endpoints are shared by every route.
+struct RouteEvidence {
+    struct PerRoute {
+        std::vector<std::string> families;  ///< Sorted, distinct
+        uint64_t unknown = 0;               ///< Internal passages without a family
+        uint64_t shared_with_shortest = 0;  ///< Families also on route 0
+    };
+    std::vector<PerRoute> routes;
+    /// Fewest families shared with the shortest, then the least edge
+    /// overlap; ties keep cost order. None with fewer than two routes.
+    std::optional<std::size_t> independent;
+    std::optional<std::size_t> avoiding_inferred;  ///< First route with no inferred step
+    std::vector<std::string> shared_families;      ///< On every route, sorted
+};
+
+[[nodiscard]] RouteEvidence route_evidence(
+    const std::vector<Route>& routes,
+    const std::function<std::optional<std::string>(uint32_t)>& family_of);
 
 /// Parse "Hallucinated,Physarum" (type names, case-insensitive).
 [[nodiscard]] std::optional<std::vector<core::EdgeType>> parse_edge_types(std::string_view text);

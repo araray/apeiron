@@ -2076,7 +2076,46 @@ std::expected<void, Failure> Session::Impl::exec_pathfind(Exec& x) {
             describe(rt.nodes, rt.cost);
         }
         w.end_array();
+        // Spec Part 11, "alternatives that actually differ": what each
+        // route rests on. A route's families are those of its internal
+        // passages; the endpoints are shared by every route.
+        const auto ev = systems::route_evidence(r.routes, [this](uint32_t n) { return family_of(n); });
+        w.key("pool"); w.value("loopless routes in cost order (not diversity-filtered)");
+        w.key("evidence");
+        w.begin_array();
+        for (std::size_t i = 0; i < r.routes.size(); ++i) {
+            w.begin_object();
+            w.key("inferred"); w.value(r.routes[i].inferred);
+            w.key("edge_overlap"); w.value(r.routes[i].overlap);
+            w.key("families");
+            w.begin_array();
+            for (const auto& f : ev.routes[i].families) w.value(f);
+            w.end_array();
+            w.key("unknown_family_rows"); w.value(ev.routes[i].unknown);
+            w.key("shared_with_shortest"); w.value(ev.routes[i].shared_with_shortest);
+            w.end_object();
+        }
+        w.end_array();
+        const auto index = [&w](const std::optional<std::size_t>& i) {
+            if (i) w.value(static_cast<uint64_t>(*i));
+            else w.null_value();
+        };
+        w.key("roles");
+        w.begin_object();
+        w.key("shortest"); index(r.routes.empty() ? std::nullopt : std::optional<std::size_t>(0));
+        w.key("independent"); index(ev.independent);
+        w.key("avoiding_inferred"); index(ev.avoiding_inferred);
         w.end_object();
+        // Families every route needs: if one is there, no alternative
+        // escapes it, and removing it is the decisive experiment.
+        w.key("shared_families");
+        w.begin_array();
+        for (const auto& f : ev.shared_families) w.value(f);
+        w.end_array();
+        w.end_object();
+        if (r.routes.size() > 1 && !ev.shared_families.empty())
+            x.warnings.push_back("SHARED_FAMILY: every route rests on " + std::to_string(ev.shared_families.size()) +
+                                 " source family(ies); the alternatives are not independent of them");
         x.out.variant = "routes";
         if (r.routes.empty()) x.warnings.push_back("NO_PATH");
         if (!r.exact) partial(x, "NOT_EXACT: the routes are not the certified top " + std::to_string(cfg.k));

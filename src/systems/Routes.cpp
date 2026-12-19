@@ -478,4 +478,41 @@ RouteResult find_routes(const core::Graph& g, uint32_t source, uint32_t sink,
     return result;
 }
 
+RouteEvidence route_evidence(const std::vector<Route>& routes,
+                             const std::function<std::optional<std::string>(uint32_t)>& family_of) {
+    RouteEvidence out;
+    std::vector<std::set<std::string>> fams(routes.size());
+    out.routes.resize(routes.size());
+    for (std::size_t i = 0; i < routes.size(); ++i) {
+        const auto& nodes = routes[i].nodes;
+        for (std::size_t k = 1; k + 1 < nodes.size(); ++k) {
+            if (const auto f = family_of(nodes[k])) fams[i].insert(*f);
+            else ++out.routes[i].unknown;
+        }
+    }
+    for (std::size_t i = 0; i < routes.size(); ++i) {
+        auto& r = out.routes[i];
+        r.families.assign(fams[i].begin(), fams[i].end());
+        for (const auto& f : fams[i]) r.shared_with_shortest += fams[0].count(f);
+    }
+    for (std::size_t i = 1; i < routes.size(); ++i) {
+        if (!out.independent) {
+            out.independent = i;
+            continue;
+        }
+        const std::size_t j = *out.independent;
+        const auto a = out.routes[i].shared_with_shortest, b = out.routes[j].shared_with_shortest;
+        if (a < b || (a == b && routes[i].overlap < routes[j].overlap)) out.independent = i;
+    }
+    for (std::size_t i = 0; i < routes.size() && !out.avoiding_inferred; ++i)
+        if (routes[i].inferred == 0) out.avoiding_inferred = i;
+    if (!routes.empty()) {
+        std::set<std::string> shared = fams[0];
+        for (std::size_t i = 1; i < routes.size(); ++i)
+            std::erase_if(shared, [&](const std::string& f) { return !fams[i].count(f); });
+        out.shared_families.assign(shared.begin(), shared.end());
+    }
+    return out;
+}
+
 }  // namespace apeiron::systems
