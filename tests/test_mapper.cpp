@@ -706,3 +706,18 @@ TEST(MapperNerve, BorderAlternativesAreReebIdsInALaterCell) {
     EXPECT_EQ(r.border_alternatives[0].cluster, 1u);
     EXPECT_EQ(r.border_alternatives[0].alternatives, (std::vector<uint32_t>{2u}));
 }
+
+TEST(MapperNerve, PointModeClustersOnVectorsAndKeepsUnmeasuredOutOfNoise) {
+    Graph g(6);  // no relations at all: graph mode would find nothing
+    const std::vector<float> x{0.0f, 0.1f, 0.2f, 9.0f, 0.0f, 4.0f};
+    MapperConfig cfg;
+    cfg.num_intervals = 1;
+    cfg.dbscan = {.epsilon = 0.25f, .min_points = 2};
+    cfg.point_vector = [&](uint32_t n) -> const float* { return n == 4 ? nullptr : &x[n]; };
+    cfg.point_dim = 1;
+    const auto r = Mapper(cfg).compute(g, [](uint32_t) { return 0.0f; });
+    ASSERT_EQ(r.nodes.size(), 1u);
+    EXPECT_EQ(r.nodes[0].members, (std::vector<uint32_t>{0, 1, 2}));
+    EXPECT_EQ(r.unmeasured, (std::vector<uint32_t>{4}));
+    EXPECT_EQ(r.noise_points, (std::vector<uint32_t>{3, 5})) << "the unmeasured node is not noise";
+}

@@ -487,7 +487,7 @@ TEST_F(Cql2Ring, CommunityMapperAndConsistencyReport) {
     auto r = ok(q, "COMMUNITY seed=7; MAPPER intervals=4 min_pts=2; CONSISTENCY threshold=0.5; STATS scope=graph");
     EXPECT_EQ(count(r.outcomes[0].json, "\"community\":"), 20u);
     EXPECT_EQ(token(r.outcomes[0].json, "total"), "20");
-    EXPECT_TRUE(has(r.outcomes[1].json, "\"min_affinity\":0.5,\"min_pts\":2"));
+    EXPECT_TRUE(has(r.outcomes[1].json, "\"min_affinity\":0.5,\"eps_distance\":null,\"min_pts\":2"));
     EXPECT_TRUE(has(r.outcomes[1].json, "\"overlaps\":[")) << r.outcomes[1].json;
     EXPECT_TRUE(has(r.outcomes[1].json, "\"simplices\":{\"triangles\":[")) << r.outcomes[1].json;
     EXPECT_TRUE(has(r.outcomes[1].json, "\"complete\":true")) << r.outcomes[1].json;
@@ -2641,4 +2641,21 @@ TEST_F(Cql2Ring, MapperNerveFillsTrianglesFromCommonPointsAndReportsItsBudget) {
     EXPECT_FALSE(has(cut_one, "\"shared\":20")) << cut_one;
     expect_contract(jsons(r));
     expect_contract(jsons(x));
+}
+
+TEST_F(Cql2Ring, MapperPointModeClustersStoredVectorsByDistance) {
+    Session q(*s_, options());
+    const auto r = ok(q, "MAPPER intervals=1 min_pts=2 eps_distance=1000; MAPPER intervals=1 min_pts=2 eps_distance=0.000001; "
+                         "MAPPER intervals=1 min_pts=2");
+    const auto& wide = r.outcomes[0].json;
+    EXPECT_TRUE(has(wide, "\"clustering\":\"points\",\"min_affinity\":null,\"eps_distance\":1000,\"min_pts\":2")) << wide;
+    EXPECT_TRUE(has(wide, "\"members_total\":20")) << wide;
+    EXPECT_TRUE(has(wide, "\"unmeasured\":[]")) << wide;
+    const auto& tight = r.outcomes[1].json;
+    EXPECT_TRUE(has(tight, "\"clusters\":[]")) << tight;
+    EXPECT_TRUE(has(tight, "\"noise_only\":20")) << tight;
+    EXPECT_TRUE(has(r.outcomes[2].json, "\"clustering\":\"graph\",\"min_affinity\":0.5,\"eps_distance\":null")) << r.outcomes[2].json;
+    EXPECT_EQ(last(q.run("MAPPER eps_distance=1 min_affinity=0.5", false)).code, "INVALID_INPUT");
+    EXPECT_EQ(last(q.run("MAPPER eps_distance=0", false)).code, "RANGE");
+    expect_contract(jsons(r));
 }

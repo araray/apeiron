@@ -642,3 +642,32 @@ TEST(DBSCANSubsetTest, ClusterKeysAreTheSmallestCoreWhateverTheOrder) {
     EXPECT_EQ(r.labels[0], 0);
     EXPECT_EQ(r.labels[3], 1) << "node 1 keys cluster 1";
 }
+
+TEST(DBSCANSubsetTest, PointModeUsesDistanceAndListsUnmeasuredNodes) {
+    // 1-d points: dense groups at 0 and 5, a lone point at 2.5 between
+    // them (within reach of neither), a border at 0.75 exactly 0.5 from the
+    // core at 0.25 (values exact in binary), node 7 has no vector.
+    const std::vector<float> x{0.0f, 0.125f, 0.25f, 5.0f, 5.25f, 5.5f, 2.5f, 0.0f, 0.75f};
+    const auto vec = [&](uint32_t n) -> const float* { return n == 7 ? nullptr : &x[n]; };
+    DBSCAN dbscan({.epsilon = 0.5f, .min_points = 3});
+    std::vector<uint32_t> all{8, 7, 6, 5, 4, 3, 2, 1, 0};  // any order
+    std::vector<uint32_t> unmeasured;
+    const auto r = dbscan.cluster_points_subset(all, vec, 1, &unmeasured);
+    ASSERT_EQ(r.num_clusters, 2u);
+    const auto label = [&](uint32_t node) { return r.labels[8 - node]; };
+    EXPECT_EQ(label(0), 0);
+    EXPECT_EQ(label(1), 0);
+    EXPECT_EQ(label(2), 0);
+    EXPECT_EQ(label(3), 1);
+    EXPECT_EQ(label(5), 1);
+    EXPECT_EQ(label(6), -1) << "2.5 is 2.25 from 0.25 and 2.5 from 5";
+    EXPECT_EQ(label(8), 0) << "the distance bound is inclusive";
+    EXPECT_EQ(label(7), -1);
+    EXPECT_EQ(unmeasured, (std::vector<uint32_t>{1u})) << "input index of node 7";
+    EXPECT_EQ(r.noise_count, 2u) << "the lone point and the unmeasured one";
+    // Without a dimension nothing is measured.
+    std::vector<uint32_t> none;
+    const auto z = dbscan.cluster_points_subset(all, vec, 0, &none);
+    EXPECT_EQ(z.num_clusters, 0u);
+    EXPECT_EQ(none.size(), all.size());
+}
