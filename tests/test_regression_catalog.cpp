@@ -41,6 +41,25 @@ std::set<std::string> registered_gtests() {
     return out;
 }
 
+/// True when a file in tests/ declares the GoogleTest `ref`: TEST,
+/// TEST_F or TEST_P(Suite, Name), with a parameterized instantiation's
+/// Prefix/ and /N stripped.
+bool declared_in_sources(std::string ref) {
+    if (const auto slash = ref.find('/'); slash != std::string::npos && slash < ref.find('.')) ref.erase(0, slash + 1);
+    const auto dot = ref.find('.');
+    if (dot == std::string::npos) return false;
+    std::string name = ref.substr(dot + 1);
+    if (const auto slash = name.find('/'); slash != std::string::npos) name.erase(slash);
+    const std::string suite = ref.substr(0, dot);
+    for (const auto& e : fs::directory_iterator(kRoot / "tests")) {
+        if (e.path().extension() != ".cpp") continue;
+        const auto text = slurp(e.path());
+        for (const char* macro : {"TEST(", "TEST_F(", "TEST_P("})
+            if (text.find(std::string(macro) + suite + ", " + name + ")") != std::string::npos) return true;
+    }
+    return false;
+}
+
 /// Why `ref` does not name an existing test, or empty when it does.
 std::string missing(const std::string& ref, const std::set<std::string>& gtests) {
     const auto in_file = [&](const fs::path& dir, const std::string& rest, const std::string& before,
@@ -66,6 +85,9 @@ std::string missing(const std::string& ref, const std::set<std::string>& gtests)
     // Names as --gtest_list_tests prints them, parameterized ones included
     // (Prefix/Suite.Name/N).
     if (gtests.contains(ref)) return {};
+    // A test this build leaves out (a TUI-off tree drops the viewer's
+    // tests) still has to be declared by a source in tests/.
+    if (declared_in_sources(ref)) return {};
     return "no GoogleTest " + ref;
 }
 
@@ -131,6 +153,10 @@ TEST(RegressionCatalog, TheReferencePagePrintsTheCatalog) {
 TEST(RegressionCatalog, AMissingTestIsCaught) {
     const auto gtests = registered_gtests();
     EXPECT_TRUE(missing("RegressionCatalog.AMissingTestIsCaught", gtests).empty());
+    // Declared in a source though not registered here (as in a build that
+    // leaves the file out).
+    EXPECT_TRUE(missing("RegressionCatalog.AMissingTestIsCaught", {}).empty());
+    EXPECT_FALSE(missing("RegressionCatalog.NoSuchTest", {}).empty());
     EXPECT_FALSE(missing("RegressionCatalog.NoSuchTest", gtests).empty());
     EXPECT_FALSE(missing("py:test_nope.py::test_x", gtests).empty());
     EXPECT_FALSE(missing("rust:golden.rs::no_such_fn", gtests).empty());
