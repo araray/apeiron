@@ -3076,3 +3076,25 @@ TEST_F(Cql2Ring, AlternativesSayWhatEachRouteRestsOn) {
     const auto none = ok(q, "PATHFIND 0 TO 0 mode=alternatives", false);
     (void)none;
 }
+
+TEST_F(Cql2Ring, StatsReportsThePart10MonitorsAndABranchComparesWithItsBase) {
+    Session q(*s_, options());
+    auto r = ok(q, "STATS; STATS scope=graph");
+    EXPECT_TRUE(has(r.outcomes[0].json, "\"monitors\":null")) << r.outcomes[0].json;
+    const auto& j = r.outcomes[1].json;
+    // 20 rows, 40 relations (i–i+1 and i–i+5 around the ring): every row
+    // has degree 4, so the degrees are equal, and each passage is its own
+    // family, so every relation crosses families.
+    EXPECT_TRUE(has(j, "\"monitors\":{\"current\":{\"nodes\":20,\"relations\":40,")) << j;
+    EXPECT_TRUE(has(j, "\"isolates\":0,\"components\":1,\"degree_gini\":0,")) << j;
+    EXPECT_TRUE(has(j, "\"cross_family_share\":1,\"nonfinite\":0},\"base\":null,\"signals\":[]}")) << j;
+    expect_contract(jsons(r));
+    // On a branch the base is reported beside it; a masked row leaves the
+    // current graph only.
+    r = ok(q, "FORK f FROM base; USE f; EXCLUDE PASSAGE \"3\"; STATS scope=graph");
+    const auto& b = last(r).json;
+    EXPECT_TRUE(has(b, "\"current\":{\"nodes\":19,\"relations\":36,")) << b;
+    EXPECT_TRUE(has(b, "\"base\":{\"nodes\":20,\"relations\":40,")) << b;
+    EXPECT_FALSE(has(b, "MONITOR ")) << b;
+    expect_contract(jsons(r));
+}
