@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <limits>
 #include <cmath>
+#include <stdexcept>
 #include <numeric>
 #include <optional>
 #include <unordered_map>
@@ -421,6 +422,33 @@ LouvainResult louvain(const core::Graph& graph, const LouvainConfig& cfg) {
     if (res.end == LouvainEnd::Converged && pass_capped) res.end = LouvainEnd::PassCap;
 
     return res;
+}
+
+std::optional<double> partition_modularity(const core::Graph& graph, const std::vector<uint32_t>& labels,
+                                           const LouvainConfig& cfg) {
+    const uint32_t n = graph.num_nodes();
+    if (labels.size() != n) throw std::invalid_argument("partition_modularity: one label per node");
+    for (const auto l : labels)
+        if (l >= n) throw std::invalid_argument("partition_modularity: a label at or above the node count");
+    bool negative = false;
+    for (uint32_t u = 0; u < n; ++u)
+        for (const auto& e : graph.neighbors(u)) {
+            if (!std::isfinite(e.weight)) return std::nullopt;
+            negative = negative || e.weight < 0.0f;
+        }
+    if (negative) {
+        if (cfg.signed_weights == SignedWeights::Reject) return std::nullopt;
+        core::Graph view(n);
+        for (uint32_t u = 0; u < n; ++u)
+            for (const auto& e : graph.neighbors(u)) {
+                if (e.weight < 0.0f && cfg.signed_weights == SignedWeights::DropNegative) continue;
+                (void)view.add_directed_edge(u, e.target, std::fabs(e.weight), e.length, e.type, e.conductivity);
+            }
+        return partition_modularity(view, labels, cfg);
+    }
+    const LGraph lg = build_lgraph(graph);
+    if (lg.m2 <= 0.0f) return std::nullopt;
+    return modularity(lg, compute_sigmas(lg, labels), cfg.resolution);
 }
 
 } // namespace apeiron::systems

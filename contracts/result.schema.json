@@ -760,6 +760,29 @@
           "type": "integer",
           "minimum": 0
         },
+        "split": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["method", "count", "split", "modularity", "memberships"],
+          "properties": {
+            "method": {"const": "components"},
+            "count": {"type": "integer", "minimum": 0},
+            "split": {"type": "integer", "minimum": 0},
+            "modularity": {"type": ["number", "null"]},
+            "memberships": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["passage_id", "community"],
+                "properties": {
+                  "passage_id": {"type": "string", "minLength": 1},
+                  "community": {"type": "integer", "minimum": 0}
+                }
+              }
+            }
+          }
+        },
         "stability": {
           "type": "object",
           "additionalProperties": false,

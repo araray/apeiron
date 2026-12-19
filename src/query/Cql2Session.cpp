@@ -2606,6 +2606,41 @@ std::expected<void, Failure> Session::Impl::exec_community(Exec& x) {
     w.key("levels"); w.value(r.levels);
     w.key("end"); w.value(end);
     w.key("disconnected"); w.value(disconnected);
+    // Component splitting (spec Part 13): reported beside the unmodified
+    // partition, which stays above for comparison.
+    if (text_opt(x, "split", "none") == "components") {
+        const auto sp = systems::split_disconnected(walked, part);
+        std::vector<uint32_t> full(x.g->num_nodes(), 0);
+        uint32_t next = sp.communities;  // a masked row stands alone
+        for (uint32_t n = 0; n < full.size(); ++n) full[n] = sp.partition[n] ? *sp.partition[n] : next++;
+        const auto q = systems::partition_modularity(walked, full, cfg);
+        w.key("split");
+        w.begin_object();
+        w.key("method"); w.value("components");
+        w.key("count"); w.value(sp.communities);
+        w.key("split"); w.value(sp.split);
+        w.key("modularity");
+        if (q) w.value(*q);
+        else w.null_value();
+        w.key("memberships");
+        w.begin_array();
+        uint64_t shown = 0;
+        for (uint32_t n = 0; n < x.g->num_nodes(); ++n) {
+            if (!sp.partition[n]) continue;
+            if (shown >= opt.limits.max_rows) break;
+            ++shown;
+            w.begin_object();
+            w.key("passage_id"); w.value(node_key(n));
+            w.key("community"); w.value(*sp.partition[n]);
+            w.end_object();
+        }
+        w.end_array();
+        w.end_object();
+        x.trail.push_back("component split: " + std::to_string(sp.split) + " communit" +
+                          (sp.split == 1 ? "y" : "ies") + " cut into connected parts, " +
+                          std::to_string(sp.communities) + " in all, modularity " +
+                          (q ? util::json_number(*q) : std::string("undefined")));
+    }
     if (stability) {
         const auto stat = [&](const char* key, const std::vector<double>& v) {
             w.key(key);

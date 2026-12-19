@@ -107,29 +107,63 @@ CommunityAlignment align_communities(const Partition& left, const Partition& rig
     return out;
 }
 
-uint64_t disconnected_communities(const core::Graph& graph, const Partition& p) {
-    std::map<uint32_t, std::vector<uint32_t>> members;
-    for (uint32_t n = 0; n < p.size() && n < graph.num_nodes(); ++n)
-        if (p[n]) members[*p[n]].push_back(n);
-    uint64_t out = 0;
-    std::vector<uint8_t> seen(graph.num_nodes(), 0);
-    for (const auto& [label, nodes] : members) {
-        std::vector<uint32_t> stack{nodes.front()};
-        seen[nodes.front()] = 1;
-        std::size_t reached = 1;
+namespace {
+
+/// The connected parts of each community, joined by relations in either
+/// direction (Louvain reads the symmetric projection): per community label
+/// in ascending order, its parts, ordered by smallest member.
+std::map<uint32_t, std::vector<std::vector<uint32_t>>> community_parts(const core::Graph& graph,
+                                                                        const Partition& p) {
+    const uint32_t n = std::min<uint32_t>(static_cast<uint32_t>(p.size()), graph.num_nodes());
+    std::vector<std::vector<uint32_t>> adj(n);
+    for (uint32_t u = 0; u < n; ++u)
+        for (const auto& e : graph.neighbors(u))
+            if (e.target < n && e.target != u) {
+                adj[u].push_back(e.target);
+                adj[e.target].push_back(u);
+            }
+    std::map<uint32_t, std::vector<std::vector<uint32_t>>> out;
+    std::vector<uint8_t> seen(n, 0);
+    for (uint32_t s = 0; s < n; ++s) {
+        if (!p[s] || seen[s]) continue;
+        const uint32_t label = *p[s];
+        std::vector<uint32_t> part{s}, stack{s};
+        seen[s] = 1;
         while (!stack.empty()) {
             const uint32_t u = stack.back();
             stack.pop_back();
-            for (const auto& e : graph.neighbors(u)) {
-                const uint32_t v = e.target;
-                if (v >= p.size() || seen[v] || !p[v] || *p[v] != label) continue;
+            for (const auto v : adj[u]) {
+                if (seen[v] || !p[v] || *p[v] != label) continue;
                 seen[v] = 1;
-                ++reached;
+                part.push_back(v);
                 stack.push_back(v);
             }
         }
-        if (reached != nodes.size()) ++out;
+        out[label].push_back(std::move(part));
     }
+    return out;
+}
+
+}  // namespace
+
+uint64_t disconnected_communities(const core::Graph& graph, const Partition& p) {
+    uint64_t out = 0;
+    for (const auto& [label, parts] : community_parts(graph, p)) out += parts.size() > 1 ? 1 : 0;
+    return out;
+}
+
+SplitPartition split_disconnected(const core::Graph& graph, const Partition& p) {
+    SplitPartition out;
+    out.partition.assign(p.size(), std::nullopt);
+    uint32_t next = 0;
+    for (const auto& [label, parts] : community_parts(graph, p)) {
+        if (parts.size() > 1) ++out.split;
+        for (const auto& part : parts) {
+            for (const auto v : part) out.partition[v] = next;
+            ++next;
+        }
+    }
+    out.communities = next;
     return out;
 }
 

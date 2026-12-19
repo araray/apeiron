@@ -244,7 +244,11 @@ std::vector<StatementSpec> build_registry() {
          uint_opt("seeds", 1, 64, "1",
                   "runs at seed, seed+1, ...; above 1 the result reports stability (ARI, NMI, matched overlap)"),
          num_opt("stability_threshold", 0, 1, "0.5",
-                 "a community whose best-match Jaccard averages below this across runs is marked unstable")},
+                 "a community whose best-match Jaccard averages below this across runs is marked unstable"),
+         enum_opt("split",
+                  {{"none", true, "report the partition as found"},
+                   {"components", true, "also report every community cut into its connected parts, modularity recomputed"}},
+                  "none", "component splitting (the unmodified partition is always reported)")},
         "Labels with the objective and memberships.");
     add("MAPPER", "MAPPER options [AS name]", "mapper", "compute",
         {enum_opt("lens",

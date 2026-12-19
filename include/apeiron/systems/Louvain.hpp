@@ -162,4 +162,12 @@ struct LouvainResult {
     const core::Graph& graph,
     const LouvainConfig& config = {});
 
+/// Modularity Q_γ of a given labeling (one label per node, each below the
+/// node count) on the same symmetric projection and under the same signed
+/// policy as louvain(). None when the run would be refused (invalid or, under
+/// Reject, negative weights) or the graph has no relations.
+[[nodiscard]] std::optional<double> partition_modularity(const core::Graph& graph,
+                                                         const std::vector<uint32_t>& labels,
+                                                         const LouvainConfig& config);
+
 } // namespace apeiron::systems

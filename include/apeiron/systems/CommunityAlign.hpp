@@ -44,8 +44,20 @@ struct CommunityAlignment {
                                                         const std::vector<uint32_t>& b);
 
 /// Communities whose covered members are not connected through the
-/// graph's links among themselves.
+/// graph's links among themselves, a relation joining its ends in either
+/// direction (the symmetric projection Louvain reads).
 [[nodiscard]] uint64_t disconnected_communities(const core::Graph& graph, const Partition& p);
+
+/// Component splitting (spec Part 13: "Detect connected components within
+/// every returned group. Offer component splitting with the objective
+/// recomputed"): every community becomes its connected parts under the same
+/// rule. Labels are dense, by community label then smallest member.
+struct SplitPartition {
+    Partition partition;
+    uint32_t communities = 0;  ///< After the split
+    uint32_t split = 0;        ///< Communities that were cut into parts
+};
+[[nodiscard]] SplitPartition split_disconnected(const core::Graph& graph, const Partition& p);
 
 /// Stability of a partition across seeds (spec Part 13, STR-01: "Compare
 /// different partitions using adjusted Rand index, normalized mutual
