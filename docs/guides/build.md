@@ -41,6 +41,11 @@ The [build definition](../../CMakeLists.txt) uses a position-independent object 
 | `APEIRON_BUILD_PYTHON` | `OFF` | Build the `apeiron_native` nanobind extension in this tree; pass `-DPython_EXECUTABLE=` an interpreter with nanobind |
 | `APEIRON_EMBED_DIM` | `128` | Width of typed C++ vector components. Keep consumers compiled consistently. |
 
+**Build profiles.** A minimal build turns the optional parts off (`-DAPEIRON_BUILD_TUI=OFF -DAPEIRON_BUILD_PLUGINS=OFF`); a viewer build turns `APEIRON_BUILD_VIZ` on. Each tree's `build_profile` test (`scripts/check_build_profile.py`) checks that the tree is the profile it was configured as:
+- `aprn doctor --json` reports the TUI, viewer and plugin options as configured;
+- `aprn-viz`, the example plugins and `aprn_bench` exist exactly when their options are on;
+- a disabled TUI is refused by name ("built without TUI support", exit 1), not as an unknown command.
+
 On x86-64 the distance kernels use function multiversioning: CMake probes which SIMD clones the compiler can build (AVX2+FMA, AVX-512F+DQ) and compiles them beside a portable scalar baseline. At runtime the process resolves its CPU's capabilities once and dispatches to the widest available tier, so one binary serves mixed fleets — the probes say nothing about any particular host. ARM64 compiles its baseline NEON tier at compile time. MSVC cannot build runtime-dispatched clones and stays scalar unless `/arch:AVX2` is passed globally (the binary then needs an AVX2 host). The `aprn_bench` header and the index/query commands print the backend chosen at runtime.
 
 The first configure fetches pinned confy-cpp (which brings tomlplusplus, cxxopts and nlohmann_json), msgpack-c `cpp-6.1.1`, and FTXUI 5.0.0 when the dashboard is enabled; a viewer build also fetches SDL3, Dear ImGui, ImPlot and stb. CMake first looks for installed GoogleTest, then fetches 1.14.0 when tests are enabled. The [build script](../../scripts/build.sh) is an optional wrapper.
