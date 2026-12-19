@@ -189,6 +189,9 @@ Contracts: CQL-01, CQL-02, API-01, API-02, EXP-01, EXP-02.
   - `Cql2Ring.ACheckErrorRunsNothingAndHasNoContext`
   - `Cql2Ring.ARuntimeErrorStopsTheScriptAndEarlierWorkStays`
   - `py:test_cql2.py::test_errors_are_typed_with_byte_ranges`
+  - `Cql2Fuzz.MutatedGoldenRequestsGiveOneTypedOutcome`
+  - `Cql2Fuzz.ExtremesAreRefusedWithinTheLimits`
+  - `Cql2Ring.ExecutionUnderSeededOptionValuesGivesTypedRecords`
 - **API parity**
   - `Cql2Ring.TheCAbiRunsTheSameRecordsAsTheCppSession`
   - `py:test_cql2.py::test_python_and_the_cli_produce_the_same_records`

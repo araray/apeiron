@@ -21,6 +21,8 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <numeric>
+#include <random>
 #include <deque>
 #include <map>
 #include <filesystem>
@@ -2999,6 +3001,22 @@ TEST_F(Cql2Ring, LinkExplainsAPairAndRecomputesWithoutAWitness) {
     EXPECT_NE(score, "0") << j;
     // Under L2 the single internal passage carries the whole score.
     EXPECT_TRUE(has(j, "],\"contribution\":" + score + "}")) << j;
+    // Named the other way round, the same pair scores the same and each
+    // path runs from the passage named first to the one named second.
+    {
+        const auto v = confy::Value::parse(last(ok(q, "LINK 2 TO 0 method=ch3_l3_v1", false)).json)["result"];
+        const auto w = confy::Value::parse(last(ok(q, "LINK 0 TO 2 method=ch3_l3_v1", false)).json)["result"];
+        EXPECT_EQ(v["score"].get<double>(), w["score"].get<double>());
+        ASSERT_EQ(v["paths"].size(), w["paths"].size());
+        const auto back = confy::Value::parse(last(ok(q, "LINK 2 TO 0", false)).json)["result"];
+        ASSERT_FALSE(back["paths"].empty());
+        for (const auto* rec : {&v, &back})
+            for (const auto& path : (*rec)["paths"]) {
+                EXPECT_EQ(path["passages"][0].get<std::string>(), (*rec)["src"].get<std::string>());
+                EXPECT_EQ(path["passages"][path["passages"].size() - 1].get<std::string>(),
+                          (*rec)["dst"].get<std::string>());
+            }
+    }
     // A witness can be named by its passage key as well as its row.
     const std::string witness = token(j, "passage_id");
     ASSERT_EQ(witness.rfind("\"passage:", 0), 0u) << witness;
@@ -3455,4 +3473,98 @@ TEST_F(Cql2Ring, SeedsReportEachSeedsBarcodeDistanceAndCoverage) {
     // Landmarks that take every eligible row take them whatever the seed.
     EXPECT_EQ(last(q.run("HOMOLOGY mode=landmarks sample=20 max_dim=0 seeds=3", false)).code, "WRONG_MODE");
     EXPECT_EQ(last(q.run("HOMOLOGY sample=5 max_dim=0 seeds=33", false)).code, "RANGE");
+}
+
+TEST_F(Cql2Ring, ExecutionUnderSeededOptionValuesGivesTypedRecords) {
+    // Hardening (spec CQL-02, API-02): every statement kind run with option
+    // values drawn from their edges (zero, one, the population, above it,
+    // the type's extremes, fractions) gives a typed record: OK, PARTIAL or
+    // DEGRADED with a result, or ERROR with a documented code. An exception
+    // inside the engine becomes "internal failure" in the session; none may
+    // occur.
+    const std::vector<std::string> templates = {
+        "NEAREST {n} k={k}",
+        "NEAREST {n} k={k} ef={k}",
+        "SEARCH \"reading {n}\" k={k} mode={retrieval}",
+        "EXPLORE \"marker {n}\" k={k} hops={h} additions={k} mode={retrieval}",
+        "PATHFIND {n} TO {m} mode={path}",
+        "PATHFIND {n} TO {m} mode=alternatives max_paths={h}",
+        "PATHFIND {n} TO {m} mode=fragility ceiling={h}",
+        "LINK {n} TO {m}",
+        "LINK {n} TO {m} exclude=\"{k}\"",
+        "PREDICT max={k}",
+        "HOMOLOGY sample={k} max_dim={d} seed={n}",
+        "HOMOLOGY mode=landmarks sample={k} max_dim={d} seeds={h}",
+        "HOMOLOGY mode=prefix threshold={x}",
+        "COMMUNITY resolution={x} seed={n}",
+        "MAPPER intervals={h} overlaps=\"{f}\"",
+        "CONSISTENCY",
+        "STATS",
+        "SELECT id, degree WHERE degree > {n} ORDER BY degree DESC LIMIT {k}",
+        "PACKET \"reading {n}\" budget={k} reserve={h} depth={h} tokenizers=\"estimate,bytes\"",
+        "RERANK \"reading {n}\" candidates=\"{keys}\" mode=lexical",
+        "SEARCH \"reading {n}\" k={k} AS s{r}; SUBSTITUTE s{r} k={h}",
+        "FORK b{r} FROM base; USE b{r}; EXCLUDE PASSAGE \"{n}\"; PATHFIND {n} TO {m}; USE base; DISCARD b{r}",
+        "EXPLAIN budget={h} PATHFIND {n} TO {m}",
+    };
+    const std::vector<std::string> numbers = {"0", "1", "2", "3", "7", "19", "20", "21", "100", "10000",
+                                              "4294967295", "18446744073709551615"};
+    const std::vector<std::string> fractions = {"0", "0.5", "1", "1e-9", "4", "1e9", "0.999999"};
+    const std::vector<std::string> retrieval = {"dense", "lexical", "hybrid", "exact"};
+    const std::vector<std::string> paths = {"shortest", "widest", "flow", "alternatives"};
+    std::mt19937_64 rng(1219);
+    const auto any = [&](const std::vector<std::string>& v) { return v[rng() % v.size()]; };
+    Session q(*s_, options());
+    // Two real passage keys and an unknown one, for RERANK.
+    const auto top = confy::Value::parse(last(ok(q, "NEAREST 0 k=2", false)).json)["result"]["rows"];
+    const std::string keys = top[0]["passage_id"].get<std::string>() + "," + top[1]["passage_id"].get<std::string>();
+    const std::set<std::string> statuses = {"OK", "PARTIAL", "DEGRADED", "ERROR"};
+    std::vector<std::string> records;
+    std::map<std::string, int> codes;
+    for (int round = 0; round < 700; ++round) {
+        std::string t = templates[rng() % templates.size()];
+        const auto fill = [&](const std::string& slot, const std::string& v) {
+            for (std::size_t at; (at = t.find(slot)) != std::string::npos;) t.replace(at, slot.size(), v);
+        };
+        fill("{r}", std::to_string(round));
+        fill("{n}", rng() % 4 ? std::to_string(rng() % 20) : any(numbers));
+        fill("{m}", rng() % 4 ? std::to_string(rng() % 20) : any(numbers));
+        fill("{k}", any(numbers));
+        fill("{h}", rng() % 2 ? std::to_string(rng() % 6) : any(numbers));
+        fill("{d}", std::to_string(rng() % 3));
+        fill("{x}", any(fractions));
+        fill("{f}", any(fractions) + "|" + any(fractions));
+        fill("{retrieval}", any(retrieval));
+        fill("{path}", any(paths));
+        fill("{keys}", rng() % 3 ? keys : keys + ",passage:" + std::string(64, '0'));
+        RunReport r;
+        try {
+            r = q.run(t, true);
+        } catch (const std::exception& e) {
+            FAIL() << "run threw " << e.what() << " on " << t;
+        }
+        ASSERT_FALSE(r.outcomes.empty()) << t;
+        for (const auto& o : r.outcomes) {
+            ASSERT_TRUE(statuses.count(o.status)) << o.status << " on " << t;
+            EXPECT_FALSE(has(o.json, "internal failure")) << t << "\n" << o.json.substr(0, 600);
+            const auto v = confy::Value::parse(o.json);
+            EXPECT_EQ(v["schema"].get<std::string>(), "aprn.result/2.0") << t;
+            if (o.status == "ERROR") {
+                EXPECT_FALSE(o.code.empty()) << t;
+                ++codes[o.code];
+            }
+            records.push_back(o.json);
+        }
+    }
+    // Every record against the result schema and its semantic checks.
+    std::string why;
+    const auto verdict = contract_check(records, &why);
+    if (verdict) {
+        EXPECT_TRUE(*verdict) << why.substr(0, 3000);
+    }
+    // Both outcomes occur: the edges are refused and the interior runs.
+    EXPECT_GT(records.size() - static_cast<std::size_t>(std::accumulate(
+                                    codes.begin(), codes.end(), 0, [](int a, const auto& kv) { return a + kv.second; })),
+              200u);
+    EXPECT_GE(codes.size(), 3u);
 }

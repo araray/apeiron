@@ -384,7 +384,10 @@
           "tests": [
             "Cql2Ring.ACheckErrorRunsNothingAndHasNoContext",
             "Cql2Ring.ARuntimeErrorStopsTheScriptAndEarlierWorkStays",
-            "py:test_cql2.py::test_errors_are_typed_with_byte_ranges"
+            "py:test_cql2.py::test_errors_are_typed_with_byte_ranges",
+            "Cql2Fuzz.MutatedGoldenRequestsGiveOneTypedOutcome",
+            "Cql2Fuzz.ExtremesAreRefusedWithinTheLimits",
+            "Cql2Ring.ExecutionUnderSeededOptionValuesGivesTypedRecords"
           ],
           "gap": null,
           "limit": null
