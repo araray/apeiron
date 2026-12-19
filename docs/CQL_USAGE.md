@@ -242,6 +242,8 @@ A non-finite weight is always refused.
 - A community is `unstable` when its `jaccard_mean` falls below `stability_threshold` (default 0.5). Any unstable community adds the warning `UNSTABLE_COMMUNITIES`.
 - The reported partition is always the one at `seed`.
 
+`resolutions="0.5|1|2"` (up to 8 values, each above 0, no repeats) reruns Louvain at each resolution with the same seed (spec Part 13: run multiple seeds and resolutions for an investigative report). Each run in `resolution_sweep` reports its resolution, its community count over the visible rows, its modularity, levels and disconnected count, and its ARI and NMI against the reported partition. The reported partition does not change.
+
 `split=components` also reports `split`: every community cut into its connected parts (spec Part 13), with modularity recomputed on the same projection and signed policy.
 
 - `count`: the communities after the split.
