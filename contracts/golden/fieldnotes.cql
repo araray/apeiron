@@ -37,3 +37,4 @@ LINK 0 TO 7 exclude="1|2" exclude_edges="3-4"
 PATHFIND 0 TO 7 mode=fragility ceiling=3
 SUBSTITUTE matches k=2
 PACKET "why is the ocean salty" budget=120 facets="salt|ice" tokenizers="estimate,bytes"
+HOMOLOGY mode=landmarks sample=5 max_dim=0 seeds=3

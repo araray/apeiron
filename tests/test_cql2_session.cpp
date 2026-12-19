@@ -14,6 +14,7 @@
 #include "apeiron/systems/Branches.hpp"
 #include "apeiron/systems/Lineage.hpp"
 #include "apeiron/systems/Proposals.hpp"
+#include "apeiron/systems/DiagramDistance.hpp"
 
 #include "test_helpers.hpp"
 
@@ -3395,4 +3396,63 @@ TEST_F(Cql2Ring, SubstituteRerunsANamedQuestionWithOneParameterReplaced) {
     }
     r = q.run("PATHFIND 0 TO 5 AS p; SUBSTITUTE p objective=shortest", true);
     EXPECT_EQ(last(r).code, "TYPE") << last(r).json;
+}
+
+TEST_F(Cql2Ring, SeedsReportEachSeedsBarcodeDistanceAndCoverage) {
+    // Spec Part 12: "Report maximum nearest-landmark distance and
+    // sensitivity to seed." Each further seed's entry is the barcode that
+    // seed gives, at its bottleneck distance from this one.
+    Session q(*s_, options());
+    const auto bars = [](const confy::Value& res, std::size_t dim) {
+        std::vector<apeiron::systems::Bar> out;
+        for (const auto& iv : res["intervals"])
+            if (iv["dimension"].get<uint64_t>() == dim)
+                out.push_back({iv["birth"].get<double>(),
+                               iv["death"].is_null() ? std::nullopt : std::optional<double>(iv["death"].get<double>())});
+        return out;
+    };
+    bool moved = false;
+    for (const std::string req : {"HOMOLOGY mode=landmarks sample=6 max_dim=0 seed=7",
+                                  "HOMOLOGY sample=8 max_dim=1 seed=3"}) {
+        auto r = ok(q, req + " seeds=4", false);
+        expect_contract(jsons(r));
+        const auto v = confy::Value::parse(last(r).json)["result"];
+        const auto plain = confy::Value::parse(last(ok(q, req, false)).json)["result"];
+        EXPECT_TRUE(plain["seed_sensitivity"].is_null());
+        // The primary barcode is the one the request gives alone.
+        EXPECT_EQ(v["sample"], plain["sample"]) << req;
+        EXPECT_EQ(v["intervals"].dump(), plain["intervals"].dump()) << req;
+        const auto& sens = v["seed_sensitivity"];
+        ASSERT_EQ(sens["seeds"].size(), 3u) << req;
+        const std::size_t dims = has(req, "max_dim=0") ? 1 : 2;
+        std::vector<double> worst(dims, 0.0);
+        const uint64_t base = has(req, "seed=7") ? 7 : 3;
+        for (std::size_t k = 0; k < 3; ++k) {
+            const auto& e = sens["seeds"][k];
+            const uint64_t seed = base + k + 1;
+            EXPECT_EQ(e["seed"].get<uint64_t>(), seed);
+            const std::string direct_req = req.substr(0, req.rfind("seed=")) + "seed=" + std::to_string(seed);
+            const auto direct = confy::Value::parse(last(ok(q, direct_req, false)).json)["result"];
+            EXPECT_EQ(e["sample"], direct["sample"]) << direct_req;
+            EXPECT_EQ(e["landmark_coverage"].dump(), direct["report"]["landmark_coverage"].dump()) << direct_req;
+            ASSERT_EQ(e["bottleneck"].size(), dims);
+            for (std::size_t d = 0; d < dims; ++d) {
+                EXPECT_EQ(e["bars"][d].get<uint64_t>(), bars(direct, d).size());
+                const auto dd = apeiron::systems::bottleneck_distance(bars(plain, d), bars(direct, d));
+                ASSERT_TRUE(dd.bottleneck.has_value());
+                EXPECT_DOUBLE_EQ(e["bottleneck"][d].get<double>(), *dd.bottleneck) << direct_req << " H" << d;
+                worst[d] = std::max(worst[d], *dd.bottleneck);
+                moved = moved || *dd.bottleneck > 0.0;
+            }
+        }
+        for (std::size_t d = 0; d < dims; ++d)
+            EXPECT_DOUBLE_EQ(sens["max_bottleneck"][d].get<double>(), worst[d]) << req;
+    }
+    EXPECT_TRUE(moved) << "some seed gives another barcode";
+    // The seed chooses nothing: every eligible row, or a prefix frame.
+    EXPECT_EQ(last(q.run("HOMOLOGY max_dim=0 seeds=3", false)).code, "WRONG_MODE");
+    EXPECT_EQ(last(q.run("HOMOLOGY sample=5 frame=prefix max_dim=0 seeds=3", false)).code, "WRONG_MODE");
+    // Landmarks that take every eligible row take them whatever the seed.
+    EXPECT_EQ(last(q.run("HOMOLOGY mode=landmarks sample=20 max_dim=0 seeds=3", false)).code, "WRONG_MODE");
+    EXPECT_EQ(last(q.run("HOMOLOGY sample=5 max_dim=0 seeds=33", false)).code, "RANGE");
 }
