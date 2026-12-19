@@ -713,6 +713,7 @@ struct Session::Impl {
     /// direction), if any: observed, or a prediction applied on the branch.
     std::optional<std::string> approved_arc(const core::Graph& g, uint32_t a, uint32_t b);
     std::expected<void, Failure> exec_pathfind(Exec& x);
+    std::expected<void, Failure> exec_link(Exec& x);
     /// While a PATHFIND walks an oriented view: the stored graph, so route
     /// edges name the relations that exist; and the direction reported.
     const core::Graph* route_original_ = nullptr;
@@ -2242,6 +2243,158 @@ std::expected<void, Failure> Session::Impl::exec_predict(Exec& x) {
     x.result = w.take();
     x.out.variant = "proposals";
     x.out.set = std::make_shared<const systems::ProposalSet>(std::move(set));
+    return {};
+}
+
+std::expected<void, Failure> Session::Impl::exec_link(Exec& x) {
+    if (auto r = pin_view(x, false); !r) return r;
+    auto a = resolve(*x.o->from);
+    if (!a) return std::unexpected(a.error());
+    auto b = resolve(*x.o->to);
+    if (!b) return std::unexpected(b.error());
+    if (*a == *b) return std::unexpected(fail("INVALID_INPUT", "LINK needs two different rows", x.o->span));
+    const auto method = systems::parse_link_method(text_opt(x, "method", "ch3_l2_v1")).value_or(systems::LinkMethod::Ch3L2);
+    const double threshold = option(x, "threshold") ? option(x, "threshold")->number : 0.0;
+    const auto split = [](const std::string& t) {
+        std::vector<std::string> out;
+        std::stringstream in(t);
+        for (std::string p; std::getline(in, p, '|');)
+            if (!p.empty()) out.push_back(p);
+        return out;
+    };
+    // LNK-03: what to leave out of the projection before recomputing.
+    systems::LinkExclusions ex;
+    if (const auto* o = option(x, "exclude")) {
+        for (const auto& item : split(o->text)) {
+            const bool row = std::all_of(item.begin(), item.end(), [](char c) { return c >= '0' && c <= '9'; });
+            auto n = resolve_text(item, !row, o->span);
+            if (!n) return std::unexpected(n.error());
+            if (*n == *a || *n == *b)
+                return std::unexpected(fail("INVALID_INPUT", "LINK cannot exclude an endpoint (" + item + ")", o->span));
+            ex.nodes.push_back(*n);
+        }
+    }
+    if (const auto* o = option(x, "exclude_edges")) {
+        for (const auto& item : split(o->text)) {
+            const auto dash = item.find('-');
+            if (dash == std::string::npos)
+                return std::unexpected(fail("TYPE", "an excluded relation is two rows \"A-B\", not " + item, o->span));
+            auto u = resolve_text(item.substr(0, dash), false, o->span);
+            if (!u) return std::unexpected(u.error());
+            auto v = resolve_text(item.substr(dash + 1), false, o->span);
+            if (!v) return std::unexpected(v.error());
+            ex.edges.emplace_back(*u, *v);
+        }
+    }
+    if (exp->branches().size() > 0)
+        for (const auto& br : exp->branches())
+            if (br.name == x.branch && br.operations > 0)
+                x.warnings.push_back("SCORED_ON_BASELINE: the score reads the committed evidence; the " +
+                                     std::to_string(br.operations) + " operation(s) of branch " + x.branch +
+                                     " do not change it");
+    const core::Graph& g = s.committed_graph() ? *s.committed_graph() : s.graph();
+    const auto e = systems::explain_link(g, *a, *b, method, ex, true);
+    const bool excluding = !ex.nodes.empty() || !ex.edges.empty();
+    const auto eligible = [threshold](const systems::LinkExplanation& r) {
+        return !r.adjacent && r.score > 0.0 && r.score >= threshold;
+    };
+    std::optional<systems::LinkExplanation> base;
+    if (excluding) base = systems::explain_link(g, *a, *b, method, {}, true);
+    const bool l3 = systems::link_method_length(method) == 3;
+    JsonWriter w;
+    w.begin_object();
+    w.key("kind"); w.value("link");
+    w.key("src"); w.value(node_key(*a));
+    w.key("dst"); w.value(node_key(*b));
+    w.key("method"); w.value(systems::link_method_id(method));
+    w.key("projection"); w.value("unweighted undirected simple projection of the committed evidence, no loops");
+    w.key("adjacent"); w.value(e.adjacent);
+    w.key("score"); w.value(std::max(0.0, e.score));
+    w.key("threshold"); w.value(threshold);
+    w.key("eligible"); w.value(eligible(e));
+    uint64_t shown = 0, cut = 0;
+    w.key("internal");
+    w.begin_array();
+    for (const auto& i : e.internal) {
+        if (shown >= opt.limits.max_rows) {
+            ++cut;
+            continue;
+        }
+        ++shown;
+        w.begin_object();
+        w.key("passage_id"); w.value(node_key(i.node));
+        w.key("degree"); w.value(i.degree);
+        w.key("d_internal"); w.value(i.d_internal);
+        w.key("d_external"); w.value(i.d_external);
+        w.key("external");
+        w.begin_array();
+        for (const auto n : i.external) w.value(node_key(n));
+        w.end_array();
+        if (!l3) {
+            w.key("contribution");
+            w.value(shown - 1 < e.contributions.size() ? e.contributions[shown - 1] : 0.0);
+        }
+        w.end_object();
+    }
+    w.end_array();
+    w.key("paths");
+    w.begin_array();
+    for (std::size_t p = 0; p < e.paths.size(); ++p) {
+        if (p >= opt.limits.max_rows) {
+            ++cut;
+            continue;
+        }
+        w.begin_object();
+        w.key("passages");
+        w.begin_array();
+        for (const auto n : e.paths[p]) w.value(node_key(n));
+        w.end_array();
+        w.key("contribution");
+        if (l3 && p < e.contributions.size()) w.value(e.contributions[p]);
+        else w.null_value();
+        w.end_object();
+    }
+    w.end_array();
+    w.key("excluded");
+    w.begin_object();
+    w.key("passages");
+    w.begin_array();
+    for (const auto n : ex.nodes) w.value(node_key(n));
+    w.end_array();
+    w.key("relations");
+    w.begin_array();
+    for (const auto& [u, v] : ex.edges) {
+        w.begin_array();
+        w.value(node_key(u));
+        w.value(node_key(v));
+        w.end_array();
+    }
+    w.end_array();
+    w.end_object();
+    w.key("baseline");
+    if (base) {
+        w.begin_object();
+        w.key("score"); w.value(std::max(0.0, base->score));
+        w.key("eligible"); w.value(eligible(*base));
+        w.end_object();
+    } else {
+        w.null_value();
+    }
+    w.key("decision_changed");
+    if (base) w.value(eligible(*base) != eligible(e));
+    else w.null_value();
+    w.end_object();
+    if (cut > 0) partial(x, "ROWS_CUT: " + std::to_string(cut) + " internal passages or paths not listed (max_rows)");
+    x.trail.push_back(std::string(systems::link_method_id(method)) + " on the committed evidence: " +
+                      std::to_string(e.paths.size()) + " path(s) through " + std::to_string(e.internal.size()) +
+                      " internal passage(s)" +
+                      (excluding ? ", recomputed with " + std::to_string(ex.nodes.size()) + " passage(s) and " +
+                                       std::to_string(ex.edges.size()) + " relation(s) left out"
+                                 : std::string()));
+    x.result = w.take();
+    x.out.variant = "link";
+    x.text << "  " << systems::link_method_id(method) << " score " << util::json_number(e.score)
+           << (e.adjacent ? "  (already linked: not a candidate)" : "") << "\n";
     return {};
 }
 
@@ -3781,6 +3934,7 @@ std::expected<void, Failure> Session::Impl::run_query(Exec& x) {
     case Op::Search: return exec_search(x);
     case Op::Nearest: return exec_nearest(x);
     case Op::Pathfind: return exec_pathfind(x);
+    case Op::Link: return exec_link(x);
     case Op::Predict: return exec_predict(x);
     case Op::Homology: return exec_homology(x);
     case Op::Community: return exec_community(x);

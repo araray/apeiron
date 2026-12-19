@@ -269,6 +269,35 @@ def semantics(record):
                 assert side["hops"] == max(0, len(side["nodes"]) - 1)
                 assert (side["cost"] is None) == (not side["nodes"])
         assert r["conditional"] == (r["conditional_reason"] is not None)
+    elif kind == "link":
+        # LNK-03: the record recomputes its score, and an exclusion is
+        # read against the baseline it reports.
+        assert r["src"] != r["dst"]
+        assert not (r["adjacent"] and r["eligible"])
+        assert r["eligible"] == (not r["adjacent"] and r["score"] > 0 and r["score"] >= r["threshold"])
+        ex = r["excluded"]
+        excluding = bool(ex["passages"] or ex["relations"])
+        assert (r["baseline"] is not None) == excluding == (r["decision_changed"] is not None)
+        if excluding:
+            assert r["decision_changed"] == (r["baseline"]["eligible"] != r["eligible"])
+        assert r["src"] not in ex["passages"] and r["dst"] not in ex["passages"]
+        internal = {i["passage_id"] for i in r["internal"]}
+        assert not internal & set(ex["passages"])
+        for i in r["internal"]:
+            assert i["d_internal"] + i["d_external"] <= i["degree"]
+            assert len(i["external"]) == i["d_external"]
+        for path in r["paths"]:
+            # A path runs from src to dst through internal passages.
+            p = path["passages"]
+            assert p[0] == r["src"] and p[-1] == r["dst"]
+            assert set(p[1:-1]) <= internal
+        if r["method"] == "ch3_l3_v1":
+            assert all(len(x["passages"]) == 4 for x in r["paths"])
+            terms = [x["contribution"] for x in r["paths"]]
+        else:
+            terms = [i.get("contribution", 0) for i in r["internal"]]
+        if r["method"] != "legacy_cn_v1" and record["status"] != "PARTIAL":
+            assert abs(sum(terms) - r["score"]) <= 1e-9 * max(1.0, r["score"])
     elif kind == "saved":
         assert r["bytes"] > 0
     elif kind == "restored":

@@ -113,7 +113,7 @@ bool same_expr(const Expr& a, const Expr& b);
 
 enum class Op : uint8_t {
     Search, Nearest, Explore, Pathfind, Predict, Homology, Community, Mapper,
-    Consistency, Stats, Help, Select, Packet, Rerank
+    Consistency, Stats, Help, Select, Packet, Rerank, Link
 };
 const char* op_name(Op op) noexcept;
 

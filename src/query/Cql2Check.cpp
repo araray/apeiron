@@ -218,6 +218,17 @@ std::vector<StatementSpec> build_registry() {
              return o;
          }(), "universe", {"rerank"})},
         "A proposal report only: no relation is added anywhere.");
+    add("LINK", "LINK node TO node options [AS name]", "link", "compute",
+        {enum_opt("method",
+                  {{"ch3_l2_v1", true, ""}, {"ch3_l3_v1", true, ""}, {"ch2_l2_v1", true, ""},
+                   {"common_neighbors", true, ""}, {"resource_allocation", true, ""},
+                   {"legacy_cn_v1", true, "the earlier engine's score, kept for comparison"}},
+                  "ch3_l2_v1", "link score"),
+         num_opt("threshold", 0, HUGE_VAL, "0", "least eligible score"),
+         typed_opt("exclude", OptType::Text, "rows or passage keys left out of the projection, separated by |"),
+         typed_opt("exclude_edges", OptType::Text, "relations left out of the projection, \"A-B\" rows separated by |")},
+        "The complete record of one pair's score (LNK-03); with exclusions, the score recomputed beside the "
+        "baseline.");
     add("HOMOLOGY", "HOMOLOGY options [AS name]", "homology", "compute",
         {enum_opt("space",
                   {{"vectors", true, "Euclidean distances of the stored vectors"},

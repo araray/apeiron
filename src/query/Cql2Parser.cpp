@@ -260,7 +260,7 @@ std::optional<Diagnostic> lex(std::string_view s, uint32_t max_tokens, std::vect
 
 constexpr std::string_view kOperations[] = {"SEARCH", "NEAREST", "EXPLORE", "PATHFIND", "PREDICT",
                                             "HOMOLOGY", "COMMUNITY", "MAPPER", "CONSISTENCY",
-                                            "STATS", "HELP", "SELECT", "PACKET", "RERANK"};
+                                            "STATS", "HELP", "SELECT", "PACKET", "RERANK", "LINK"};
 constexpr std::string_view kTables[] = {"nodes", "edges", "clusters", "proposals", "evidence"};
 
 struct Failure {
@@ -535,8 +535,8 @@ private:
             o.op = Op::Nearest;
             o.from = node("a node");
             o.options = options();
-        } else if (kw == "pathfind") {
-            o.op = Op::Pathfind;
+        } else if (kw == "pathfind" || kw == "link") {
+            o.op = kw == "link" ? Op::Link : Op::Pathfind;
             o.from = node("the source node");
             expect_word("TO");
             o.to = node("the target node");
@@ -752,6 +752,7 @@ const char* op_name(Op op) noexcept {
         case Op::Select: return "SELECT";
         case Op::Packet: return "PACKET";
         case Op::Rerank: return "RERANK";
+        case Op::Link: return "LINK";
     }
     return "STATS";
 }
@@ -845,7 +846,8 @@ std::string normalize(const Statement& s) {
             case Op::Packet:
             case Op::Rerank: out += " " + util::json_quote(o.text); break;
             case Op::Nearest: out += " " + node_text(*o.from); break;
-            case Op::Pathfind: out += " " + node_text(*o.from) + " TO " + node_text(*o.to); break;
+            case Op::Pathfind:
+            case Op::Link: out += " " + node_text(*o.from) + " TO " + node_text(*o.to); break;
             case Op::Help: if (!o.topic.empty()) out += " " + o.topic; break;
             case Op::Select:
                 out += " * FROM " + o.table;

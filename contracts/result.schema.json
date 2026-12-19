@@ -54,6 +54,9 @@
           "$ref": "#/$defs/proposals"
         },
         {
+          "$ref": "#/$defs/link"
+        },
+        {
           "$ref": "#/$defs/path"
         },
         {
@@ -2757,6 +2760,74 @@
             }
           ]
         }
+      }
+    },
+    "link": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "src", "dst", "method", "projection", "adjacent", "score", "threshold", "eligible",
+                   "internal", "paths", "excluded", "baseline", "decision_changed"],
+      "properties": {
+        "kind": {"const": "link"},
+        "src": {"$ref": "#/$defs/key"},
+        "dst": {"$ref": "#/$defs/key"},
+        "method": {"enum": ["ch3_l2_v1", "ch3_l3_v1", "ch2_l2_v1", "common_neighbors", "resource_allocation",
+                            "legacy_cn_v1"]},
+        "projection": {"type": "string", "minLength": 1},
+        "adjacent": {"type": "boolean"},
+        "score": {"type": "number", "minimum": 0},
+        "threshold": {"type": "number", "minimum": 0},
+        "eligible": {"type": "boolean"},
+        "internal": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["passage_id", "degree", "d_internal", "d_external", "external"],
+            "properties": {
+              "passage_id": {"$ref": "#/$defs/key"},
+              "degree": {"type": "integer", "minimum": 0},
+              "d_internal": {"type": "integer", "minimum": 0},
+              "d_external": {"type": "integer", "minimum": 0},
+              "external": {"type": "array", "items": {"$ref": "#/$defs/key"}},
+              "contribution": {"type": "number", "minimum": 0}
+            }
+          }
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["passages", "contribution"],
+            "properties": {
+              "passages": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/key"}},
+              "contribution": {"type": ["number", "null"], "minimum": 0}
+            }
+          }
+        },
+        "excluded": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["passages", "relations"],
+          "properties": {
+            "passages": {"type": "array", "items": {"$ref": "#/$defs/key"}},
+            "relations": {
+              "type": "array",
+              "items": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/key"}}
+            }
+          }
+        },
+        "baseline": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["score", "eligible"],
+          "properties": {
+            "score": {"type": "number", "minimum": 0},
+            "eligible": {"type": "boolean"}
+          }
+        },
+        "decision_changed": {"type": ["boolean", "null"]}
       }
     },
     "saved": {
