@@ -258,6 +258,26 @@ TEST(IpcFuzz, DeclaredLengthsBeyondThePayloadAreRefusedWithoutAllocating) {
     std::string all;
     for (const auto& b : bad) all += "\n  " + b;
     EXPECT_TRUE(bad.empty()) << all;
+
+    // The refusal comes from the declared size itself, before msgpack
+    // reserves anything: five bytes declaring 2^32 - 1 map entries used to
+    // reserve 128 GiB (and an array 64 GiB) and fail only later, for want
+    // of bytes. That is cheap address space under overcommit and an
+    // out-of-memory failure without it; a sanitizer made it take minutes.
+    // (String and binary headers allocate nothing until their bytes have
+    // arrived, so they fail for want of bytes; the sweep above covers them.)
+    for (const uint8_t head : {uint8_t{0xdf}, uint8_t{0xdd}}) {
+        const std::vector<std::byte> frame{std::byte{head}, std::byte{0xff}, std::byte{0xff},
+                                           std::byte{0xff}, std::byte{0xff}};
+        const auto delta = decode_edge_delta(frame);
+        ASSERT_FALSE(delta.has_value());
+        EXPECT_NE(delta.error().find("size overflow"), std::string::npos)
+            << "header " << int(head) << ": " << delta.error();
+        const auto snap = core::GraphSnapshot::from_msgpack_bytes(frame);
+        ASSERT_FALSE(snap.has_value());
+        EXPECT_NE(snap.error().find("size overflow"), std::string::npos)
+            << "header " << int(head) << ": " << snap.error();
+    }
 }
 
 namespace {
