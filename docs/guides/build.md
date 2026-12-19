@@ -80,6 +80,20 @@ python3 -m pytest -q bindings/python/tests
 cargo test --locked --manifest-path bindings/rust/Cargo.toml
 ```
 
+### Reference barcodes
+
+`HomologyOracle.*` compares the engine's barcodes with reference barcodes from Ripser.py and GUDHI, stored in `tests/data/homology_oracle.json`. The file holds seven point sets: complete Euclidean fixtures (circles, a 3-D cloud, a 120-point line in both orders) and two complexes truncated at a radius.
+
+The comparison follows spec Part 12. Distances are computed by the same float64 operations on both sides and rounded to float32. Zero-length bars are dropped. Counts and censoring are compared before values, which must agree within 1e-6 + 1e-5 × |reference|. The test also checks that a full line has no H₁ bar, that a capped run returns a completed prefix or refuses, and that shuffling the point order keeps the multiset.
+
+The test reads the stored file and needs neither oracle. To check the file against the oracles, or to rewrite it after changing the fixtures, use a Python with wheels for both (3.13 or older):
+
+```sh
+uv venv -p 3.11 /tmp/oracle && uv pip install -p /tmp/oracle/bin/python numpy ripser gudhi
+/tmp/oracle/bin/python scripts/homology_oracle.py --check   # recompute and compare
+/tmp/oracle/bin/python scripts/homology_oracle.py           # rewrite the file
+```
+
 ## Run a small benchmark
 
 ```sh
