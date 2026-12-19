@@ -2763,9 +2763,14 @@ std::expected<void, Failure> Session::Impl::exec_link(Exec& x) {
             continue;
         }
         w.begin_object();
+        // The engine keeps a pair in canonical order (lower row first); a path
+        // is reported from src to dst as the statement named them.
         w.key("passages");
         w.begin_array();
-        for (const auto n : e.paths[p]) w.value(node_key(n));
+        if (*a == e.source)
+            for (const auto n : e.paths[p]) w.value(node_key(n));
+        else
+            for (auto it = e.paths[p].rbegin(); it != e.paths[p].rend(); ++it) w.value(node_key(*it));
         w.end_array();
         w.key("contribution");
         if (l3 && p < e.contributions.size()) w.value(e.contributions[p]);

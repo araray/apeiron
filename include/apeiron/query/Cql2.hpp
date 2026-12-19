@@ -59,7 +59,7 @@ struct Diagnostic {
                            ///< RANGE, WRONG_MODE, UNKNOWN_FIELD, UNKNOWN_FUNCTION,
                            ///< UNDEFINED_NAME, NAME_IN_USE, RESERVED_NAME, IMMUTABLE_BASELINE,
                            ///< UNSUPPORTED, CAPABILITY, LIMIT, REQUIRED, AMBIGUOUS,
-                           ///< DESTINATION_EXISTS
+                           ///< DESTINATION_EXISTS, NOT_FOUND (a RESTORE file)
     std::string stage;     ///< lex, parse, validate, plan
     std::string message;
     std::optional<Span> span;
