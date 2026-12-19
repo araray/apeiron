@@ -11,12 +11,11 @@ Names are cited as follows:
 - `rust:file::name` is a Rust test in `bindings/rust/tests/`;
 - `ctest:name` is a ctest registered in `CMakeLists.txt`.
 
-There are 92 clauses. 89 are covered, 9 of them with a stated limit; 3 are open gaps. A gap may still cite the nearest tests.
+There are 92 clauses. 90 are covered, 9 of them with a stated limit; 2 are open gaps. A gap may still cite the nearest tests.
 
 ## Open gaps
 
 - **T14**, Partial store: The current format has no partial state: a save writes records before it flips the counters, so an interrupted save leaves the previous store, and a store whose records fail verification is withheld and reported as invalid ("N of M records invalid"). STO-04 places presence and validity in an upgraded descriptor, not yet specified; until then "partial" cannot be told apart from "invalid".
-- **T18**, Exercise owner queue, UI, IPC capture, callback and cancellation concurrently: The race test runs the owner lane, a UI thread, IPC commands and heartbeat captures together, but cancellation is exercised only in separate tests, so no single run combines cancellation with the concurrent traffic.
 - **T22**, Minimal and optional builds: No test builds or runs minimal versus optional build profiles; BuildInfo only describes the one build under test.
 
 ## T01
@@ -365,11 +364,12 @@ Exercise owner queue, UI, IPC capture, callback and cancellation concurrently. V
 Contracts: ARC-04, API-03.
 
 - **Exercise owner queue, UI, IPC capture, callback and cancellation concurrently**
+  - `OwnerLaneIpcTest.CancellationsJoinTheRaceAndEveryRequestHasOneOutcome`
   - `OwnerLaneIpcTest.UiCommandsAndCapturesRaceToOneConsistentTimeline`
   - `Cancel.IpcCancelDropsAQueuedCommandAndStopsTheRunningOne`
   - `OwnerLaneIpcTest.RequestQueuedAtShutdownIsAnsweredOnceAndNeverRun`
-  - Gap: The race test runs the owner lane, a UI thread, IPC commands and heartbeat captures together, but cancellation is exercised only in separate tests, so no single run combines cancellation with the concurrent traffic.
 - **One command outcome per request**
+  - `OwnerLaneIpcTest.CancellationsJoinTheRaceAndEveryRequestHasOneOutcome`
   - `OwnerLaneIpcTest.UiCommandsAndCapturesRaceToOneConsistentTimeline`
   - `OwnerLaneIpcTest.RequestQueuedAtShutdownIsAnsweredOnceAndNeverRun`
   - `OwnerLaneIpcTest.UnreadRequestsAreCancelledWhenTheServerStops`
