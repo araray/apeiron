@@ -2598,6 +2598,18 @@ std::expected<void, Failure> Session::Impl::exec_community(Exec& x) {
     return {};
 }
 
+/// The formula of a built-in MAPPER lens, reported with its result.
+static std::string mapper_lens_formula(const std::string& lens) {
+    if (lens == "eccentricity")
+        return "largest finite hop distance from the node within its reach / the largest over all nodes";
+    if (lens == "density")
+        return "pairs of distinct neighbors joined either way / (d (d - 1) / 2), d the distinct neighbors "
+               "joined either way; fewer than two neighbors is unmeasurable";
+    if (lens == "component")
+        return "index of the node's reach class in row order / (classes - 1), reach following relations as stored";
+    return "degree / largest degree";
+}
+
 /// Membership triples a MAPPER nerve examines by default (max_triples).
 constexpr uint64_t kNerveTriples = 1'000'000;
 
@@ -2652,6 +2664,22 @@ std::expected<void, Failure> Session::Impl::exec_mapper(Exec& x) {
     w.begin_object();
     w.key("kind"); w.value("mapper");
     w.key("lens"); w.value(lens_name);
+    // Spec Part 13: the lens formula and its normalization domain travel
+    // with the result, and so do the nodes the lens cannot measure.
+    w.key("lens_formula"); w.value(mapper_lens_formula(lens_name));
+    w.key("lens_domain");
+    if (m->intervals.empty()) w.null_value();
+    else {
+        w.begin_array();
+        w.value(static_cast<double>(m->intervals.front().first));
+        w.value(static_cast<double>(m->intervals.back().second));
+        w.end_array();
+    }
+    w.key("lens_excluded");
+    w.begin_array();
+    for (const auto n : m->lens_excluded)
+        if (visible(n)) w.value(node_key(n));
+    w.end_array();
     w.key("intervals"); w.value(cfg.num_intervals);
     w.key("overlap"); w.value(static_cast<double>(cfg.overlap));
     w.key("clustering"); w.value(points ? "points" : "graph");
@@ -2789,6 +2817,7 @@ std::expected<void, Failure> Session::Impl::exec_mapper(Exec& x) {
         w.key("assigned_fraction"); w.value(s.assigned_fraction);
         w.key("noise_only"); w.value(s.noise_only);
         w.key("unassigned"); w.value(s.unassigned);
+        w.key("lens_excluded"); w.value(s.lens_excluded);
         w.key("mean_memberships"); w.value(s.mean_memberships);
         w.key("max_memberships"); w.value(s.max_memberships);
         w.key("multi_member"); w.value(s.multi_member);

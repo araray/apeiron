@@ -43,6 +43,7 @@
 #include "apeiron/core/OpControl.hpp"
 #include "apeiron/systems/DBSCAN.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -107,9 +108,10 @@ using LensFunction = std::function<float(uint32_t node_id)>;
                                                   const core::OpControl& control,
                                                   core::StopReason* stopped);
 
-/// Built-in lens: local edge density.
-/// Returns the ratio of actual edges among a node's neighbors to
-/// the maximum possible (degree*(degree-1)/2 for undirected).
+/// Built-in lens: local density under the undirected convention (spec
+/// Part 13): the share of pairs of distinct neighbors (joined either way)
+/// that are joined either way themselves. NaN, unmeasurable, for a node
+/// with fewer than two neighbors.
 [[nodiscard]] LensFunction make_density_lens(const core::Graph& graph);
 
 /// Built-in lens: component membership index.
@@ -143,8 +145,23 @@ struct MapperResult {
     /// The computed lens values for each original graph node.
     std::vector<float> lens_values;
 
-    /// Cover interval boundaries: intervals[i] = {low, high}.
+    /// Cover interval boundaries: intervals[i] = {low, high}. Spec Part 13:
+    /// on the lens range [a, b] with m intervals and overlap o, width
+    /// w = (b - a) / (m - (m - 1) o), step w (1 - o), the last upper end
+    /// pinned to b; a constant lens gives one closed cell [a, a].
     std::vector<std::pair<float, float>> intervals;
+
+    /// Membership of a lens value in cell i: left-closed, right-open, the
+    /// last cell closed. A non-finite value is in no cell.
+    [[nodiscard]] bool in_cell(std::size_t i, float v) const noexcept {
+        if (i >= intervals.size() || !std::isfinite(v)) return false;
+        const auto [lo, hi] = intervals[i];
+        return v >= lo && (i + 1 == intervals.size() ? v <= hi : v < hi);
+    }
+
+    /// Nodes whose lens value is not finite (ascending): unmeasurable by
+    /// this lens, in no cell, and kept out of the lens range.
+    std::vector<uint32_t> lens_excluded;
 
     /// Graph nodes DBSCAN labeled noise in some cover cell and that were
     /// left out of that cell's Reeb nodes (once per node, ascending). A
@@ -215,10 +232,8 @@ private:
     [[nodiscard]] std::vector<std::pair<float, float>> build_cover(
         float min_val, float max_val) const;
 
-    /// Find all nodes whose lens value falls within the given interval.
-    [[nodiscard]] std::vector<uint32_t> preimage(
-        const std::vector<float>& lens_values,
-        float low, float high) const;
+    /// The nodes whose lens value lies in cell `cell` (MapperResult::in_cell).
+    [[nodiscard]] std::vector<uint32_t> preimage(const MapperResult& r, std::size_t cell) const;
 };
 
 /// STR-02: what a cover did with the points, over the visible points.
@@ -226,7 +241,8 @@ struct MapperSummary {
     uint64_t points = 0;            ///< Visible points
     uint64_t assigned = 0;          ///< In at least one cluster
     uint64_t noise_only = 0;        ///< Labelled noise and in no cluster
-    uint64_t unassigned = 0;        ///< In no cluster (noise_only included)
+    uint64_t unassigned = 0;        ///< In no cluster (noise_only and lens_excluded included)
+    uint64_t lens_excluded = 0;     ///< Unmeasurable by the lens: in no cell
     double assigned_fraction = 0;   ///< assigned / points (0 when no point)
     double mean_memberships = 0;    ///< Clusters per assigned point
     uint32_t max_memberships = 0;

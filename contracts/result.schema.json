@@ -840,6 +840,14 @@
           "type": "string",
           "minLength": 1
         },
+        "lens_formula": {"type": "string", "minLength": 1},
+        "lens_domain": {
+          "anyOf": [
+            {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+            {"type": "null"}
+          ]
+        },
+        "lens_excluded": {"type": "array", "items": {"type": "string", "minLength": 1}},
         "intervals": {
           "type": "integer",
           "minimum": 0
@@ -3253,6 +3261,10 @@
           "minimum": 0
         },
         "unassigned": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "lens_excluded": {
           "type": "integer",
           "minimum": 0
         },

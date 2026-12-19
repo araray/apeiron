@@ -104,48 +104,37 @@ LensFunction make_eccentricity_lens(const core::Graph &graph,
 }
 
 LensFunction make_density_lens(const core::Graph &graph) {
-  // Local edge density: ratio of edges among neighbors to max possible.
-  // For node v with degree d, the max possible edges among its d neighbors
-  // is d*(d-1)/2 (for an undirected graph).
-  uint32_t n = graph.num_nodes();
-  std::vector<float> density(n, 0.0f);
-
-  for (uint32_t v = 0; v < n; ++v) {
-    auto nbrs = graph.neighbors(v);
-    uint32_t d = static_cast<uint32_t>(nbrs.size());
-    if (d < 2) {
-      density[v] = 0.0f;
-      continue;
-    }
-
-    // Count edges among neighbors
-    // Build a set of neighbor IDs for fast lookup
-    std::unordered_set<uint32_t> nbr_set;
-    for (const auto &e : nbrs) {
-      nbr_set.insert(e.target);
-    }
-
-    uint32_t internal_edges = 0;
-    for (const auto &e : nbrs) {
-      auto target_nbrs = graph.neighbors(e.target);
-      for (const auto &te : target_nbrs) {
-        if (nbr_set.count(te.target) > 0) {
-          ++internal_edges;
-        }
+  // Spec Part 13, density under an explicit undirected convention: a node's
+  // neighbors are the distinct other nodes joined to it by a relation in
+  // either direction; density is the share of neighbor pairs joined the same
+  // way, each pair once. Fewer than two neighbors is unmeasurable (NaN).
+  const uint32_t n = graph.num_nodes();
+  std::vector<std::vector<uint32_t>> adj(n);
+  for (uint32_t u = 0; u < n; ++u)
+    for (const auto &e : graph.neighbors(u))
+      if (e.target < n && e.target != u) {
+        adj[u].push_back(e.target);
+        adj[e.target].push_back(u);
       }
-    }
-
-    // Each edge is counted twice (once from each endpoint), so divide by 2.
-    // Maximum possible: d*(d-1)/2
-    float max_edges = static_cast<float>(d) * static_cast<float>(d - 1) / 2.0f;
-    density[v] = (max_edges > 0.0f)
-                     ? (static_cast<float>(internal_edges) / 2.0f) / max_edges
-                     : 0.0f;
+  for (auto &a : adj) {
+    std::sort(a.begin(), a.end());
+    a.erase(std::unique(a.begin(), a.end()), a.end());
   }
-
+  std::vector<float> density(n, std::numeric_limits<float>::quiet_NaN());
+  for (uint32_t v = 0; v < n; ++v) {
+    const auto &nb = adj[v];
+    const auto d = nb.size();
+    if (d < 2) continue;
+    uint64_t pairs = 0;
+    for (std::size_t x = 0; x < d; ++x)
+      for (std::size_t y = x + 1; y < d; ++y)
+        if (std::binary_search(adj[nb[x]].begin(), adj[nb[x]].end(), nb[y])) ++pairs;
+    density[v] = static_cast<float>(static_cast<double>(pairs) /
+                                    (static_cast<double>(d) * static_cast<double>(d - 1) / 2.0));
+  }
   return [dens = std::move(density)](uint32_t node_id) -> float {
     if (node_id >= dens.size())
-      return 0.0f;
+      return std::numeric_limits<float>::quiet_NaN();
     return dens[node_id];
   };
 }
@@ -209,53 +198,32 @@ Mapper::Mapper(const MapperConfig &config) : config_(config) {
 
 std::vector<std::pair<float, float>> Mapper::build_cover(float min_val,
                                                          float max_val) const {
+  // Spec Part 13: width w = (b - a) / (m - (m - 1) o), step w (1 - o), the
+  // last upper end pinned to b. A constant lens is one closed cell.
   std::vector<std::pair<float, float>> cover;
-
-  if (min_val >= max_val) {
-    // Degenerate case: all values are equal
-    cover.emplace_back(min_val - 0.5f, max_val + 0.5f);
+  if (!(min_val < max_val)) {
+    cover.emplace_back(min_val, max_val);
     return cover;
   }
-
-  float range = max_val - min_val;
-
-  // Each interval has base width:
-  //   interval_width = range / (num_intervals - overlap * (num_intervals - 1))
-  // Simplified: with overlap ratio r, the step between interval centers is:
-  //   step = range / num_intervals
-  // And each interval width = step / (1 - overlap)
-
-  float step = range / static_cast<float>(config_.num_intervals);
-  float interval_width = step / (1.0f - config_.overlap);
-
-  // Add a small margin to ensure boundary points are captured
-  float margin = range * 0.01f;
-
+  const double a = min_val, b = max_val;
+  const double m = static_cast<double>(config_.num_intervals);
+  const double o = static_cast<double>(config_.overlap);
+  const double w = (b - a) / (m - (m - 1.0) * o);
+  const double step = w * (1.0 - o);
   for (uint32_t i = 0; i < config_.num_intervals; ++i) {
-    float center = min_val + step * (static_cast<float>(i) + 0.5f);
-    float low = center - interval_width / 2.0f - margin;
-    float high = center + interval_width / 2.0f + margin;
-
-    // Clamp to data range with margin
-    low = std::max(low, min_val - margin);
-    high = std::min(high, max_val + margin);
-
-    cover.emplace_back(low, high);
+    const double low = a + step * static_cast<double>(i);
+    const bool last = i + 1 == config_.num_intervals;
+    cover.emplace_back(static_cast<float>(low), last ? max_val : static_cast<float>(std::min(b, low + w)));
   }
-
   return cover;
 }
 
 // ---- Preimage computation -------------------------------------------------
 
-std::vector<uint32_t> Mapper::preimage(const std::vector<float> &lens_values,
-                                       float low, float high) const {
+std::vector<uint32_t> Mapper::preimage(const MapperResult &r, std::size_t cell) const {
   std::vector<uint32_t> result;
-  for (uint32_t i = 0; i < static_cast<uint32_t>(lens_values.size()); ++i) {
-    if (lens_values[i] >= low && lens_values[i] <= high) {
-      result.push_back(i);
-    }
-  }
+  for (uint32_t i = 0; i < static_cast<uint32_t>(r.lens_values.size()); ++i)
+    if (r.in_cell(cell, r.lens_values[i])) result.push_back(i);
   return result;
 }
 
@@ -278,12 +246,17 @@ MapperResult Mapper::compute(const core::Graph &graph,
   for (uint32_t i = 0; i < n; ++i) {
     float val = lens(i);
     result.lens_values[i] = val;
+    if (!std::isfinite(val)) {
+      result.lens_excluded.push_back(i);  // unmeasurable: in no cell
+      continue;
+    }
     min_val = std::min(min_val, val);
     max_val = std::max(max_val, val);
   }
 
   // Step 2: Build the cover (overlapping intervals)
-  result.intervals = build_cover(min_val, max_val);
+  // Nothing measurable: no cover at all.
+  if (result.lens_excluded.size() < n) result.intervals = build_cover(min_val, max_val);
 
   // Step 3: For each cover interval, get preimage and cluster with DBSCAN
   DBSCAN dbscan(config_.dbscan);
@@ -307,7 +280,7 @@ MapperResult Mapper::compute(const core::Graph &graph,
     float center = (low + high) / 2.0f;
 
     // Get preimage: nodes whose lens value falls in [low, high]
-    auto preimage_nodes = preimage(result.lens_values, low, high);
+    auto preimage_nodes = preimage(result, interval_idx);
 
     if (preimage_nodes.empty())
       continue;
@@ -460,13 +433,15 @@ MapperSummary summarize(const MapperResult& m, const std::function<bool(uint32_t
     std::vector<bool> noise(m.node_to_reeb.size(), false);
     for (const auto n : m.noise_points)
         if (n < noise.size()) noise[n] = true;
+    for (const auto n : m.lens_excluded)
+        if (n < m.node_to_reeb.size() && visible(n)) ++s.lens_excluded;
     uint64_t memberships = 0;
     for (uint32_t n = 0; n < m.node_to_reeb.size(); ++n) {
         if (!visible(n)) continue;
         ++s.points;
         if (n < m.lens_values.size())
             for (std::size_t i = 0; i < m.intervals.size(); ++i)
-                if (m.lens_values[n] >= m.intervals[i].first && m.lens_values[n] <= m.intervals[i].second)
+                if (m.in_cell(i, m.lens_values[n]))
                     occupied[i] = true;
         const auto c = static_cast<uint32_t>(m.node_to_reeb[n].size());
         if (c == 0) {
