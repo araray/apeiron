@@ -44,6 +44,7 @@
 
 #include "apeiron/core/GraphSnapshot.hpp"
 #include "apeiron/core/AtomicFile.hpp"
+#include "apeiron/core/MsgpackLimit.hpp"
 
 #include "apeiron/ArenaSession.hpp"
 #include "apeiron/systems/Curation.hpp"
@@ -1503,7 +1504,7 @@ GraphSnapshot::from_msgpack_bytes(std::span<const std::byte> buffer) {
         std::size_t consumed = 0;
         msgpack::object_handle handle = msgpack::unpack(
             reinterpret_cast<const char*>(buffer.data()), buffer.size(),
-            consumed);
+            consumed, nullptr, nullptr, msgpack_limit_for(buffer.size()));
         if (consumed != buffer.size()) {
             return std::unexpected(prefix +
                                     "trailing bytes after the " +

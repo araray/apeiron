@@ -11,6 +11,7 @@
 // ============================================================================
 
 #include "apeiron/ipc/Protocol.hpp"
+#include "apeiron/core/MsgpackLimit.hpp"
 
 // msgpack-c's own headers trip -Wsign-conversion inside sysdep.hpp's
 // byte-swap macros (int64_t -> uint64_t), both when the adaptors compile
@@ -59,8 +60,10 @@ try_unpack(std::span<const std::byte> payload, std::string_view what)
     }
     try {
         Unpacked u{};
+        std::size_t off = 0;
         u.handle = msgpack::unpack(
-            reinterpret_cast<const char*>(payload.data()), payload.size());
+            reinterpret_cast<const char*>(payload.data()), payload.size(), off,
+            nullptr, nullptr, core::msgpack_limit_for(payload.size()));
         u.root = u.handle.get();
         return u;
     } catch (const std::exception& e) {
