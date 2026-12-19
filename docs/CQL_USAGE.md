@@ -678,6 +678,7 @@ python3 scripts/check_result.py out.jsonl
   - Branch operations change the branch's view, never the arena, and last for the session until `UNDO` or `DISCARD`.
   - `SAVE` writes a new file that is never overwritten.
   - `RESTORE` builds a new branch for this session.
+    It rebuilds each saved operation and checks it against its recorded digest, then checks the rebuilt head against the record's. A record that was edited where it matters fails with `RECORD_MISMATCH`, naming the operation or the head. One saved on another baseline fails with `REPLAY_UNAVAILABLE`, naming what differs. Edits to its labels or timestamps change nothing that replays.
 - `COMPARE a WITH b` describes `a` against `b`: `added` edges are in `a` and not in `b`. Before any measure, `changes` lists the inputs that differ between the two sides (spec PRD-02):
   - each side's baseline, when they were forked from different ones (its head, generation and profile; the comparison is then conditional);
   - each operation in one side's view and not in the other's, matched one for one by the digest of its resolved content. An operation inherited by both, or the same exclusion made separately on each, is not listed.

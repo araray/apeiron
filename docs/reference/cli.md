@@ -553,6 +553,8 @@ aprn verify FILE [--full] [--json]
 
 Verifies a format 2 sealed snapshot ([format 2](../design/storage.md#format-2-the-sealed-snapshot-reader-and-verifier), spec STO-02). The default lazy level checks the header, the directory, every section's bounds and the manifest with its references. It reads no other section, and the report says how many sections it checked. `--full` hashes every section and checks every record and cross-reference.
 
+Every byte of a sealed file is covered: the header by its checksum and its exact file length, the directory by its hash, each section by its own. The one exception is the alignment padding between sections, which the spec leaves out of the hashes. A changed padding byte leaves the data intact; the file verifies and reads as before.
+
 The text output lists:
 
 - the version (a newer minor version reads as read-only);
