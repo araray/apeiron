@@ -1179,3 +1179,52 @@ TEST(RowSourceCheck, LedgersWithoutRecordKeysStayUnchecked)
     std::ofstream(ledger, std::ios::trunc) << out;
     EXPECT_EQ(ra.checks(), (std::vector<std::string>{"=unchecked"}));
 }
+
+// ---- Source retraction (spec Part 10) ---------------------------------------
+
+TEST(SourceRetraction, ASourceWithFieldsIsFoundByItsStreamOrItsRevisionAndOnlyLivePassagesCount)
+{
+    TempFile arena_file(".aprn");
+    {
+        core::ArenaOptions opts;
+        opts.path = arena_file.path();
+        opts.size_mb = 8;
+        opts.entity_capacity = 1024;
+        core::HyperArena arena(opts);
+        systems::IngestConfig cfg;
+        cfg.hnsw.dim = kDim;
+        systems::IngestPipeline pipeline(
+            arena, std::make_unique<systems::StubEmbeddingProvider>(kDim, 1), cfg);
+        ASSERT_TRUE(pipeline
+                        .ingest_structured({{"a note about the river", {}, R"({"year":2019})"},
+                                            {"a note about the sea", {}, R"({"year":2021})"},
+                                            {"a note about the hills", {}, ""}})
+                        .has_value());
+        ASSERT_TRUE(core::EdgeStore::save_graph(arena, pipeline.graph()).ok);
+        arena.flush();
+    }
+    auto s = ArenaSession::open(arena_file.string(), {});
+    ASSERT_TRUE(s.has_value());
+    const auto lineage = systems::LineageIndex::load(arena_file.path());
+    const EntityId river = s->graph().node_entity(0);
+    const auto* p = lineage.find(river);
+    ASSERT_NE(p, nullptr);
+    const auto* src = lineage.source(*p);
+    ASSERT_NE(src, nullptr);
+    // A source with fields: its revision covers them, so it differs from the
+    // stream digest, and either names the source.
+    ASSERT_NE(src->revision, src->sha256);
+    for (const auto& key : {src->sha256, src->revision}) {
+        const auto deps = systems::source_dependents(*s, key);
+        ASSERT_TRUE(deps.has_value()) << deps.error();
+        EXPECT_EQ(deps->passages, std::vector<EntityId>{river}) << key;
+    }
+    // Retracted, its passage is gone, though its lineage line remains.
+    const auto done = systems::retract_source(*s, src->revision);
+    ASSERT_TRUE(done.has_value()) << done.error();
+    EXPECT_EQ(done->passages, std::vector<EntityId>{river});
+    ASSERT_NE(systems::LineageIndex::load(arena_file.path()).find(river), nullptr) << "history is kept";
+    const auto after = systems::source_dependents(*s, src->sha256);
+    ASSERT_TRUE(after.has_value());
+    EXPECT_TRUE(after->passages.empty());
+}

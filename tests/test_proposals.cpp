@@ -1230,3 +1230,58 @@ TEST_F(ProposalTest, ARankGrantDecaysFromItsLatestValidation) {
         EXPECT_EQ(r.outcomes.back().status, "ERROR") << bad << ": " << r.outcomes.back().json;
     }
 }
+
+TEST_F(ProposalTest, RetractingASourceListsAndThenInvalidatesWhatDependsOnIt) {
+    std::string id, digest;
+    {
+        auto s = open(false);
+        id = accept_diamond(*s);
+        const auto lineage = LineageIndex::load(arena_file_.path());
+        const auto* p = lineage.find(ent_[2]);
+        ASSERT_NE(p, nullptr);
+        ASSERT_NE(lineage.source(*p), nullptr);
+        digest = lineage.source(*p)->sha256;
+    }
+    {
+        // The reverse dependency index: row 2 and its copy, row 8 (the same
+        // stream), the four half-edges of 0–2 and 1–2, and the acceptance
+        // of (0,1), which rests on witness 2.
+        auto s = open();
+        const auto deps = source_dependents(*s, digest);
+        ASSERT_TRUE(deps.has_value()) << deps.error();
+        EXPECT_EQ(deps->passages, (std::vector<EntityId>{std::min(ent_[2], ent_[8]), std::max(ent_[2], ent_[8])}));
+        EXPECT_EQ(deps->relations, 4u);
+        EXPECT_EQ(deps->proposals, (std::vector<std::string>{id}));
+        EXPECT_FALSE(source_dependents(*s, "abc").has_value());
+        EXPECT_TRUE(source_dependents(*s, std::string(64, '0'))->passages.empty());
+    }
+    {
+        auto s = open(false);
+        auto store = load_proposals(*s);
+        ASSERT_TRUE(store.has_value());
+        EXPECT_EQ(store->effective_state(*store->find(id), utc_now()), ProposalState::Accepted);
+        const auto done = retract_source(*s, digest);
+        ASSERT_TRUE(done.has_value()) << done.error();
+        EXPECT_FALSE(s->arena().entities().is_alive(ent_[2]));
+        EXPECT_FALSE(s->arena().entities().is_alive(ent_[8]));
+        EXPECT_TRUE(s->arena().entities().is_alive(ent_[3]));
+    }
+    {
+        auto s = open();
+        auto store = load_proposals(*s);
+        ASSERT_TRUE(store.has_value());
+        const auto* p = store->find(id);
+        // Witness 3 still joins 0 and 1, so the decision keeps a root; the
+        // history records every event and is never rewritten.
+        ASSERT_NE(p, nullptr);
+        EXPECT_GE(p->history.size(), 2u);
+        EXPECT_TRUE(source_dependents(*s, digest)->passages.empty()) << "nothing of the source is left";
+    }
+    // The command line: a dry run changes nothing; an unknown source fails.
+    auto [rc, out] = apeiron::test::run_aprn("retract \"" + arena_file_.string() + "\" " + std::string(64, '0') +
+                                             " --dry-run --json");
+    if (rc != -1) {
+        EXPECT_EQ(rc, 1) << out;
+        EXPECT_NE(out.find("\"passages\":[]"), std::string::npos) << out;
+    }
+}
