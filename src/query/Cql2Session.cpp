@@ -5265,6 +5265,181 @@ std::expected<void, Failure> Session::Impl::run_branch_op(Exec& x) {
         }
         break;
     }
+    case Kind::Substitute: {
+        // Spec Part 14, "Substitute": replace one declared parameter while
+        // preserving a matched evaluation cohort, and report the changed
+        // dependencies. Both sides run now, on the named result's branch at
+        // one head: the same question, the same view, one option apart.
+        x.out.variant = "substitution";
+        const auto it = named.find(st.name);
+        if (it == named.end() || !it->second->query || it->second->kind != "hits")
+            return std::unexpected(fail("UNDEFINED_NAME", "no hits result named " + st.name, st.name_span));
+        const Stored& ref = *it->second;
+        if (ref.branch != systems::kBaseBranch && !exp->head(ref.branch))
+            return std::unexpected(fail("UNDEFINED_NAME", st.name + " was made on branch " + ref.branch +
+                                                              ", which no longer exists", st.name_span));
+        const Option& sub = st.options.at(0);
+        const Checked& original = *ref.query;
+        Statement unnamed = original.statement;
+        unnamed.alias.clear();
+        Statement changed = unnamed;
+        auto& opts = changed.operation->options;
+        std::erase_if(opts, [&](const Option& o) { return o.name == sub.name; });
+        opts.push_back(sub);
+        Checked substituted;
+        if (auto d = validate(changed, substituted)) {
+            Failure f = fail(d->code, "substituting " + sub.name + " in " + st.name + ": " + d->message, sub.span);
+            return std::unexpected(f);
+        }
+        if (!original.options.count(sub.name))
+            return std::unexpected(fail("UNKNOWN_OPTION", sub.name + " does not apply to " + st.name + "'s question",
+                                        sub.name_span));
+        const auto value_text = [](const Resolved& r) -> std::string {
+            switch (r.type) {
+                case OptType::UInt: return std::to_string(r.uint);
+                case OptType::Number: return util::json_number(r.number);
+                case OptType::Bool: return r.boolean ? "true" : "false";
+                case OptType::List: {
+                    std::string t;
+                    for (const auto& v : r.list) t += (t.empty() ? "" : ",") + v;
+                    return t;
+                }
+                default: return r.text;
+            }
+        };
+        const std::string from = value_text(original.options.at(sub.name));
+        const std::string to = value_text(substituted.options.at(sub.name));
+        if (from == to)
+            x.warnings.push_back("SAME_VALUE: " + sub.name + " is already " + from + " in " + st.name +
+                                 "; both sides run the same question");
+        // The two runs, each with its own trail: the trail names what a run
+        // used, so a line one side has and the other lacks is a dependency
+        // the substitution changed.
+        struct Side {
+            std::vector<Ranked> rows;
+            std::vector<std::string> trail;
+            std::vector<std::string> warnings;
+            std::string status = "OK";
+        };
+        std::array<Side, 2> side;
+        const std::array<const Checked*, 2> plans{&original, &substituted};
+        for (std::size_t i = 0; i < 2; ++i) {
+            Exec y(*plans[i]);
+            y.o = &*plans[i]->statement.operation;
+            y.branch = ref.branch;
+            y.control = x.control;
+            y.capture = &side[i].rows;
+            if (auto rr = run_query(y); !rr) {
+                Failure f = rr.error();
+                f.message = (i == 0 ? "rerunning " : "running the substituted ") + st.name + ": " + f.message;
+                return std::unexpected(f);
+            }
+            side[i].trail = std::move(y.trail);
+            side[i].status = y.status;
+            side[i].warnings = std::move(y.warnings);
+            if (y.status != "OK" && x.status == "OK") x.status = y.status;
+        }
+        // A warning both sides raise is said once; one side's alone is named.
+        for (std::size_t i = 0; i < 2; ++i)
+            for (const auto& wm : side[i].warnings) {
+                const auto& other = side[1 - i].warnings;
+                const bool both = std::find(other.begin(), other.end(), wm) != other.end();
+                if (!both) x.warnings.push_back((i == 0 ? "original: " : "substituted: ") + wm);
+                else if (i == 0) x.warnings.push_back(wm);
+            }
+        const std::string head = head_of(ref.branch);
+        std::vector<std::string> removed, added;
+        // A trail line about one row ("row 3: fused ...") explains a rank,
+        // not a dependency; the rows themselves are compared below.
+        const auto per_row = [](const std::string& t) {
+            return t.size() > 4 && t.rfind("row ", 0) == 0 && t[4] >= '0' && t[4] <= '9';
+        };
+        for (auto& sd : side) std::erase_if(sd.trail, per_row);
+        for (const auto& t : side[0].trail)
+            if (std::find(side[1].trail.begin(), side[1].trail.end(), t) == side[1].trail.end()) removed.push_back(t);
+        for (const auto& t : side[1].trail)
+            if (std::find(side[0].trail.begin(), side[0].trail.end(), t) == side[0].trail.end()) added.push_back(t);
+        std::map<uint32_t, uint32_t> rank_left, rank_right;
+        for (std::size_t r = 0; r < side[0].rows.size(); ++r) rank_left.emplace(side[0].rows[r].node, static_cast<uint32_t>(r + 1));
+        for (std::size_t r = 0; r < side[1].rows.size(); ++r) rank_right.emplace(side[1].rows[r].node, static_cast<uint32_t>(r + 1));
+
+        w.key("kind"); w.value("substitution");
+        w.key("reference"); w.value(st.name);
+        w.key("branch"); w.value(ref.branch);
+        w.key("head"); w.value("snapshot:" + head);
+        w.key("same_head"); w.value(head == ref.head);
+        w.key("cohort"); w.value("the same question on the same branch and head; only the parameter differs");
+        w.key("parameter");
+        w.begin_object();
+        w.key("name"); w.value(sub.name);
+        w.key("from"); w.value(from);
+        w.key("to"); w.value(to);
+        w.end_object();
+        w.key("original"); w.value(normalize(unnamed));
+        w.key("substituted"); w.value(normalize(substituted.statement));
+        w.key("dependencies");
+        w.begin_object();
+        w.key("removed");
+        w.begin_array();
+        for (const auto& t : removed) w.value(t);
+        w.end_array();
+        w.key("added");
+        w.begin_array();
+        for (const auto& t : added) w.value(t);
+        w.end_array();
+        w.end_object();
+        const auto rows = [&](const Side& sd) {
+            w.begin_object();
+            w.key("status"); w.value(sd.status);
+            w.key("rows");
+            w.begin_array();
+            for (std::size_t r = 0; r < sd.rows.size(); ++r) {
+                w.begin_object();
+                w.key("passage_id"); w.value(node_key(sd.rows[r].node));
+                w.key("rank"); w.value(static_cast<uint64_t>(r + 1));
+                w.end_object();
+            }
+            w.end_array();
+            w.end_object();
+        };
+        w.key("left"); rows(side[0]);
+        w.key("right"); rows(side[1]);
+        uint64_t kept = 0;
+        w.key("entered");
+        w.begin_array();
+        for (const auto& r : side[1].rows)
+            if (!rank_left.count(r.node)) w.value(node_key(r.node));
+        w.end_array();
+        w.key("dropped");
+        w.begin_array();
+        for (const auto& r : side[0].rows)
+            if (!rank_right.count(r.node)) w.value(node_key(r.node));
+        w.end_array();
+        w.key("moved");
+        w.begin_array();
+        for (const auto& r : side[0].rows) {
+            const auto there = rank_right.find(r.node);
+            if (there == rank_right.end()) continue;
+            ++kept;
+            if (there->second == rank_left.at(r.node)) continue;
+            w.begin_object();
+            w.key("passage_id"); w.value(node_key(r.node));
+            w.key("from"); w.value(static_cast<uint64_t>(rank_left.at(r.node)));
+            w.key("to"); w.value(static_cast<uint64_t>(there->second));
+            w.end_object();
+        }
+        w.end_array();
+        w.key("kept"); w.value(kept);
+
+        x.text << "  " << st.name << " with " << sub.name << " " << from << " -> " << to << " on " << ref.branch
+               << " at " << head.substr(0, 16) << (head == ref.head ? "" : " (the branch moved since " + st.name + ")")
+               << "\n";
+        x.text << "  kept " << kept << " of " << side[0].rows.size() << "; " << side[1].rows.size() - kept
+               << " entered, " << side[0].rows.size() - kept << " dropped\n";
+        for (const auto& t : removed) x.text << "  - " << t << "\n";
+        for (const auto& t : added) x.text << "  + " << t << "\n";
+        break;
+    }
     case Kind::Save: {
         x.out.variant = "saved";
         std::string why;

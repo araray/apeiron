@@ -481,6 +481,16 @@ private:
             ++pos_;
             std::tie(s.text, s.text_span) = string("the excluded target");
             s.options = options();
+        } else if (head == "substitute") {
+            // SUBSTITUTE name option=value (spec Part 14, "Substitute"):
+            // one declared parameter of a named result's question.
+            ++pos_;
+            s.kind = Kind::Substitute;
+            std::tie(s.name, s.name_span) = name("a named result");
+            s.options = options();
+            if (s.options.size() != 1)
+                fail("SYNTAX", "SUBSTITUTE replaces exactly one option of the named result's question",
+                     s.options.empty() ? cur().span : s.options[1].span, "one option=value");
         } else if (head == "compare") {
             ++pos_;
             s.kind = Kind::Compare;
@@ -771,6 +781,7 @@ const char* kind_name(Kind k) noexcept {
         case Kind::Restore: return "RESTORE";
         case Kind::Undo: return "UNDO";
         case Kind::Redo: return "REDO";
+        case Kind::Substitute: return "SUBSTITUTE";
     }
     return "QUERY";
 }
@@ -883,6 +894,7 @@ std::string normalize(const Statement& s) {
         case Kind::Restore: out = "RESTORE " + s.name + " FROM " + util::json_quote(s.text); break;
         case Kind::Undo: out = "UNDO"; break;
         case Kind::Redo: out = "REDO"; break;
+        case Kind::Substitute: out = "SUBSTITUTE " + s.name; options_text(out, s.options); break;
     }
     return out;
 }

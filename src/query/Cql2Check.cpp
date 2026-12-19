@@ -384,6 +384,9 @@ std::vector<StatementSpec> build_registry() {
         add("COMPARE", "COMPARE name WITH name options", "comparison", "read", {m, ref, against},
             "Compare two branches.");
     }
+    add("SUBSTITUTE", "SUBSTITUTE name option", "substitution", "read", {},
+        "Rerun a named hits result's question with one declared option replaced, on the same branch and head, "
+        "and report what changed: the parameter, the dependencies its run used, and the rows.");
     add("SAVE", "SAVE name AS string", "saved", "file", {},
         "Write a named result or a branch's experiment record to a granted destination.");
     add("RESTORE", "RESTORE name FROM string", "restored", "branch", {},
@@ -752,6 +755,9 @@ std::optional<Diagnostic> validate(const Statement& s, Checked& out) {
     const StatementSpec& spec = spec_of(s);
     out.result_kind = s.kind == Kind::Explain ? "explain" : spec.result_kind;
     out.effect = spec.effect;
+    // SUBSTITUTE's one option belongs to the named result's statement: the
+    // session validates it there, against that statement's registry entry.
+    if (s.kind == Kind::Substitute) return std::nullopt;
     const std::vector<Option>& given = s.operation ? s.operation->options : s.options;
     if (auto e = resolve_options(spec, given, out.options)) return e;
     out.explain_options.clear();
@@ -1150,6 +1156,16 @@ CheckResult check(std::string_view text, bool script_mode, const Environment& en
                         return fail(diag("TYPE", "plan", ref->second.text + " is a " + r->second +
                                                              " result, not " + want, ref->second.span, want));
                 }
+                break;
+            }
+            case Kind::Substitute: {
+                const auto r = env.results.find(s.name);
+                if (r == env.results.end())
+                    return fail(diag("UNDEFINED_NAME", "plan", "no result named " + s.name, s.name_span,
+                                     "a hits result", "name a SEARCH, NEAREST, EXPLORE or RERANK with AS"));
+                if (r->second != "hits")
+                    return fail(diag("TYPE", "plan", s.name + " is a " + r->second + " result, not hits",
+                                     s.name_span, "hits"));
                 break;
             }
             case Kind::Restore: {

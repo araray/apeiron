@@ -134,6 +134,17 @@ def semantics(record):
         if rep["distance"] == "angle":
             import math
             assert all(b["death"] is None or b["death"] <= math.pi + 1e-6 for b in r["intervals"])
+    elif kind == "substitution":
+        left = [x["passage_id"] for x in r["left"]["rows"]]
+        right = [x["passage_id"] for x in r["right"]["rows"]]
+        assert [x["rank"] for x in r["left"]["rows"]] == list(range(1, len(left) + 1))
+        assert [x["rank"] for x in r["right"]["rows"]] == list(range(1, len(right) + 1))
+        assert r["entered"] == [p for p in right if p not in left]
+        assert r["dropped"] == [p for p in left if p not in right]
+        assert r["kept"] == len(left) - len(r["dropped"]) == len(right) - len(r["entered"])
+        assert all(m["from"] == left.index(m["passage_id"]) + 1 and m["to"] == right.index(m["passage_id"]) + 1
+                   and m["from"] != m["to"] for m in r["moved"])
+        assert not set(r["dependencies"]["removed"]) & set(r["dependencies"]["added"])
     elif kind == "fragility":
         assert r["tested"] == len(r["removals"])
         assert r["destroyed"] == sum(1 for m in r["removals"] if m["destroyed"])

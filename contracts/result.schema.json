@@ -72,6 +72,9 @@
           "$ref": "#/$defs/fragility"
         },
         {
+          "$ref": "#/$defs/substitution"
+        },
+        {
           "$ref": "#/$defs/communities"
         },
         {
@@ -673,6 +676,72 @@
         "hops": {
           "type": "integer",
           "minimum": 0
+        }
+      }
+    },
+    "substitution": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "reference", "branch", "head", "same_head", "cohort", "parameter", "original", "substituted",
+                   "dependencies", "left", "right", "entered", "dropped", "moved", "kept"],
+      "properties": {
+        "kind": {"const": "substitution"},
+        "reference": {"type": "string"},
+        "branch": {"type": "string"},
+        "head": {"type": "string", "pattern": "^snapshot:[0-9a-f]{64}$"},
+        "same_head": {"type": "boolean"},
+        "cohort": {"type": "string"},
+        "parameter": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "from", "to"],
+          "properties": {"name": {"type": "string"}, "from": {"type": "string"}, "to": {"type": "string"}}
+        },
+        "original": {"type": "string"},
+        "substituted": {"type": "string"},
+        "dependencies": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["removed", "added"],
+          "properties": {
+            "removed": {"type": "array", "items": {"type": "string"}},
+            "added": {"type": "array", "items": {"type": "string"}}
+          }
+        },
+        "left": {"$ref": "#/$defs/substitution_side"},
+        "right": {"$ref": "#/$defs/substitution_side"},
+        "entered": {"type": "array", "items": {"$ref": "#/$defs/key"}},
+        "dropped": {"type": "array", "items": {"$ref": "#/$defs/key"}},
+        "moved": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["passage_id", "from", "to"],
+            "properties": {
+              "passage_id": {"$ref": "#/$defs/key"},
+              "from": {"type": "integer", "minimum": 1},
+              "to": {"type": "integer", "minimum": 1}
+            }
+          }
+        },
+        "kept": {"type": "integer", "minimum": 0}
+      }
+    },
+    "substitution_side": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "rows"],
+      "properties": {
+        "status": {"enum": ["OK", "PARTIAL", "DEGRADED"]},
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["passage_id", "rank"],
+            "properties": {"passage_id": {"$ref": "#/$defs/key"}, "rank": {"type": "integer", "minimum": 1}}
+          }
         }
       }
     },
@@ -1922,6 +1991,9 @@
             },
             {
               "$ref": "#/$defs/fragility"
+            },
+            {
+              "$ref": "#/$defs/substitution"
             },
             {
               "$ref": "#/$defs/proposals"

@@ -134,7 +134,7 @@ struct Operation {
 };
 
 enum class Kind : uint8_t {
-    Query, Explain, Fork, Use, Discard, Apply, Exclude, Compare, Save, Restore, Undo, Redo
+    Query, Explain, Fork, Use, Discard, Apply, Exclude, Compare, Save, Restore, Undo, Redo, Substitute
 };
 const char* kind_name(Kind k) noexcept;
 
@@ -151,7 +151,7 @@ struct Statement {
     Span target_kind_span;
     std::string text;                    ///< EXCLUDE target; SAVE destination
     Span text_span;
-    std::vector<Option> options;         ///< APPLY, EXCLUDE, COMPARE
+    std::vector<Option> options;         ///< APPLY, EXCLUDE, COMPARE; SUBSTITUTE: the one replaced option
 };
 
 struct Script {
