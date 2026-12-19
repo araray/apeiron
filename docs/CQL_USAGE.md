@@ -269,11 +269,19 @@ SELECT * FROM clusters
 
 | Parameter | Default | Meaning |
 | --- | ---: | --- |
-| `lens` | `degree` | Also `density`, `eccentricity` or `component` |
+| `lens` | `degree` | Also `density`, `eccentricity`, `component`, `time` (with `time_field`), `disagreement` or `relevance` (with `query`) |
 | `intervals` | 10 | Number of intervals covering the lens range |
 | `overlap` | 0.3 | Fraction shared with adjacent intervals, from 0 up to but excluding 1 |
 | `eps` | 0.5 | Minimum edge weight in graph-mode DBSCAN |
 | `min_pts` | 3 | Neighborhood size including the point itself |
+
+Three lenses from spec Part 13 take their values from outside the graph:
+
+- **`time`** reads the declared event time in the metadata field named by `time_field`, in days since 1970-01-01T00:00:00Z. The value can be an ISO 8601 date (midnight UTC), a date-time with `Z` or an offset, or a number taken as days. A date-time without a zone, an impossible date or any other text is unmeasurable, as is a passage without the field. Uneven sampling shows in the cover.
+- **`disagreement`** is CONSISTENCY's weighted RMS residual of the identity sheaf on stored vectors. A passage without valid relation weight is unmeasurable.
+- **`relevance`** is the cosine similarity of each passage vector to the embedded `query`, frozen for the run. Different queries induce different coordinate systems.
+
+Unmeasurable passages are listed in `lens_excluded`, and `lens_formula` names the field or the query.
 
 A cluster row contains an ID, member count, interval center and members in the structured result. The next run replaces the previous one. Submit the two statements in one dashboard, even if your arena has a persisted cluster column.
 
@@ -511,7 +519,7 @@ value      = number | string | name | "TRUE" | "FALSE" | "NULL" ;
 | `PREDICT` | `method` (ch3_l2_v1, ch3_l3_v1, ch2_l2_v1, common_neighbors, resource_allocation), `max` (100, may be 0), `threshold` (0), `universe` (global, local with `seed_node`, rerank with `pairs` = a named proposal result) |
 | `HOMOLOGY` | `space` (`vectors`, `graph_distance`, `flag`), `mode` (`exact`, `prefix`, `landmarks`), `max_dim` (1, 0–1), `sample`, `threshold` (0 is the zero grade; omitted is the full range), `seed` (42) |
 | `COMMUNITY` | `method` (louvain), `seed` (42), `resolution` (1, above 0: γ in Q = Σ σin/2m − γ(σtot/2m)², applied to every move and to the reported `modularity`; higher favours smaller communities). `count` and the labels cover communities with a visible member: a masked row is cut off and its singleton is not counted |
-| `MAPPER` | `lens` (degree, eccentricity, density, component), `intervals` (8), `overlap` (0.3, in [0,1)), `min_affinity` (0.5), `min_pts` (3), `overlaps` (a sweep: `"0.1\|0.3"`, at most 8), `lenses` (a sweep: `"degree\|density"`, at most 4; at most 16 settings in all) |
+| `MAPPER` | `lens` (degree, eccentricity, density, component, time, disagreement, relevance), `time_field` (lens=time), `query` (lens=relevance), `intervals` (8), `overlap` (0.3, in [0,1)), `min_affinity` (0.5), `min_pts` (3), `overlaps` (a sweep: `"0.1\|0.3"`, at most 8), `lenses` (a sweep: `"degree\|density"`, at most 4; at most 16 settings in all) |
 | `CONSISTENCY` | `mode` (identity, coordinates, metadata), `maps` (with `mode=coordinates`: a restriction map the host bound by name), `threshold` |
 | `STATS` | `scope` (available, graph) |
 | `SELECT * FROM table` | `WHERE` over the table's fields, `LIMIT` (100, 0 returns the empty schema) |
