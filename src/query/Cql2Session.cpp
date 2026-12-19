@@ -3288,7 +3288,7 @@ std::expected<void, Failure> Session::Impl::exec_community(Exec& x) {
     const auto is_unstable = [threshold](double jaccard_mean) { return jaccard_mean < threshold; };
     uint64_t unstable = 0;
     if (stability)
-        for (const auto j : stability->jaccard_mean) unstable += is_unstable(j) ? 1 : 0;
+        for (const auto j : stability->jaccard_mean) unstable += is_unstable(j) ? 1u : 0u;
     if (unstable > 0)
         x.warnings.push_back("UNSTABLE_COMMUNITIES: " + std::to_string(unstable) + " of " +
                              std::to_string(community_count) + " communities average a best-match Jaccard below " +
