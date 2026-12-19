@@ -252,6 +252,8 @@ void print_usage() {
          "review (--reason, --expect-rev)\n"
       << "  aprn delete <path> <id>                Delete an entity (severs "
          "its edges)\n"
+      << "  aprn retract <path> <source>          Delete a source's passages, "
+         "listing what depended on them (--dry-run, --json)\n"
       << "  aprn tag <path> <id> [tag...]           Set tags (no tags: list "
          "them)\n"
       << "  aprn note <path> <id> [text...]         Append a note (no text: "
@@ -6921,6 +6923,63 @@ int cmd_delete(int argc, char *argv[]) {
                      });
 }
 
+/// `aprn retract <path> <source> [--dry-run] [--json]` (spec Part 10):
+/// list what depends on a source, then delete its passages.
+int cmd_retract(int argc, char *argv[]) {
+  std::vector<std::string> positional;
+  bool dry_run = false, json_out = false;
+  for (const auto &a : collect_positional(argc, argv)) {
+    if (a == "--dry-run") dry_run = true;
+    else if (a == "--json") json_out = true;
+    else positional.push_back(a);
+  }
+  if (positional.size() != 2) {
+    std::cerr << "Error: usage: aprn retract <path> <source-digest-or-revision> [--dry-run] [--json]\n";
+    return 1;
+  }
+  return with_session(positional[0], dry_run, [&](apeiron::ArenaSession &s) {
+    auto deps = dry_run ? apeiron::systems::source_dependents(s, positional[1])
+                        : apeiron::systems::retract_source(s, positional[1]);
+    if (!deps) {
+      std::cerr << "Error: " << deps.error() << "\n";
+      return 1;
+    }
+    if (json_out) {
+      apeiron::util::JsonWriter w;
+      w.begin_object();
+      w.key("source"); w.value(deps->source);
+      w.key("retracted"); w.value(!dry_run && !deps->passages.empty());
+      w.key("passages");
+      w.begin_array();
+      for (const auto e : deps->passages) w.value(static_cast<uint64_t>(e));
+      w.end_array();
+      w.key("relations"); w.value(deps->relations);
+      w.key("assertions");
+      w.begin_array();
+      for (const auto a : deps->assertions) w.value(a);
+      w.end_array();
+      w.key("proposals");
+      w.begin_array();
+      for (const auto &p : deps->proposals) w.value(p);
+      w.end_array();
+      w.end_object();
+      std::cout << w.take() << "\n";
+    } else {
+      std::cout << (dry_run ? "would retract " : "retracted ") << deps->passages.size() << " passage(s) of "
+                << deps->source << ": " << deps->relations << " half-edge(s), " << deps->assertions.size()
+                << " active assertion(s) " << (dry_run ? "to retire" : "retired") << ", "
+                << deps->proposals.size() << " accepted proposal(s) " << (dry_run ? "to suspend" : "suspended")
+                << "\n";
+      for (const auto &p : deps->proposals) std::cout << "  proposal " << p << "\n";
+    }
+    if (deps->passages.empty()) {
+      std::cerr << "Error: no live passage comes from " << deps->source << "\n";
+      return 1;
+    }
+    return 0;
+  });
+}
+
 int cmd_tag(int argc, char *argv[]) {
   auto positional = collect_positional(argc, argv);
   if (positional.size() < 2) {
@@ -7724,6 +7783,9 @@ int main(int argc, char *argv[]) {  if (argc < 2) {
   }
   if (cmd == "delete") {
     return curation::cmd_delete(argc, argv);
+  }
+  if (cmd == "retract") {
+    return curation::cmd_retract(argc, argv);
   }
   if (cmd == "tag") {
     return curation::cmd_tag(argc, argv);

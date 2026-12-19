@@ -228,6 +228,34 @@ set_relation_weight(ArenaSession& session, EntityId a, EntityId b, uint8_t type,
 [[nodiscard]] CurationResult
 delete_entity(ArenaSession& session, EntityId id);
 
+// ---- Source retraction (spec Part 10) ----------------------------------------
+
+/// What depends on one source: the reverse dependency index of spec
+/// Part 10, "Forgetting without rewriting history". The source is named by
+/// its stream digest or its revision (64 hex); its passages are the live
+/// entities whose latest lineage names it.
+struct SourceDependents {
+    std::string source;                        ///< As given
+    std::vector<EntityId> passages;            ///< Ascending
+    uint64_t relations = 0;                    ///< Committed half-edges touching them
+    std::vector<uint64_t> assertions;          ///< Active, touching a passage
+    /// Accepted proposals whose endpoint or recorded witness is a passage
+    /// (their acceptance loses a root).
+    std::vector<std::string> proposals;
+};
+
+[[nodiscard]] std::expected<SourceDependents, std::string>
+source_dependents(const ArenaSession& session, std::string_view source);
+
+/// Retract a source: delete every passage it supplied (delete_entity, so
+/// their relations go, their assertions are retired and the acceptances
+/// that relied on them are suspended). Recorded decisions, including
+/// rejections, stay in their ledgers, so a later scan cannot re-propose a
+/// dismissed pair under an unchanged lineage. Returns the dependents found
+/// before the retraction.
+[[nodiscard]] std::expected<SourceDependents, std::string>
+retract_source(ArenaSession& session, std::string_view source);
+
 // ---- Tags ------------------------------------------------------------------
 
 /// Replace entity `id`'s tag list with `tags` (stored as one compact

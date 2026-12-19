@@ -19,6 +19,7 @@
 // ============================================================================
 
 #include "apeiron/systems/Curation.hpp"
+#include "apeiron/systems/Lineage.hpp"
 #include "apeiron/systems/Proposals.hpp"
 #include "apeiron/core/EdgeStore.hpp"
 #include "apeiron/systems/Ingest.hpp"
@@ -36,6 +37,8 @@
 #include <ctime>
 #include <fstream>
 #include <iostream>
+#include <set>
+#include <filesystem>
 #include <sstream>
 #include <stdexcept>
 
@@ -978,6 +981,68 @@ CurationResult delete_entity(ArenaSession& session, EntityId id) {
           "{\"id\":" + std::to_string(id) +
               ",\"severed\":" + std::to_string(severed) + "}");
     return done;
+}
+
+// ---- Source retraction --------------------------------------------------------
+
+std::expected<SourceDependents, std::string> source_dependents(const ArenaSession& session,
+                                                                std::string_view source) {
+    const auto hex = [](std::string_view s) {
+        return s.size() == 64 && std::all_of(s.begin(), s.end(), [](char c) {
+                   return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+               });
+    };
+    if (!hex(source)) return std::unexpected("a source is named by its digest or revision: 64 lowercase hex digits");
+    SourceDependents out;
+    out.source = std::string(source);
+    const auto lineage = LineageIndex::load(session.arena().path());
+    const core::Graph& g = session.committed_graph() ? *session.committed_graph() : session.graph();
+    std::set<EntityId> mine;
+    for (uint32_t n = 0; n < g.num_nodes(); ++n) {
+        const EntityId e = g.node_entity(n);
+        if (e == kInvalidEntity || !session.arena().entities().is_alive(e)) continue;
+        const auto* p = lineage.find(e);
+        const auto* src = p ? lineage.source(*p) : nullptr;
+        if (src && (src->sha256 == source || src->revision == source)) mine.insert(e);
+    }
+    out.passages.assign(mine.begin(), mine.end());
+    if (mine.empty()) return out;
+    g.for_each_edge([&](uint32_t u, const core::HalfEdge& e) {
+        if (mine.count(g.node_entity(u)) || mine.count(g.node_entity(e.target))) ++out.relations;
+    });
+    const auto inc = session_incarnations(session);
+    if (auto ledger = load_assertions(session); ledger) {
+        std::set<uint64_t> ids;
+        for (const auto e : mine)
+            for (const auto* x : ledger->active_touching(e, inc)) ids.insert(x->id);
+        out.assertions.assign(ids.begin(), ids.end());
+    } else {
+        return std::unexpected("assertion ledger unusable: " + ledger.error());
+    }
+    if (std::filesystem::exists(ProposalStore::path_for(session.arena().path()))) {
+        auto store = load_proposals(session);
+        if (!store) return std::unexpected("proposal store unusable: " + store.error());
+        const std::string now = utc_now();
+        for (const auto& set : store->sets())
+            for (const auto& p : set.proposals) {
+                if (store->effective_state(p, now) != ProposalState::Accepted) continue;
+                bool uses = mine.count(p.a.entity) || mine.count(p.b.entity);
+                for (const auto& path : p.witnesses)
+                    for (const auto& r : path) uses = uses || mine.count(r.entity);
+                if (uses) out.proposals.push_back(p.id);
+            }
+    }
+    return out;
+}
+
+std::expected<SourceDependents, std::string> retract_source(ArenaSession& session, std::string_view source) {
+    auto deps = source_dependents(session, source);
+    if (!deps) return deps;
+    for (const auto e : deps->passages) {
+        auto r = delete_entity(session, e);
+        if (!r) return std::unexpected("retracting passage " + std::to_string(e) + ": " + r.error());
+    }
+    return deps;
 }
 
 // ---- Tags -------------------------------------------------------------------
