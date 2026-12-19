@@ -593,6 +593,17 @@ python3 scripts/check_result.py out.jsonl
   - each side's baseline, when they were forked from different ones (its head, generation and profile; the comparison is then conditional);
   - each operation in one side's view and not in the other's, matched one for one by the digest of its resolved content. An operation inherited by both, or the same exclusion made separately on each, is not listed.
 
+`CONSISTENCY mode=units field=NAME` is the unit-aware typed sheaf of STR-03. It reads the metadata field as a quantity: either a string such as `"3000 ms"`, `"3 s"` or `"2.5 GiB"`, or a number whose unit is in `NAME_unit`.
+
+- **Restriction maps.** Each end of a relation is scaled by its unit's exact factor into the canonical unit of its dimension: s for time, m for length, kg for mass, B for data. As in the spec's worked comparison, 3,000 ms against 3 s leaves a residual of 0, and 5 s against 3,000 ms leaves 2.
+- **Supported units.** ns, us, µs, ms, s, sec, min, h, d; mm, cm, m, km; mg, g, kg, t; B, kB, KB, MB, GB, TB, KiB, MiB, GiB, TiB. Symbols are case-sensitive.
+- **Threshold.** The default is 0, plus a relative tolerance of 1e-12, so exact conversions agree.
+- **Exclusions.** A relation whose ends hold quantities of different dimensions is incomparable and excluded, with an INCOMPARABLE_UNITS warning. A relation whose end has no readable quantity is excluded too.
+- **The `quantity` object.** It reports the field, its dimension (or `mixed`), the canonical unit, the rows holding a quantity, the rows holding the field unreadably, and the compared and incomparable relations.
+- **H¹.** With nonzero scalar maps that telescope around every cycle, dim H¹ is edges − nodes + components on the compared relations.
+
+Modality is not read: a value written as *usually* 3 s needs a policy before it can be compared.
+
 Every CONSISTENCY result names its `base_space` (a graph: passages as vertices, relations as edges, no faces) and the `normalization` the stalks were compared under (STR-03).
 
 In `mode=metadata`, `metadata_fields` adds one row per compared field (spec Part 13, "Metadata caveat"):
