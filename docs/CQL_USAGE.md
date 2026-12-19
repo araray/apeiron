@@ -606,6 +606,23 @@ python3 scripts/check_result.py out.jsonl
     - the best `independent` route, which shares the fewest families with the shortest, then the fewest relations;
     - the first route `avoiding_inferred` steps.
   - `shared_families` are the families every route needs. When there is one, the alternatives do not escape it, and the warning `SHARED_FAMILY` says so. Excluding that family is the decisive experiment.
+- `PATHFIND a TO b mode=fragility [ceiling=c] [max_set=2] [max_searches=256]` runs that experiment (spec Part 14, "Worked dependency analysis"). It returns `fragility`.
+  - The baseline is the shortest route. Its `families` are those of its internal passages; the endpoints are the question and are never removed.
+  - Each family is masked alone, with every other relation held fixed, and the same solver runs again. Each entry of `removals` gives:
+    - whether the removal `destroyed` every route within `ceiling` (no ceiling: any route);
+    - the `failure` (`no_route` or `above_ceiling`);
+    - the new `route` and its `families`;
+    - the internal passages it `lost` and `gained`.
+  - `fragility` is `destroyed` over `tested`.
+    - With fewer searches than families it covers the tested subset: `capped`, and PARTIAL.
+    - It is null for a route with no attributed support (`UNSUPPORTED`).
+    - It is null when the baseline already costs more than the ceiling (`ABOVE_CEILING`).
+  - `minimum` is the smallest set of up to `max_set` families whose removal leaves no route within the ceiling.
+    - It is searched by branching on the families of the best remaining route, which every sufficient set must touch.
+    - `exact` is true when every smaller set was refuted. `refuted_below` says how far that holds.
+    - A budget that runs out gives an upper bound (`UPPER_BOUND`), or no guarantee at all (`NO_GUARANTEE`).
+    - When no set within `max_set` suffices, the warning is `ROBUST_TO`.
+  - The finding is a computational dependency, not real-world causation.
 - `STATS scope=graph` adds `monitors` (spec Part 10, "Monitors and interventions"), which is null under the default scope. `current` measures the visible graph:
   - its rows and distinct relations (loops excluded);
   - `density`;
