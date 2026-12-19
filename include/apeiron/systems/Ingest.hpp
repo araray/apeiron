@@ -382,6 +382,11 @@ read_documents(const std::filesystem::path& path,
 
 // ---- Structured Field Mapping (T2-07) ---------------------------------------
 
+/// A CSV cell read as a vector: bracketed `[a, b, c]`, or two or more bare
+/// numbers separated by `;`, `,` or whitespace (a single bare number is a
+/// scalar). The rule ingestion applies to CSV cells, shared with analyze.
+[[nodiscard]] std::optional<std::vector<float>> csv_float_array(std::string_view cell);
+
 /// Column mapping for structured ingestion, mirroring the TOML shape emitted
 /// by `aprn analyze <file>`:
 ///
@@ -393,7 +398,7 @@ read_documents(const std::filesystem::path& path,
 ///   [mapping]
 ///   text_column = "body"          # best long-text column
 ///   embedding_column = "embedding"  # float-array column; "" when none
-///   primary_key = "id"           # 100%-unique candidate; "" when none
+///   primary_key = "id"           # unique integer or UUID column; "" when none
 ///   metadata_columns = ["author", "year"]
 ///   categorical_columns = ["lang"]
 /// @endcode

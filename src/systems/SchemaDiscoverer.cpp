@@ -180,6 +180,23 @@ ColumnKind promote(ColumnKind current, ColumnKind observed) {
     return ColumnKind::String;
 }
 
+/// An ID-pattern value: an optionally signed run of digits, or a UUID
+/// (8-4-4-4-12 hex digits, either case, optionally braced).
+bool looks_like_id(std::string_view v) {
+    if (v.size() >= 2 && v.front() == '{' && v.back() == '}') v = v.substr(1, v.size() - 2);
+    if (v.size() == 36) {
+        for (std::size_t i = 0; i < 36; ++i) {
+            const bool dash = i == 8 || i == 13 || i == 18 || i == 23;
+            if (dash ? v[i] != '-' : std::isxdigit(static_cast<unsigned char>(v[i])) == 0) return false;
+        }
+        return true;
+    }
+    if (!v.empty() && (v.front() == '-' || v.front() == '+')) v.remove_prefix(1);
+    return !v.empty() && std::all_of(v.begin(), v.end(), [](char c) {
+        return std::isdigit(static_cast<unsigned char>(c)) != 0;
+    });
+}
+
 // ---- column accumulator -----------------------------------------------------
 
 /// Per-column aggregates built while sampling. Memory is bounded by the
@@ -210,6 +227,10 @@ public:
         ColumnStats& st = columns_[col];
         st.kind = promote(st.kind, kind);
         ++st.rows_seen;
+        if (kind != ColumnKind::Int &&
+            !(kind == ColumnKind::String && looks_like_id(distinct_key))) {
+            st.id_pattern = false;
+        }
         if (len > 0) {
             st.total_len += len;
             st.max_len = std::max(st.max_len, len);
@@ -226,6 +247,7 @@ public:
     /// Observe one numeric-array value (embedding candidate shape).
     void observe_array(std::size_t col, std::size_t array_len) {
         ColumnStats& st = columns_[col];
+        st.id_pattern = false;
         st.kind = promote(st.kind, ColumnKind::FloatArray);
         ++st.rows_seen;
         if (st.array_len == 0) {
@@ -247,10 +269,13 @@ public:
         mapping.rows_sampled = rows_sampled;
         mapping.columns = std::move(columns_);
 
-        // Primary key: first 100%-unique Int/String column (file order).
+        // Primary key: first 100%-unique column whose every value matches
+        // an ID pattern, an integer or a UUID (spec, Schema Discovery: ID
+        // columns), in file order. A unique prose column is not a key: it
+        // used to win here and was then refused as the text column.
         for (const auto& st : mapping.columns) {
             if ((st.kind == ColumnKind::Int ||
-                 st.kind == ColumnKind::String) &&
+                 st.kind == ColumnKind::String) && st.id_pattern &&
                 st.rows_seen >= options.min_key_rows && st.all_unique) {
                 mapping.primary_key = st.name;
                 break;
@@ -846,6 +871,14 @@ struct JsonSink {
 /// Classify one trimmed CSV field (Int -> Double -> String, spec chain).
 void observe_csv_field(ColumnTable& table, std::size_t col,
                        std::string_view field) {
+    // A cell ingestion reads as a vector (bracketed, or two or more
+    // numbers) is an array here too, so the emitted embedding_column is
+    // the column ingest would treat as vectors (spec: JSON arrays of
+    // floats are embedding candidates).
+    if (auto v = csv_float_array(field)) {
+        table.observe_array(col, v->size());
+        return;
+    }
     ColumnKind kind = ColumnKind::String;
     std::string key(field);
     if (field.find_first_of(".eE") == std::string_view::npos) {
@@ -1018,7 +1051,7 @@ std::string SchemaMapping::emit_toml() const {
     append_toml_kv(out, "embedding_column", toml_quote(embedding_column),
                    "float-array column; \"\" when none detected");
     append_toml_kv(out, "primary_key", toml_quote(primary_key),
-                   "100%-unique candidate; \"\" when none");
+                   "unique integer or UUID column; \"\" when none");
     append_toml_array_kv(out, "metadata_columns", metadata_columns,
                          "remaining typed columns");
     append_toml_array_kv(out, "categorical_columns", categorical_columns,

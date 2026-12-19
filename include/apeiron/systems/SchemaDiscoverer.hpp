@@ -18,7 +18,7 @@
 //   [mapping]
 //   text_column = "body"         # best long-text column
 //   embedding_column = "embedding"  # float-array column; "" when none
-//   primary_key = "id"          # 100%-unique candidate; "" when none
+//   primary_key = "id"          # unique integer or UUID column; "" when none
 //   metadata_columns = [...]     # remaining typed columns
 //   categorical_columns = [...]  # low-cardinality string columns (<5% unique)
 //
@@ -90,6 +90,9 @@ struct ColumnStats {
 
     std::size_t distinct = 0;       ///< Distinct non-null values (scalars)
     bool all_unique = true;          ///< Still 100% unique (scalars)
+    /// Every value so far matches an ID pattern (spec: an integer or a
+    /// UUID); only such a column can be the primary key.
+    bool id_pattern = true;
 
     std::size_t string_rows = 0;    ///< Values that contributed text length
     std::size_t total_len = 0;     ///< Sum of contributing value lengths
@@ -111,7 +114,7 @@ struct SchemaMapping {
 
     std::string text_column;        ///< Best long-text column; "" when none
     std::string embedding_column;   ///< Float-array column; "" when none
-    std::string primary_key;        ///< 100%-unique candidate; "" when none
+    std::string primary_key;        ///< unique integer or UUID column; "" when none
 
     /// Remaining typed columns, in file order (everything not classified
     /// as primary key / text / embedding / categorical).

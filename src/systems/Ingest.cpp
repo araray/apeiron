@@ -1304,6 +1304,10 @@ std::string normalize_extension(std::string ext) {
 
 } // anonymous namespace
 
+std::optional<std::vector<float>> csv_float_array(std::string_view cell) {
+    return parse_float_array_cell(cell);
+}
+
 // T2-06: narrow public wrapper exposing the file-local CSV parser
 // above to the schema discoverer (and anyone else needing row-level
 // CSV access without the full read_documents pipeline).
@@ -1752,13 +1756,17 @@ read_structured_documents_unlabeled(const std::filesystem::path& path,
             }
         }
 
-        auto append_row = [&](std::string_view row) {
+        // A row whose metadata cannot be stored is a rejection (ING-01),
+        // as a JSONL line that is not a record is: nothing is ingested, or
+        // in partial mode the row is recorded and skipped. Returns the
+        // reason, or nothing when the row was taken or holds no text.
+        auto append_row = [&](std::string_view row) -> std::optional<std::string> {
             auto fields = parse_csv_line(row);
             if (text_idx < 0 || text_idx >= static_cast<int>(fields.size())) {
-                return;
+                return std::nullopt;
             }
             auto& text = fields[static_cast<std::size_t>(text_idx)];
-            if (text.empty()) return;
+            if (text.empty()) return std::nullopt;
 
             StructuredDocument doc;
             doc.text = text;
@@ -1785,21 +1793,41 @@ read_structured_documents_unlabeled(const std::filesystem::path& path,
                 }
             }
             if (!meta.empty()) {
-                doc.metadata_json = meta.dump();
+                // Metadata is stored as JSON text, which must be UTF-8: a
+                // cell with other bytes used to abort the whole process.
+                try {
+                    doc.metadata_json = meta.dump();
+                } catch (const std::exception&) {
+                    return std::string("a metadata cell is not valid UTF-8");
+                }
             }
 
             const std::size_t first = docs.size();
             docs.push_back(std::move(doc));
             tag_records(docs, first, "line " + std::to_string(csv_line_no), header_line + "\n" + std::string(row));
+            return std::nullopt;
+        };
+
+        const auto take = [&](std::string_view row) -> std::optional<std::string> {
+            const auto why = append_row(row);
+            if (!why) return std::nullopt;
+            if (rejected == nullptr) {
+                return path.string() + " line " + std::to_string(csv_line_no) + ": " + *why +
+                       "; nothing was ingested (all or nothing; partial mode ingests the rest "
+                       "and records the rejection)";
+            }
+            rejected->push_back(IngestRejection{path.string(), "line " + std::to_string(csv_line_no),
+                                                "read", *why});
+            return std::nullopt;
         };
 
         if (have_row) {
-            append_row(first_row);
+            if (auto failed = take(first_row)) return std::unexpected(*failed);
             std::string line;
             while (std::getline(in, line)) {
                 ++csv_line_no;
                 if (line.empty()) continue;
-                append_row(line);
+                if (auto failed = take(line)) return std::unexpected(*failed);
             }
         }
         return docs;
