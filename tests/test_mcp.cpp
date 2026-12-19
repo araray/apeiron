@@ -58,6 +58,9 @@ protected:
         "Glaciers grind rock into fine silt that rivers carry away.",
     };
 
+    /// A seventh document a derived fixture adds (raw bytes); none by default.
+    virtual std::string extra_text() const { return {}; }
+
     void SetUp() override {
         core::ArenaOptions opts;
         opts.path = arena_file_.path();
@@ -73,9 +76,11 @@ protected:
             cfg.graph_k = 3;
             cfg.hnsw.dim = kDim;
             systems::IngestPipeline pipeline(arena, std::make_unique<systems::StubEmbeddingProvider>(kDim, 42), cfg);
-            for (const char* t : kTexts) {
+            std::vector<std::string> texts(std::begin(kTexts), std::end(kTexts));
+            if (!extra_text().empty()) texts.push_back(extra_text());
+            for (const auto& t : texts) {
                 docs_.emplace_back(".txt");
-                std::ofstream(docs_.back().path()) << t;
+                std::ofstream(docs_.back().path(), std::ios::binary) << t;
                 auto r = pipeline.ingest_file(docs_.back().path());
                 ASSERT_TRUE(r.has_value()) << r.error();
             }
@@ -461,4 +466,84 @@ TEST_F(McpArena, ExpansionOnlyOnAValidatedProfileForThisCorpus) {
     EXPECT_TRUE(r["isError"].get<bool>());
     EXPECT_NE(message(r).find("expand works with profile hybrid, dense or lexical"), std::string::npos) << message(r);
     EXPECT_TRUE(call(srv, "apeiron_search", {{"query", "salt"}, {"expand", "yes"}})["isError"].get<bool>());
+}
+
+// ---- hostile input (wave 191) ------------------------------------------------------------------
+
+TEST_F(McpArena, EveryMalformedMessageGetsAnErrorAndTheServerAnswersOn) {
+    mcp::Server srv(*s_, bindings());
+    // Each line once killed the server or is a type the reader must not assume.
+    const std::vector<std::pair<std::string, int>> bad = {
+        {R"({"jsonrpc":-1,"id":1,"method":"ping"})", -32600},
+        {R"({"jsonrpc":{},"id":1,"method":"ping"})", -32600},
+        {R"({"jsonrpc":null,"id":1,"method":"ping"})", -32600},
+        {R"({"jsonrpc":["2.0"],"id":1,"method":"ping"})", -32600},
+        {R"({"jsonrpc":3.5,"id":null,"method":"tools/call"})", -32600},
+        {R"({"jsonrpc":"2.0","id":1,"method":7})", -32600},
+        {R"({"jsonrpc":"2.0","id":1.5,"method":"ping"})", -32600},
+        {R"({"jsonrpc":"2.0","id":{},"method":"ping"})", -32600},
+        {R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":5}})", -32602},
+        {R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":[1]})", -32602},
+        {"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"p\xffing\"}", -32700},
+        {std::string(100000, '[') + std::string(100000, ']'), -32600},  // parsed (iteratively): an array
+    };
+    for (const auto& [line, code] : bad) {
+        const auto reply = srv.handle(line);
+        ASSERT_TRUE(reply.has_value()) << line.substr(0, 80);
+        const auto r = Json::parse(*reply);
+        EXPECT_EQ(r["error"]["code"], code) << line.substr(0, 80) << " -> " << *reply;
+    }
+    // A protocolVersion of another type is not asked for: the server picks its own.
+    auto r = rpc(srv, {{"jsonrpc", "2.0"}, {"id", 9}, {"method", "initialize"}, {"params", {{"protocolVersion", 2025}}}});
+    EXPECT_EQ(r["result"]["protocolVersion"], "2025-06-18") << r.dump();
+    // Tool arguments of the wrong shape are a tool error, not an end.
+    r = rpc(srv, Json::parse(R"({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"apeiron_search","arguments":[1]}})"));
+    EXPECT_TRUE(r.contains("result") || r.contains("error")) << r.dump();
+    EXPECT_EQ(rpc(srv, {{"jsonrpc", "2.0"}, {"id", 11}, {"method", "ping"}})["result"], Json::object());
+}
+
+TEST_F(McpArena, ServeKeepsReadingAfterAMalformedCancellation) {
+    mcp::Server srv(*s_, bindings());
+    std::istringstream in(R"({"jsonrpc":"2.0","method":{"x":1}})"
+                          "\n"
+                          R"({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":[1]}})"
+                          "\n"
+                          R"({"jsonrpc":7,"id":1,"method":"ping"})"
+                          "\n"
+                          R"({"jsonrpc":"2.0","id":2,"method":"ping"})"
+                          "\n");
+    std::ostringstream out;
+    EXPECT_EQ(srv.serve(in, out), 0);
+    std::istringstream lines(out.str());
+    std::vector<Json> replies;
+    for (std::string l; std::getline(lines, l);) replies.push_back(Json::parse(l));
+    ASSERT_EQ(replies.size(), 3u) << out.str();
+    EXPECT_EQ(replies[0]["error"]["code"], -32600);
+    EXPECT_EQ(replies[1]["error"]["code"], -32600);
+    EXPECT_EQ(replies[1]["id"], 1);
+    EXPECT_EQ(replies[2]["id"], 2);
+    EXPECT_EQ(replies[2]["result"], Json::object());
+}
+
+class McpBadBytes : public McpArena {
+protected:
+    std::string extra_text() const override {
+        return "Brackish marsh water carries \xff\xfe salt \xc3( between tides every single day.";
+    }
+};
+
+TEST_F(McpBadBytes, APassageThatIsNotUtf8IsQuotedWithReplacementCharacters) {
+    mcp::Server srv(*s_, bindings());
+    for (const char* tool : {"apeiron_search", "apeiron_packet"}) {
+        Json args = {{"query", "brackish marsh tides"}, {"profile", "lexical"}};
+        if (std::string(tool) == "apeiron_packet") args = {{"question", "brackish marsh tides"}, {"budget", 1500}};
+        const auto reply = srv.handle(Json{{"jsonrpc", "2.0"}, {"id", 1}, {"method", "tools/call"},
+                                           {"params", {{"name", tool}, {"arguments", args}}}}
+                                          .dump());
+        ASSERT_TRUE(reply.has_value());
+        const auto r = Json::parse(*reply);  // throws if the reply is not UTF-8
+        ASSERT_TRUE(r.contains("result")) << *reply;
+        EXPECT_FALSE(r["result"]["isError"].get<bool>()) << tool << ": " << *reply;
+        EXPECT_NE(reply->find("\xEF\xBF\xBD"), std::string::npos) << tool << ": " << reply->substr(0, 400);
+    }
 }

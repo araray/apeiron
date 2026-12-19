@@ -391,6 +391,38 @@ TEST(JsonWriterUnit, EscapeRoundTripTorture) {
     EXPECT_EQ(json_parse("\"\"").str, std::string{});
 }
 
+TEST(JsonWriterUnit, BytesThatAreNotUtf8BecomeReplacementCharacters) {
+    const std::string fffd = "\xEF\xBF\xBD";
+    // Well-formed sequences of every length, including the edges of each
+    // lead byte's range, pass through as they are.
+    for (const std::string ok : {"\xC2\x80", "\xDF\xBF", "\xE0\xA0\x80", "\xED\x9F\xBF", "\xEE\x80\x80",
+                                 "\xEF\xBF\xBF", "\xF0\x90\x80\x80", "\xF3\xBF\xBF\xBF", "\xF4\x8F\xBF\xBF"})
+        EXPECT_EQ(util::json_quote("a" + ok + "b"), "\"a" + ok + "b\"") << ok.size();
+    // A lone continuation, a bad lead, an overlong form, a surrogate, a code
+    // point past U+10FFFF and a sequence cut short are each replaced byte by
+    // byte; the following ASCII survives.
+    const std::vector<std::pair<std::string, std::string>> bad = {
+        {"\x80", fffd},
+        {"\xFF\xFE", fffd + fffd},
+        {"\xC0\xAF", fffd + fffd},
+        {"\xC1\xBF", fffd + fffd},
+        {"\xE0\x80\xAF", fffd + fffd + fffd},
+        {"\xED\xA0\x80", fffd + fffd + fffd},
+        {"\xF0\x80\x80\xAF", fffd + fffd + fffd + fffd},
+        {"\xF4\x90\x80\x80", fffd + fffd + fffd + fffd},
+        {"\xF5\x80\x80\x80", fffd + fffd + fffd + fffd},
+        {"\xC3(", fffd + "("},
+        {"\xE2\x82", fffd + fffd},
+        {"\xF0\x9F\x98", fffd + fffd + fffd},
+    };
+    for (const auto& [in, want] : bad) {
+        const std::string quoted = util::json_quote("x" + in + "y");
+        EXPECT_EQ(quoted, "\"x" + want + "y\"") << quoted;
+        const JsonValue parsed = json_parse(quoted);
+        EXPECT_EQ(parsed.str, "x" + want + "y");
+    }
+}
+
 TEST(JsonWriterUnit, NumberForms) {
     EXPECT_EQ(util::json_number(0.5f), "0.5");
     EXPECT_EQ(util::json_number(0.1f), "0.1");
