@@ -11,7 +11,9 @@
           "clause": "Ordered and shuffled line agree or explicitly stop",
           "tests": [
             "PersistentHomologyGrades.OrderedAndShuffledLineAgreeOrExplicitlyStop",
-            "PersistentHomologyGrades.LineNeverGetsLoopsFromACappedTriangleList"
+            "PersistentHomologyGrades.LineNeverGetsLoopsFromACappedTriangleList",
+            "HomologyOracle.ABoundedLineReturnsACompletedPrefixOrRefuses",
+            "HomologyOracle.ShufflingIdsPreservesTheMultiset"
           ],
           "gap": null,
           "limit": null

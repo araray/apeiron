@@ -27,6 +27,8 @@ Contracts: TDA-01.
 - **Ordered and shuffled line agree or explicitly stop**
   - `PersistentHomologyGrades.OrderedAndShuffledLineAgreeOrExplicitlyStop`
   - `PersistentHomologyGrades.LineNeverGetsLoopsFromACappedTriangleList`
+  - `HomologyOracle.ABoundedLineReturnsACompletedPrefixOrRefuses`
+  - `HomologyOracle.ShufflingIdsPreservesTheMultiset`
 - **Square completes at √2**
   - `PersistentHomologyGrades.UnitSquareCompletesAtSqrt2`
   - `PersistencePanelCompute.SquareCompletesAtSqrt2`

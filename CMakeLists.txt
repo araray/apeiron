@@ -626,6 +626,7 @@ if(BUILD_TESTING)
         tests/test_monitors.cpp
         tests/test_exposure.cpp
         tests/test_capacity_plan.cpp
+        tests/test_homology_oracle.cpp
         tests/test_regression_catalog.cpp
         tests/test_cql_lexer.cpp
         tests/test_cql_parser.cpp
