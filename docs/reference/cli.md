@@ -736,6 +736,28 @@ The report is the reverse dependency index:
 
 Exit 1 when no live passage comes from the source.
 
+
+## exposure
+
+`aprn exposure <path> record|report|forget` keeps the exposure record of spec Part 18, "Feedback with an exposure record". The record lives in its own file, `<arena>.exposures.jsonl`, apart from the evidence. Nothing in it becomes a passage, a relation or memory.
+
+```sh
+aprn cql --dialect 2 -f notes.aprn --log-exposure --json 'PACKET "why is the sea salty" budget=2000 task="t-7"'
+aprn exposure notes.aprn record exposure:<hex> --action used --result pass --passage passage:<hex> --task-version v3
+aprn exposure notes.aprn report --json
+aprn exposure notes.aprn forget --task t-7
+```
+
+- `record <exposure>` appends what followed a showing:
+  - `--action`: used, cited, ignored or opened;
+  - `--result`: pass, fail, or none for a null outcome;
+  - optionally `--passage`, which must be a passage the showing included or skipped (without it, the action concerns the packet as a whole);
+  - `--task-version`;
+  - `--source`: independent (the default) or assertion. A model's own assertion is recorded as such and counts as no independent source.
+
+  An outcome for an unknown showing, or for a passage the showing never had, is refused with exit 1.
+- `report` summarizes each passage: how often it was shown or skipped, its mean position, its actions, its independent pass, fail and none counts, and its assertions.
+- `forget --task T` removes every showing of the task and the outcomes that answer them, rewriting the file.
 ## tag
 
 ```text
