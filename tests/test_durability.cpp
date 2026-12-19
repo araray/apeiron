@@ -316,13 +316,13 @@ TEST(Durability, HigherEpochBackupWins) {
     // copies are individually valid, so only the epoch can break the tie.
     Superblock backup = read_superblock_at(tf.path(), backup_offset);
     backup.sb_epoch += 5;
-    backup.entity_count = 4242;
+    backup.entity_count = 42; // a marker within the capacity of 1024
     backup.sb_checksum = superblock_checksum(backup);
     write_bytes_at(tf.path(), backup_offset, &backup, sizeof(backup));
 
     {
         HyperArena arena(existing_opts(tf.path()));
-        EXPECT_EQ(arena.superblock().entity_count, 4242u);
+        EXPECT_EQ(arena.superblock().entity_count, 42u);
         EXPECT_EQ(arena.superblock().sb_epoch, backup.sb_epoch);
     }
 }
@@ -341,7 +341,7 @@ TEST(Durability, EqualEpochPrimaryStands) {
 
     // Same epoch, different content: the primary is authoritative.
     Superblock backup = read_superblock_at(tf.path(), backup_offset);
-    backup.entity_count = 4242;
+    backup.entity_count = 42; // a marker within the capacity of 1024
     backup.sb_checksum = superblock_checksum(backup);
     write_bytes_at(tf.path(), backup_offset, &backup, sizeof(backup));
 
