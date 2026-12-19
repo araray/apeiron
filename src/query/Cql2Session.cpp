@@ -2102,7 +2102,9 @@ std::expected<void, Failure> Session::Impl::exec_predict(Exec& x) {
     po.score.method = method ? *method : systems::LinkMethod::Ch3L2;
     po.score.max = static_cast<uint32_t>(uint_opt(x, "max", 100));
     po.score.threshold = option(x, "threshold") ? option(x, "threshold")->number : 0.0;
+    if (const auto* mw = option(x, "max_work"); mw && mw->explicit_value) po.score.max_work = mw->uint;
     po.score.control = x.control;
+    const std::string target_relation = text_opt(x, "target_relation", "useful_bridge");
     po.actor = "cql2";
     const std::string universe = text_opt(x, "universe", "global");
     if (universe == "local") {
@@ -2134,6 +2136,7 @@ std::expected<void, Failure> Session::Impl::exec_predict(Exec& x) {
         set.method = systems::link_method_id(po.score.method);
         set.universe = systems::link_universe_name(po.score.universe);
         set.max = 0;
+        set.scan.max_work = po.score.max_work;
         set.threshold = po.score.threshold;
         set.status = "complete";
         set.projection = systems::projection_digest(s);
@@ -2157,7 +2160,11 @@ std::expected<void, Failure> Session::Impl::exec_predict(Exec& x) {
     }
     if (!set.held_back.empty())
         x.trail.push_back(std::to_string(set.held_back.size()) + " pair(s) held back by a standing decision");
-    if (set.status == "partial") partial(x, "PARTIAL_SCAN: the candidate scan stopped before the universe was exhausted");
+    if (set.status == "partial")
+        partial(x, "PARTIAL_SCAN: max_work=" + std::to_string(set.scan.max_work) + " reached after " +
+                       std::to_string(set.candidates) + " candidate pairs; rows from " +
+                       std::to_string(set.scan.next_source) +
+                       " on were not examined, so the proposals are no global top-k");
     JsonWriter w;
     w.begin_object();
     w.key("kind"); w.value("proposals");
@@ -2178,6 +2185,8 @@ std::expected<void, Failure> Session::Impl::exec_predict(Exec& x) {
         w.key("dst"); w.value(node_key(nb->second));
         w.key("method"); w.value(set.method);
         w.key("score"); w.value(std::max(0.0, p.score));
+        w.key("paths"); w.value(p.paths);
+        w.key("internal"); w.value(p.internal);
         w.key("probability"); w.null_value();
         w.key("calibration"); w.null_value();
         w.key("roots");
@@ -2201,6 +2210,34 @@ std::expected<void, Failure> Session::Impl::exec_predict(Exec& x) {
     }
     w.end_array();
     w.key("evaluated"); w.value(set.candidates);
+    // Spec Part 09: what the scores answer, over which pairs, read from
+    // which projection, and how much of the scan ran (LNK-01, LNK-02).
+    w.key("target");
+    w.begin_object();
+    w.key("relation"); w.value(target_relation);
+    w.key("horizon"); w.null_value();
+    w.key("population");
+    w.value(universe == "local"    ? "non-neighbour pairs with an endpoint at the seed, joined by a scored path"
+            : universe == "rerank" ? "the pairs of proposal result " + text_opt(x, "pairs")
+                                   : "every non-neighbour pair joined by a scored path");
+    w.key("label_source"); w.null_value();
+    w.end_object();
+    w.key("universe"); w.value(universe);
+    w.key("projection"); w.value("unweighted undirected simple projection of the committed evidence, no loops");
+    w.key("work");
+    w.begin_object();
+    w.key("max_work");
+    if (set.scan.max_work == systems::kUnlimitedWork) w.null_value();
+    else w.value(set.scan.max_work);
+    w.key("complete"); w.value(set.status != "partial");
+    w.key("eligible"); w.value(set.scan.eligible);
+    w.key("next_row");
+    if (set.status == "partial") w.value(static_cast<uint64_t>(set.scan.next_source));
+    else w.null_value();
+    w.key("wedge_estimate"); w.value(set.scan.wedge_estimate);
+    w.key("l3_estimate"); w.value(set.scan.l3_estimate);
+    w.key("incomplete_pairs"); w.value(set.scan.incomplete_pairs);
+    w.end_object();
     w.end_object();
     x.result = w.take();
     x.out.variant = "proposals";

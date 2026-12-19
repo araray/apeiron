@@ -215,6 +215,8 @@
         "dst",
         "method",
         "score",
+        "paths",
+        "internal",
         "probability",
         "calibration",
         "roots",
@@ -240,6 +242,8 @@
           "type": "number",
           "minimum": 0
         },
+        "paths": {"type": "integer", "minimum": 0},
+        "internal": {"type": "integer", "minimum": 0},
         "probability": {
           "anyOf": [
             {
@@ -396,11 +400,43 @@
       "required": [
         "kind",
         "rows",
-        "evaluated"
+        "evaluated",
+        "target",
+        "universe",
+        "projection",
+        "work"
       ],
       "properties": {
         "kind": {
           "const": "proposals"
+        },
+        "target": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["relation", "horizon", "population", "label_source"],
+          "properties": {
+            "relation": {"type": "string", "minLength": 1},
+            "horizon": {"type": ["string", "null"]},
+            "population": {"type": "string", "minLength": 1},
+            "label_source": {"type": ["string", "null"]}
+          }
+        },
+        "universe": {"enum": ["global", "local", "rerank"]},
+        "projection": {"type": "string", "minLength": 1},
+        "work": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["max_work", "complete", "eligible", "next_row", "wedge_estimate", "l3_estimate",
+                       "incomplete_pairs"],
+          "properties": {
+            "max_work": {"type": ["integer", "null"], "minimum": 0},
+            "complete": {"type": "boolean"},
+            "eligible": {"type": "integer", "minimum": 0},
+            "next_row": {"type": ["integer", "null"], "minimum": 0},
+            "wedge_estimate": {"type": "integer", "minimum": 0},
+            "l3_estimate": {"type": "integer", "minimum": 0},
+            "incomplete_pairs": {"type": "integer", "minimum": 0}
+          }
         },
         "rows": {
           "type": "array",

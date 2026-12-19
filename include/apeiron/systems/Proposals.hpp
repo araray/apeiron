@@ -185,6 +185,17 @@ struct ProposalSet {
     std::string at;
     std::vector<Proposal> proposals;
     std::vector<HeldBack> held_back;
+
+    /// The scan that produced the set (LNK-01, LNK-02), reported with it
+    /// and neither digested nor stored: a set read back has zeros here.
+    struct Scan {
+        uint64_t eligible = 0;          ///< Evaluated candidates at or above the threshold
+        uint64_t incomplete_pairs = 0;  ///< Families above the per-pair path cap
+        uint64_t wedge_estimate = 0;    ///< Σ_z C(d_z, 2)
+        uint64_t l3_estimate = 0;       ///< Σ_(a,b) (d_a − 1)(d_b − 1)
+        uint32_t next_source = 0;       ///< Partial: the first row not examined
+        uint64_t max_work = 0;          ///< The bound in force (kUnlimitedWork: none)
+    } scan;
 };
 
 /// The P and A stores of one arena.

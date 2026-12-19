@@ -863,6 +863,12 @@ std::expected<ProposalSet, std::string> score_proposal_set(const ArenaSession& s
     set.projection = projection_digest(s);
     set.generation = s.arena().superblock().sb_epoch;
     set.candidates = r.candidates_evaluated;
+    set.scan.eligible = r.candidates_eligible;
+    set.scan.incomplete_pairs = r.incomplete_pairs;
+    set.scan.wedge_estimate = r.wedge_estimate;
+    set.scan.l3_estimate = r.l3_estimate;
+    set.scan.next_source = r.next_source;
+    set.scan.max_work = cfg.max_work;
     set.expires = opt.expires;
     set.actor = opt.actor;
     set.op_id = opt.op_id;
