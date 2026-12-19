@@ -56,7 +56,10 @@ TEST(AutomataRunner, ConstructionDefaults) {
     EXPECT_FALSE(runner.running());
     EXPECT_EQ(runner.scan_count(), 0u);
     EXPECT_EQ(runner.config().scan_interval_ms, 1000u);
-    EXPECT_TRUE(runner.config().auto_insert);
+    // Spec EVO-03: new sessions default to proposals.
+    EXPECT_FALSE(runner.config().auto_insert);
+    EXPECT_EQ(runner.skipped_count(), 0u);
+    EXPECT_EQ(runner.current_interval_ms(), 1000u);
 }
 
 TEST(AutomataRunner, CustomConfig) {
@@ -119,12 +122,71 @@ TEST(AutomataRunner, RunOnceMultipleTimes) {
 
     AutomataRunner runner(g, cfg);
     runner.run_once();
+    const auto first = runner.last_result();
     runner.run_once();
     runner.run_once();
 
-    EXPECT_EQ(runner.scan_count(), 3u);
+    // Spec Part 10: the graph did not change, so the first result stands
+    // and the next two scans abstain.
+    EXPECT_EQ(runner.scan_count(), 1u);
+    EXPECT_EQ(runner.skipped_count(), 2u);
     auto snap = runner.last_result();
-    EXPECT_EQ(snap.scan_id, 3u);
+    EXPECT_EQ(snap.scan_id, 1u);
+    EXPECT_EQ(snap.revision, g.revision());
+    EXPECT_EQ(snap.result.proposals.size(), first.result.proposals.size());
+
+    // A change is read by the next scan.
+    g.add_edge(0, 4, 1.0f, 1.0f, core::EdgeType::Original);
+    runner.run_once();
+    EXPECT_EQ(runner.scan_count(), 2u);
+    EXPECT_EQ(runner.skipped_count(), 2u);
+    EXPECT_EQ(runner.last_result().scan_id, 2u);
+    EXPECT_EQ(runner.last_result().revision, g.revision());
+}
+
+TEST(AutomataRunner, AbstentionsBackOffUpToTheCapAndAChangeResets) {
+    auto g = make_chain(5);
+    AutomataRunnerConfig cfg;
+    cfg.scan_interval_ms = 100;
+    cfg.max_backoff = 8;
+    cfg.auto_insert = false;
+    AutomataRunner runner(g, cfg);
+    runner.run_once();
+    EXPECT_EQ(runner.current_interval_ms(), 100u);
+    const uint32_t want[] = {200, 400, 800, 800, 800};
+    for (const auto w : want) {
+        runner.run_once();
+        EXPECT_EQ(runner.current_interval_ms(), w);
+    }
+    g.add_edge(0, 2, 1.0f, 1.0f, core::EdgeType::Original);
+    runner.run_once();
+    EXPECT_EQ(runner.current_interval_ms(), 100u);
+    EXPECT_EQ(runner.scan_count(), 2u);
+
+    // max_backoff 1 (or 0) never backs off.
+    cfg.max_backoff = 0;
+    AutomataRunner flat(g, cfg);
+    flat.run_once();
+    flat.run_once();
+    EXPECT_EQ(flat.skipped_count(), 1u);
+    EXPECT_EQ(flat.current_interval_ms(), 100u);
+}
+
+TEST(AutomataRunner, AnInsertingScanIsFollowedByOneThatReadsItsResult) {
+    auto g = make_chain(5);
+    AutomataRunnerConfig cfg;
+    cfg.ch.threshold = 0.0f;
+    cfg.auto_insert = true;
+    AutomataRunner runner(g, cfg);
+    runner.run_once();
+    ASSERT_GT(runner.last_result().result.links_inserted, 0u);
+    // The insert changed the graph after the scan began, but the snapshot
+    // records the revision it left behind, so a repeat abstains.
+    EXPECT_EQ(runner.last_result().revision, g.revision());
+    const auto edges = g.num_edges();
+    runner.run_once();
+    EXPECT_EQ(runner.skipped_count(), 1u);
+    EXPECT_EQ(g.num_edges(), edges);
 }
 
 // ---------------------------------------------------------------------------
@@ -146,7 +208,10 @@ TEST(AutomataRunner, CallbackInvoked) {
 
     runner.run_once();
     runner.run_once();
-
+    // The second scan abstains (unchanged graph): no new result, no call.
+    EXPECT_EQ(cb_count.load(), 1u);
+    g.add_edge(0, 3, 1.0f, 1.0f, core::EdgeType::Original);
+    runner.run_once();
     EXPECT_EQ(cb_count.load(), 2u);
 }
 
@@ -172,8 +237,9 @@ TEST(AutomataRunner, StartAndStop) {
     runner.stop();
     EXPECT_FALSE(runner.running());
 
-    // Should have completed at least a couple of scans.
-    EXPECT_GE(runner.scan_count(), 2u);
+    // One scan, then abstentions on the unchanged graph.
+    EXPECT_EQ(runner.scan_count(), 1u);
+    EXPECT_GE(runner.skipped_count(), 1u);
 }
 
 TEST(AutomataRunner, DoubleStartIsNoop) {
@@ -276,7 +342,9 @@ TEST(AutomataRunner, ConcurrentRunOnceAndBackgroundLoop) {
     user.join();
 
     EXPECT_FALSE(runner.running());
-    EXPECT_GE(runner.scan_count(), 2u);
+    // The graph never changes: one scan, and every other call abstains.
+    EXPECT_EQ(runner.scan_count(), 1u);
+    EXPECT_GE(runner.skipped_count(), 1u);
 
     // Snapshot stays consistent with the counter after concurrent use.
     auto snap = runner.last_result();
@@ -421,4 +489,21 @@ TEST(AutomataRunner, BackgroundScanRecordsWithAttachedLog) {
     ASSERT_GT(snap.result.links_inserted, 0u);
     EXPECT_EQ(log2.events().size(), snap.result.links_inserted);
     EXPECT_EQ(log.events().size(), first_size);
+}
+
+TEST(AutomataRunner, TheBackgroundLoopWaitsTheBackedOffInterval) {
+    auto g = make_chain(5);
+    AutomataRunnerConfig cfg;
+    cfg.scan_interval_ms = 50;
+    cfg.max_backoff = 8;
+    cfg.auto_insert = false;
+    AutomataRunner runner(g, cfg);
+    runner.start();
+    // Waits of 50, 100, 200, 400 ms: about four abstentions in 600 ms,
+    // where a fixed 50 ms interval would give about eleven.
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    runner.stop();
+    EXPECT_EQ(runner.scan_count(), 1u);
+    EXPECT_GE(runner.skipped_count(), 2u);
+    EXPECT_LE(runner.skipped_count(), 6u);
 }
