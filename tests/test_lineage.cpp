@@ -465,6 +465,42 @@ TEST(IngestRejections, ReaderIsAllOrNothingByDefault)
     EXPECT_EQ(rejected[0].source, input.path().string());
 }
 
+// A CSV metadata cell that is not UTF-8 cannot be stored as JSON. It used to
+// throw out of the reader and abort `aprn ingest`; now the row is a
+// rejection like a JSONL line that is not a record.
+TEST(IngestRejections, ACsvRowWithNonUtf8MetadataIsRejectedNotFatal)
+{
+    TempFile input(".csv");
+    {
+        std::ofstream out(input.path(), std::ios::binary);
+        out << "text,src\n"
+            << "first passage,alpha\n"
+            << "second passage,b\xa2\xff\n"
+            << "third passage,gamma\n";
+    }
+    systems::FieldMapping mapping;
+    mapping.from_mapping_file = true;
+    mapping.text_column = "text";
+    mapping.metadata_columns = {"src"};
+
+    auto all = systems::read_structured_documents(input.path(), systems::InputFormat::CSV, mapping);
+    ASSERT_FALSE(all.has_value());
+    EXPECT_NE(all.error().find("line 3: a metadata cell is not valid UTF-8"), std::string::npos)
+        << all.error();
+    EXPECT_NE(all.error().find("nothing was ingested"), std::string::npos);
+
+    std::vector<systems::IngestRejection> rejected;
+    auto some = systems::read_structured_documents(input.path(), systems::InputFormat::CSV, mapping,
+                                                   &rejected);
+    ASSERT_TRUE(some.has_value()) << some.error();
+    ASSERT_EQ(some->size(), 2u);
+    EXPECT_EQ((*some)[1].text, "third passage");
+    EXPECT_EQ((*some)[1].metadata_json, R"({"src":"gamma"})");
+    ASSERT_EQ(rejected.size(), 1u);
+    EXPECT_EQ(rejected[0].key, "line 3");
+    EXPECT_EQ(rejected[0].stage, "read");
+}
+
 TEST(IngestRejections, DefaultRunWritesNothingPartialRunRecordsTheLedger)
 {
     TempFile input(".jsonl");

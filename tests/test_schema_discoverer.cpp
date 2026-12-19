@@ -94,10 +94,11 @@ TEST(SchemaDiscoverer, CsvPromotionWidensToTerminalString) {
     EXPECT_EQ(m.columns[0].name, "mixed");
     EXPECT_EQ(m.columns[0].kind, ColumnKind::String);
     EXPECT_EQ(m.rows_sampled, 3u);
-    // The single column is 100% unique, so it is the primary key (picked
-    // before text); the key never doubles as the text column.
-    EXPECT_EQ(m.primary_key, "mixed");
-    EXPECT_EQ(m.text_column, "");
+    // The single column is 100% unique but its values ("2.5", "hello")
+    // are neither integers nor UUIDs, so it is no key (spec, Schema
+    // Discovery: ID columns) and serves as the text column.
+    EXPECT_EQ(m.primary_key, "");
+    EXPECT_EQ(m.text_column, "mixed");
 }
 
 TEST(SchemaDiscoverer, CsvPerColumnKinds) {
@@ -469,4 +470,64 @@ TEST(SchemaDiscoverer, TomlRoundtripsThroughConfy) {
     EXPECT_TRUE(cfg.get<std::vector<std::string>>("mapping.categorical_columns",
                                                   {})
                   .empty());
+}
+
+// ============================================================================
+// Key, text and vectors in an ordinary passage CSV
+// ============================================================================
+
+// Unique passages first, then a vector column in the bracketed form ingest
+// reads. Before, the unique text became the "primary key", was then refused
+// as text, and the vector cells (strings to analyze) were chosen as the text
+// column instead: the emitted mapping ingested the vectors as passages.
+TEST(SchemaDiscoverer, UniquePassagesAreTextAndBracketedCellsAreVectors) {
+    TempFile tf(".csv");
+    write_file(tf,
+               "text,src,embedding\n"
+               "the river carries silt to the delta,a,\"[0.1, 0.2, 0.3, -0.1]\"\n"
+               "salt sinks from melting ice,b,\"[0.2, 0.1, 0.3, 0.4]\"\n"
+               "forest floor holds the soil,a,\"[0.0, 0.0, 0.1, 0.9]\"\n");
+    auto result = SchemaDiscoverer().analyze(tf.path());
+    ASSERT_TRUE(result.has_value()) << result.error();
+    EXPECT_EQ(result->primary_key, "");
+    EXPECT_EQ(result->text_column, "text");
+    EXPECT_EQ(result->embedding_column, "embedding");
+    const auto* emb = find_column(*result, "embedding");
+    ASSERT_NE(emb, nullptr);
+    EXPECT_EQ(emb->kind, ColumnKind::FloatArray);
+    EXPECT_EQ(emb->array_len, 4u);
+    // A single bare number is a scalar, as in ingest.
+    EXPECT_EQ(csv_float_array("3.5"), std::nullopt);
+    EXPECT_EQ(csv_float_array("1;2;3")->size(), 3u);
+}
+
+// Spec, Schema Discovery: a key is 100% unique AND an integer or a UUID.
+TEST(SchemaDiscoverer, OnlyIntegerOrUuidColumnsAreKeys) {
+    {
+        TempFile tf(".jsonl");
+        write_file(tf,
+                   "{\"ref\":\"d1\",\"uid\":\"123e4567-e89b-12d3-a456-426614174000\",\"body\":\"one two\"}\n"
+                   "{\"ref\":\"d2\",\"uid\":\"{123E4567-E89B-12D3-A456-426614174001}\",\"body\":\"three four\"}\n"
+                   "{\"ref\":\"d3\",\"uid\":\"123e4567-e89b-12d3-a456-426614174002\",\"body\":\"five six\"}\n");
+        auto m = SchemaDiscoverer().analyze(tf.path());
+        ASSERT_TRUE(m.has_value()) << m.error();
+        EXPECT_EQ(m->primary_key, "uid"); // ref is unique but no ID pattern
+        EXPECT_EQ(m->text_column, "body");
+    }
+    {
+        TempFile tf(".jsonl");
+        write_file(tf, "{\"code\":\"007\",\"body\":\"a b\"}\n{\"code\":\"-12\",\"body\":\"c d\"}\n"
+                       "{\"code\":\"301\",\"body\":\"e f\"}\n");
+        auto m = SchemaDiscoverer().analyze(tf.path());
+        ASSERT_TRUE(m.has_value()) << m.error();
+        EXPECT_EQ(m->primary_key, "code"); // integer strings match the pattern
+    }
+    {
+        TempFile tf(".jsonl");
+        write_file(tf, "{\"uid\":\"123e4567-e89b-12d3-a456-42661417400\",\"body\":\"a b\"}\n"
+                       "{\"uid\":\"123e4567-e89b-12d3-a456-4266141740zz\",\"body\":\"c d\"}\n");
+        auto m = SchemaDiscoverer().analyze(tf.path());
+        ASSERT_TRUE(m.has_value()) << m.error();
+        EXPECT_EQ(m->primary_key, ""); // one digit short; non-hex digits
+    }
 }

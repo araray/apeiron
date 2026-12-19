@@ -74,7 +74,9 @@ def test_csv_analysis(tmp_path):
     m = ap.SchemaDiscoverer().analyze(str(p))
     assert m.format == "csv"
     assert m.rows_sampled == 5
-    assert m.primary_key == "name"        # the all-unique column
+    # name is all-unique but not an integer or a UUID: no key (spec, ID
+    # columns); age repeats (29), so it is no key either.
+    assert m.primary_key == ""
     kinds = {c.name: c.kind for c in m.columns}
     assert kinds == {"name": "string", "age": "int", "city": "string"}
 
