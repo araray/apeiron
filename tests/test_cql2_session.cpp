@@ -3306,3 +3306,93 @@ TEST_F(Cql2Ring, AThreeWayCompareReportsBothSidesAgainstOneReferenceAndTheMissin
     EXPECT_EQ(last(q.run("COMPARE b WITH c against=b", false)).status, "ERROR");
     EXPECT_EQ(last(q.run("COMPARE b WITH c against=nope", false)).status, "ERROR");
 }
+
+TEST_F(Cql2Ring, SubstituteRerunsANamedQuestionWithOneParameterReplaced) {
+    // Spec Part 14, "Substitute": one declared parameter replaced, the
+    // cohort matched (same question, branch and head), the changed
+    // dependencies reported.
+    Session q(*s_, options());
+    auto r = ok(q, "NEAREST 0 k=6 AS n; SUBSTITUTE n k=3");
+    expect_contract(jsons(r));
+    auto v = confy::Value::parse(last(r).json);
+    auto res = v["result"];
+    EXPECT_EQ(res["kind"].get<std::string>(), "substitution");
+    EXPECT_EQ(res["reference"].get<std::string>(), "n");
+    EXPECT_EQ(res["parameter"]["name"].get<std::string>(), "k");
+    EXPECT_EQ(res["parameter"]["from"].get<std::string>(), "6");
+    EXPECT_EQ(res["parameter"]["to"].get<std::string>(), "3");
+    EXPECT_EQ(res["original"].get<std::string>(), "NEAREST 0 k=6");
+    EXPECT_EQ(res["substituted"].get<std::string>(), "NEAREST 0 k=3");
+    EXPECT_TRUE(res["same_head"].get<bool>());
+    ASSERT_EQ(res["left"]["rows"].size(), 6u);
+    ASSERT_EQ(res["right"]["rows"].size(), 3u);
+    // A tighter cutoff keeps the head of the same ranking: nothing enters
+    // or moves, the tail drops, and no dependency changes.
+    for (std::size_t i = 0; i < 3; ++i)
+        EXPECT_EQ(res["right"]["rows"][i]["passage_id"], res["left"]["rows"][i]["passage_id"]);
+    EXPECT_EQ(res["kept"].get<uint64_t>(), 3u);
+    EXPECT_TRUE(res["entered"].empty());
+    EXPECT_TRUE(res["moved"].empty());
+    ASSERT_EQ(res["dropped"].size(), 3u);
+    for (std::size_t i = 0; i < 3; ++i) EXPECT_EQ(res["dropped"][i], res["left"]["rows"][i + 3]["passage_id"]);
+    EXPECT_TRUE(res["dependencies"]["removed"].empty());
+    EXPECT_TRUE(res["dependencies"]["added"].empty());
+    // A warning both sides raise is said once, unprefixed.
+    for (const auto& wv : v["warnings"]) EXPECT_FALSE(has(wv.get<std::string>(), "original: ")) << wv;
+    // The original result is unchanged: SUBSTITUTE reads.
+    EXPECT_TRUE(has(last(ok(q, "SUBSTITUTE n k=6")).json, "SAME_VALUE"));
+
+    // Another channel: the dependencies name what the runs used.
+    r = ok(q, "SEARCH \"reading 20\" k=5 mode=lexical AS s; SUBSTITUTE s mode=hybrid");
+    expect_contract(jsons(r));
+    res = confy::Value::parse(last(r).json)["result"];
+    EXPECT_EQ(res["parameter"]["from"].get<std::string>(), "lexical");
+    EXPECT_EQ(res["parameter"]["to"].get<std::string>(), "hybrid");
+    ASSERT_FALSE(res["dependencies"]["added"].empty()) << last(r).json;
+    bool dense = false;
+    for (const auto& t : res["dependencies"]["added"]) dense = dense || has(t.get<std::string>(), "dense");
+    EXPECT_TRUE(dense) << last(r).json;
+    // Per-row explanations are not dependencies; the rows are compared apart.
+    for (const auto* k : {"added", "removed"})
+        for (const auto& t : res["dependencies"][k]) EXPECT_FALSE(has(t.get<std::string>(), "row ")) << t;
+    // The other way, the dense channel is what the substitution removed.
+    r = ok(q, "SEARCH \"reading 20\" k=5 mode=hybrid AS h; SUBSTITUTE h mode=lexical");
+    expect_contract(jsons(r));
+    res = confy::Value::parse(last(r).json)["result"];
+    bool dense_removed = false;
+    for (const auto& t : res["dependencies"]["removed"]) dense_removed = dense_removed || has(t.get<std::string>(), "dense");
+    EXPECT_TRUE(dense_removed) << last(r).json;
+    for (const auto& t : res["dependencies"]["added"]) EXPECT_FALSE(has(t.get<std::string>(), "dense channel")) << t;
+    EXPECT_EQ(res["kept"].get<uint64_t>() + res["entered"].size(), res["right"]["rows"].size());
+    EXPECT_EQ(res["kept"].get<uint64_t>() + res["dropped"].size(), res["left"]["rows"].size());
+
+    // A branch that moved since the result was named: both sides run at its
+    // current head, which the result says differs.
+    r = ok(q, "FORK b FROM base; USE b; NEAREST 0 k=6 AS nb");
+    const auto top = confy::Value::parse(last(r).json)["result"]["rows"][0]["passage_id"].get<std::string>();
+    r = ok(q, "EXCLUDE PASSAGE \"" + top + "\"; SUBSTITUTE nb k=5");
+    expect_contract(jsons(r));
+    res = confy::Value::parse(last(r).json)["result"];
+    EXPECT_FALSE(res["same_head"].get<bool>());
+    EXPECT_EQ(res["branch"].get<std::string>(), "b");
+    for (const auto* sd : {"left", "right"})
+        for (const auto& row : res[sd]["rows"]) EXPECT_NE(row["passage_id"].get<std::string>(), top) << sd;
+    // Its branch gone, the result has no cohort to run on.
+    r = q.run("USE base; DISCARD b; SUBSTITUTE nb k=3", true);
+    EXPECT_EQ(last(r).code, "UNDEFINED_NAME") << last(r).json;
+
+    // Refusals.
+    const std::vector<std::pair<std::string, std::string>> bad = {
+        {"SUBSTITUTE nope k=3", "UNDEFINED_NAME"},
+        {"SUBSTITUTE n bogus=1", "UNKNOWN_OPTION"},
+        {"SUBSTITUTE n k=0", "RANGE"},
+        {"SUBSTITUTE n", "SYNTAX"},
+        {"SUBSTITUTE n k=3 ef=10", "SYNTAX"},
+    };
+    for (const auto& [stmt, code] : bad) {
+        const auto e = q.run(stmt, false);
+        EXPECT_EQ(last(e).code, code) << stmt << ": " << last(e).json;
+    }
+    r = q.run("PATHFIND 0 TO 5 AS p; SUBSTITUTE p objective=shortest", true);
+    EXPECT_EQ(last(r).code, "TYPE") << last(r).json;
+}

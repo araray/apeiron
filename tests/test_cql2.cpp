@@ -483,7 +483,7 @@ TEST(Cql2, HelpTopicsAndTheRegistryAgree) {
         keywords.insert(j["statements"][i]["keyword"].get<std::string>());
     EXPECT_EQ(keywords, (std::set<std::string>{"SEARCH", "NEAREST", "EXPLORE", "PATHFIND", "LINK", "PREDICT", "HOMOLOGY",
                                                "COMMUNITY", "MAPPER", "CONSISTENCY", "STATS", "HELP", "SELECT", "PACKET", "RERANK",
-                                               "EXPLAIN", "FORK", "USE", "DISCARD", "APPLY", "EXCLUDE", "COMPARE",
+                                               "EXPLAIN", "FORK", "USE", "DISCARD", "APPLY", "EXCLUDE", "COMPARE", "SUBSTITUTE",
                                                "SAVE", "RESTORE", "UNDO", "REDO"}));
     EXPECT_EQ(j["tables"]["nodes"].size(), 4u);
     // Every statement's defaults validate on their own.
