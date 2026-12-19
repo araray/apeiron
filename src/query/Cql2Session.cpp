@@ -2528,6 +2528,45 @@ std::expected<void, Failure> Session::Impl::exec_community(Exec& x) {
         }
         stability = systems::seed_stability(base, others);
     }
+    // Resolution sweep (spec Part 13: "Run multiple seeds and resolutions
+    // for an investigative report"): the same seed at each listed γ,
+    // compared with the reported partition over the visible rows.
+    struct SweepRow {
+        double resolution;
+        uint32_t count;
+        std::optional<double> modularity;
+        uint32_t levels;
+        uint64_t disconnected;
+        double ari, nmi;
+    };
+    std::vector<SweepRow> sweep;
+    if (const std::string spec = text_opt(x, "resolutions", ""); !spec.empty()) {
+        std::vector<uint32_t> base;
+        for (uint32_t n = 0; n < x.g->num_nodes() && n < labels.size(); ++n)
+            if (!x.masked.count(n)) base.push_back(labels[n]);
+        std::stringstream in(spec);
+        for (std::string p; std::getline(in, p, '|');) {
+            systems::LouvainConfig c = cfg;
+            c.resolution = std::strtod(p.c_str(), nullptr);
+            const auto o = systems::louvain(walked, c);
+            if (o.stop_reason != core::StopReason::None) return std::unexpected(stop_failure(o.stop_reason, "COMMUNITY"));
+            std::vector<uint32_t> v;
+            std::set<uint32_t> seen;
+            systems::Partition op(x.g->num_nodes());
+            for (uint32_t n = 0; n < x.g->num_nodes() && n < o.community_ids.size(); ++n) {
+                if (x.masked.count(n)) continue;
+                v.push_back(o.community_ids[n]);
+                seen.insert(o.community_ids[n]);
+                op[n] = o.community_ids[n];
+            }
+            const auto cmp = systems::seed_stability(base, {v});
+            sweep.push_back(SweepRow{c.resolution, static_cast<uint32_t>(seen.size()),
+                                     o.defined ? std::optional<double>(o.modularity) : std::nullopt, o.levels,
+                                     systems::disconnected_communities(walked, op), cmp.ari[0], cmp.nmi[0]});
+        }
+        x.trail.push_back("resolution sweep at seed " + std::to_string(cfg.seed) + " over " + spec +
+                          ", each compared with the reported partition by ARI and NMI");
+    }
     // One rule for the per-community marker and the count.
     const auto is_unstable = [threshold](double jaccard_mean) { return jaccard_mean < threshold; };
     uint64_t unstable = 0;
@@ -2640,6 +2679,24 @@ std::expected<void, Failure> Session::Impl::exec_community(Exec& x) {
                           (sp.split == 1 ? "y" : "ies") + " cut into connected parts, " +
                           std::to_string(sp.communities) + " in all, modularity " +
                           (q ? util::json_number(*q) : std::string("undefined")));
+    }
+    if (!sweep.empty()) {
+        w.key("resolution_sweep");
+        w.begin_array();
+        for (const auto& row : sweep) {
+            w.begin_object();
+            w.key("resolution"); w.value(row.resolution);
+            w.key("count"); w.value(row.count);
+            w.key("modularity");
+            if (row.modularity) w.value(*row.modularity);
+            else w.null_value();
+            w.key("levels"); w.value(row.levels);
+            w.key("disconnected"); w.value(row.disconnected);
+            w.key("ari"); w.value(row.ari);
+            w.key("nmi"); w.value(row.nmi);
+            w.end_object();
+        }
+        w.end_array();
     }
     if (stability) {
         const auto stat = [&](const char* key, const std::vector<double>& v) {

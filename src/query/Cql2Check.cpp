@@ -241,6 +241,8 @@ std::vector<StatementSpec> build_registry() {
          typed_opt("layers", OptType::Text,
                   "mixed layers: Type:coefficient,... (e.g. Manual:1,HNSW:0.5); within a layer the maximum per pair, "
                   "across layers a fixed denominator with missing layers as zero"),
+         typed_opt("resolutions", OptType::Text,
+                   "a sweep: resolutions separated by |, each above 0, at most 8 (spec Part 13: multiple resolutions)"),
          uint_opt("seeds", 1, 64, "1",
                   "runs at seed, seed+1, ...; above 1 the result reports stability (ARI, NMI, matched overlap)"),
          num_opt("stability_threshold", 0, 1, "0.5",
@@ -785,6 +787,27 @@ std::optional<Diagnostic> validate(const Statement& s, Checked& out) {
                     return diag("RANGE", "validate", "at most 1000 candidates", c->second.span, "1000 or fewer");
                 if (comma == std::string::npos) break;
                 start = comma + 1;
+            }
+        }
+        if (o.op == Op::Community) {
+            if (const auto it = out.options.find("resolutions"); it != out.options.end()) {
+                std::vector<std::string> parts;
+                std::stringstream in(it->second.text);
+                for (std::string p; std::getline(in, p, '|');) parts.push_back(p);
+                if (!it->second.text.empty() && it->second.text.back() == '|') parts.push_back("");
+                if (parts.empty() || parts.size() > 8)
+                    return diag("RANGE", "validate", "resolutions takes 1 to 8 values", it->second.span,
+                                "for example \"0.5|1|2\"");
+                std::set<double> seen;
+                for (const auto& p : parts) {
+                    char* end = nullptr;
+                    const double v = std::strtod(p.c_str(), &end);
+                    if (p.empty() || end != p.c_str() + p.size() || !std::isfinite(v) || v <= 0)
+                        return diag("RANGE", "validate", "resolution '" + p + "' is not a number above 0",
+                                    it->second.span, "0 < resolution");
+                    if (!seen.insert(v).second)
+                        return diag("TYPE", "validate", "resolutions repeats " + p, it->second.span, "each once");
+                }
             }
         }
         if (o.op == Op::Mapper) {

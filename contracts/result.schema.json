@@ -783,6 +783,25 @@
             }
           }
         },
+        "resolution_sweep": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["resolution", "count", "modularity", "levels", "disconnected", "ari", "nmi"],
+            "properties": {
+              "resolution": {"type": "number", "exclusiveMinimum": 0},
+              "count": {"type": "integer", "minimum": 0},
+              "modularity": {"type": ["number", "null"]},
+              "levels": {"type": "integer", "minimum": 0},
+              "disconnected": {"type": "integer", "minimum": 0},
+              "ari": {"type": "number", "maximum": 1},
+              "nmi": {"type": "number", "minimum": 0, "maximum": 1}
+            }
+          }
+        },
         "stability": {
           "type": "object",
           "additionalProperties": false,
