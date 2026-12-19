@@ -39,6 +39,7 @@
 #include "apeiron/core/Workers.hpp"
 #include "apeiron/systems/SheafConsistency.hpp"
 #include "apeiron/core/SimdVec.hpp"
+#include "apeiron/util/Json.hpp"
 #include "apeiron/util/Monoid.hpp"
 
 #include <algorithm>
@@ -48,6 +49,7 @@
 #include <iomanip>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string_view>
 #include <thread>
@@ -904,6 +906,19 @@ ConsistencyResult compute_consistency(
             ParityUnionFind puf(num_nodes);
             std::vector<uint32_t> touched;
             uint64_t field_edges = 0;
+            ConsistencyResult::MetadataField report;
+            report.field = field;
+            {
+                std::set<std::pair<int, std::string>> values;
+                for (const auto& [node, fields] : metas) {
+                    const MetaValue* v = find_field(fields, field);
+                    if (!v) continue;
+                    ++report.rows;
+                    values.emplace(static_cast<int>(v->kind),
+                                   v->kind == MetaValue::Kind::Number ? util::json_number(v->number) : v->text);
+                }
+                report.cardinality = values.size();
+            }
             for (const auto& e : all_edges) {
                 const MetaMap* mu = find_meta(metas, e.source);
                 const MetaMap* mv = find_meta(metas, e.target);
@@ -913,7 +928,10 @@ ConsistencyResult compute_consistency(
                 if (!vu || !vv) continue;  // field missing on one side: skip
                 const uint8_t label = meta_disagrees(*vu, *vv) ? 1u : 0u;
                 const uint8_t cycle = puf.unite(e.source, e.target, label);
-                if (cycle != 0) puf.mark_conflict(e.source);
+                if (cycle != 0) {
+                    puf.mark_conflict(e.source);
+                    if (!report.witness) report.witness = std::make_pair(e.source, e.target);
+                }
                 touched.push_back(e.source);
                 touched.push_back(e.target);
                 ++field_edges;
@@ -937,6 +955,11 @@ ConsistencyResult compute_consistency(
             }
             result.active_rows += field_edges;
             total_dimension += field_edges + field_components - field_nodes;
+            report.relations = field_edges;
+            report.dimension = field_edges + field_components - field_nodes;
+            report.parity_classes = field_conflicts;
+            report.binary_encoding_mismatch = field_conflicts > 0 && report.cardinality > 2;
+            result.metadata_field_reports.push_back(std::move(report));
             if (field_conflicts > 0) {
                 total_conflicts += field_conflicts;
                 result.parity_fields.push_back(field);

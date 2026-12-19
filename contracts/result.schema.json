@@ -1083,11 +1083,14 @@
         "kind",
         "mode",
         "field",
+        "base_space",
+        "normalization",
         "units",
         "threshold",
         "nodes",
         "relations",
         "active_rows",
+        "metadata_fields",
         "flagged",
         "inconsistent_relations",
         "residual",
@@ -1241,6 +1244,38 @@
               "residual": {
                 "type": "number",
                 "minimum": 0
+              }
+            }
+          }
+        },
+        "base_space": {"type": "string", "minLength": 1},
+        "normalization": {"type": "string", "minLength": 1},
+        "metadata_fields": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["field", "rows", "coverage", "relations", "cardinality", "dimension", "parity_classes",
+                         "binary_encoding_mismatch", "witness"],
+            "properties": {
+              "field": {"type": "string", "minLength": 1},
+              "rows": {"type": "integer", "minimum": 0},
+              "coverage": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+              "relations": {"type": "integer", "minimum": 0},
+              "cardinality": {"type": "integer", "minimum": 0},
+              "dimension": {"type": "integer", "minimum": 0},
+              "parity_classes": {"type": "integer", "minimum": 0},
+              "binary_encoding_mismatch": {"type": "boolean"},
+              "witness": {
+                "anyOf": [
+                  {"type": "null"},
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["src", "dst"],
+                    "properties": {"src": {"type": "string", "minLength": 1}, "dst": {"type": "string", "minLength": 1}}
+                  }
+                ]
               }
             }
           }

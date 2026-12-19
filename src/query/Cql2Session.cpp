@@ -3165,7 +3165,11 @@ std::expected<void, Failure> Session::Impl::exec_consistency(Exec& x) {
                 for (const auto& e : g.neighbors(n)) out.emplace_back(e.target, e.weight);
             return out;
         },
-        g.num_nodes(), s.embed_dim(), cfg, [&ctx](uint32_t n) { return ctx.get_metadata ? ctx.get_metadata(n) : std::string(); },
+        g.num_nodes(), s.embed_dim(), cfg,
+        // A masked row holds no metadata: it adds no field, value or row.
+        [&ctx, &x](uint32_t n) {
+            return ctx.get_metadata && !x.masked.count(n) ? ctx.get_metadata(n) : std::string();
+        },
         nullptr);
     if (result.stop_reason != core::StopReason::None) return std::unexpected(stop_failure(result.stop_reason, "CONSISTENCY"));
     if (!result.error.empty()) return std::unexpected(fail("INVALID_INPUT", result.error));
@@ -3181,6 +3185,12 @@ std::expected<void, Failure> Session::Impl::exec_consistency(Exec& x) {
     w.key("kind"); w.value("consistency");
     w.key("mode"); w.value(mode);
     w.key("field"); w.value(result.field.empty() ? std::string(metadata ? "Z2" : "real") : result.field);
+    // STR-03: the base space and the normalization the stalks were compared under.
+    w.key("base_space"); w.value("graph: passages as vertices, relations as edges, no faces");
+    w.key("normalization");
+    w.value(metadata ? "none: exact equality per shared field, numbers by value, text and booleans by bytes"
+            : coordinates ? "none: the selected coordinates as stored, scaled by the map's weights"
+                          : "none: stored vectors as stored");
     w.key("units");
     w.value(metadata ? "fields that disagree on a relation"
             : coordinates ? "Euclidean norm of the weighted difference of the selected coordinates"
@@ -3275,6 +3285,45 @@ std::expected<void, Failure> Session::Impl::exec_consistency(Exec& x) {
     w.begin_array();
     for (const auto& f : result.skipped_fields) w.value(f);
     w.end_array();
+    // Spec Part 13, "Metadata caveat": per field its coverage, cardinality,
+    // structural dimension and parity, a witness relation closing an odd
+    // cycle, and whether a binary disagreement bit misreads its values.
+    w.key("metadata_fields");
+    w.begin_array();
+    uint64_t active = 0;
+    for (uint32_t n = 0; n < g.num_nodes(); ++n) active += x.masked.count(n) ? 0 : 1;
+    for (const auto& f : result.metadata_field_reports) {
+        w.begin_object();
+        w.key("field"); w.value(f.field);
+        w.key("rows"); w.value(f.rows);
+        w.key("coverage");
+        if (active > 0) w.value(static_cast<double>(f.rows) / static_cast<double>(active));
+        else w.null_value();
+        w.key("relations"); w.value(f.relations);
+        w.key("cardinality"); w.value(f.cardinality);
+        w.key("dimension"); w.value(f.dimension);
+        w.key("parity_classes"); w.value(f.parity_classes);
+        w.key("binary_encoding_mismatch"); w.value(f.binary_encoding_mismatch);
+        w.key("witness");
+        if (f.witness) {
+            w.begin_object();
+            w.key("src"); w.value(node_key(f.witness->first));
+            w.key("dst"); w.value(node_key(f.witness->second));
+            w.end_object();
+        } else {
+            w.null_value();
+        }
+        w.end_object();
+        if (f.binary_encoding_mismatch)
+            x.warnings.push_back("BINARY_ENCODING_MISMATCH: field " + f.field + " takes " +
+                                 std::to_string(f.cardinality) +
+                                 " values; an odd cycle of disagreements says it varies around the cycle, "
+                                 "not that it contradicts itself");
+    }
+    w.end_array();
+    if (metadata)
+        x.trail.push_back("metadata basis: a Z2 spanning forest per field, relations taken in ascending "
+                          "(lower row, higher row) order; a witness is the first relation closing an odd cycle");
     // STR-03: the selected coordinates of the map in use.
     w.key("coordinates");
     if (map) {

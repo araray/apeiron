@@ -81,6 +81,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <functional>
 #include <string>
 #include <vector>
@@ -300,6 +301,24 @@ struct ConsistencyResult {
     /// v1 name of parity_fields (same list). Not a contradiction: see
     /// parity_classes.
     std::vector<std::string> metadata_conflict_fields;
+
+    /// Metadata mode, one per compared field in name order (spec Part 13,
+    /// "Metadata caveat": coverage, deterministic forest, field
+    /// cardinality and a witness).
+    struct MetadataField {
+        std::string field;
+        uint64_t rows = 0;          ///< Active rows holding the field
+        uint64_t relations = 0;     ///< Relations comparing it (both ends hold it)
+        uint64_t cardinality = 0;   ///< Distinct values among the rows holding it
+        uint64_t dimension = 0;     ///< β₁ of its constraint graph: relations − rows touched + components
+        uint32_t parity_classes = 0;///< Components carrying an odd disagreement cycle
+        /// The disagreement bit is a binary encoding; with three or more
+        /// values an odd cycle says the field varies, not that it conflicts.
+        bool binary_encoding_mismatch = false;
+        /// The first relation, in forest order, that closes an odd cycle.
+        std::optional<std::pair<uint32_t, uint32_t>> witness;
+    };
+    std::vector<MetadataField> metadata_field_reports;
 
     /// Number of nodes examined.
     [[nodiscard]] uint32_t num_nodes() const noexcept {
