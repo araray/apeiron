@@ -3343,10 +3343,40 @@
         "larger_budget",
         "replay",
         "turn",
-        "exposure"
+        "exposure",
+        "costs"
       ],
       "properties": {
         "exposure": {"type": ["string", "null"], "pattern": "^exposure:[0-9a-f]{64}$"},
+        "costs": {
+          "oneOf": [
+            {"type": "null"},
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["tokenizer", "id", "status", "segment_tokens", "used", "primary_tokens", "primary_fits",
+                             "items", "missing", "larger_budget", "entered", "dropped"],
+                "properties": {
+                  "tokenizer": {"enum": ["estimate", "bytes"]},
+                  "id": {"type": "string"},
+                  "status": {"enum": ["OK", "PARTIAL"]},
+                  "segment_tokens": {"type": "integer", "minimum": 0},
+                  "used": {"type": "integer", "minimum": 0},
+                  "primary_tokens": {"type": "integer", "minimum": 0},
+                  "primary_fits": {"type": "boolean"},
+                  "items": {"type": "integer", "minimum": 0},
+                  "missing": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+                  "larger_budget": {"type": ["integer", "null"], "minimum": 0},
+                  "entered": {"type": "array", "items": {"$ref": "#/$defs/key"}},
+                  "dropped": {"type": "array", "items": {"$ref": "#/$defs/key"}}
+                }
+              }
+            }
+          ]
+        },
         "turn": {
           "oneOf": [
             {"type": "null"},

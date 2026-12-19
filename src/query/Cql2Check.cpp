@@ -55,6 +55,15 @@ OptionSpec enum_opt(std::string name, std::vector<EnumValue> values, std::string
     return o;
 }
 
+OptionSpec list_opt(std::string name, std::vector<EnumValue> values, std::string doc) {
+    OptionSpec o;
+    o.name = std::move(name);
+    o.type = OptType::List;
+    o.values = std::move(values);
+    o.doc = std::move(doc);
+    return o;
+}
+
 OptionSpec typed_opt(std::string name, OptType t, std::string doc) {
     OptionSpec o;
     o.name = std::move(name);
@@ -157,6 +166,9 @@ std::vector<StatementSpec> build_registry() {
                   {{"estimate", true, "ceil(UTF-8 bytes / 3), conservative for prose; the host recounts"},
                    {"bytes", true, "UTF-8 bytes, a bound for byte-level tokenizers"}},
                   "estimate", "how tokens are counted"),
+         list_opt("tokenizers",
+                  {{"estimate", true, "ceil(UTF-8 bytes / 3)"}, {"bytes", true, "UTF-8 bytes"}},
+                  "the packet's cost and differences under each listed tokenizer (spec Part 18, routing)"),
          enum_opt("mode",
                   {{"dense", true, "the dense channel"},
                    {"lexical", true, "BM25; needs no encoder"},

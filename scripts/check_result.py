@@ -369,6 +369,16 @@ def semantics(record):
         for w in r["witnesses"]:
             assert w["roles"] == sorted(set(w["roles"]))
     elif kind == "packet":
+        ids = {i["passage_id"] for i in r["items"]}
+        for c in r["costs"] or []:
+            cap = r["budget"]["evidence"]
+            assert c["segment_tokens"] <= c["used"] <= cap or (c["items"] == 0 and c["used"] == 0)
+            assert c["primary_fits"] == (c["primary_tokens"] <= cap)
+            assert (c["status"] == "PARTIAL") == (c["larger_budget"] is not None)
+            assert not set(c["entered"]) & ids and set(c["dropped"]) <= ids
+            assert c["items"] == len(ids) + len(c["entered"]) - len(c["dropped"])
+            if c["tokenizer"] == r["tokenizer"]["name"]:
+                assert not c["entered"] and not c["dropped"] and c["segment_tokens"] == r["budget"]["used"]
         turn = r["turn"]
         if turn is not None:
             ids = [i["passage_id"] for i in r["items"]]

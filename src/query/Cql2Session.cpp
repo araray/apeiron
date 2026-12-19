@@ -1646,6 +1646,63 @@ std::expected<void, Failure> Session::Impl::exec_packet(Exec& x) {
     w.key("upper_bound"); w.value(tok == systems::PacketTokenizer::Bytes);
     w.key("recheck"); w.value(tok != systems::PacketTokenizer::Bytes);
     w.end_object();
+    // Spec Part 18, routing: "the adapter returns packet differences and
+    // token costs for each requested tokenizer". Each listed tokenizer
+    // recounts the same candidate blocks and chooses again under the same
+    // cap; the host compares the packets and decides whether to switch.
+    w.key("costs");
+    if (const auto* tz = option(x, "tokenizers"); tz && !tz->list.empty()) {
+        std::set<std::string> primary;
+        for (const auto& p : sel.picks) primary.insert(cands[p.candidate].key);
+        w.begin_array();
+        for (const auto& name : tz->list) {
+            const auto t = name == "bytes" ? systems::PacketTokenizer::Bytes : systems::PacketTokenizer::Estimate;
+            auto other = cands;
+            for (std::size_t i = 0; i < other.size(); ++i)
+                other[i].tokens = std::max<uint64_t>(1, systems::count_tokens(t, blocks[i]));
+            const auto alt = systems::select_packet(other, rq);
+            std::string alt_segment;
+            std::set<std::string> keys;
+            for (const auto& p : alt.picks) {
+                alt_segment += blocks[p.candidate];
+                keys.insert(other[p.candidate].key);
+            }
+            w.begin_object();
+            w.key("tokenizer"); w.value(systems::packet_tokenizer_name(t));
+            w.key("id"); w.value(systems::packet_tokenizer_id(t));
+            w.key("status"); w.value(alt.larger_budget ? "PARTIAL" : "OK");
+            // The packet this tokenizer chooses, and what the primary packet
+            // would cost under it: above the cap, it no longer fits.
+            w.key("segment_tokens"); w.value(systems::count_tokens(t, alt_segment));
+            w.key("used"); w.value(alt.used);
+            const uint64_t primary_tokens = systems::count_tokens(t, segment);
+            w.key("primary_tokens"); w.value(primary_tokens);
+            w.key("primary_fits"); w.value(primary_tokens <= evidence);
+            w.key("items"); w.value(static_cast<uint64_t>(alt.picks.size()));
+            w.key("missing");
+            w.begin_array();
+            for (const auto& m : alt.missing) w.value(static_cast<uint64_t>(m.facet));
+            w.end_array();
+            w.key("larger_budget");
+            if (alt.larger_budget) w.value(*alt.larger_budget); else w.null_value();
+            w.key("entered");
+            w.begin_array();
+            for (const auto& p : alt.picks)
+                if (!primary.count(other[p.candidate].key)) w.value(other[p.candidate].key);
+            w.end_array();
+            w.key("dropped");
+            w.begin_array();
+            for (const auto& p : sel.picks)
+                if (!keys.count(cands[p.candidate].key)) w.value(cands[p.candidate].key);
+            w.end_array();
+            w.end_object();
+            x.text << "  under " << systems::packet_tokenizer_id(t) << ": " << alt.picks.size() << " items, "
+                   << alt.used << " tokens" << (alt.larger_budget ? " (mandatory evidence does not fit)" : "") << "\n";
+        }
+        w.end_array();
+    } else {
+        w.null_value();
+    }
     w.key("budget");
     w.begin_object();
     w.key("total"); w.value(budget);
