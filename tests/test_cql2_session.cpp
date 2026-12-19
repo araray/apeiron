@@ -316,7 +316,10 @@ TEST_F(Cql2Ring, PredictIsAReportThatRecordsNothing) {
     Session q(*s_, options());
     const auto store = systems::ProposalStore::path_for(arena_file_.path());
     auto r = ok(q, "PREDICT max=0 AS none", false);
-    EXPECT_TRUE(has(last(r).json, "\"result\":{\"kind\":\"proposals\",\"rows\":[],\"evaluated\":0}")) << last(r).json;
+    EXPECT_TRUE(has(last(r).json, "\"result\":{\"kind\":\"proposals\",\"rows\":[],\"evaluated\":0,\"target\":"))
+        << last(r).json;
+    EXPECT_TRUE(has(last(r).json, "\"work\":{\"max_work\":null,\"complete\":true,\"eligible\":0,\"next_row\":null,"))
+        << last(r).json;
     r = ok(q, "PREDICT max=10 AS some", false);
     const std::string j = last(r).json;
     EXPECT_EQ(count(j, "\"edge_id\":\"edge:"), 10u);
@@ -2919,4 +2922,61 @@ TEST_F(Cql2Ring, ConsistencyUnitsComparesQuantitiesInTheirCanonicalUnit) {
     // A unit that is not a string cannot be read.
     s_->executor_context().get_metadata = [](uint32_t) -> std::string { return R"({"t":3,"t_unit":1})"; };
     EXPECT_TRUE(has(last(ok(q, "USE base; CONSISTENCY mode=units field=t")).json, "\"rows\":0,\"unparsed\":20,"));
+}
+
+TEST_F(Cql2Ring, PredictStatesItsTargetUniverseProjectionAndWork) {
+    Session q(*s_, options());
+    const auto r = ok(q, "PREDICT max=5 AS top");
+    const auto& j = last(r).json;
+    // Spec Part 09: target relation, horizon, population and label source.
+    EXPECT_TRUE(has(j, "\"target\":{\"relation\":\"useful_bridge\",\"horizon\":null,"
+                       "\"population\":\"every non-neighbour pair joined by a scored path\",\"label_source\":null},"
+                       "\"universe\":\"global\",\"projection\":\"unweighted undirected simple projection"))
+        << j;
+    EXPECT_TRUE(has(j, "\"work\":{\"max_work\":null,\"complete\":true,")) << j;
+    EXPECT_NE(token(j, "wedge_estimate"), "0") << j;
+    EXPECT_NE(token(j, "l3_estimate"), "0") << j;
+    EXPECT_EQ(token(j, "next_row"), "null") << j;
+    // Every row carries its path and internal-vertex counts.
+    EXPECT_EQ(count(j, "\"paths\":"), 5u) << j;
+    EXPECT_EQ(count(j, "\"internal\":"), 5u) << j;
+    EXPECT_NE(token(j, "paths"), "0") << j;
+    EXPECT_GE(std::stoull(token(j.substr(j.find("\"work\":")), "eligible")), 5u) << "at least the five returned: " << j;
+    // Under L3 one path already has two internal vertices.
+    const auto l3 = ok(q, "PREDICT method=ch3_l3_v1 max=1000", false);
+    bool differs = false;
+    const auto& l3j = last(l3).json;
+    for (auto at = l3j.find("\"paths\":"); at != std::string::npos; at = l3j.find("\"paths\":", at + 1))
+        differs |= token(l3j.substr(at), "paths") != token(l3j.substr(at), "internal");
+    EXPECT_TRUE(differs) << l3j;
+    expect_contract(jsons(r));
+    // LNK-02: a work bound stops the scan; PARTIAL, no global top-k claim.
+    const auto p = q.run("PREDICT max=5 max_work=3", false);
+    const auto& pj = last(p).json;
+    EXPECT_EQ(last(p).status, "PARTIAL") << pj;
+    EXPECT_TRUE(has(pj, "\"work\":{\"max_work\":3,\"complete\":false,")) << pj;
+    EXPECT_NE(token(pj, "next_row"), "null") << pj;
+    // The scan stops before a row whose candidates would pass the bound:
+    // row 0 alone has more than three, so nothing is examined.
+    EXPECT_TRUE(has(pj, "PARTIAL_SCAN: max_work=3 reached after 0 candidate pairs; rows from 0 on were not "
+                        "examined, so the proposals are no global top-k")) << pj;
+    EXPECT_EQ(token(pj, "evaluated"), "0") << pj;
+    EXPECT_EQ(token(pj, "next_row"), "0") << pj;
+    // A wider bound examines the first rows and names the next.
+    const auto w = q.run("PREDICT max=5 max_work=40", false);
+    const auto& wj = last(w).json;
+    EXPECT_EQ(last(w).status, "PARTIAL") << wj;
+    const auto evaluated = std::stoull(token(wj, "evaluated"));
+    EXPECT_GT(evaluated, 0u) << wj;
+    EXPECT_LE(evaluated, 40u) << wj;
+    const std::string next = token(wj, "next_row");
+    EXPECT_GT(std::stoul(next), 0u) << wj;
+    EXPECT_TRUE(has(wj, "after " + std::to_string(evaluated) + " candidate pairs; rows from " + next + " on")) << wj;
+    // A named target and the legacy score for comparison.
+    const auto l = ok(q, "PREDICT method=legacy_cn_v1 target_relation=citation max=3", false);
+    EXPECT_TRUE(has(last(l).json, "\"method\":\"legacy_cn_v1\"")) << last(l).json;
+    EXPECT_TRUE(has(last(l).json, "\"target\":{\"relation\":\"citation\",")) << last(l).json;
+    const auto rr = ok(q, "PREDICT universe=rerank pairs=top max=5", false);
+    EXPECT_TRUE(has(last(rr).json, "\"population\":\"the pairs of proposal result top\"")) << last(rr).json;
+    EXPECT_TRUE(has(last(rr).json, "\"universe\":\"rerank\"")) << last(rr).json;
 }
