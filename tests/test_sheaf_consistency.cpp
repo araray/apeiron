@@ -1703,3 +1703,77 @@ TEST(SheafMetadata, AOneWayRelationIsComparedOnce) {
     EXPECT_EQ(r.total_edges, 1u) << "the relation from the higher row is compared";
     EXPECT_EQ(r.inconsistent_edges, 1u);
 }
+
+// Spec Part 13, "Metadata caveat": coverage, cardinality, a witness, and a
+// binary-encoding mismatch for a field with three or more values.
+TEST(SheafMetadata, EachFieldReportsCoverageCardinalityAndAWitness) {
+    ContradictionGraph cg;  // a triangle: three dates, one author
+    const auto r = compute_consistency(null_vec_accessor(), graph_nbr_accessor(&cg.graph), 3, 0, metadata_config(),
+                                       blob_accessor(&cg.blobs));
+    ASSERT_EQ(r.metadata_field_reports.size(), 2u);
+    const auto& author = r.metadata_field_reports[0];
+    const auto& date = r.metadata_field_reports[1];
+    EXPECT_EQ(author.field, "author");
+    EXPECT_EQ(author.rows, 3u);
+    EXPECT_EQ(author.cardinality, 1u);
+    EXPECT_EQ(author.relations, 3u);
+    EXPECT_EQ(author.dimension, 1u);
+    EXPECT_EQ(author.parity_classes, 0u);
+    EXPECT_FALSE(author.binary_encoding_mismatch);
+    EXPECT_FALSE(author.witness.has_value());
+    EXPECT_EQ(date.field, "date");
+    EXPECT_EQ(date.cardinality, 3u);
+    EXPECT_EQ(date.dimension, 1u);
+    EXPECT_EQ(date.parity_classes, 1u);
+    EXPECT_TRUE(date.binary_encoding_mismatch) << "three dates around a triangle: parity, not contradiction";
+    ASSERT_TRUE(date.witness.has_value());
+    EXPECT_EQ(date.witness->first, 1u) << "the relation (1, 2) closes the cycle in forest order";
+    EXPECT_EQ(date.witness->second, 2u);
+    // A two-valued field is read exactly by the bit: no mismatch. Numbers
+    // count by value.
+    Graph tri(3);
+    tri.add_edge(0, 1, 1.0f, 1.0f, EdgeType::Original);
+    tri.add_edge(1, 2, 1.0f, 1.0f, EdgeType::Original);
+    tri.add_edge(0, 2, 1.0f, 1.0f, EdgeType::Original);
+    const std::vector<std::string> two{R"({"flag":true,"n":1})", R"({"flag":false,"n":1.0})", R"({"flag":true})"};
+    const auto b = compute_consistency(null_vec_accessor(), graph_nbr_accessor(&tri), 3, 0, metadata_config(),
+                                       blob_accessor(&two));
+    ASSERT_EQ(b.metadata_field_reports.size(), 2u);
+    EXPECT_EQ(b.metadata_field_reports[0].field, "flag");
+    EXPECT_EQ(b.metadata_field_reports[0].cardinality, 2u);
+    EXPECT_EQ(b.metadata_field_reports[0].parity_classes, 0u) << "true, false, true: two disagreements, even";
+    EXPECT_FALSE(b.metadata_field_reports[0].binary_encoding_mismatch);
+    EXPECT_EQ(b.metadata_field_reports[1].field, "n");
+    EXPECT_EQ(b.metadata_field_reports[1].rows, 2u);
+    EXPECT_EQ(b.metadata_field_reports[1].cardinality, 1u) << "1 and 1.0 are one value";
+    EXPECT_EQ(b.metadata_field_reports[1].relations, 1u);
+    // Two odd triangles in one field: the first closing relation is the
+    // witness. A number and a numeric string are two values.
+    Graph two_tri(7);
+    for (const auto& [u, v] : std::vector<std::pair<uint32_t, uint32_t>>{{0, 1}, {1, 2}, {0, 2}, {3, 4}, {4, 5}, {3, 5}})
+        two_tri.add_edge(u, v, 1.0f, 1.0f, EdgeType::Original);
+    two_tri.add_edge(5, 6, 1.0f, 1.0f, EdgeType::Original);
+    const std::vector<std::string> abc{R"({"k":"a"})", R"({"k":"b"})", R"({"k":"c"})", R"({"k":"a"})",
+                                       R"({"k":"b"})", R"({"k":"c"})", R"({"k":1,"s":"1"})"};
+    const auto w = compute_consistency(null_vec_accessor(), graph_nbr_accessor(&two_tri), 7, 0, metadata_config(),
+                                       blob_accessor(&abc));
+    ASSERT_EQ(w.metadata_field_reports.size(), 2u);
+    const auto& k = w.metadata_field_reports[0];
+    EXPECT_EQ(k.cardinality, 4u) << "a, b, c and the number 1";
+    EXPECT_EQ(k.parity_classes, 2u);
+    ASSERT_TRUE(k.witness.has_value());
+    EXPECT_EQ(*k.witness, std::make_pair(1u, 2u));
+    // Three values along a path close no cycle: no mismatch to report.
+    Graph path(3);
+    path.add_edge(0, 1, 1.0f, 1.0f, EdgeType::Original);
+    path.add_edge(1, 2, 1.0f, 1.0f, EdgeType::Original);
+    const std::vector<std::string> mixed{R"({"k":"a"})", R"({"k":"b"})", R"({"k":"1"})"};
+    const auto pr = compute_consistency(null_vec_accessor(), graph_nbr_accessor(&path), 3, 0, metadata_config(),
+                                        blob_accessor(&mixed));
+    EXPECT_EQ(pr.metadata_field_reports[0].cardinality, 3u);
+    EXPECT_FALSE(pr.metadata_field_reports[0].binary_encoding_mismatch);
+    const std::vector<std::string> num_text{R"({"k":1})", R"({"k":"1"})", R"({"k":1})"};
+    const auto nt = compute_consistency(null_vec_accessor(), graph_nbr_accessor(&path), 3, 0, metadata_config(),
+                                        blob_accessor(&num_text));
+    EXPECT_EQ(nt.metadata_field_reports[0].cardinality, 2u) << "1 and \"1\" differ in kind";
+}

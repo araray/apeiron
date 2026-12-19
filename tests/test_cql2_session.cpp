@@ -2846,3 +2846,34 @@ TEST_F(Cql2Ring, MapperLensesReadDeclaredTimeDisagreementAndQueryRelevance) {
     const auto sw = ok(q, "MAPPER intervals=2 lenses=\"degree|time|relevance\" time_field=t query=\"station\"");
     EXPECT_EQ(count(last(sw).json, "\"co_membership_with_base\""), 3u) << last(sw).json;
 }
+
+TEST_F(Cql2Ring, ConsistencyReportsItsBaseSpaceNormalizationAndEachMetadataField) {
+    Session q(*s_, options());
+    const auto e = ok(q, "CONSISTENCY");
+    EXPECT_TRUE(has(last(e).json, "\"base_space\":\"graph: passages as vertices, relations as edges, no faces\","
+                                  "\"normalization\":\"none: stored vectors as stored\"")) << last(e).json;
+    EXPECT_TRUE(has(last(e).json, "\"metadata_fields\":[]")) << last(e).json;
+    // A label taking three values around the ring, held by every row but
+    // 19. (Four values would not do: every ring step is odd, so the ring is
+    // bipartite and n % 4 differs across every relation, an even pattern.)
+    s_->executor_context().get_metadata = [](uint32_t n) -> std::string {
+        return n == 19 ? std::string("{}") : "{\"label\":\"L" + std::to_string(n % 3) + "\"}";
+    };
+    const auto m = ok(q, "CONSISTENCY mode=metadata");
+    const auto& j = last(m).json;
+    EXPECT_TRUE(has(j, "\"normalization\":\"none: exact equality per shared field")) << j;
+    EXPECT_TRUE(has(j, "\"metadata_fields\":[{\"field\":\"label\",\"rows\":19,\"coverage\":0.95,\"relations\":36,"
+                       "\"cardinality\":3,")) << j;
+    EXPECT_TRUE(has(j, "\"binary_encoding_mismatch\":true,\"witness\":{\"src\":\"passage:")) << j;
+    EXPECT_TRUE(has(j, "BINARY_ENCODING_MISMATCH: field label takes 3 values")) << j;
+    const auto ex = ok(q, "EXPLAIN CONSISTENCY mode=metadata", false);
+    EXPECT_TRUE(has(last(ex).json, "metadata basis: a Z2 spanning forest per field")) << last(ex).json;
+    expect_contract(jsons(m));
+    // An excluded row holds no metadata: coverage and cardinality follow.
+    std::string cut = "FORK cut FROM base; USE cut; ";
+    for (const int n : {0, 3, 6, 9, 12, 15, 18}) cut += "EXCLUDE PASSAGE \"" + std::to_string(n) + "\"; ";
+    const auto c = ok(q, cut + "CONSISTENCY mode=metadata");
+    const auto& k = last(c).json;
+    EXPECT_TRUE(has(k, "{\"field\":\"label\",\"rows\":12,\"coverage\":0.9230769230769231,")) << k;
+    EXPECT_TRUE(has(k, "\"cardinality\":2,")) << k;
+}
