@@ -365,6 +365,21 @@ accepted_overlay(const ArenaSession& s, uint64_t absolute, std::string_view now 
 [[nodiscard]] std::vector<std::pair<EntityId, EntityId>>
 rank_granted_pairs(const ProposalStore& store, const IncarnationFn& incarnation, std::string_view now);
 
+/// One rank grant and when it was last validated: the time of the latest
+/// acceptance of the pair, which a fresh review resets (spec Part 10,
+/// "Forgetting without rewriting history").
+struct RankGrant {
+    EntityId a = kInvalidEntity, b = kInvalidEntity;  ///< a < b
+    std::string validated_at;                          ///< ISO-8601 UTC
+};
+[[nodiscard]] std::vector<RankGrant>
+rank_grants(const ProposalStore& store, const IncarnationFn& incarnation, std::string_view now);
+
+/// Spec Part 10: the retrieval weight of a temporary association,
+/// w = 2^(−max(0, age)/H), age and half-life H in the same units. Reading
+/// or retrieving it does not refresh it. H must be positive and finite.
+[[nodiscard]] double retrieval_weight(double age, double half_life) noexcept;
+
 /// JSON object for one proposal (with its state at `now`).
 [[nodiscard]] std::string proposal_json(const ProposalStore& store, const Proposal& p,
                                         std::string_view now);

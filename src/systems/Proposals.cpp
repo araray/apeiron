@@ -1014,13 +1014,30 @@ accepted_overlay(const ArenaSession& s, uint64_t absolute, std::string_view now)
 std::vector<std::pair<EntityId, EntityId>>
 rank_granted_pairs(const ProposalStore& store, const IncarnationFn& incarnation, std::string_view now) {
     std::vector<std::pair<EntityId, EntityId>> out;
+    for (const auto& g : rank_grants(store, incarnation, now)) out.emplace_back(g.a, g.b);
+    return out;
+}
+
+std::vector<RankGrant> rank_grants(const ProposalStore& store, const IncarnationFn& incarnation,
+                                   std::string_view now) {
+    std::vector<RankGrant> out;
     for (const auto& set : store.sets())
         for (const auto& p : set.proposals) {
             if (!(store.grants(p, now) & kGrantRank)) continue;
             if (incarnation(p.a.entity) != p.a.inc || incarnation(p.b.entity) != p.b.inc) continue;
-            out.emplace_back(p.a.entity, p.b.entity);
+            RankGrant g{p.a.entity, p.b.entity, {}};
+            for (auto it = p.history.rbegin(); it != p.history.rend(); ++it)
+                if (it->to == ProposalState::Accepted) {
+                    g.validated_at = it->at;
+                    break;
+                }
+            out.push_back(std::move(g));
         }
     return out;
+}
+
+double retrieval_weight(double age, double half_life) noexcept {
+    return std::exp2(-std::max(0.0, age) / half_life);
 }
 
 std::string proposal_json(const ProposalStore& store, const Proposal& p, std::string_view now) {

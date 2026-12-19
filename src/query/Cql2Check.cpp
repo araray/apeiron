@@ -107,7 +107,13 @@ std::vector<StatementSpec> build_registry() {
                    {"approved", true,
                     "the same k reordered by fusing the channel order with the candidates' approved relations "
                     "to one another"}},
-                  "none", "fixed-candidate reranking (RET-02 arm D)")},
+                  "none", "fixed-candidate reranking (RET-02 arm D)"),
+         when(num_opt("half_life", 0, HUGE_VAL, "", "days in which an accepted rank grant loses half its weight "
+                      "(spec Part 10); none: no decay", true),
+              "rerank", {"approved"}),
+         when(typed_opt("as_of", OptType::Text, "the evaluation time for half_life, ISO-8601 with a zone; "
+                        "default: now"),
+              "rerank", {"approved"})},
         "Rank stored passages against the encoded query text.");
     add("NEAREST", "NEAREST node options [AS name]", "hits", "read",
         {uint_opt("k", 1, kMaxK, "5", "neighbours to return, self excluded"),
@@ -115,7 +121,13 @@ std::vector<StatementSpec> build_registry() {
          enum_opt("rerank",
                   {{"none", true, "measured distance only"},
                    {"approved", true, "the same k reordered: a bonus for an approved relation to the row"}},
-                  "none", "reranking")},
+                  "none", "reranking"),
+         when(num_opt("half_life", 0, HUGE_VAL, "", "days in which an accepted rank grant loses half its weight "
+                      "(spec Part 10); none: no decay", true),
+              "rerank", {"approved"}),
+         when(typed_opt("as_of", OptType::Text, "the evaluation time for half_life, ISO-8601 with a zone; "
+                        "default: now"),
+              "rerank", {"approved"})},
         "The nearest stored passages to one passage, with measured distances.");
     {
         auto& s = add("EXPLORE", "EXPLORE string options [AS name]", "hits", "read",

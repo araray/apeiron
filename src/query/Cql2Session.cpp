@@ -329,18 +329,19 @@ struct Session::Impl {
     systems::EvidenceFamilies families;
     /// ID-03: pairs of rows whose accepted proposal grants rank (a ranking
     /// feature in rerank=approved), by row pair (low, high); loaded once.
-    std::optional<std::set<std::pair<uint32_t, uint32_t>>> rank_grants;
+    /// Each pair maps to when its acceptance was last validated.
+    std::optional<std::map<std::pair<uint32_t, uint32_t>, std::string>> rank_grants;
 
-    const std::set<std::pair<uint32_t, uint32_t>>& ranked_pairs() {
+    const std::map<std::pair<uint32_t, uint32_t>, std::string>& ranked_pairs() {
         if (rank_grants) return *rank_grants;
         rank_grants.emplace();
         auto store = systems::load_proposals(s);
         if (!store) return *rank_grants;
         const std::string now = opt.clock ? opt.clock() : systems::utc_now();
-        for (const auto& [a, b] : systems::rank_granted_pairs(*store, systems::session_incarnations(s), now)) {
-            const auto u = s.node_of(a);
-            const auto v = s.node_of(b);
-            if (u && v) rank_grants->insert({std::min(*u, *v), std::max(*u, *v)});
+        for (const auto& g : systems::rank_grants(*store, systems::session_incarnations(s), now)) {
+            const auto u = s.node_of(g.a);
+            const auto v = s.node_of(g.b);
+            if (u && v) rank_grants->emplace(std::pair{std::min(*u, *v), std::max(*u, *v)}, g.validated_at);
         }
         return *rank_grants;
     }
@@ -711,7 +712,31 @@ struct Session::Impl {
     std::expected<void, Failure> exec_nearest(Exec& x);
     /// The edge key of an approved relation between two rows (either
     /// direction), if any: observed, or a prediction applied on the branch.
-    std::optional<std::string> approved_arc(const core::Graph& g, uint32_t a, uint32_t b);
+    /// An approved relation: its edge key, and for an accepted rank grant
+    /// the time it was last validated.
+    struct ApprovedArc {
+        std::string key;
+        std::optional<std::string> validated_at;
+    };
+    std::optional<ApprovedArc> approved_arc(const core::Graph& g, uint32_t a, uint32_t b);
+    /// Spec Part 10 decay for rerank=approved: 1 for an observed or applied
+    /// relation, 2^(-age/half_life) for a rank grant when half_life is set.
+    struct Decay {
+        std::optional<double> half_life, now_days;
+        uint64_t decayed = 0, undated = 0;
+        double least = 1.0;
+    };
+    std::expected<Decay, Failure> decay_of(Exec& x);
+    double arc_weight(Decay& d, const ApprovedArc& arc);
+    void note_decay(Exec& x, const Decay& d) {
+        if (!d.half_life) return;
+        x.trail.push_back("decay: half-life " + util::json_number(*d.half_life) + " days; " +
+                          std::to_string(d.decayed) + " rank grant(s) weighed, the least at " +
+                          util::json_number(d.least) + "; observed and applied relations weigh 1");
+        if (d.undated > 0)
+            x.warnings.push_back("UNDATED_GRANT: " + std::to_string(d.undated) +
+                                 " rank grant(s) carry no readable acceptance time and weigh 1");
+    }
     std::expected<void, Failure> exec_pathfind(Exec& x);
     std::expected<void, Failure> exec_link(Exec& x);
     /// While a PATHFIND walks an oriented view: the stored graph, so route
@@ -845,22 +870,25 @@ std::expected<void, Failure> Session::Impl::write_hits(Exec& x, const std::vecto
         const core::Graph& g = *x.g;
         const auto tie_less = [this](uint32_t a, uint32_t b) { return node_key(a) < node_key(b); };
         std::vector<Ranked> rows = channel_rows;
-        std::vector<std::size_t> support(rows.size(), 0);
+        auto decay = decay_of(x);
+        if (!decay) return std::unexpected(decay.error());
+        std::vector<double> support(rows.size(), 0.0);
         uint64_t relations = 0;
         for (std::size_t i = 0; i < rows.size(); ++i)
             for (std::size_t j = i + 1; j < rows.size(); ++j)
                 if (const auto arc = approved_arc(g, rows[i].node, rows[j].node)) {
-                    ++support[i];
-                    ++support[j];
-                    rows[i].witnesses.push_back(*arc);
-                    rows[j].witnesses.push_back(*arc);
+                    const double wgt = arc_weight(*decay, *arc);
+                    support[i] += wgt;
+                    support[j] += wgt;
+                    rows[i].witnesses.push_back(arc->key);
+                    rows[j].witnesses.push_back(arc->key);
                     ++relations;
                 }
         systems::FusionChannel channel{"channels", 1.0, {}}, links{"approved_links", 1.0, {}};
         std::vector<std::size_t> by_links;
         for (std::size_t i = 0; i < rows.size(); ++i) {
             channel.ranked.push_back(rows[i].node);
-            if (support[i] > 0) by_links.push_back(i);
+            if (support[i] > 0.0) by_links.push_back(i);
         }
         std::stable_sort(by_links.begin(), by_links.end(),
                          [&](std::size_t a, std::size_t b) { return support[a] > support[b]; });
@@ -878,6 +906,7 @@ std::expected<void, Failure> Session::Impl::write_hits(Exec& x, const std::vecto
                           "1/(60 + rank) over the two orders): " + std::to_string(relations) + " relations, " +
                           std::to_string(by_links.size()) +
                           " rows with one; predictions not applied on this branch count for nothing");
+        note_decay(x, *decay);
     }
     const std::vector<Ranked>& rows = rerank ? reordered : channel_rows;
     if (x.capture) *x.capture = rows;
@@ -1893,13 +1922,15 @@ std::expected<void, Failure> Session::Impl::exec_nearest(Exec& x) {
             bonus = weight * static_cast<double>(core::GraphRerankConfig{}.linked_bonus);
     }
     const core::Graph& g = *x.g;
+    auto decay = decay_of(x);
+    if (!decay) return std::unexpected(decay.error());
     std::vector<double> key(rows.size());
     uint64_t linked = 0;
     for (std::size_t i = 0; i < rows.size(); ++i) {
         key[i] = rows[i].score;
         if (const auto arc = approved_arc(g, *n, rows[i].node)) {
-            key[i] += bonus;
-            rows[i].witnesses = {*arc};
+            key[i] += bonus * arc_weight(*decay, *arc);
+            rows[i].witnesses = {arc->key};
             ++linked;
         }
         rows[i].score_kind = "approved_rerank(" + rows[i].score_kind + ")";
@@ -1916,10 +1947,38 @@ std::expected<void, Failure> Session::Impl::exec_nearest(Exec& x) {
     x.trail.push_back("reranked the " + std::to_string(rows.size()) + " nearest by approved relations to row " +
                       std::to_string(*n) + ": +" + util::json_number(bonus) + " (query.graph_rerank_weight × 0.5) to " +
                       std::to_string(linked) + " of them; predictions not applied on this branch count for nothing");
+    note_decay(x, *decay);
     return write_hits(x, ranked, considered);
 }
 
-std::optional<std::string> Session::Impl::approved_arc(const core::Graph& g, uint32_t a, uint32_t b) {
+std::expected<Session::Impl::Decay, Failure> Session::Impl::decay_of(Exec& x) {
+    Decay d;
+    const auto* h = option(x, "half_life");
+    if (!h || !h->explicit_value) return d;
+    d.half_life = h->number;
+    const auto* at = option(x, "as_of");
+    const std::string when = at && at->explicit_value ? at->text : opt.clock();
+    d.now_days = systems::parse_event_time_days(when);
+    if (!d.now_days)
+        return std::unexpected(fail("TYPE", "as_of " + when + " is not an ISO-8601 time with a zone",
+                                    at && at->explicit_value ? std::optional<Span>(at->span) : std::nullopt));
+    return d;
+}
+
+double Session::Impl::arc_weight(Decay& d, const ApprovedArc& arc) {
+    if (!d.half_life || !arc.validated_at) return 1.0;
+    const auto t0 = systems::parse_event_time_days(*arc.validated_at);
+    if (!t0) {
+        ++d.undated;
+        return 1.0;
+    }
+    const double w = systems::retrieval_weight(*d.now_days - *t0, *d.half_life);
+    ++d.decayed;
+    d.least = std::min(d.least, w);
+    return w;
+}
+
+std::optional<Session::Impl::ApprovedArc> Session::Impl::approved_arc(const core::Graph& g, uint32_t a, uint32_t b) {
     const auto approved = [this](uint32_t u, const core::HalfEdge& e) {
         return e.type != core::EdgeType::Hallucinated || !has_arc(*base, u, e.target, e.type);
     };
@@ -1930,13 +1989,13 @@ std::optional<std::string> Session::Impl::approved_arc(const core::Graph& g, uin
             bool back = false;
             for (const auto& r : g.neighbors(v))
                 if (r.target == u && r.type == e.type) back = true;
-            return edge_key(u, v, e.type, back);
+            return ApprovedArc{edge_key(u, v, e.type, back), std::nullopt};
         }
     }
     // An accepted proposal granted rank (ID-03) counts too; navigate or
     // assert alone does not make it a ranking feature.
-    if (ranked_pairs().count({std::min(a, b), std::max(a, b)}))
-        return edge_key(std::min(a, b), std::max(a, b), core::EdgeType::Hallucinated, true);
+    if (const auto it = ranked_pairs().find({std::min(a, b), std::max(a, b)}); it != ranked_pairs().end())
+        return ApprovedArc{edge_key(std::min(a, b), std::max(a, b), core::EdgeType::Hallucinated, true), it->second};
     return std::nullopt;
 }
 
