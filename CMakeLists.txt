@@ -625,6 +625,7 @@ if(BUILD_TESTING)
         tests/test_unit_sheaf.cpp
         tests/test_monitors.cpp
         tests/test_exposure.cpp
+        tests/test_capacity_plan.cpp
         tests/test_cql_lexer.cpp
         tests/test_cql_parser.cpp
         tests/test_cql_executor.cpp
