@@ -21,6 +21,7 @@
 // ============================================================================
 
 #include "apeiron/ArenaSession.hpp"
+#include "apeiron/core/Digest.hpp"
 #include "apeiron/core/EdgeStore.hpp"
 #include "apeiron/core/HyperArena.hpp"
 #include "apeiron/systems/Compact.hpp"
@@ -43,6 +44,7 @@
 #include <fstream>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -185,6 +187,73 @@ TEST(AppendGate, SixPlusSixMatchesOneBatchOfTwelve)
         expect_survivor(*a, id);
         expect_survivor(*b, id);
     }
+}
+
+TEST(AppendGate, SixPlusSixRecordsTheSameSpansAndTwoGenerations)
+{
+    // T16, source spans and generation: the split arena records every
+    // passage with the same key, stream span, chunk and text digest as the
+    // single batch, from a source with the same digest, revision and
+    // format; and it records the two batches as two runs, the second
+    // publishing a later generation that names the six it stored.
+    TempFile whole(".aprn");
+    create_arena(whole, docs(0, 12));
+    TempFile split(".aprn");
+    create_arena(split, docs(0, 6));
+    uint64_t first_epoch = 0;
+    {
+        auto session = open(split, false);
+        ASSERT_TRUE(session.has_value());
+        first_epoch = session->arena().superblock().sb_epoch;
+        ASSERT_TRUE(append(*session, docs(6, 6)).has_value());
+    }
+    auto a = open(whole, true);
+    auto b = open(split, true);
+    ASSERT_TRUE(a.has_value());
+    ASSERT_TRUE(b.has_value());
+    EXPECT_GT(b->arena().superblock().sb_epoch, first_epoch) << "the append publishes a later generation";
+
+    const auto la = systems::LineageIndex::load(whole.path());
+    const auto lb = systems::LineageIndex::load(split.path());
+    ASSERT_TRUE(la.present());
+    ASSERT_TRUE(lb.present());
+    EXPECT_EQ(la.runs(), 1u);
+    EXPECT_EQ(lb.runs(), 2u);
+    std::set<std::string> runs_first, runs_second;
+    for (EntityId e = 0; e < 12; ++e) {
+        const auto* pa = la.find(e);
+        const auto* pb = lb.find(e);
+        ASSERT_NE(pa, nullptr) << e;
+        ASSERT_NE(pb, nullptr) << e;
+        EXPECT_EQ(pa->passage, pb->passage) << e;
+        EXPECT_EQ(pa->begin, pb->begin) << e;
+        EXPECT_EQ(pa->end, pb->end) << e;
+        EXPECT_EQ(pa->chunk, pb->chunk) << e;
+        EXPECT_EQ(pa->text_sha256, pb->text_sha256) << e;
+        const auto* sa = la.source(*pa);
+        const auto* sb = lb.source(*pb);
+        ASSERT_NE(sa, nullptr) << e;
+        ASSERT_NE(sb, nullptr) << e;
+        EXPECT_EQ(sa->sha256, sb->sha256) << e;
+        EXPECT_EQ(sa->revision, sb->revision) << e;
+        EXPECT_EQ(sa->format, sb->format) << e;
+        EXPECT_EQ(sa->bytes, sb->bytes) << e;
+        // Traceable, not only equal: a single-chunk document's span is its
+        // whole stream, and the digests are of its own text.
+        const std::string text = doc(static_cast<uint32_t>(e)).text;
+        const std::string digest = core::to_hex(core::Sha256::of(text));
+        EXPECT_EQ(pb->begin, 0u) << e;
+        EXPECT_EQ(pb->end, text.size()) << e;
+        EXPECT_EQ(pb->text_sha256, digest) << e;
+        EXPECT_EQ(sb->sha256, digest) << e;
+        EXPECT_EQ(sb->bytes, text.size()) << e;
+        EXPECT_EQ(pb->passage, systems::passage_key(digest, 0, text.size(), digest)) << e;
+        EXPECT_EQ(std::string(b->get_text(*b->node_of(e))), text) << e;
+        (e < 6 ? runs_first : runs_second).insert(pb->run);
+    }
+    ASSERT_EQ(runs_first.size(), 1u) << "the first six came from one run";
+    ASSERT_EQ(runs_second.size(), 1u) << "the second six from another";
+    EXPECT_NE(*runs_first.begin(), *runs_second.begin());
 }
 
 // ---------------------------------------------------------------------------

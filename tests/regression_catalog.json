@@ -596,7 +596,7 @@
           "tests": [
             "Corruptions/WithheldStoreTest.ViewIsWithheldAndNoWriterOverwritesTheStore/InconsistentHeader"
           ],
-          "gap": "No test names or distinguishes a partial store state; the nearest is a header whose used-bytes overstates the records, which is treated as invalid (withheld), not as partial.",
+          "gap": "The current format has no partial state: a save writes records before it flips the counters, so an interrupted save leaves the previous store, and a store whose records fail verification is withheld and reported as invalid (\"N of M records invalid\"). STO-04 places presence and validity in an upgraded descriptor, not yet specified; until then \"partial\" cannot be told apart from \"invalid\".",
           "limit": null
         },
         {
@@ -705,15 +705,19 @@
         },
         {
           "clause": "Validate source spans",
-          "tests": [],
-          "gap": "The 6+6 comparison checks ids, texts, vectors and HNSW hits only; no test compares lineage source spans between the single batch and the split append.",
+          "tests": [
+            "AppendGate.SixPlusSixRecordsTheSameSpansAndTwoGenerations"
+          ],
+          "gap": null,
           "limit": null
         },
         {
           "clause": "Validate generation",
-          "tests": [],
-          "gap": "No test checks the generation (or receipt/run record) after a 6+6 append against the single-batch result.",
-          "limit": null
+          "tests": [
+            "AppendGate.SixPlusSixRecordsTheSameSpansAndTwoGenerations"
+          ],
+          "gap": null,
+          "limit": "Generation here is the superblock epoch and the lineage run: STO-03's objects, generations and CURRENT layout is not implemented."
         },
         {
           "clause": "Validate policy",
