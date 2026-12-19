@@ -124,6 +124,16 @@ def semantics(record):
             if not r["cutoff_complete"]:
                 assert bar["end_kind"] != "essential"
         assert r["cutoff_complete"] or record["status"] == "PARTIAL"
+        rep = r["report"]
+        assert rep["sampled"] <= rep["eligible"]
+        assert rep["edges"] <= rep["caps"]["edges"]
+        assert (rep["distance"] in ("chord", "angle")) == (r["space"] == "unit_vectors")
+        assert (rep["normalization"] == "unit length") == (r["space"] == "unit_vectors")
+        assert rep["excluded_zero_vectors"] == 0 or r["space"] == "unit_vectors"
+        assert (rep["landmark_coverage"] is None) or rep["frame"] == "landmarks"
+        if rep["distance"] == "angle":
+            import math
+            assert all(b["death"] is None or b["death"] <= math.pi + 1e-6 for b in r["intervals"])
     elif kind == "communities":
         assert r["total"] >= len(r["memberships"])
         assert len(set(m["passage_id"] for m in r["memberships"])) == len(r["memberships"])

@@ -595,8 +595,18 @@ struct Session::Impl {
                                             const std::string& space) const {
         std::vector<uint32_t> out;
         for (uint32_t n = 0; n < g.num_nodes(); ++n)
-            if (!masked.count(n) && (space != "vectors" || s.get_node_vector(n))) out.push_back(n);
+            if (!masked.count(n) && (space != "vectors" || s.get_node_vector(n)) &&
+                (space != "unit_vectors" || unit_norm(n) > 0.0))
+                out.push_back(n);
         return out;
+    }
+    /// The Euclidean norm of row n's stored vector; 0 without one.
+    double unit_norm(uint32_t n) const {
+        const float* v = s.get_node_vector(n);
+        if (!v) return 0.0;
+        double sum = 0.0;
+        for (uint32_t i = 0; i < s.embed_dim(); ++i) sum += static_cast<double>(v[i]) * v[i];
+        return std::isfinite(sum) ? std::sqrt(sum) : 0.0;
     }
 
     const Resolved* option(const Exec& x, const std::string& name) const {
@@ -2501,14 +2511,42 @@ std::expected<void, Failure> Session::Impl::exec_homology(Exec& x) {
     if (auto r = pin_view(x, false); !r) return r;
     const uint32_t dim = s.embed_dim();
     const std::string space = text_opt(x, "space", "vectors");
-    const bool vectors = space == "vectors";
+    const bool unit = space == "unit_vectors";
+    const bool vectors = space == "vectors" || unit;
+    const std::string distance = unit ? text_opt(x, "distance", "chord") : std::string(vectors ? "euclidean" : space == "flag" ? "relation_length" : "shortest_path");
+    const bool angle = unit && distance == "angle";
     const core::Graph& g = *x.g;
+    // Distances between vectors in this space: Euclidean on stored vectors,
+    // or chord or angle between unit vectors (spec Part 12, input spaces).
+    const auto vdist = [dim, angle](const float* a, const float* b) -> float {
+        if (!angle) return core::simd::distance_l2(a, b, dim);
+        double dot = 0.0;
+        for (uint32_t i = 0; i < dim; ++i) dot += static_cast<double>(a[i]) * b[i];
+        return static_cast<float>(std::acos(std::clamp(dot, -1.0, 1.0)));
+    };
     // TDA-01: the vector space covers rows with a stored vector; a graph
     // space covers every row the branch can see.
     std::vector<uint32_t> eligible = x.domain ? *x.domain : homology_eligible(g, x.masked, space);
     if (vectors && (dim == 0 || eligible.empty()))
         return std::unexpected(fail("UNAVAILABLE", "no stored vectors to compute a persistence barcode on"));
     if (eligible.empty()) return std::unexpected(fail("UNAVAILABLE", "the branch has no visible rows"));
+    uint64_t zero_norm = 0;
+    if (unit && !x.domain)
+        for (uint32_t n = 0; n < g.num_nodes(); ++n)
+            if (!x.masked.count(n) && s.get_node_vector(n) && unit_norm(n) == 0.0) ++zero_norm;
+    if (unit && x.domain) {
+        const auto before = eligible.size();
+        std::erase_if(eligible, [this](uint32_t n) { return unit_norm(n) == 0.0; });
+        zero_norm = before - eligible.size();
+        if (eligible.empty()) return std::unexpected(fail("UNAVAILABLE", "no row of the domain has a direction"));
+    }
+    if (zero_norm > 0)
+        x.warnings.push_back("ZERO_VECTOR: " + std::to_string(zero_norm) +
+                             " row(s) have a zero or non-finite vector, which has no direction: excluded");
+    const std::string frame = text_opt(x, "frame", "seeded");
+    if (frame != "seeded" && frame != "stratified" && frame != "prefix")
+        return std::unexpected(fail("TYPE", "frame is seeded, stratified or prefix, not " + frame,
+                                    option(x, "frame") ? std::optional<Span>(option(x, "frame")->span) : std::nullopt));
     const uint64_t seed = uint_opt(x, "seed", 42);
     uint64_t sample = eligible.size();
     if (const auto* r = option(x, "sample"); r && r->explicit_value) {
@@ -2521,12 +2559,16 @@ std::expected<void, Failure> Session::Impl::exec_homology(Exec& x) {
     if (sample < 2) return std::unexpected(fail("RANGE", "a barcode needs at least 2 sampled rows", std::nullopt, "validate"));
     const std::string mode = text_opt(x, "mode", "exact");
     std::vector<uint32_t> rows = eligible;
+    std::optional<double> landmark_coverage;
+    if (frame != "seeded" && mode == "landmarks")
+        return std::unexpected(fail("WRONG_MODE", "landmarks choose their own sample: frame= applies to exact and prefix",
+                                    option(x, "frame")->span));
     if (mode == "landmarks") {
         // An explicit smaller sample: max-min landmarks in the space's own
         // metric, starting from the seed's first row. Selection and its
         // coverage are reported apart from the barcode (Part 10).
         if (space == "flag")
-            return std::unexpected(fail("WRONG_MODE", "landmarks need a metric space: vectors or graph_distance",
+            return std::unexpected(fail("WRONG_MODE", "landmarks need a metric space: vectors, unit_vectors or graph_distance",
                                         option(x, "mode")->span));
         const auto* sr = option(x, "sample");
         if (!sr || !sr->explicit_value)
@@ -2546,9 +2588,16 @@ std::expected<void, Failure> Session::Impl::exec_homology(Exec& x) {
         const auto from = [&](std::size_t i) {
             std::vector<double> d(eligible.size(), std::numeric_limits<double>::infinity());
             if (vectors) {
-                const float* a = s.get_node_vector(eligible[i]);
-                for (std::size_t j = 0; j < eligible.size(); ++j)
-                    d[j] = core::simd::distance_l2(a, s.get_node_vector(eligible[j]), dim);
+                const auto unit_of = [&](uint32_t n) {
+                    std::vector<float> u(s.get_node_vector(n), s.get_node_vector(n) + dim);
+                    if (unit) {
+                        const double nrm = unit_norm(n);
+                        for (auto& c : u) c = static_cast<float>(c / nrm);
+                    }
+                    return u;
+                };
+                const auto a = unit_of(eligible[i]);
+                for (std::size_t j = 0; j < eligible.size(); ++j) d[j] = vdist(a.data(), unit_of(eligible[j]).data());
             } else {
                 auto len = systems::single_source_lengths(g, eligible[i],
                                                           [&x](uint32_t n) { return x.masked.count(n) > 0; });
@@ -2563,6 +2612,7 @@ std::expected<void, Failure> Session::Impl::exec_homology(Exec& x) {
         };
         double coverage = 0.0;
         const auto picked = systems::maxmin_landmarks(eligible.size(), sample, first, from, &coverage);
+        landmark_coverage = coverage;
         if (!bad.empty()) return std::unexpected(fail("NUMERICAL", bad));
         rows.clear();
         for (const auto i : picked) rows.push_back(eligible[i]);
@@ -2576,20 +2626,59 @@ std::expected<void, Failure> Session::Impl::exec_homology(Exec& x) {
             x.warnings.push_back("LANDMARKS: only " + std::to_string(rows.size()) + " distinct landmarks exist");
         if (rows.size() < 2)
             return std::unexpected(fail("RANGE", "a barcode needs at least 2 landmarks", std::nullopt, "validate"));
+    } else if (sample < eligible.size() && frame == "prefix") {
+        // An explicitly biased frame: the first rows in insertion order.
+        rows.assign(eligible.begin(), eligible.begin() + static_cast<std::ptrdiff_t>(sample));
+        x.warnings.push_back("BIASED_SAMPLE: frame=prefix takes the first " + std::to_string(sample) +
+                             " rows in insertion order, not a draw from the eligible population");
+        x.trail.push_back("sampled the first " + std::to_string(sample) + " of " + std::to_string(eligible.size()) +
+                          " eligible rows (frame=prefix)");
     } else if (sample < eligible.size()) {
         // Seeded and platform-independent: order by a digest of (seed, key).
-        std::vector<std::pair<std::string, uint32_t>> order;
-        for (const auto n : eligible) {
-            core::FramedDigest d("aprn/sample/1");
-            d.u64(seed).bytes(node_key(n));
-            order.emplace_back(core::to_hex(d.finish()), n);
-        }
-        std::sort(order.begin(), order.end());
+        const auto drawn = [&](const std::vector<uint32_t>& from) {
+            std::vector<std::pair<std::string, uint32_t>> order;
+            for (const auto n : from) {
+                core::FramedDigest d("aprn/sample/1");
+                d.u64(seed).bytes(node_key(n));
+                order.emplace_back(core::to_hex(d.finish()), n);
+            }
+            std::sort(order.begin(), order.end());
+            std::vector<uint32_t> out;
+            for (const auto& [k, n] : order) out.push_back(n);
+            return out;
+        };
         rows.clear();
-        for (std::size_t i = 0; i < sample; ++i) rows.push_back(order[i].second);
+        if (frame == "stratified") {
+            // Strata are source families (rows without one form their own
+            // stratum); each gets its share by largest remainder, ties by
+            // stratum name, and draws within it by the seed.
+            std::map<std::string, std::vector<uint32_t>> strata;
+            for (const auto n : eligible) strata[family_of(n).value_or("")].push_back(n);
+            std::vector<std::tuple<double, std::string, uint64_t>> share;
+            uint64_t given = 0;
+            std::map<std::string, uint64_t> take;
+            for (const auto& [name, members] : strata) {
+                const double exact = static_cast<double>(sample) * members.size() / eligible.size();
+                take[name] = static_cast<uint64_t>(exact);
+                given += take[name];
+                share.emplace_back(-(exact - std::floor(exact)), name, 0);
+            }
+            std::sort(share.begin(), share.end());
+            for (std::size_t i = 0; given < sample && i < share.size(); ++i, ++given) ++take[std::get<1>(share[i])];
+            for (const auto& [name, members] : strata) {
+                const auto order = drawn(members);
+                rows.insert(rows.end(), order.begin(), order.begin() + static_cast<std::ptrdiff_t>(take[name]));
+            }
+            x.trail.push_back("sampled " + std::to_string(sample) + " of " + std::to_string(eligible.size()) +
+                              " eligible rows across " + std::to_string(strata.size()) +
+                              " source-family strata in proportion, seed " + std::to_string(seed));
+        } else {
+            const auto order = drawn(eligible);
+            rows.assign(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(sample));
+            x.trail.push_back("sampled " + std::to_string(sample) + " of " + std::to_string(eligible.size()) +
+                              " eligible rows with seed " + std::to_string(seed));
+        }
         std::sort(rows.begin(), rows.end());
-        x.trail.push_back("sampled " + std::to_string(sample) + " of " + std::to_string(eligible.size()) +
-                          " eligible rows with seed " + std::to_string(seed));
     }
     std::vector<std::string> sample_keys;
     for (const auto n : rows) sample_keys.push_back(node_key(n));
@@ -2604,6 +2693,10 @@ std::expected<void, Failure> Session::Impl::exec_homology(Exec& x) {
         for (std::size_t i = 0; i < rows.size(); ++i) {
             const float* v = s.get_node_vector(rows[i]);
             std::copy(v, v + dim, vecs.data() + i * dim);
+            if (unit) {
+                const double nrm = unit_norm(rows[i]);
+                for (uint32_t c = 0; c < dim; ++c) vecs[i * dim + c] = static_cast<float>(vecs[i * dim + c] / nrm);
+            }
         }
     // Graph spaces: a matrix over the sample. Infinity is an absent edge:
     // the engine never joins such a pair, so disconnected components stay
@@ -2637,9 +2730,8 @@ std::expected<void, Failure> Session::Impl::exec_homology(Exec& x) {
     const std::size_t m = rows.size();
     auto report = vectors
         ? systems::compute_persistence_report(
-              [basep, dim](uint32_t i, uint32_t j) {
-                  return core::simd::distance_l2(basep + static_cast<std::size_t>(i) * dim,
-                                                 basep + static_cast<std::size_t>(j) * dim, dim);
+              [basep, dim, &vdist](uint32_t i, uint32_t j) {
+                  return vdist(basep + static_cast<std::size_t>(i) * dim, basep + static_cast<std::size_t>(j) * dim);
               },
               static_cast<uint32_t>(m), cfg)
         : systems::compute_persistence_report(
@@ -2676,9 +2768,8 @@ std::expected<void, Failure> Session::Impl::exec_homology(Exec& x) {
         fitted.max_threshold = fit;
         auto again = vectors
             ? systems::compute_persistence_report(
-                  [basep, dim](uint32_t i, uint32_t j) {
-                      return core::simd::distance_l2(basep + static_cast<std::size_t>(i) * dim,
-                                                     basep + static_cast<std::size_t>(j) * dim, dim);
+                  [basep, dim, &vdist](uint32_t i, uint32_t j) {
+                      return vdist(basep + static_cast<std::size_t>(i) * dim, basep + static_cast<std::size_t>(j) * dim);
                   },
                   static_cast<uint32_t>(m), fitted)
             : systems::compute_persistence_report(
@@ -2697,7 +2788,10 @@ std::expected<void, Failure> Session::Impl::exec_homology(Exec& x) {
     if (report.status == HS::Truncated) {
         partial(x, "TRUNCATED: exact through radius " + util::json_number(report.completed_radius) + ": " + report.detail);
     }
-    x.trail.push_back(std::string(vectors ? "Vietoris-Rips on Euclidean distances of " : "Vietoris-Rips on the graph metric of ") +
+    x.trail.push_back(std::string(!vectors ? "Vietoris-Rips on the graph metric of "
+                                  : unit ? (angle ? "Vietoris-Rips on angles between unit vectors of "
+                                                  : "Vietoris-Rips on chord distances between unit vectors of ")
+                                         : "Vietoris-Rips on Euclidean distances of ") +
                       std::to_string(rows.size()) + (vectors ? " stored vectors; " : " rows; ") +
                       std::to_string(report.edges) + " edges, " + std::to_string(report.triangles) + " triangles");
     JsonWriter w;
@@ -2737,6 +2831,31 @@ std::expected<void, Failure> Session::Impl::exec_homology(Exec& x) {
         x.barcode->rows = rows.size();
     }
     w.end_array();
+    // TDA-01: what was computed, on what, under which limits.
+    w.key("report");
+    w.begin_object();
+    w.key("distance"); w.value(distance);
+    w.key("units"); w.value(!vectors ? "relation length" : angle ? "radians" : "vector units");
+    w.key("normalization"); w.value(unit ? "unit length" : vectors ? "none (raw vectors)" : "not applicable");
+    w.key("frame"); w.value(mode == "landmarks" ? std::string("landmarks") : frame);
+    w.key("eligible"); w.value(static_cast<uint64_t>(eligible.size()));
+    w.key("sampled"); w.value(static_cast<uint64_t>(rows.size()));
+    w.key("excluded_zero_vectors"); w.value(zero_norm);
+    w.key("field"); w.value("F2");
+    w.key("requested_radius");
+    if (bounded) w.value(th->number);
+    else w.null_value();
+    w.key("edges"); w.value(static_cast<uint64_t>(report.edges));
+    w.key("triangles"); w.value(static_cast<uint64_t>(report.triangles));
+    w.key("caps");
+    w.begin_object();
+    w.key("edges"); w.value(static_cast<uint64_t>(cfg.max_edges));
+    w.key("triangles"); w.value(static_cast<uint64_t>(cfg.max_triangles));
+    w.end_object();
+    w.key("landmark_coverage");
+    if (landmark_coverage && std::isfinite(*landmark_coverage)) w.value(*landmark_coverage);
+    else w.null_value();
+    w.end_object();
     w.end_object();
     x.result = w.take();
     x.out.variant = "homology";

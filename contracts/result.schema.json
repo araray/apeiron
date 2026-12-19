@@ -528,9 +528,36 @@
         "sample",
         "completed_radius",
         "cutoff_complete",
-        "intervals"
+        "intervals",
+        "report"
       ],
       "properties": {
+        "report": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["distance", "units", "normalization", "frame", "eligible", "sampled", "excluded_zero_vectors",
+                       "field", "requested_radius", "edges", "triangles", "caps", "landmark_coverage"],
+          "properties": {
+            "distance": {"enum": ["euclidean", "chord", "angle", "shortest_path", "relation_length"]},
+            "units": {"type": "string", "minLength": 1},
+            "normalization": {"type": "string", "minLength": 1},
+            "frame": {"enum": ["seeded", "stratified", "prefix", "landmarks"]},
+            "eligible": {"type": "integer", "minimum": 0},
+            "sampled": {"type": "integer", "minimum": 0},
+            "excluded_zero_vectors": {"type": "integer", "minimum": 0},
+            "field": {"const": "F2"},
+            "requested_radius": {"type": ["number", "null"], "minimum": 0},
+            "edges": {"type": "integer", "minimum": 0},
+            "triangles": {"type": "integer", "minimum": 0},
+            "caps": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["edges", "triangles"],
+              "properties": {"edges": {"type": "integer", "minimum": 0}, "triangles": {"type": "integer", "minimum": 0}}
+            },
+            "landmark_coverage": {"type": ["number", "null"], "minimum": 0}
+          }
+        },
         "kind": {
           "const": "homology"
         },
