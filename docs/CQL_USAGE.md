@@ -593,6 +593,20 @@ python3 scripts/check_result.py out.jsonl
   - each side's baseline, when they were forked from different ones (its head, generation and profile; the comparison is then conditional);
   - each operation in one side's view and not in the other's, matched one for one by the digest of its resolved content. An operation inherited by both, or the same exclusion made separately on each, is not listed.
 
+Every CONSISTENCY result names its `base_space` (a graph: passages as vertices, relations as edges, no faces) and the `normalization` the stalks were compared under (STR-03).
+
+In `mode=metadata`, `metadata_fields` adds one row per compared field (spec Part 13, "Metadata caveat"):
+
+- `rows` and `coverage`: the visible rows holding the field, and their share.
+- `relations`: the relations whose two ends both hold the field.
+- `cardinality`: the number of distinct values.
+- `dimension`: the field's structural H¹ dimension.
+- `parity_classes`: the components carrying an odd cycle of disagreements.
+- `witness`: the first relation, in forest order, that closes such a cycle.
+- `binary_encoding_mismatch`: set when such a cycle runs through a field with three or more values. The disagreement bit is then a binary encoding of a categorical field: the cycle shows that the field varies, not that it contradicts itself. A BINARY_ENCODING_MISMATCH warning says so.
+
+An excluded passage holds no metadata.
+
 CONSISTENCY evaluates every relation once, whichever way it points (spec Part 13: swapping orientation flips the residual's sign but keeps its energy).
 
 - The relation's weight is the larger of its two directions; a negative or non-finite weight counts as 0.
