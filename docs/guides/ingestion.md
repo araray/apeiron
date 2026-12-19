@@ -25,7 +25,7 @@ For precomputed embeddings, line-oriented JSON with one short text per line is t
 
 ## Structured fields and schema discovery
 
-`aprn analyze FILE -o mapping.toml` samples the first 1,000 rows, infers one type per column and classifies each column as primary key, text, embedding, categorical or metadata. Feeding the emitted mapping back to ingestion carries pre-computed vectors and metadata alongside the text:
+`aprn analyze FILE -o mapping.toml` samples the first 1,000 rows, infers one type per column and classifies each column as primary key, text, embedding, categorical or metadata. Only a unique column of integers or UUIDs is a key, so a column of unique passages stays the text column. Feeding the emitted mapping back to ingestion carries pre-computed vectors and metadata alongside the text:
 
 ```sh
 work=$(mktemp -d)
