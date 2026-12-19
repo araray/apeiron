@@ -367,6 +367,8 @@ aprn_plugin_register(const aprn_plugin_api_t* api) {
 }
 ```
 
+The table belongs to the `PluginManager`, not to the call: it stays valid and unchanged for as long as the manager lives, so a plugin may keep the pointer and log or register through it later (from a callback, say). The descriptor runs the other way and must stay valid for as long as the module is loaded.
+
 The host side loads modules with dlopen (`load_shared_library`, `scan_directory` for the drop-in folder, `autoload_from_config` for the `[plugins]` keys) or invokes the same entry in-process (`register_in_process` — no dlopen, used by tests and embedders):
 
 ```cpp
