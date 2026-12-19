@@ -24,6 +24,7 @@
 #include "apeiron/systems/Curation.hpp"
 #include "apeiron/systems/Families.hpp"
 #include "apeiron/systems/LinkScores.hpp"
+#include "apeiron/systems/Exposure.hpp"
 #include "apeiron/systems/Monitors.hpp"
 #include "apeiron/systems/Lineage.hpp"
 #include "apeiron/systems/LayerMix.hpp"
@@ -1635,7 +1636,8 @@ std::expected<void, Failure> Session::Impl::exec_packet(Exec& x) {
     w.end_array();
     w.key("against");
     if (against) w.value(*against); else w.null_value();
-    w.key("fingerprint"); w.value("sha256:" + core::to_hex(fp.finish()));
+    const std::string fingerprint = "sha256:" + core::to_hex(fp.finish());
+    w.key("fingerprint"); w.value(fingerprint);
     w.key("recipe"); w.value(systems::kPacketRecipe);
     w.key("tokenizer");
     w.begin_object();
@@ -1719,6 +1721,36 @@ std::expected<void, Failure> Session::Impl::exec_packet(Exec& x) {
     if (sel.larger_budget) w.value(*sel.larger_budget); else w.null_value();
     w.key("replay");
     w.value("replay:" + hex_of("aprn/packet-replay/1", {corpus_key, head_of(x.branch), x.branch, recipe_of(x.c)}));
+    // Spec Part 18: what the agent is shown, recorded before it sees it.
+    // The recipe is deterministic, so each shown item was selected with
+    // probability 1; the omitted candidates are the skipped alternatives.
+    w.key("exposure");
+    if (opt.exposure_log) {
+        systems::ExposureShown ex;
+        ex.operation = x.operation_id;
+        ex.replay = "replay:" + hex_of("aprn/packet-replay/1", {corpus_key, head_of(x.branch), x.branch, recipe_of(x.c)});
+        ex.task = task.value_or("");
+        ex.fingerprint = fingerprint;
+        ex.branch = x.branch;
+        ex.policy = std::string(systems::kPacketRecipe) + " (deterministic)";
+        ex.at = opt.clock ? opt.clock() : std::string();
+        ex.id = "exposure:" + hex_of("aprn/exposure/1", {ex.operation, ex.replay, ex.at});
+        for (std::size_t i = 0; i < sel.picks.size(); ++i)
+            ex.items.push_back({cands[sel.picks[i].candidate].key, static_cast<uint32_t>(i), 1.0,
+                                std::string(systems::packet_role_name(sel.picks[i].role))});
+        for (const auto& o : sel.omissions) ex.skipped.push_back(cands[o.candidate].key);
+        auto log = systems::ExposureLog::load(*opt.exposure_log);
+        std::expected<void, std::string> done =
+            log ? log->record_shown(ex) : std::expected<void, std::string>(std::unexpected(log.error()));
+        if (done) {
+            w.value(ex.id);
+        } else {
+            w.null_value();
+            x.warnings.push_back("EXPOSURE_NOT_RECORDED: " + done.error());
+        }
+    } else {
+        w.null_value();
+    }
     w.key("turn");
     if (turn) {
         const auto keys = [&w](const std::vector<std::string>& v) {

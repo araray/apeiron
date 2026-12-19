@@ -3270,9 +3270,11 @@
         "candidate_count",
         "larger_budget",
         "replay",
-        "turn"
+        "turn",
+        "exposure"
       ],
       "properties": {
+        "exposure": {"type": ["string", "null"], "pattern": "^exposure:[0-9a-f]{64}$"},
         "turn": {
           "oneOf": [
             {"type": "null"},

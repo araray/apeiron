@@ -123,6 +123,10 @@ struct SessionOptions {
     std::map<std::string, systems::RestrictionSpec, std::less<>> restriction_maps;
     /// Host-bound search filters for SEARCH filter=NAME.
     std::map<std::string, HostFilter, std::less<>> filters;
+    /// Exposure log (spec Part 18, "Feedback with an exposure record"): the
+    /// arena whose `<arena>.exposures.jsonl` records what each PACKET showed.
+    /// None: nothing is recorded and a packet's exposure is null.
+    std::optional<std::filesystem::path> exposure_log;
     /// Branch statements allowed (FORK, APPLY, EXCLUDE, UNDO, REDO,
     /// RESTORE); false: they are CAPABILITY errors at plan.
     bool experiments = true;

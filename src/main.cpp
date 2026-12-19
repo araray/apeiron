@@ -23,6 +23,8 @@
 #include "apeiron/core/FormatV2.hpp"
 #include "apeiron/systems/ExportV2.hpp"
 #include "apeiron/systems/Families.hpp"
+#include "apeiron/systems/Exposure.hpp"
+#include "apeiron/systems/Proposals.hpp"
 #include "apeiron/systems/Migrate.hpp"
 #include "apeiron/core/GraphQuality.hpp"
 #include "apeiron/systems/Compact.hpp"
@@ -254,6 +256,8 @@ void print_usage() {
          "its edges)\n"
       << "  aprn retract <path> <source>          Delete a source's passages, "
          "listing what depended on them (--dry-run, --json)\n"
+      << "  aprn exposure <path> record|report|forget  What packets showed and what followed "
+         "(record <exposure> --action A --result R; report [--json]; forget --task T)\n"
       << "  aprn tag <path> <id> [tag...]           Set tags (no tags: list "
          "them)\n"
       << "  aprn note <path> <id> [text...]         Append a note (no text: "
@@ -4602,7 +4606,7 @@ int cmd_cql2(int argc, char *argv[], const std::string &config_path, bool run_cm
   namespace c2 = apeiron::query::cql2;
   std::string query, script_path, arena_path, embed_cmd, embed_model, graph_name;
   std::optional<std::filesystem::path> output_dir;
-  bool json_out = false, check_only = false, registry = false, allow_partial = false;
+  bool json_out = false, check_only = false, registry = false, allow_partial = false, log_exposure = false;
   bool allow_degraded = false;
   // aprn run: a script, JSON Lines by default (spec UX-01).
   std::string format = run_cmd ? "jsonl" : "text";
@@ -4641,6 +4645,8 @@ int cmd_cql2(int argc, char *argv[], const std::string &config_path, bool run_cm
       script_path = argv[++i];
     } else if (arg == "--output-dir" && i + 1 < argc) {
       output_dir = argv[++i];
+    } else if (arg == "--log-exposure") {
+      log_exposure = true;
     } else if (arg == "--filter" && i + 1 < argc) {
       // NAME=TERMS: a host-bound filter for SEARCH filter=NAME.
       const std::string spec = argv[++i];
@@ -4790,6 +4796,7 @@ int cmd_cql2(int argc, char *argv[], const std::string &config_path, bool run_cm
     so.restriction_maps = restriction_maps;
     so.filters = host_filters;
     so.save_root = output_dir;
+    if (log_exposure) so.exposure_log = std::filesystem::path(arena_path);
     so.stop = interrupt.token();
     so.deadline_ms = static_cast<uint64_t>(std::max<int64_t>(0, cfg.get<int64_t>("query.deadline_ms", 0)));
     c2::Session cql(*session, so);
@@ -6980,6 +6987,118 @@ int cmd_retract(int argc, char *argv[]) {
   });
 }
 
+/// `aprn exposure <path> record|report|forget ...` (spec Part 18, "Feedback
+/// with an exposure record"): what a packet showed is logged by
+/// `aprn cql --dialect 2 --log-exposure`; the host then records what was
+/// done with it and what independently happened.
+int cmd_exposure(int argc, char *argv[]) {
+  namespace sys = apeiron::systems;
+  std::vector<std::string> positional;
+  std::map<std::string, std::string> flags;
+  bool json_out = false;
+  const auto args = collect_positional(argc, argv);
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    const auto &a = args[i];
+    if (a == "--json") json_out = true;
+    else if (a.starts_with("--") && i + 1 < args.size()) flags[a.substr(2)] = args[++i];
+    else if (a.starts_with("--")) {
+      std::cerr << "Error: " << a << " needs a value\n";
+      return 1;
+    } else positional.push_back(a);
+  }
+  const auto usage = [] {
+    std::cerr << "Error: usage: aprn exposure <path> record <exposure> --action used|cited|ignored|opened "
+                 "--result pass|fail|none [--passage KEY] [--task-version V] [--source independent|assertion]\n"
+                 "       aprn exposure <path> report [--json]\n"
+                 "       aprn exposure <path> forget --task TASK\n";
+    return 1;
+  };
+  if (positional.size() < 2) return usage();
+  const std::filesystem::path arena = positional[0];
+  const std::string verb = positional[1];
+  auto log = sys::ExposureLog::load(arena);
+  if (!log) {
+    std::cerr << "Error: " << log.error() << "\n";
+    return 3;
+  }
+  if (verb == "record") {
+    if (positional.size() != 3 || !flags.count("action") || !flags.count("result")) return usage();
+    sys::ExposureOutcome o;
+    o.exposure = positional[2];
+    o.action = flags["action"];
+    o.result = flags["result"];
+    o.passage = flags.count("passage") ? flags["passage"] : std::string();
+    o.task_version = flags.count("task-version") ? flags["task-version"] : std::string();
+    const auto src = sys::parse_outcome_source(flags.count("source") ? flags["source"] : "independent");
+    if (!src) {
+      std::cerr << "Error: --source is independent or assertion\n";
+      return 1;
+    }
+    o.source = *src;
+    o.at = sys::utc_now();
+    if (auto ok = log->record_outcome(o); !ok) {
+      std::cerr << "Error: " << ok.error() << "\n";
+      return 1;
+    }
+    if (json_out) std::cout << sys::exposure_outcome_json(o) << "\n";
+    else std::cout << "recorded " << o.action << " -> " << o.result << " for " << o.exposure << "\n";
+    return 0;
+  }
+  if (verb == "forget") {
+    if (positional.size() != 2 || !flags.count("task")) return usage();
+    auto n = log->forget_task(flags["task"]);
+    if (!n) {
+      std::cerr << "Error: " << n.error() << "\n";
+      return 3;
+    }
+    std::cout << "forgot " << *n << " showing(s) of task " << flags["task"] << " and their outcomes\n";
+    return 0;
+  }
+  if (verb == "report") {
+    if (positional.size() != 2) return usage();
+    const auto sum = log->summarize();
+    if (json_out) {
+      apeiron::util::JsonWriter w;
+      w.begin_object();
+      w.key("kind"); w.value("exposure_report");
+      w.key("showings"); w.value(static_cast<uint64_t>(log->shown().size()));
+      w.key("outcomes"); w.value(static_cast<uint64_t>(log->outcomes().size()));
+      w.key("passages");
+      w.begin_array();
+      for (const auto &e : sum) {
+        w.begin_object();
+        w.key("passage"); w.value(e.passage);
+        w.key("shown"); w.value(e.shown);
+        w.key("skipped"); w.value(e.skipped);
+        w.key("mean_position"); w.value(e.mean_position);
+        w.key("actions");
+        w.begin_object();
+        for (const auto &[k, v] : e.actions) { w.key(k); w.value(v); }
+        w.end_object();
+        w.key("independent");
+        w.begin_object();
+        w.key("pass"); w.value(e.independent_pass);
+        w.key("fail"); w.value(e.independent_fail);
+        w.key("none"); w.value(e.independent_none);
+        w.end_object();
+        w.key("assertions"); w.value(e.assertions);
+        w.end_object();
+      }
+      w.end_array();
+      w.end_object();
+      std::cout << w.str() << "\n";
+    } else {
+      std::cout << log->shown().size() << " showing(s), " << log->outcomes().size() << " outcome(s)\n";
+      for (const auto &e : sum)
+        std::cout << "  " << e.passage.substr(0, 24) << "  shown " << e.shown << ", skipped " << e.skipped
+                  << ", independent pass/fail/none " << e.independent_pass << "/" << e.independent_fail << "/"
+                  << e.independent_none << ", assertions " << e.assertions << "\n";
+    }
+    return 0;
+  }
+  return usage();
+}
+
 int cmd_tag(int argc, char *argv[]) {
   auto positional = collect_positional(argc, argv);
   if (positional.size() < 2) {
@@ -7786,6 +7905,9 @@ int main(int argc, char *argv[]) {  if (argc < 2) {
   }
   if (cmd == "retract") {
     return curation::cmd_retract(argc, argv);
+  }
+  if (cmd == "exposure") {
+    return curation::cmd_exposure(argc, argv);
   }
   if (cmd == "tag") {
     return curation::cmd_tag(argc, argv);
