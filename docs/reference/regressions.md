@@ -1,0 +1,466 @@
+# Regression catalog
+
+Spec Part 20 names 22 permanent regression fixtures, T01 to T22. This page maps each clause of each fixture's assertion to the tests that exercise it. Where no test does, it states the gap.
+
+The source is `tests/regression_catalog.json`; this page is printed from it by `scripts/regression_catalog.py`. The `RegressionCatalog.*` tests fail when a named test no longer exists, when a clause has neither tests nor a stated gap, or when this page is stale.
+
+Names are cited as follows:
+
+- `Suite.Name` is a GoogleTest test in `tests/`;
+- `py:file::name` is a Python test in `bindings/python/tests/`;
+- `rust:file::name` is a Rust test in `bindings/rust/tests/`;
+- `ctest:name` is a ctest registered in `CMakeLists.txt`.
+
+There are 92 clauses. 86 are covered, 7 of them with a stated limit; 6 are open gaps. A gap may still cite the nearest tests.
+
+## Open gaps
+
+- **T14**, Partial store: No test names or distinguishes a partial store state; the nearest is a header whose used-bytes overstates the records, which is treated as invalid (withheld), not as partial.
+- **T15**, Check every adapter: Only the core index, session, `aprn query` CLI and nanobind are checked; no deleted-row query test runs through the C ABI, ctypes, Rust, CQL/agent or graph expansion.
+- **T16**, Validate source spans: The 6+6 comparison checks ids, texts, vectors and HNSW hits only; no test compares lineage source spans between the single batch and the split append.
+- **T16**, Validate generation: No test checks the generation (or receipt/run record) after a 6+6 append against the single-batch result.
+- **T18**, Exercise owner queue, UI, IPC capture, callback and cancellation concurrently: The race test runs the owner lane, a UI thread, IPC commands and heartbeat captures together, but cancellation is exercised only in separate tests, so no single run combines cancellation with the concurrent traffic.
+- **T22**, Minimal and optional builds: No test builds or runs minimal versus optional build profiles; BuildInfo only describes the one build under test.
+
+## T01
+
+Ordered and shuffled line agree or explicitly stop. Square completes at √2
+
+Contracts: TDA-01.
+
+- **Ordered and shuffled line agree or explicitly stop**
+  - `PersistentHomologyGrades.OrderedAndShuffledLineAgreeOrExplicitlyStop`
+  - `PersistentHomologyGrades.LineNeverGetsLoopsFromACappedTriangleList`
+- **Square completes at √2**
+  - `PersistentHomologyGrades.UnitSquareCompletesAtSqrt2`
+  - `PersistencePanelCompute.SquareCompletesAtSqrt2`
+
+## T02
+
+Zero-length pair has no nonfinite state or sentinel. Direct unit flow is conserved
+
+Contracts: PTH-01, PTH-02.
+
+- **Zero-length pair has no nonfinite state or sentinel**
+  - `PhysarumTest.ZeroLengthPairHasNoNonfiniteStateOrSentinel`
+  - `PhysarumTest.ZeroLengthComponentsAreContractedAndExpanded`
+- **Direct unit flow is conserved**
+  - `PhysarumTest.DirectUnitFlowIsConservedAndTheFieldStaysAtOne`
+
+## T03
+
+Repeated scan, duplicate operation, expiry and copy of evidence cannot inflate support
+
+Contracts: EVO-01, EVO-02.
+
+- **Repeated scan cannot inflate support**
+  - `ProposalTest.AProposalSetIsRecordedOnceAndChangesNoRelation`
+  - `LinkEvidence.RepeatedScansOverUnchangedEvidenceAreStable`
+  - `ProposalTest.TheSetReadsOnlyCommittedEvidence`
+- **Duplicate operation cannot inflate support**
+  - `ProposalTest.DecisionsCarryRevisionsReasonsAndOperationIds`
+  - `CurationTest.RetryWithTheSameOperationIdChangesNothing`
+  - `RingBranches.OperationIdsMakeRetriesSafe`
+- **Expiry cannot inflate support**
+  - `ProposalTest.ExpiryIsReadAtTheEvaluationTimeAndThenRecorded`
+  - Limit: The test shows that expired proposals and acceptances become Expired and cannot be reviewed; it does not assert a support count after expiry.
+- **Copy of evidence cannot inflate support**
+  - `ProposalTest.ACopiedSourceRaisesTheScoreButAddsNoRoot`
+  - `EvidenceFamilies.SourcesAndCopiesFormFamiliesNamedByTheirEarliestRow`
+  - `ProposalTest.EachSourceIsAFamilyAndACopyJoinsItsOriginal`
+
+## T04
+
+CH motifs, cap zero, late high score and worker counts agree with independent enumeration
+
+Contracts: LNK-01, LNK-02, LNK-03.
+
+- **CH motifs agree with independent enumeration**
+  - `LinkScores.EveryMethodMatchesTheIndependentEnumerator`
+  - `LinkBounds.ExactTopKAgreesWithIndependentEnumerationForEveryWorkerCount`
+  - `LinkScores.WorkedControlsOnADiamond`
+- **Cap zero**
+  - `LinkScores.CapZeroReturnsAnEmptyCompleteSetWithoutScanning`
+  - `LinkBounds.ZeroCapScansNothingAndInsertsNothing`
+- **Late high score**
+  - `LinkScores.ALateHighScoreWinsTheOnlySlot`
+  - `LinkBounds.LateHighScoreWinsAtKOne`
+- **Worker counts agree**
+  - `LinkScores.WorkerCountsAgree`
+  - `LinkScores.MaxWorkGivesTheSamePartialCutForAnyWorkerCount`
+  - `LinkBounds.ExactTopKAgreesWithIndependentEnumerationForEveryWorkerCount`
+
+## T05
+
+Pinned reads survive branch replacement, cancellation and callbacks
+
+Contracts: ARC-01, ARC-02, ARC-03.
+
+- **Pinned reads survive branch replacement**
+  - `PinnedViewTest.PinnedReadsSurviveEveryKindOfChange`
+  - `RingBranches.ANewerParentLeavesOldReadsCoherentAndRefusesOldWrites`
+  - `py:test_session.py::test_pinned_executor_reads_one_generation`
+- **Pinned reads survive cancellation**
+  - `PinnedViewTest.ResultsCarryTheGenerationTheyWereAdmittedAt`
+  - `Cql2Ring.AV2ResultOutlivesItsSessionAndACancelStopsOnlyItsCall`
+  - Limit: No test pins a view and then cancels: a cancelled operation leaves the generation unchanged, and a held result survives a cancelled call and the session closing.
+- **Pinned reads survive callbacks**
+  - `PinnedViewTest.ContextOutlivesTheViewAndReadsStayConstantAcrossThreads`
+
+## T06
+
+Old generation remains valid at every failed migration checkpoint
+
+Contracts: STO-01, STO-02, STO-03.
+
+- **Old generation remains valid at every failed migration checkpoint**
+  - `Migrate.EveryFailedCheckpointKeepsTheOldFileAndNamesNothing`
+  - `Migrate.AFileDamagedBetweenWritingAndCheckingFailsAndIsRemoved`
+  - `FormatV2Writer.PublishingIsWholeAndNeverReplacesAFile`
+  - Limit: The checkpoints are those of the file-level migration (the old file stays byte-identical); the STO-03 objects, generations and CURRENT layout is not implemented.
+
+## T07
+
+Unicode reconstruction, traceable source spans, missing and reordered batches
+
+Contracts: ID-01, ID-02, ING-01, ING-02, ING-03.
+
+- **Unicode reconstruction**
+  - `UnicodeChunking.ChunksAreWholeClustersThatCoverTheText`
+  - `Grapheme.ChunksNeverCutACluster`
+  - `Grapheme.UnicodeConformanceSuite`
+  - `UnicodeChunking.AnOversizedClusterIsKeptWhole`
+- **Traceable source spans**
+  - `LineageTest.EveryPassageCitesItsSourceBytes`
+  - `LineageTest.UnknownStaleAndChangedSourcesAreReported`
+- **Missing batches**
+  - `IngestCheckpoints.AFailedCheckpointKeepsTheEarlierOnesAndResumeFinishes`
+  - `LineageTest.PassageKeysIgnoreOrderAndMissingSources`
+  - `IngestRejections.DefaultRunWritesNothingPartialRunRecordsTheLedger`
+- **Reordered batches**
+  - `LineageTest.PassageKeysIgnoreOrderAndMissingSources`
+  - `CliIngest.ParallelThreadsByteIdenticalAndSameCql`
+  - `IngestCheckpoints.ACheckpointedRunHoldsWhatOneRunHolds`
+  - Limit: Covered by thread-count determinism and stable passage keys under reordered sources; there is no explicit retry with batches completing out of order (ING-03).
+
+## T08
+
+Negative IP, duplicate ties, filtering, self exclusion and rank witnesses
+
+Contracts: RET-01, RET-02, GRA-01, GRA-02, GRA-03.
+
+- **Negative IP**
+  - `SearchHarnessTest.NegativeInnerProductsRankAndProjectSafely`
+  - `HnswSelectionTest.AllNegativeInnerProductKeepsTheNearestOnOverflow`
+  - `HnswSelectionTest.NegativeDistanceOverflowEvictsTheFarthestNotSlotZero`
+- **Duplicate ties**
+  - `SearchHarnessTest.DuplicateTiesRankByEntityIdEveryTime`
+  - `HnswSelectionTest.DuplicatesAndTiesBuildReproducibly`
+- **Filtering**
+  - `SearchHarnessTest.RetiredEntitiesAreFilteredAndUnderfillIsReported`
+- **Self exclusion**
+  - `SearchHarnessTest.RecallCurveExcludesSelfAndWitnessesRealMisses`
+  - `Cql2Ring.NearestLeavesOutItselfAndMaskedRows`
+- **Rank witnesses**
+  - `SearchHarnessTest.RecallCurveExcludesSelfAndWitnessesRealMisses`
+  - `GraphQualityTest.ExactRowsScoreOneAndALostNeighborIsTheWitness`
+
+## T09
+
+Noise-only Mapper, change of units, reversed orientation and isolated communities
+
+Contracts: STR-01, STR-02.
+
+- **Noise-only Mapper**
+  - `MapperT09.NoiseOnlyStaysUnassignedWithNoFallbackGroup`
+- **Change of units**
+  - `MapperT09.AChangeOfUnitsInTheLensChangesNothing`
+- **Reversed orientation**
+  - `MapperT09.ReversingEveryRelationChangesNothing`
+  - `LouvainT09.ReversingEveryRelationGivesTheSamePartition`
+- **Isolated communities**
+  - `LouvainT09.IsolatedRowsAreSingletonsAndNoRelationsIsUndefined`
+  - `Cql2Ring.CommunityExportsTheObjectiveAndSaysWhenItIsUndefined`
+
+## T10
+
+Script errors, API parity, stable result lifetimes and exported replay
+
+Contracts: CQL-01, CQL-02, API-01, API-02, EXP-01, EXP-02.
+
+- **Script errors**
+  - `Cql2Ring.ACheckErrorRunsNothingAndHasNoContext`
+  - `Cql2Ring.ARuntimeErrorStopsTheScriptAndEarlierWorkStays`
+  - `py:test_cql2.py::test_errors_are_typed_with_byte_ranges`
+- **API parity**
+  - `Cql2Ring.TheCAbiRunsTheSameRecordsAsTheCppSession`
+  - `py:test_cql2.py::test_python_and_the_cli_produce_the_same_records`
+  - `rust:cql2_parity.rs::rust_and_the_cli_produce_the_same_records`
+- **Stable result lifetimes**
+  - `Cql2Ring.CResultsAndSessionsOutliveTheHandlesTheyCameFrom`
+  - `Cql2Ring.NamedResultsAreImmutableAcrossSubmissions`
+  - `py:test_cql2.py::test_results_are_frozen_and_outlive_the_session`
+  - `rust:cql2_parity.rs::state_persists_and_outlives_the_arena_session`
+- **Exported replay**
+  - `Cql2Ring.RestoreReopensASavedBranchInAnotherSession`
+  - `RingBranches.ASavedExperimentReopensInAFreshSessionWithTheSameHeadViewAndWitnesses`
+  - `Bundle.AReviewBundleHoldsTheWitnessesARecipeAndOnlySharedText`
+  - `py:test_cql2.py::test_a_terminal_and_a_notebook_reopen_the_same_experiment`
+
+## T11
+
+Scoped packets, host bypass, forgotten source and token overrun
+
+Contracts: ID-03, INT-01.
+
+- **Scoped packets**
+  - `PacketArena.AForgottenSourceNeverReachesAScopedPacket`
+  - `PacketArena.APacketIsReproducibleAndNamesItsRequest`
+- **Host bypass**
+  - `RerankArena.OnDriftTheUpstreamOrderIsReturnedUnchanged`
+  - `RerankArena.TheReceiptBindsTheRevisionTheOrderAndTheGeneration`
+- **Forgotten source**
+  - `PacketArena.AForgottenSourceNeverReachesAScopedPacket`
+  - `PacketArena.AChangedOrMissingSourceIsMarkedStale`
+- **Token overrun**
+  - `PacketArena.NoBudgetEverOverrunsItsCap`
+  - `PacketSelection.NeverAboveTheCapAndDeterministic`
+
+## T12
+
+No demo fallback, presentation accessibility, declared limits and resolved settings
+
+Contracts: UX-01, UX-02, OPS-01.
+
+- **No demo fallback**
+  - `ArenaSessionTest.NamedArenaNeverFallsBackToTheDemo`
+- **Presentation accessibility**
+  - `AccessibleRender.EdgeTypesReadWithoutColor`
+  - `AccessibleRender.DescriptionIsAPlainTextEquivalent`
+  - `AccessibleRender.LinePatternsSetTheirShareOfSteps`
+- **Declared limits**
+  - `MapCeiling.AboveItGroupsCarryMemberCountsAndTheNeighbourhoodIsDrawnInFull`
+  - `QueryLimits.ReturnedRowListsAreCutWithPartialStatus`
+  - `Cql2Ring.CLimitsApplyToLaterSubmissionsAndPartialIsExitFive`
+  - Limit: The spec does not define the phrase; this maps it to the UX-02 visible-node ceiling and the CQL row and plan limits that report partial results.
+- **Resolved settings**
+  - `Doctor.ReportsBuildIpcAndConfigurationSources`
+  - Limit: The doctor shows each value and the layer it came from, not the component that consumes it.
+
+## T13
+
+Predict then annotate. Verify note survives and reopened committed relations equal the original. Repeat with flow, tags, metadata and retries
+
+Contracts: PRD-04, EVO-03.
+
+- **Predict then annotate; note survives and reopened committed relations equal the original**
+  - `PersistenceIsolationTest.NoteAfterPredictCommitsOnlyTheNote`
+  - `PersistenceIsolationTest.ShellPredictThenNoteLeavesNoHallucinatedEdge`
+- **Repeat with flow**
+  - `PersistenceIsolationTest.PathfindFlowStateIsNotCommittedByANote`
+- **Repeat with tags and metadata**
+  - `PersistenceIsolationTest.TagsAndMetadataAfterPredictCommitNoEdges`
+- **Repeat with retries**
+  - `PersistenceIsolationTest.RepeatedNotesNeverLeakPredictions`
+
+## T14
+
+Distinguish absent, ambiguous, explicitly empty, partial, invalid and populated stores. Never silently reconstruct curated state
+
+Contracts: STO-04, GRA-04.
+
+- **Absent store**
+  - `StoreStatesTest.AbsentStoreDerivesALabelledProjection`
+- **Ambiguous store**
+  - `StoreStatesTest.LegacyZeroCountStaysAmbiguousNotEmpty`
+  - `StoreStatesTest.FreshArenaWithoutSaveIsUnsavedNotEmpty`
+- **Explicitly empty store**
+  - `StoreStatesTest.CommittedEmptyLoadsZeroArcsAndNeverDerives`
+  - `StoreStatesTest.NoteOnCommittedEmptyKeepsItEmpty`
+- **Partial store**
+  - `Corruptions/WithheldStoreTest.ViewIsWithheldAndNoWriterOverwritesTheStore/InconsistentHeader`
+  - Gap: No test names or distinguishes a partial store state; the nearest is a header whose used-bytes overstates the records, which is treated as invalid (withheld), not as partial.
+- **Invalid store**
+  - `Corruptions/WithheldStoreTest.ViewIsWithheldAndNoWriterOverwritesTheStore/NonFiniteWeight`
+  - `Corruptions/WithheldStoreTest.VerificationIsTracedAsWithheld/UnknownType`
+- **Populated store**
+  - `StoreStatesTest.PopulatedStoreLoadsVerified`
+- **Never silently reconstruct curated state**
+  - `Corruptions/WithheldStoreTest.ViewIsWithheldAndNoWriterOverwritesTheStore/EndpointOutOfRange`
+  - `Corruptions/WithheldStoreTest.RawIngestMergeRefusesBeforeWriting/InconsistentHeader`
+  - `StoreStatesTest.CommittedEmptyLoadsZeroArcsAndNeverDerives`
+
+## T15
+
+Delete entity 0, query its vector at k=1 and k=4, check every adapter, recycle its slot and reject a stale selection
+
+Contracts: ID-04, RET-03.
+
+- **Delete entity 0 and query its vector at k=1 and k=4**
+  - `DeletedHitsSessionTest.QueryDeletedVectorAtK1AndK4`
+  - `DeletedHitsIndexTest.DestroyedEntityIsNeverEmittedEvenUnretired`
+- **Check every adapter**
+  - `DeletedHitsSessionTest.CliQueryExcludesTheDeletedRow`
+  - `py:test_hnsw.py::test_search_skips_destroyed_entities`
+  - Gap: Only the core index, session, `aprn query` CLI and nanobind are checked; no deleted-row query test runs through the C ABI, ctypes, Rust, CQL/agent or graph expansion.
+- **Recycle its slot**
+  - `DeletedHitsSessionTest.RecycledSlotIsNotAnsweredByTheOldNode`
+  - `DeletedHitsIndexTest.RetiredNodeIsNeverEmittedAfterRecycle`
+- **Reject a stale selection**
+  - `CQLDmlTest.StaleProtectedReferenceIsRefusedAndWritesNothing`
+
+## T16
+
+Compare one batch with 6+6. Validate survivors, source spans, generation, policy and explicit canonical rebuild. Fail after each staging boundary
+
+Contracts: ING-04, STO-01.
+
+- **Compare one batch with 6+6**
+  - `AppendGate.SixPlusSixMatchesOneBatchOfTwelve`
+- **Validate survivors**
+  - `AppendGate.SixPlusSixMatchesOneBatchOfTwelve`
+  - `AppendGate.TailDeletionsInAnyOrderStillAppendContiguously`
+- **Validate source spans**
+  - Gap: The 6+6 comparison checks ids, texts, vectors and HNSW hits only; no test compares lineage source spans between the single batch and the split append.
+- **Validate generation**
+  - Gap: No test checks the generation (or receipt/run record) after a 6+6 append against the single-batch result.
+- **Validate policy**
+  - `RepresentationProfile.AppendUnderAnotherEncoderIsRefusedBeforeAnyWrite`
+  - `AppendGate.IngestIntoAGappedArenaWritesNothing`
+  - `AppendGate.InsertMayFillOneHoleButNotTwo`
+- **Explicit canonical rebuild**
+  - `AppendGate.CompactionClosesGapsAndKeepsRowsFieldsAndCuratedRelations`
+- **Fail after each staging boundary**
+  - `WriteJournalTest.ALoadInterruptedAtAnyBoundaryRollsBackAndThenReplaysTheSame`
+  - `AppendGate.AnInterruptedCompactionLeavesNoArenaAtTheDestination`
+  - `IngestCheckpoints.AFailedCheckpointKeepsTheEarlierOnesAndResumeFinishes`
+
+## T17
+
+Existing CQL grammar remains usable. Reject unknown options and unused keys. A zero-work limit emits no changes. Distinguish write and export
+
+Contracts: CQL-03, INT-02.
+
+- **Existing CQL grammar remains usable**
+  - `CqlContract.DocumentedStatementsStillParse`
+- **Reject unknown options**
+  - `CqlContract.UnknownOptionsAreRefusedByName`
+  - `TypedReads.UnknownOptionPointsAtItsBytesAndSuggests`
+- **Reject unused keys**
+  - `CqlContract.AcceptedButIgnoredKeysAreRefused`
+  - `ConfigRegistry.TyposAndDeadSectionsAreReportedWithSuggestions`
+- **A zero-work limit emits no changes**
+  - `CqlContract.ZeroWorkLimitsEmitNoChanges`
+  - `py:test_cql.py::test_predict_reports_exact_topk_and_refuses_unknown_options`
+- **Distinguish write and export**
+  - `CqlContract.WriteAndExportAreDistinctEffects`
+
+## T18
+
+Exercise owner queue, UI, IPC capture, callback and cancellation concurrently. Verify one command outcome per request and matching frame watermark
+
+Contracts: ARC-04, API-03.
+
+- **Exercise owner queue, UI, IPC capture, callback and cancellation concurrently**
+  - `OwnerLaneIpcTest.UiCommandsAndCapturesRaceToOneConsistentTimeline`
+  - `Cancel.IpcCancelDropsAQueuedCommandAndStopsTheRunningOne`
+  - `OwnerLaneIpcTest.RequestQueuedAtShutdownIsAnsweredOnceAndNeverRun`
+  - Gap: The race test runs the owner lane, a UI thread, IPC commands and heartbeat captures together, but cancellation is exercised only in separate tests, so no single run combines cancellation with the concurrent traffic.
+- **One command outcome per request**
+  - `OwnerLaneIpcTest.UiCommandsAndCapturesRaceToOneConsistentTimeline`
+  - `OwnerLaneIpcTest.RequestQueuedAtShutdownIsAnsweredOnceAndNeverRun`
+  - `OwnerLaneIpcTest.UnreadRequestsAreCancelledWhenTheServerStops`
+- **Matching frame watermark**
+  - `OwnerLaneIpcTest.UiCommandsAndCapturesRaceToOneConsistentTimeline`
+
+## T19
+
+Old file, bounded history, repeated and missing events, restart and slow subscriber. No double insertion or unlabeled reconstruction
+
+Contracts: UX-03, UX-04, EXP-03.
+
+- **Old file**
+  - `LiveViewFiles.OldFileSaysItsHistoryIsUnknown`
+- **Bounded history**
+  - `LiveViewFiles.BoundedHistoryNamesItsLeftBoundaryInBothFormats`
+- **Repeated events**
+  - `LiveViewClient.RepeatsDropHolesAskForAFrameAndNothingIsAppendedTwice`
+  - `LiveSequencer.OverlappingBatchSkipsOnlyTheRepeatedPrefix`
+  - `LiveViewClient.ConflictingRepeatResynchronizes`
+- **Missing events**
+  - `LiveViewClient.RepeatsDropHolesAskForAFrameAndNothingIsAppendedTwice`
+  - `LiveSequencer.WorkedStreamFromTheSpec`
+- **Restart**
+  - `LiveSequencer.RestartIsANewStream`
+  - `LiveViewServer.RestartedEngineIsANewStream`
+- **Slow subscriber**
+  - `LiveViewServer.SlowSubscriberIsResynchronizedWithoutBlockingTheRecorder`
+- **No double insertion**
+  - `LiveViewClient.RepeatsDropHolesAskForAFrameAndNothingIsAppendedTwice`
+  - `OwnerLaneIpcTest.UiCommandsAndCapturesRaceToOneConsistentTimeline`
+- **No unlabeled reconstruction**
+  - `LiveSequencer.LegacyAndOfflineAreLabeledHonestly`
+  - `LiveViewFiles.OldFileSaysItsHistoryIsUnknown`
+
+## T20
+
+Constant triangle, zero-weight coordinates, invalid projection and three distinct categories. Report residual, dimension and parity separately
+
+Contracts: STR-03.
+
+- **Constant triangle**
+  - `SheafTriangle.ConstantTriangleGivesThreeDifferentAnswers`
+- **Zero-weight coordinates**
+  - `SheafTriangle.ZeroWeightRowsAreAbsentAndRepeatsAreSeparateRows`
+  - `SheafRestriction.ZeroWeightDropsCoordinate`
+- **Invalid projection**
+  - `SheafRestriction.InvalidSpecIsRefusedUnderStrict`
+  - `SheafRestriction.InvalidSpecFallsBackToIdentity`
+- **Three distinct categories**
+  - `SheafTriangle.CategoriesChangeResidualAndParityButNotDimension`
+- **Report residual, dimension and parity separately**
+  - `SheafTriangle.ConstantTriangleGivesThreeDifferentAnswers`
+  - `SheafTriangle.CategoriesChangeResidualAndParityButNotDimension`
+
+## T21
+
+Compare graph source and live result identities across CLI, nanobind, ctypes, agent, C and Rust. Test absent callbacks and a closed owner
+
+Contracts: API-03, INT-02.
+
+- **Compare graph source and live result identities across CLI, nanobind, ctypes, agent, C and Rust**
+  - `py:test_session_parity.py::test_every_client_resolves_the_same_session`
+  - `SessionResolverTest.CSessionMatchesTheCppSession`
+  - `rust:session_identity.rs::session_reports_identity_and_stamps_results`
+  - `rust:cql2_parity.rs::rust_and_the_cli_produce_the_same_records`
+  - Limit: Rust is compared with the CLI only through dialect-2 records; its graph source is not compared field by field with the other clients.
+- **Test absent callbacks**
+  - `py:test_session_parity.py::test_absent_callbacks_are_visible_before_use`
+  - `ContextCapabilities.NameExactlyWhatIsWired`
+- **Test a closed owner**
+  - `py:test_session_parity.py::test_a_closed_owner_refuses_work_and_pins_survive`
+  - `py:test_cql2.py::test_a_shared_session_may_close_first`
+
+## T22
+
+Minimal and optional builds, available SIMD paths, JSON output and effective configuration. Separate socket-denied and socket-enabled hosts
+
+Contracts: OPS-02, UX-01.
+
+- **Minimal and optional builds**
+  - `BuildInfo.DescribesThisBuild`
+  - Gap: No test builds or runs minimal versus optional build profiles; BuildInfo only describes the one build under test.
+- **Available SIMD paths**
+  - `SimdVec.BackendSupportFollowsTheCpuNotTheSelection`
+  - `SimdVec.ForcedBackend_ScalarVsAvx2_Equivalence`
+  - `SimdVec.ForcedBackend_ScalarVsAvx512_Equivalence`
+  - `BuildInfo.DescribesThisBuild`
+- **JSON output**
+  - `Doctor.ReportsBuildIpcAndConfigurationSources`
+  - `Cql2Cli.TheFieldNotesScriptRunsAsJsonLines`
+  - `Doctor.ReadsAnArenaWithoutWritingIt`
+- **Effective configuration**
+  - `Doctor.ReportsBuildIpcAndConfigurationSources`
+- **Separate socket-denied and socket-enabled hosts**
+  - `BuildInfo.SocketProbeTellsPermittedFromDenied`
+  - `Doctor.ReportsBuildIpcAndConfigurationSources`

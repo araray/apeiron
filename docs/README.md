@@ -25,6 +25,7 @@ Prefer a single file? [Build the offline handbook](guides/maintenance.md#offline
 | [C++ manual](reference/cpp.md) | Ownership, persistent analysis, custom components and subsystem entry points |
 | [C ABI](reference/c.md) | Handles, function contracts, memory ownership and return values |
 | [Python and Rust](reference/bindings.md) | Library discovery, array views, lifetimes, integration tests and API comparison |
+| [Regression catalog](reference/regressions.md) | The spec's fixtures T01–T22, the tests behind each clause and the open gaps |
 
 ## Understand the engine
 

@@ -28,6 +28,7 @@ CHAPTERS = {
         "C++": "docs/reference/cpp.md",
         "C ABI": "docs/reference/c.md",
         "Python and Rust": "docs/reference/bindings.md",
+        "Regression catalog": "docs/reference/regressions.md",
     },
     "Engine design": {
         "Architecture": "docs/design/architecture.md",
