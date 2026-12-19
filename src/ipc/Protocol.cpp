@@ -262,10 +262,14 @@ decode_edge_delta(std::span<const std::byte> payload)
     return decode_fields<EdgeDelta>(payload, MessageType::EdgeDelta, kWhat,
                                     [&](const msgpack::object& root,
                                         EdgeDelta& d) {
+                                        // One byte on the wire: a wider value is
+                                        // malformed, not wrapped (256 is not Add).
+                                        // An unknown kind that fits decodes and
+                                        // applies as nothing (apply_edge_delta).
                                         d.kind = static_cast<EdgeDeltaKind>(
-                                            required_field<uint64_t>(root,
-                                                                     "kind",
-                                                                     kWhat));
+                                            required_field<uint8_t>(root,
+                                                                    "kind",
+                                                                    kWhat));
                                         d.source =
                                             required_field<uint32_t>(root,
                                                                      "source",
@@ -286,10 +290,8 @@ decode_edge_delta(std::span<const std::byte> payload)
                                             required_field<float>(
                                                 root, "conductivity", kWhat);
                                         d.edge_type =
-                                            static_cast<uint8_t>(
-                                                required_field<uint64_t>(
-                                                    root, "edge_type",
-                                                    kWhat));
+                                            required_field<uint8_t>(
+                                                root, "edge_type", kWhat);
                                         if (find_field(root, "seq")) {
                                             d.seq = required_field<uint64_t>(
                                                 root, "seq", kWhat);

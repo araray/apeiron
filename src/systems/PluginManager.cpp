@@ -255,11 +255,9 @@ bool PluginManager::finish_registration(RegisterEntry entry, void* handle,
     };
 
     current_origin_ = source.string();
-    const aprn_plugin_api_t api = make_api();
-
     const aprn_plugin_descriptor_t* descriptor = nullptr;
     try {
-        descriptor = entry(&api);
+        descriptor = entry(&api_);
     } catch (const std::exception& e) {
         std::cerr << "Warning: [plugins] " << source
                   << ": register entry threw: " << e.what() << "\n";

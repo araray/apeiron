@@ -96,6 +96,10 @@ typedef struct aprn_plugin_descriptor_t {
 
 /// Host-to-plugin function-pointer table, filled by PluginManager.
 ///
+/// The table a register entry receives belongs to its PluginManager and
+/// stays valid, unchanged, for as long as that manager lives: a plugin may
+/// keep the pointer and call `log` or the register hooks later.
+///
 /// `host` is the opaque PluginManager* the hooks pass back as their first
 /// argument; plugins must treat it as opaque. Hooks are noexcept on the
 /// host side; plugins must not throw out of the register entry either.
@@ -429,6 +433,9 @@ private:
     std::vector<PendingComponent> pending_;             ///< Deferred components
     std::vector<std::filesystem::path> loaded_paths_;   ///< dlopen dedup guard
     std::string current_origin_; ///< Log prefix while an entry is running
+    /// The table every register entry receives; lives as long as the manager,
+    /// so a plugin that keeps the pointer never reads a dead stack frame.
+    aprn_plugin_api_t api_ = make_api();
 };
 
 } // namespace apeiron::systems

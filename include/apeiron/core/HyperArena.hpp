@@ -88,6 +88,13 @@ public:
     /// Convenience overload for string data.
     [[nodiscard]] std::optional<uint64_t> blob_append(std::string_view text);
 
+    /// Pad the blob heap with zero bytes until its used length is a
+    /// multiple of kBlobBlockAlignment, so a block appended next (a vector
+    /// block) is aligned in memory: the heap starts on a cache line of a
+    /// page-aligned mapping. False when the padding does not fit.
+    static constexpr uint32_t kBlobBlockAlignment = 64;
+    [[nodiscard]] bool blob_align();
+
     /// Bytes blob_append() can still take (the heap stops short of a backup
     /// superblock page carved from its tail). Appends are unpadded, so a
     /// writer needing N bytes in total fits exactly when N <= blob_free().

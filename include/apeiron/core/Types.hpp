@@ -13,9 +13,13 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+#include <span>
+#include <vector>
 
 namespace apeiron {
 
@@ -93,6 +97,18 @@ static_assert(sizeof(TextOffsetEntry) == 16,
               "TextOffsetEntry must be exactly 16 bytes for arena compatibility");
 static_assert(alignof(TextOffsetEntry) <= 8,
               "TextOffsetEntry alignment must not exceed 8");
+
+/// The first `count` entries of a persisted text offset table, copied out of
+/// `bytes` (fewer when `bytes` is short). The table lives in the blob heap
+/// after variable-length text, so its bytes have no alignment: reading them
+/// through a `const TextOffsetEntry*` is undefined behaviour, and the copy
+/// also outlives a later remap of the arena.
+[[nodiscard]] inline std::vector<TextOffsetEntry> copy_text_offsets(std::span<const std::byte> bytes,
+                                                                    std::size_t count) {
+    std::vector<TextOffsetEntry> out(std::min(count, bytes.size() / sizeof(TextOffsetEntry)));
+    if (!out.empty()) std::memcpy(out.data(), bytes.data(), out.size() * sizeof(TextOffsetEntry));
+    return out;
+}
 
 // ---------------------------------------------------------------------------
 // Utility

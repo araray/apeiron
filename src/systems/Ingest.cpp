@@ -2242,11 +2242,8 @@ std::expected<IngestResult, std::string> IngestPipeline::ingest_structured_trace
                     static_cast<uint32_t>(
                         sb0.text_offset_count * sizeof(TextOffsetEntry)));
                 if (!table_bytes.empty()) {
-                    const auto* entries =
-                        reinterpret_cast<const TextOffsetEntry*>(
-                            table_bytes.data());
-                    old_table.assign(entries,
-                                     entries + sb0.text_offset_count);
+                    old_table = copy_text_offsets(
+                        table_bytes, sb0.text_offset_count);
                     const auto& last = old_table.back();
                     const uint64_t text_end = last.offset + last.length;
                     old_text_base =
@@ -2450,8 +2447,11 @@ std::expected<IngestResult, std::string> IngestPipeline::ingest_structured_trace
                 " free of " + std::to_string(arena_.entities().capacity()) +
                 " (arena.entity_capacity); nothing was written");
         }
+        // Two vector blocks may each be padded to alignment: this run's,
+        // and the repack an append makes.
         uint64_t blob_need = static_cast<uint64_t>(total_chunks) *
-                             (vec_bytes + sizeof(TextOffsetEntry));
+                                 (vec_bytes + sizeof(TextOffsetEntry)) +
+                             2u * core::HyperArena::kBlobBlockAlignment;
         for (const auto& c : all_chunks) blob_need += c.text.size();
         for (const auto& d : documents) blob_need += d.metadata_json.size();
         // Every passage needs an index node; an index that fills up
@@ -2516,6 +2516,9 @@ std::expected<IngestResult, std::string> IngestPipeline::ingest_structured_trace
         result.structured_vectors = structured_chunks;
 
         prior_vector_base_ = arena_.superblock().vector_base_offset;
+        if (!arena_.blob_align()) {
+            return std::unexpected(abandon("Blob heap full (vector block alignment)"));
+        }
         vec_blob_base_ = arena_.superblock().blob_heap_used;
         for (uint32_t i = 0; i < total_chunks; ++i) {
             const float* vec =
@@ -2533,6 +2536,9 @@ std::expected<IngestResult, std::string> IngestPipeline::ingest_structured_trace
         // the historical interleaved embed-and-append loop.
         std::vector<float> vec_buf(dim);
         prior_vector_base_ = arena_.superblock().vector_base_offset;
+        if (!arena_.blob_align()) {
+            return std::unexpected(abandon("Blob heap full (vector block alignment)"));
+        }
         vec_blob_base_ = arena_.superblock().blob_heap_used;
         for (uint32_t i = 0; i < total_chunks; ++i) {
             if (auto s = stopped("while embedding")) return std::unexpected(*s);
@@ -2761,6 +2767,10 @@ std::expected<IngestResult, std::string> IngestPipeline::ingest_structured_trace
         arena_.entities().for_each_alive(
             [&live](EntityId eid) { live.push_back(eid); });
         const uint64_t first_id = live.front();
+        if (!arena_.blob_align()) {
+            return std::unexpected(
+                std::string{"blob heap full (vector repack alignment)"});
+        }
         const uint64_t block_start = sb.blob_heap_used;
 
         // 7b. Vector repack: one fresh block with every live entity's
@@ -2809,10 +2819,7 @@ std::expected<IngestResult, std::string> IngestPipeline::ingest_structured_trace
                 return std::unexpected(
                     std::string{"text offset table unreadable"});
             }
-            const auto* entries =
-                reinterpret_cast<const TextOffsetEntry*>(
-                    table_bytes.data());
-            run_table.assign(entries, entries + sb.text_offset_count);
+            run_table = copy_text_offsets(table_bytes, sb.text_offset_count);
         }
         const uint64_t text_start = sb.blob_heap_used;
 

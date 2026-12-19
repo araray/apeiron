@@ -125,7 +125,11 @@ impl Arena {
             return None;
         }
         // The pointer targets mmap'd memory owned by this arena, so copy now.
-        Some(unsafe { slice::from_raw_parts(out, dim as usize) }.to_vec())
+        // Arenas written before vector blocks were aligned can place a
+        // vector at any byte offset, and a slice of f32 over a misaligned
+        // pointer is undefined behaviour: read the bytes and rebuild each f32.
+        let bytes = unsafe { slice::from_raw_parts(out as *const u8, dim as usize * 4) };
+        Some(bytes.chunks_exact(4).map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]])).collect())
     }
 
     /// Copies out up to `len` bytes of the blob heap starting at `offset`

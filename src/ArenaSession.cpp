@@ -491,10 +491,8 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
             sb.text_offset_table,
             static_cast<uint32_t>(sb.text_offset_count * sizeof(TextOffsetEntry)));
         if (!table_bytes.empty()) {
-            const auto* entries = reinterpret_cast<const TextOffsetEntry*>(
-                table_bytes.data());
-            session.text_offsets_->assign(
-                entries, entries + sb.text_offset_count);
+            *session.text_offsets_ =
+                copy_text_offsets(table_bytes, sb.text_offset_count);
 
             const auto& last = session.text_offsets_->back();
             const uint64_t text_end = last.offset + last.length;
@@ -2089,6 +2087,9 @@ ArenaSession::adopt_ingest(systems::IngestPipeline& pipeline,
         }
     }
     const uint64_t first_id = ix->live.front();
+    if (!arena.blob_align()) {
+        return std::unexpected(std::string{"blob heap full (vector repack alignment)"});
+    }
     const uint64_t block_start = sb.blob_heap_used;
     if (!contiguous || first_id * vb > block_start) {
         // prepare_append() refuses gaps before the run, so reaching this
@@ -2144,9 +2145,7 @@ ArenaSession::adopt_ingest(systems::IngestPipeline& pipeline,
             return std::unexpected(
                 std::string{"text offset table unreadable"});
         }
-        const auto* entries =
-            reinterpret_cast<const TextOffsetEntry*>(table_bytes.data());
-        run_table.assign(entries, entries + sb.text_offset_count);
+        run_table = copy_text_offsets(table_bytes, sb.text_offset_count);
     }
     const uint64_t run_text_base = pipeline.run_text_base();
     const uint64_t text_start = sb.blob_heap_used;

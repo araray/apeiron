@@ -732,6 +732,10 @@ int cmd_index(int argc, char *argv[]) {
 
     // Store each vector in the blob heap for persistence, sequentially.
     std::size_t vec_bytes = static_cast<std::size_t>(vf.dim) * sizeof(float);
+    if (!arena.blob_align()) {
+      std::cerr << "Error: blob heap full (vector block alignment)\n";
+      return 1;
+    }
     uint64_t blob_base_offset = arena.superblock().blob_heap_used;
 
     for (uint32_t i = 0; i < n_alloc; ++i) {

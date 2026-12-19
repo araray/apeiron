@@ -105,8 +105,11 @@ namespace apeiron::query {
 inline constexpr uint32_t kMaxConditionDepth = 64;
 
 /// Ceiling on any configured depth: a larger or zero setting means this
-/// (the recursion must stay bounded whatever the configuration).
-inline constexpr uint32_t kMaxConditionDepthCeiling = 1024;
+/// (the recursion must stay bounded whatever the configuration). Each level
+/// costs about 1.9 KB of stack in a release build, so 128 levels fit a
+/// 256 KB thread stack; 1024 overflowed a 1 MB one. Dialect 2 has the same
+/// ceiling (cql2::kMaxAstDepthCeiling).
+inline constexpr uint32_t kMaxConditionDepthCeiling = 128;
 
 struct ParseError {
     std::string message;

@@ -6,6 +6,7 @@
 #include "apeiron/core/HyperArena.hpp"
 #include "apeiron/core/EdgeStore.hpp"
 
+#include <array>
 #include <cstring>
 #include <filesystem>
 #include <stdexcept>
@@ -196,6 +197,13 @@ uint64_t HyperArena::blob_free() const noexcept {
     }
   }
   return capacity > sb_->blob_heap_used ? capacity - sb_->blob_heap_used : 0;
+}
+
+bool HyperArena::blob_align() {
+  const uint64_t rem = sb_->blob_heap_used % kBlobBlockAlignment;
+  if (rem == 0) return true;
+  const std::array<std::byte, kBlobBlockAlignment> zeros{};
+  return blob_append(std::span<const std::byte>(zeros.data(), kBlobBlockAlignment - rem)).has_value();
 }
 
 std::optional<uint64_t> HyperArena::blob_append(std::string_view text) {

@@ -159,10 +159,16 @@ struct Script {
     bool script_mode = false;
 };
 
+/// Deepest expression nesting any configuration allows (spec CQL-02: AST
+/// depth is limited). The parser recurses per level, about 0.9 KB of stack
+/// each in a release build: 128 levels fit a small thread stack, where an
+/// unbounded setting would let a long run of parentheses overflow it.
+inline constexpr uint32_t kMaxAstDepthCeiling = 128;
+
 struct Limits {
     uint32_t max_statement_bytes = 65536;  ///< Per statement
     uint32_t max_tokens          = 100000; ///< Per submission
-    uint32_t max_ast_depth       = 64;     ///< Expression nesting
+    uint32_t max_ast_depth       = 64;     ///< Expression nesting; 0 or above the ceiling: the ceiling
     uint32_t max_statements      = 10000;  ///< Per script
     uint64_t max_rows            = 10000;  ///< Largest SELECT LIMIT; most rows a result lists
     uint64_t max_results         = 1000;   ///< Named results a session retains

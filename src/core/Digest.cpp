@@ -172,6 +172,7 @@ void Sha256::reset() noexcept
 
 void Sha256::update(std::span<const std::byte> data) noexcept
 {
+    if (data.empty()) return;  // an empty span may carry a null pointer
     const auto* p = reinterpret_cast<const uint8_t*>(data.data());
     std::size_t n = data.size();
     total_bytes_ += n;

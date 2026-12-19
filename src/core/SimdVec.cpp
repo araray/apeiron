@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstring>
 #include <string_view>
 
 // x86 intrinsics are usable inside target-attributed clones without any
@@ -49,6 +50,17 @@
 #endif
 
 namespace apeiron::core::simd {
+
+// Vectors may come straight from the arena's blob heap, where a block
+// appended after variable-length text has no alignment. The SIMD loops use
+// unaligned loads; scalar reads go through ld(), which reads the bytes
+// (the same single load on x86) instead of dereferencing a misaligned
+// float*, which is undefined behaviour.
+static inline float ld(const float *p, std::size_t i) noexcept {
+  float v;
+  std::memcpy(&v, reinterpret_cast<const unsigned char *>(p) + i * sizeof(float), sizeof v);
+  return v;
+}
 
 namespace {
 
@@ -95,15 +107,15 @@ float dot_scalar(const float *a, const float *b, std::size_t dim) noexcept {
   const std::size_t limit4 = (dim / 4) * 4;
   std::size_t i = 0;
   for (; i < limit4; i += 4) {
-    sum0 += a[i] * b[i];
-    sum1 += a[i + 1] * b[i + 1];
-    sum2 += a[i + 2] * b[i + 2];
-    sum3 += a[i + 3] * b[i + 3];
+    sum0 += ld(a, i) * ld(b, i);
+    sum1 += ld(a, i + 1) * ld(b, i + 1);
+    sum2 += ld(a, i + 2) * ld(b, i + 2);
+    sum3 += ld(a, i + 3) * ld(b, i + 3);
   }
   float result = (sum0 + sum1) + (sum2 + sum3);
 
   for (; i < dim; ++i) {
-    result += a[i] * b[i];
+    result += ld(a, i) * ld(b, i);
   }
   return result;
 }
@@ -114,10 +126,10 @@ float l2_sq_scalar(const float *a, const float *b, std::size_t dim) noexcept {
   const std::size_t limit4 = (dim / 4) * 4;
   std::size_t i = 0;
   for (; i < limit4; i += 4) {
-    float d0 = a[i] - b[i];
-    float d1 = a[i + 1] - b[i + 1];
-    float d2 = a[i + 2] - b[i + 2];
-    float d3 = a[i + 3] - b[i + 3];
+    float d0 = ld(a, i) - ld(b, i);
+    float d1 = ld(a, i + 1) - ld(b, i + 1);
+    float d2 = ld(a, i + 2) - ld(b, i + 2);
+    float d3 = ld(a, i + 3) - ld(b, i + 3);
     sum0 += d0 * d0;
     sum1 += d1 * d1;
     sum2 += d2 * d2;
@@ -126,7 +138,7 @@ float l2_sq_scalar(const float *a, const float *b, std::size_t dim) noexcept {
   float result = (sum0 + sum1) + (sum2 + sum3);
 
   for (; i < dim; ++i) {
-    float d = a[i] - b[i];
+    float d = ld(a, i) - ld(b, i);
     result += d * d;
   }
   return result;
@@ -135,7 +147,7 @@ float l2_sq_scalar(const float *a, const float *b, std::size_t dim) noexcept {
 float norm_sq_scalar(const float *a, std::size_t dim) noexcept {
   float sum = 0.0f;
   for (std::size_t i = 0; i < dim; ++i) {
-    sum += a[i] * a[i];
+    sum += ld(a, i) * ld(a, i);
   }
   return sum;
 }
@@ -176,7 +188,7 @@ float dot_neon(const float *a, const float *b, std::size_t dim) noexcept {
   float result = vaddvq_f32(sum0);
 
   for (; i < dim; ++i) {
-    result += a[i] * b[i];
+    result += ld(a, i) * ld(b, i);
   }
   return result;
 }
@@ -204,7 +216,7 @@ float l2_sq_neon(const float *a, const float *b, std::size_t dim) noexcept {
   float result = vaddvq_f32(sum0);
 
   for (; i < dim; ++i) {
-    float d = a[i] - b[i];
+    float d = ld(a, i) - ld(b, i);
     result += d * d;
   }
   return result;
@@ -223,7 +235,7 @@ float norm_sq_neon(const float *a, std::size_t dim) noexcept {
   float result = vaddvq_f32(sum);
 
   for (; i < dim; ++i) {
-    result += a[i] * a[i];
+    result += ld(a, i) * ld(a, i);
   }
   return result;
 }
@@ -275,7 +287,7 @@ float dot_avx2(const float *a, const float *b, std::size_t dim) noexcept {
 
   // Scalar tail
   for (; i < dim; ++i) {
-    result += a[i] * b[i];
+    result += ld(a, i) * ld(b, i);
   }
   return result;
 }
@@ -311,7 +323,7 @@ float l2_sq_avx2(const float *a, const float *b, std::size_t dim) noexcept {
   float result = _mm_cvtss_f32(s);
 
   for (; i < dim; ++i) {
-    float d = a[i] - b[i];
+    float d = ld(a, i) - ld(b, i);
     result += d * d;
   }
   return result;
@@ -336,7 +348,7 @@ float norm_sq_avx2(const float *a, std::size_t dim) noexcept {
   float result = _mm_cvtss_f32(s);
 
   for (; i < dim; ++i) {
-    result += a[i] * a[i];
+    result += ld(a, i) * ld(a, i);
   }
   return result;
 }
@@ -382,7 +394,7 @@ float dot_avx512(const float *a, const float *b, std::size_t dim) noexcept {
 
   // Scalar tail
   for (; i < dim; ++i) {
-    result += a[i] * b[i];
+    result += ld(a, i) * ld(b, i);
   }
   return result;
 }
@@ -412,7 +424,7 @@ float l2_sq_avx512(const float *a, const float *b, std::size_t dim) noexcept {
   float result = _mm512_reduce_add_ps(sum0);
 
   for (; i < dim; ++i) {
-    float d = a[i] - b[i];
+    float d = ld(a, i) - ld(b, i);
     result += d * d;
   }
   return result;
@@ -432,7 +444,7 @@ float norm_sq_avx512(const float *a, std::size_t dim) noexcept {
   float result = _mm512_reduce_add_ps(sum);
 
   for (; i < dim; ++i) {
-    result += a[i] * a[i];
+    result += ld(a, i) * ld(a, i);
   }
   return result;
 }

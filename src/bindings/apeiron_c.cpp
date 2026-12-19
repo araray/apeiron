@@ -599,11 +599,10 @@ char* aprn_cql_execute_effects(const char* query,
                     sb.text_offset_table,
                     static_cast<uint32_t>(sb.text_offset_count *
                                           sizeof(apeiron::TextOffsetEntry)));
-                if (!table.empty()) {
-                    const auto* entries =
-                        reinterpret_cast<const apeiron::TextOffsetEntry*>(table.data());
-                    const uint32_t entry_count = sb.text_offset_count;
-                    const auto& last = entries[entry_count - 1];
+                auto entries = apeiron::copy_text_offsets(table, sb.text_offset_count);
+                if (!entries.empty()) {
+                    const auto entry_count = static_cast<uint32_t>(entries.size());
+                    const auto& last = entries.back();
                     const uint64_t text_end = last.offset + last.length;
                     uint64_t text_base;
                     if (text_end <= sb.text_offset_table) {
@@ -631,7 +630,7 @@ char* aprn_cql_execute_effects(const char* query,
                     }
 
                     ctx.get_text =
-                        [arena_raw, entries, entry_count, text_base,
+                        [arena_raw, entries = std::move(entries), entry_count, text_base,
                          entry_for_node](uint32_t node_id) -> std::string {
                         if (node_id >= entry_for_node.size()) return {};
                         auto entry = entry_for_node[node_id];

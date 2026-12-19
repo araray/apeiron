@@ -642,9 +642,14 @@ private:
     }
 
     void enter() {
-        if (++depth_ > limits_.max_ast_depth)
-            fail("LIMIT", "expression nesting deeper than " + std::to_string(limits_.max_ast_depth),
-                 cur().span, {}, "simplify the WHERE clause");
+        const uint32_t cap = limits_.max_ast_depth == 0 || limits_.max_ast_depth > kMaxAstDepthCeiling
+                                 ? kMaxAstDepthCeiling
+                                 : limits_.max_ast_depth;
+        if (++depth_ > cap)
+            fail("LIMIT", "expression nesting deeper than " + std::to_string(cap), cur().span, {},
+                 cap == kMaxAstDepthCeiling ? "simplify the WHERE clause (" + std::to_string(cap) +
+                                                  " levels is the ceiling)"
+                                            : "simplify the WHERE clause or raise query.max_ast_depth");
     }
 
     std::shared_ptr<const Expr> factor() {
