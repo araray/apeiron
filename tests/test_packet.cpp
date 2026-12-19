@@ -515,3 +515,102 @@ TEST_F(PacketArena, RequestsAreCheckedBeforeAnyWork) {
     // A claim may contain the separator.
     EXPECT_EQ(code(R"(PACKET "salt" budget=100 mode=lexical against="a|b")"), "");
 }
+
+TEST_F(PacketArena, ALaterTurnKeepsTheUnchangedBlocksAsAStablePrefix) {
+    query::cql2::Session q(*s_, options());
+    // The same request again: every block is kept, in order, and the whole
+    // packet is a reusable prefix.
+    auto rec = run(q, std::string(kQuestion) + " budget=2000 AS t1; " + kQuestion + " budget=2000 previous=t1");
+    const auto a = rec[0]["result"];
+    const auto b = rec[1]["result"];
+    EXPECT_TRUE(a["turn"].is_null());
+    const auto same = b["turn"];
+    ASSERT_FALSE(same.is_null()) << rec[1].dump();
+    EXPECT_EQ(same["kept"].size(), a["items"].size());
+    EXPECT_TRUE(same["added"].empty() && same["changed"].empty() && same["removed"].empty()) << rec[1].dump();
+    EXPECT_EQ(same["suffix_tokens"].get<uint64_t>(), 0u);
+    EXPECT_EQ(same["reusable_tokens"].get<uint64_t>(), b["budget"]["used"].get<uint64_t>());
+    EXPECT_EQ(same["prefix_tokens"].get<uint64_t>(), b["budget"]["used"].get<uint64_t>());
+    EXPECT_EQ(a["segment"].get<std::string>(), b["segment"].get<std::string>());
+    // A later question with a new facet: what it shares with t1 leads in
+    // t1's order, the rest follows; what it no longer needs is listed.
+    rec = run(q, R"(PACKET "where does the salt go" mode=lexical facets="salt water freeze|rivers carry salt" budget=2000 previous=t1)");
+    const auto c = rec[0]["result"];
+    const auto t = c["turn"];
+    ASSERT_FALSE(t["kept"].empty()) << rec[0].dump();
+    ASSERT_FALSE(t["added"].empty()) << rec[0].dump();
+    std::vector<std::string> before;
+    for (const auto& i : a["items"]) before.push_back(i["passage_id"].get<std::string>());
+    std::size_t at = 0;
+    for (std::size_t i = 0; i < t["kept"].size(); ++i) {
+        EXPECT_EQ(c["items"][i]["passage_id"].get<std::string>(), t["kept"][i].get<std::string>()) << "kept blocks lead";
+        const auto pos = std::find(before.begin(), before.end(), t["kept"][i].get<std::string>());
+        ASSERT_NE(pos, before.end());
+        EXPECT_GE(static_cast<std::size_t>(pos - before.begin()), at) << "in t1's order";
+        at = static_cast<std::size_t>(pos - before.begin());
+    }
+    for (std::size_t i = t["kept"].size(); i < c["items"].size(); ++i) {
+        const auto k = c["items"][i]["passage_id"].get<std::string>();
+        EXPECT_EQ(std::find(before.begin(), before.end(), k), before.end()) << "only new blocks follow";
+    }
+    EXPECT_EQ(t["kept"].size() + t["removed"].size() + t["changed"].size(), before.size());
+    EXPECT_LE(t["reusable_tokens"].get<uint64_t>(), t["prefix_tokens"].get<uint64_t>());
+    EXPECT_GT(t["suffix_tokens"].get<uint64_t>(), 0u);
+    // The same request without previous= selects the same passages.
+    rec = run(q, R"(PACKET "where does the salt go" mode=lexical facets="salt water freeze|rivers carry salt" budget=2000)");
+    std::set<std::string> plain, turned;
+    for (const auto& i : rec[0]["result"]["items"]) plain.insert(i["passage_id"].get<std::string>());
+    for (const auto& i : c["items"]) turned.insert(i["passage_id"].get<std::string>());
+    EXPECT_EQ(plain, turned) << "previous= orders the selection, it does not change it";
+    EXPECT_EQ(rec[0]["result"]["budget"]["used"].get<uint64_t>(), c["budget"]["used"].get<uint64_t>());
+    // Another tokenizer: nothing is reusable, and it says so.
+    rec = run(q, std::string(kQuestion) + " budget=2000 tokenizer=bytes previous=t1");
+    EXPECT_FALSE(rec[0]["result"]["turn"]["same_tokenizer"].get<bool>());
+    EXPECT_EQ(rec[0]["result"]["turn"]["reusable_tokens"].get<uint64_t>(), 0u);
+    EXPECT_NE(rec[0].dump().find("PREVIOUS_TOKENIZER"), std::string::npos);
+    // Another branch: reused by bytes only, warned.
+    rec = run(q, std::string("FORK f FROM base; USE f; ") + kQuestion + " budget=2000 previous=t1");
+    EXPECT_FALSE(rec[2]["result"]["turn"]["same_branch"].get<bool>());
+    EXPECT_NE(rec[2].dump().find("PREVIOUS_SCOPE"), std::string::npos);
+    // previous= names a packet.
+    for (const auto* bad : {"PACKET \"q\" budget=100 previous=nope", "STATS AS st; PACKET \"q\" budget=100 previous=st"}) {
+        const auto r = q.run(bad, true);
+        EXPECT_EQ(r.outcomes.back().status, "ERROR") << bad << ": " << r.outcomes.back().json;
+    }
+}
+
+TEST_F(PacketArena, AChangedBlockLeavesThePrefixAndADroppedOneIsListed) {
+    const std::string ice = key_of(1);
+    query::cql2::Session q(*s_, options());
+    const std::string ask = R"(PACKET "sea ice salt brine fresh lakes freeze" mode=lexical budget=4000)";
+    auto rec = run(q, ask + " AS t1");
+    const auto first = rec[0]["result"];
+    std::vector<std::string> before;
+    for (const auto& i : first["items"]) before.push_back(i["passage_id"].get<std::string>());
+    ASSERT_NE(std::find(before.begin(), before.end(), ice), before.end()) << rec[0].dump();
+    // The ice source changes: its block now says stale, so it is no longer
+    // the bytes t1 carried. It is changed, not kept and not added.
+    std::ofstream(docs_[1].path()) << "Sea ice was edited after ingestion.";
+    rec = run(q, ask + " previous=t1");
+    const auto r = rec[0]["result"];
+    const auto t = r["turn"];
+    ASSERT_EQ(t["changed"].size(), 1u) << rec[0].dump();
+    EXPECT_EQ(t["changed"][0].get<std::string>(), ice);
+    EXPECT_TRUE(t["added"].empty()) << rec[0].dump();
+    EXPECT_TRUE(t["removed"].empty());
+    EXPECT_EQ(t["kept"].size(), before.size() - 1);
+    EXPECT_EQ(r["items"][t["kept"].size()]["passage_id"].get<std::string>(), ice) << "the changed block follows";
+    // What a cache can reuse stops where the segments first differ.
+    const auto sa = first["segment"].get<std::string>(), sb = r["segment"].get<std::string>();
+    std::size_t common = 0;
+    while (common < sa.size() && common < sb.size() && sa[common] == sb[common]) ++common;
+    EXPECT_LE(t["reusable_tokens"].get<uint64_t>() * 3, common + 2) << rec[0].dump();
+    if (before.front() == ice) EXPECT_EQ(t["reusable_tokens"].get<uint64_t>(), 0u);
+    // A narrower question keeps little of t1: the rest is listed as removed.
+    rec = run(q, R"(PACKET "volcanic vents ocean floor" mode=lexical facets="volcanic vents" budget=60 previous=t1)");
+    const auto n = rec[0]["result"]["turn"];
+    ASSERT_FALSE(n["removed"].empty()) << rec[0].dump();
+    EXPECT_EQ(n["kept"].size() + n["changed"].size() + n["removed"].size(), before.size()) << rec[0].dump();
+    for (const auto& k : n["removed"])
+        EXPECT_NE(std::find(before.begin(), before.end(), k.get<std::string>()), before.end());
+}
