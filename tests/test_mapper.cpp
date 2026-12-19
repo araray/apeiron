@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <numeric>
 #include <set>
 #include <unordered_set>
@@ -157,8 +158,8 @@ TEST(MapperLensTest, DensityLens_StarGraph) {
     // Center (node 0): 4 neighbors, none of them connected → density = 0
     EXPECT_FLOAT_EQ(lens(0), 0.0f);
 
-    // Leaf (node 1): 1 neighbor (center) → degree < 2 → density = 0
-    EXPECT_FLOAT_EQ(lens(1), 0.0f);
+    // Leaf (node 1): one neighbor → unmeasurable (spec Part 13)
+    EXPECT_TRUE(std::isnan(lens(1)));
 }
 
 TEST(MapperLensTest, ComponentLens_TwoCliques) {
@@ -720,4 +721,83 @@ TEST(MapperNerve, PointModeClustersOnVectorsAndKeepsUnmeasuredOutOfNoise) {
     EXPECT_EQ(r.nodes[0].members, (std::vector<uint32_t>{0, 1, 2}));
     EXPECT_EQ(r.unmeasured, (std::vector<uint32_t>{4}));
     EXPECT_EQ(r.noise_points, (std::vector<uint32_t>{3, 5})) << "the unmeasured node is not noise";
+}
+
+// Spec Part 13: the cover formula, half-open cells, a constant lens, and
+// unmeasurable lens values.
+TEST(MapperCover, FollowsTheSpecFormulaWithHalfOpenCellsAndAPinnedEnd) {
+    Graph g(5);
+    MapperConfig cfg;
+    cfg.num_intervals = 3;
+    cfg.overlap = 0.5f;
+    cfg.dbscan = {.epsilon = 0.5f, .min_points = 1};
+    // Lens on [0, 4]: w = 4 / (3 - 2 * 0.5) = 2, step 1: [0,2) [1,3) [2,4].
+    const std::vector<float> v{0.0f, 1.0f, 2.0f, 3.0f, 4.0f};
+    const auto r = Mapper(cfg).compute(g, [&](uint32_t n) { return v[n]; });
+    ASSERT_EQ(r.intervals.size(), 3u);
+    EXPECT_FLOAT_EQ(r.intervals[0].first, 0.0f);
+    EXPECT_FLOAT_EQ(r.intervals[0].second, 2.0f);
+    EXPECT_FLOAT_EQ(r.intervals[1].first, 1.0f);
+    EXPECT_FLOAT_EQ(r.intervals[1].second, 3.0f);
+    EXPECT_FLOAT_EQ(r.intervals[2].first, 2.0f);
+    EXPECT_EQ(r.intervals[2].second, 4.0f) << "pinned to b";
+    EXPECT_TRUE(r.in_cell(0, 0.0f));
+    EXPECT_FALSE(r.in_cell(0, 2.0f)) << "right-open";
+    EXPECT_TRUE(r.in_cell(1, 2.0f));
+    EXPECT_TRUE(r.in_cell(2, 4.0f)) << "the last cell is closed";
+    EXPECT_FALSE(r.in_cell(1, 3.0f));
+    EXPECT_FALSE(r.in_cell(0, std::numeric_limits<float>::quiet_NaN()));
+    // Every point lies in a cell; 2 in two cells, 0 and 4 in one each.
+    EXPECT_EQ(r.node_to_reeb[0].size(), 1u);
+    EXPECT_EQ(r.node_to_reeb[2].size(), 2u);
+    EXPECT_EQ(r.node_to_reeb[4].size(), 1u);
+    const auto sum = summarize(r, [](uint32_t) { return true; });
+    EXPECT_EQ(sum.empty_cells, 0u);
+
+    // No overlap: [0, 4/3) [4/3, 8/3) [8/3, 4]; a point at 4/3 is in one cell.
+    cfg.overlap = 0.0f;
+    const auto q = Mapper(cfg).compute(g, [&](uint32_t n) { return v[n]; });
+    for (uint32_t n = 0; n < 5; ++n) EXPECT_EQ(q.node_to_reeb[n].size(), 1u) << n;
+}
+
+TEST(MapperCover, AConstantLensIsOneClosedCellAndUnmeasurableNodesAreExcluded) {
+    Graph g(4);
+    MapperConfig cfg;
+    cfg.num_intervals = 5;
+    cfg.dbscan = {.epsilon = 0.5f, .min_points = 1};
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const std::vector<float> v{7.0f, nan, 7.0f, std::numeric_limits<float>::infinity()};
+    const auto r = Mapper(cfg).compute(g, [&](uint32_t n) { return v[n]; });
+    ASSERT_EQ(r.intervals.size(), 1u);
+    EXPECT_EQ(r.intervals[0], (std::pair<float, float>{7.0f, 7.0f}));
+    EXPECT_EQ(r.lens_excluded, (std::vector<uint32_t>{1, 3}));
+    EXPECT_TRUE(r.node_to_reeb[1].empty());
+    EXPECT_EQ(r.node_to_reeb[0].size(), 1u);
+    const auto sum = summarize(r, [](uint32_t n) { return n != 3; });
+    EXPECT_EQ(sum.lens_excluded, 1u) << "visible exclusions only";
+    EXPECT_EQ(sum.unassigned, 1u);
+    EXPECT_EQ(sum.noise_only, 0u) << "an unmeasurable node is not noise";
+    // Nothing measurable: no cover.
+    const auto none = Mapper(cfg).compute(g, [&](uint32_t) { return nan; });
+    EXPECT_TRUE(none.intervals.empty());
+    EXPECT_EQ(none.lens_excluded.size(), 4u);
+    EXPECT_TRUE(none.nodes.empty());
+}
+
+TEST(MapperLensTest, DensityCountsDistinctNeighborsEitherWayAndEachPairOnce) {
+    Graph g(4);
+    // 0 → 1 and 2 → 0 one way only; 1 – 2 both ways, with a parallel arc;
+    // a loop on 0; 3 → 0 one way.
+    g.add_directed_edge(0, 1, 1.0f, 1.0f, EdgeType::Original);
+    g.add_directed_edge(2, 0, 1.0f, 1.0f, EdgeType::Original);
+    g.add_edge(1, 2, 1.0f, 1.0f, EdgeType::Original);
+    g.add_edge(1, 2, 1.0f, 1.0f, EdgeType::HNSW);
+    g.add_directed_edge(0, 0, 1.0f, 1.0f, EdgeType::Manual);
+    g.add_directed_edge(3, 0, 1.0f, 1.0f, EdgeType::Original);
+    const auto lens = make_density_lens(g);
+    // 0: neighbors {1, 2, 3}; joined pairs: (1,2) → 1 of 3.
+    EXPECT_FLOAT_EQ(lens(0), 1.0f / 3.0f);
+    // 1: neighbors {0, 2}; (0,2) joined (2 → 0) → 1.
+    EXPECT_FLOAT_EQ(lens(1), 1.0f);
+    EXPECT_TRUE(std::isnan(lens(3))) << "one neighbor";
 }

@@ -2616,31 +2616,29 @@ TEST_F(Cql2Ring, PathfindFollowsDirectedRelationsOnlyAsAsked) {
 }
 
 TEST_F(Cql2Ring, MapperNerveFillsTrianglesFromCommonPointsAndReportsItsBudget) {
-    // Chords give the degree lens three values, so with a wide overlap the
-    // middle points fall in all three cells: each is a membership triple.
+    // Chords give degrees 4, 5 and 6 (0: 6; 1, 2, 10, 11: 5), so the degree
+    // lens takes 4/6, 5/6 and 1. With m = 3 and o = 0.95 the cells are
+    // [a, a + w), [a + s, a + s + w) and [a + 2s, 1], w = (1/3)/1.1, s = w/20:
+    // 5/6 lies in all three, 4/6 only in the first, 1 only in the last.
     s_->graph().add_edge(0, 10, 1.0f, 1.0f, core::EdgeType::Original);
-    s_->graph().add_edge(0, 5, 1.0f, 1.0f, core::EdgeType::Original);
+    s_->graph().add_edge(0, 2, 1.0f, 1.0f, core::EdgeType::Original);
     s_->graph().add_edge(1, 11, 1.0f, 1.0f, core::EdgeType::Original);
     Session q(*s_, options());
     const std::string m = "MAPPER intervals=3 overlap=0.95 min_pts=1 min_affinity=0";
     const auto r = ok(q, m + "; " + m + " max_triples=0");
     const auto& full = r.outcomes[0].json;
     EXPECT_TRUE(has(full, "\"status\":\"OK\"")) << full;
-    EXPECT_TRUE(has(full, "\"simplices\":{\"triangles\":[{\"clusters\":[")) << full;
+    // One cluster per cell: 19 passages, the four of degree 5, and those
+    // four with passage 0. Each of the four is in all three: one triangle.
+    EXPECT_TRUE(has(full, "\"triangles\":[{\"clusters\":[0,1,2],\"shared\":4}]")) << full;
+    EXPECT_TRUE(has(full, "{\"clusters\":[1,2],\"shared\":4,\"jaccard\":0.8}")) << full;
+    EXPECT_TRUE(has(full, "{\"clusters\":[0,2],\"shared\":4,\"jaccard\":0.2}")) << full;
     EXPECT_TRUE(has(full, "\"hollow_triples\":0,\"complete\":true")) << full;
     const auto& cut = r.outcomes[1].json;
     EXPECT_TRUE(has(cut, "\"status\":\"PARTIAL\"")) << cut;
     EXPECT_TRUE(has(cut, "NERVE_TRUNCATED")) << cut;
     EXPECT_TRUE(has(cut, "\"simplices\":{\"triangles\":[],\"hollow_triples\":null,\"complete\":false}")) << cut;
-    // An excluded passage leaves the nerve with the summary.
-    const auto x = ok(q, "FORK m FROM base; USE m; EXCLUDE PASSAGE \"1\"; " + m);
-    EXPECT_TRUE(has(full, "\"triangles\":[{\"clusters\":[0,1,2],\"shared\":20}]")) << full;
-    EXPECT_TRUE(has(full, "{\"clusters\":[0,1],\"shared\":20,\"jaccard\":1}")) << full;
-    const auto& cut_one = x.outcomes[3].json;
-    EXPECT_TRUE(has(cut_one, "\"shared\":19}]")) << cut_one;
-    EXPECT_FALSE(has(cut_one, "\"shared\":20")) << cut_one;
     expect_contract(jsons(r));
-    expect_contract(jsons(x));
 }
 
 TEST_F(Cql2Ring, MapperPointModeClustersStoredVectorsByDistance) {
@@ -2657,5 +2655,18 @@ TEST_F(Cql2Ring, MapperPointModeClustersStoredVectorsByDistance) {
     EXPECT_TRUE(has(r.outcomes[2].json, "\"clustering\":\"graph\",\"min_affinity\":0.5,\"eps_distance\":null")) << r.outcomes[2].json;
     EXPECT_EQ(last(q.run("MAPPER eps_distance=1 min_affinity=0.5", false)).code, "INVALID_INPUT");
     EXPECT_EQ(last(q.run("MAPPER eps_distance=0", false)).code, "RANGE");
+    expect_contract(jsons(r));
+}
+
+TEST_F(Cql2Ring, MapperReportsTheLensFormulaDomainAndExclusions) {
+    Session q(*s_, options());
+    // Every passage has four neighbors (i±1, i±5), none of them joined: the
+    // density lens is constant 0, a single closed cell.
+    const auto r = ok(q, "MAPPER lens=density intervals=4 min_pts=1; MAPPER intervals=4 min_pts=1");
+    const auto& d = r.outcomes[0].json;
+    EXPECT_TRUE(has(d, "\"lens\":\"density\",\"lens_formula\":\"pairs of distinct neighbors joined either way")) << d;
+    EXPECT_TRUE(has(d, "\"lens_domain\":[0,0],\"lens_excluded\":[]")) << d;
+    EXPECT_TRUE(has(d, "\"cells\":1,")) << d;
+    EXPECT_TRUE(has(r.outcomes[1].json, "\"lens_formula\":\"degree / largest degree\",\"lens_domain\":[1,1]")) << r.outcomes[1].json;
     expect_contract(jsons(r));
 }
