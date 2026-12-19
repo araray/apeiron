@@ -131,6 +131,17 @@ def semantics(record):
         assert (rep["normalization"] == "unit length") == (r["space"] == "unit_vectors")
         assert rep["excluded_zero_vectors"] == 0 or r["space"] == "unit_vectors"
         assert (rep["landmark_coverage"] is None) or rep["frame"] == "landmarks"
+        sens = r["seed_sensitivity"]
+        if sens is not None:
+            assert rep["frame"] in ("landmarks", "seeded", "stratified")
+            dims = len(sens["max_bottleneck"])
+            for e in sens["seeds"]:
+                assert len(e["bars"]) == len(e["bottleneck"]) == dims
+                assert (e["landmark_coverage"] is None) or rep["frame"] == "landmarks"
+            for d in range(dims):
+                col = [e["bottleneck"][d] for e in sens["seeds"]]
+                want = None if None in col else max(col)
+                assert sens["max_bottleneck"][d] == want
         if rep["distance"] == "angle":
             import math
             assert all(b["death"] is None or b["death"] <= math.pi + 1e-6 for b in r["intervals"])

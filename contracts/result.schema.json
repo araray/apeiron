@@ -535,9 +535,42 @@
         "completed_radius",
         "cutoff_complete",
         "intervals",
-        "report"
+        "report",
+        "seed_sensitivity"
       ],
       "properties": {
+        "seed_sensitivity": {
+          "oneOf": [
+            {"type": "null"},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["seeds", "max_bottleneck"],
+              "properties": {
+                "seeds": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 31,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["seed", "sample", "status", "landmark_coverage", "common_radius", "bars", "bottleneck"],
+                    "properties": {
+                      "seed": {"type": "integer", "minimum": 0},
+                      "sample": {"$ref": "#/$defs/key"},
+                      "status": {"enum": ["OK", "PARTIAL", "DEGRADED"]},
+                      "landmark_coverage": {"type": ["number", "null"], "minimum": 0},
+                      "common_radius": {"type": ["number", "null"], "minimum": 0},
+                      "bars": {"type": "array", "minItems": 1, "maxItems": 2, "items": {"type": "integer", "minimum": 0}},
+                      "bottleneck": {"type": "array", "minItems": 1, "maxItems": 2, "items": {"type": ["number", "null"], "minimum": 0}}
+                    }
+                  }
+                },
+                "max_bottleneck": {"type": "array", "minItems": 1, "maxItems": 2, "items": {"type": ["number", "null"], "minimum": 0}}
+              }
+            }
+          ]
+        },
         "report": {
           "type": "object",
           "additionalProperties": false,

@@ -592,6 +592,7 @@ struct Session::Impl {
             std::optional<double> completed_radius;
             bool cutoff_complete = true;
             uint64_t rows = 0;
+            std::optional<double> landmark_coverage;
         }* barcode = nullptr;
     };
     /// Rows a HOMOLOGY space can use on a branch view (TDA-01): rows with a
@@ -2866,6 +2867,20 @@ std::expected<void, Failure> Session::Impl::exec_homology(Exec& x) {
     }
     if (sample < 2) return std::unexpected(fail("RANGE", "a barcode needs at least 2 sampled rows", std::nullopt, "validate"));
     const std::string mode = text_opt(x, "mode", "exact");
+    // Spec Part 12, "Report maximum nearest-landmark distance and
+    // sensitivity to seed": the same request under the next seeds. Only a
+    // selection the seed makes can be sensitive to it. A replay under
+    // COMPARE (a fixed domain) computes the barcode alone.
+    const uint64_t seeds = x.domain ? 1 : uint_opt(x, "seeds", 1);
+    // Every eligible row taken, or the insertion-order prefix: no seed choice.
+    if (seeds > 1 && (sample >= eligible.size() || (mode != "landmarks" && frame == "prefix")))
+        return std::unexpected(fail("WRONG_MODE",
+                                    "the seed chooses nothing here: seeds= needs a sample= below the " +
+                                        std::to_string(eligible.size()) +
+                                        " eligible rows, drawn as landmarks or in a seeded or stratified frame",
+                                    option(x, "seeds")->span, "validate"));
+    Exec::Barcode own;
+    if (seeds > 1 && !x.barcode) x.barcode = &own;
     std::vector<uint32_t> rows = eligible;
     std::optional<double> landmark_coverage;
     if (frame != "seeded" && mode == "landmarks")
@@ -3137,6 +3152,7 @@ std::expected<void, Failure> Session::Impl::exec_homology(Exec& x) {
         if (std::isfinite(report.completed_radius)) x.barcode->completed_radius = report.completed_radius;
         x.barcode->cutoff_complete = cutoff_complete && report.status != systems::HomologyStatus::H1Refused;
         x.barcode->rows = rows.size();
+        if (landmark_coverage && std::isfinite(*landmark_coverage)) x.barcode->landmark_coverage = *landmark_coverage;
     }
     w.end_array();
     // TDA-01: what was computed, on what, under which limits.
@@ -3164,6 +3180,89 @@ std::expected<void, Failure> Session::Impl::exec_homology(Exec& x) {
     if (landmark_coverage && std::isfinite(*landmark_coverage)) w.value(*landmark_coverage);
     else w.null_value();
     w.end_object();
+    w.key("seed_sensitivity");
+    if (seeds > 1) {
+        const Exec::Barcode main = *x.barcode;
+        if (x.barcode == &own) x.barcode = nullptr;
+        Checked plain = x.c;
+        plain.options.erase("seeds");
+        const uint64_t max_dim = uint_opt(x, "max_dim", 1);
+        std::array<std::optional<double>, 2> worst{0.0, 0.0};
+        std::array<bool, 2> unbounded{false, false};
+        w.begin_object();
+        w.key("seeds");
+        w.begin_array();
+        for (uint64_t k = 1; k < seeds; ++k) {
+            const uint64_t other = seed + k;
+            Checked alt = plain;
+            auto& r = alt.options["seed"];
+            r.type = OptType::UInt;
+            r.uint = other;
+            r.explicit_value = true;
+            Exec y(alt);
+            y.o = &*alt.statement.operation;
+            y.branch = x.branch;
+            y.control = x.control;
+            Exec::Barcode bc;
+            y.barcode = &bc;
+            if (auto hr = exec_homology(y); !hr) {
+                Failure f = hr.error();
+                f.message = "the barcode under seed " + std::to_string(other) + ": " + f.message;
+                return std::unexpected(f);
+            }
+            // Both barcodes through their common completed radius.
+            std::optional<double> common;
+            for (const Exec::Barcode* b : std::array<const Exec::Barcode*, 2>{&main, &bc})
+                if (!b->cutoff_complete && b->completed_radius)
+                    common = common ? std::min(*common, *b->completed_radius) : *b->completed_radius;
+            w.begin_object();
+            w.key("seed"); w.value(other);
+            w.key("sample"); w.value(bc.sample);
+            w.key("status"); w.value(y.status);
+            w.key("landmark_coverage");
+            if (bc.landmark_coverage) w.value(*bc.landmark_coverage); else w.null_value();
+            w.key("common_radius");
+            if (common) w.value(*common); else w.null_value();
+            w.key("bars");
+            w.begin_array();
+            for (std::size_t d = 0; d <= max_dim; ++d) w.value(static_cast<uint64_t>(bc.bars[d].size()));
+            w.end_array();
+            w.key("bottleneck");
+            w.begin_array();
+            for (std::size_t d = 0; d <= max_dim; ++d) {
+                const auto cut = [&](const std::vector<systems::Bar>& b) {
+                    return common ? systems::truncate_bars(b, *common) : b;
+                };
+                const auto dd = systems::bottleneck_distance(cut(main.bars[d]), cut(bc.bars[d]), x.control);
+                if (dd.stopped != core::StopReason::None) return std::unexpected(stop_failure(dd.stopped, "HOMOLOGY"));
+                if (dd.bottleneck) {
+                    w.value(*dd.bottleneck);
+                    if (worst[d]) worst[d] = std::max(*worst[d], *dd.bottleneck);
+                } else {
+                    w.null_value();
+                    unbounded[d] = true;
+                }
+            }
+            w.end_array();
+            w.end_object();
+            if (y.status != "OK") x.warnings.push_back("SEED_RUN: seed " + std::to_string(other) + " is " + y.status);
+        }
+        w.end_array();
+        // null: some seed's barcode has a different number of unbounded bars.
+        w.key("max_bottleneck");
+        w.begin_array();
+        for (std::size_t d = 0; d <= max_dim; ++d) {
+            if (unbounded[d]) w.null_value(); else w.value(*worst[d]);
+        }
+        w.end_array();
+        w.end_object();
+        x.text << "  seed sensitivity over " << seeds << " seeds: max bottleneck";
+        for (std::size_t d = 0; d <= max_dim; ++d)
+            x.text << " H" << d << " " << (unbounded[d] ? std::string("unbounded") : util::json_number(*worst[d]));
+        x.text << "\n";
+    } else {
+        w.null_value();
+    }
     w.end_object();
     x.result = w.take();
     x.out.variant = "homology";

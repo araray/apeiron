@@ -285,7 +285,10 @@ std::vector<StatementSpec> build_registry() {
                    "sampling frame: seeded (default; a seeded draw without replacement), stratified (by source "
                    "family, in proportion) or prefix (the first rows in insertion order: explicitly biased)"),
          num_opt("threshold", 0, HUGE_VAL, "", "largest radius; 0 is the zero grade; omitted: full range"),
-         uint_opt("seed", 0, 18446744073709551615.0, "42", "sampling seed")},
+         uint_opt("seed", 0, 18446744073709551615.0, "42", "sampling seed"),
+         uint_opt("seeds", 1, 32, "",
+                  "seed sensitivity: also run seeds seed+1 .. seed+seeds-1 and report each barcode's bottleneck "
+                  "distance from this one; omitted or 1: none")},
         "A persistence barcode with its completed grade and limits.");
     add("COMMUNITY", "COMMUNITY options [AS name]", "communities", "compute",
         {enum_opt("method", {{"louvain", true, ""}}, "louvain", "partition method"),
