@@ -3,6 +3,7 @@
 #include "apeiron/Apeiron.hpp"
 #include "apeiron/query/Cql2Session.hpp"
 #include "apeiron/systems/Lineage.hpp"
+#include "apeiron/systems/Exposure.hpp"
 #include "apeiron/systems/Packet.hpp"
 #include "apeiron/util/Json.hpp"
 
@@ -613,4 +614,61 @@ TEST_F(PacketArena, AChangedBlockLeavesThePrefixAndADroppedOneIsListed) {
     EXPECT_EQ(n["kept"].size() + n["changed"].size() + n["removed"].size(), before.size()) << rec[0].dump();
     for (const auto& k : n["removed"])
         EXPECT_NE(std::find(before.begin(), before.end(), k.get<std::string>()), before.end());
+}
+
+TEST_F(PacketArena, ALoggedPacketRecordsWhatItShowedAndTheHostRecordsWhatFollowed) {
+    const auto log_path = systems::ExposureLog::path_for(arena_file_.path());
+    std::filesystem::remove(log_path);
+    // Without a log, nothing is recorded.
+    {
+        query::cql2::Session q(*s_, options());
+        const auto rec = run(q, std::string(kQuestion) + " budget=2000");
+        EXPECT_TRUE(rec[0]["result"]["exposure"].is_null());
+        EXPECT_FALSE(std::filesystem::exists(log_path));
+    }
+    auto o = options();
+    o.exposure_log = arena_file_.path();
+    query::cql2::Session q(*s_, o);
+    const auto rec = run(q, std::string(kQuestion) + R"( budget=2000 task="t-7")");
+    const auto r = rec[0]["result"];
+    const auto id = r["exposure"].get<std::string>();
+    EXPECT_TRUE(id.starts_with("exposure:")) << rec[0].dump();
+    auto log = systems::ExposureLog::load(arena_file_.path());
+    ASSERT_TRUE(log.has_value()) << log.error();
+    ASSERT_EQ(log->shown().size(), 1u);
+    const auto& s = log->shown()[0];
+    EXPECT_EQ(s.id, id);
+    EXPECT_EQ(s.task, "t-7");
+    EXPECT_EQ(s.replay, r["replay"].get<std::string>());
+    EXPECT_EQ(s.fingerprint, r["fingerprint"].get<std::string>());
+    EXPECT_EQ(s.operation, rec[0]["operation_id"].get<std::string>());
+    ASSERT_EQ(s.items.size(), r["items"].size());
+    for (std::size_t i = 0; i < s.items.size(); ++i) {
+        EXPECT_EQ(s.items[i].passage, r["items"][i]["passage_id"].get<std::string>()) << "in the order shown";
+        EXPECT_EQ(s.items[i].position, i);
+        EXPECT_EQ(s.items[i].role, r["items"][i]["role"].get<std::string>());
+    }
+    ASSERT_EQ(s.skipped.size(), r["omissions"].size()) << "the alternatives not shown";
+    // Each showing is its own record.
+    const auto rec2 = run(q, std::string(kQuestion) + R"( budget=2000 task="t-7")");
+    EXPECT_NE(rec2[0]["result"]["exposure"].get<std::string>(), id);
+    // The host records an outcome through the CLI, and forgets the task.
+    const auto& [code, out] = test::run_aprn("exposure " + arena_file_.string() + " record " + id +
+                                             " --action used --result pass --passage " + s.items[0].passage +
+                                             " --task-version v3");
+    if (code == -1) GTEST_SKIP() << "no aprn binary";
+    EXPECT_EQ(code, 0) << out;
+    const auto& [bad, why] = test::run_aprn("exposure " + arena_file_.string() + " record " + id +
+                                            " --action used --result pass --passage passage:" + std::string(64, '0'));
+    EXPECT_EQ(bad, 1) << "a passage the showing never had";
+    const auto& [rc, report] = test::run_aprn("exposure " + arena_file_.string() + " report --json");
+    EXPECT_EQ(rc, 0);
+    const auto rep = confy::Value::parse(report);
+    EXPECT_EQ(rep["showings"].get<uint64_t>(), 2u);
+    EXPECT_EQ(rep["outcomes"].get<uint64_t>(), 1u);
+    const auto& [fc, forgot] = test::run_aprn("exposure " + arena_file_.string() + " forget --task t-7");
+    EXPECT_EQ(fc, 0) << forgot;
+    log = systems::ExposureLog::load(arena_file_.path());
+    EXPECT_TRUE(log->shown().empty() && log->outcomes().empty());
+    std::filesystem::remove(log_path);
 }
