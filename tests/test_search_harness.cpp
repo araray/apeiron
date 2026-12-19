@@ -274,15 +274,15 @@ TEST_F(SearchHarnessTest, OperatingPointIsTheSmallestWidthReachingTheTarget)
         EXPECT_LE(p.p50_latency_us, p.p95_latency_us);
         EXPECT_LE(p.p95_latency_us, p.p99_latency_us);
         EXPECT_LE(p.below_090, report.queries);
-        if (p.min_recall >= 0.90) EXPECT_EQ(p.below_090, 0u);
-        if (p.min_recall < 0.90) EXPECT_GT(p.below_090, 0u);  // some query fell below
+        if (p.min_recall >= 0.90) { EXPECT_EQ(p.below_090, 0u); }
+        if (p.min_recall < 0.90) { EXPECT_GT(p.below_090, 0u); }  // some query fell below
     }
 
     const auto op = choose_operating_point(report, 1.0);
     ASSERT_TRUE(op.found);  // the full beam is exact
     EXPECT_DOUBLE_EQ(op.recall, 1.0);
     for (const auto& p : report.curve) {
-        if (p.ef < op.ef) EXPECT_LT(p.recall, 1.0) << "a smaller width already qualified";
+        if (p.ef < op.ef) { EXPECT_LT(p.recall, 1.0) << "a smaller width already qualified"; }
     }
 
     const auto low = report.curve[1];  // ef 1

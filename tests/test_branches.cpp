@@ -327,7 +327,7 @@ TEST_F(RingBranches, APPLYAcceptedAppliesOnlyNavigationGrants) {
     ApplyOptions o;
     o.max = 10;
     auto a = x.apply_accepted(*store, o);
-    if (a.has_value()) EXPECT_TRUE(a->accepted.empty());
+    if (a.has_value()) { EXPECT_TRUE(a->accepted.empty()); }
 }
 
 // ---- Undo, redo, fork ---------------------------------------------------------------------

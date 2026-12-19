@@ -420,7 +420,7 @@ TEST_F(DeletedHitsSessionTest, TheV2AbiLeavesTheDeletedRowOut) {
     aprn_v2_session* session = nullptr;
     aprn_v2_result* error = nullptr;
     ASSERT_EQ(aprn_v2_open(bytes(path), &o, &session, &error), 0);
-    for (const std::string cql : {"NEAREST " + std::to_string(neighbour_) + " k=8",
+    for (const std::string& cql : {"NEAREST " + std::to_string(neighbour_) + " k=8",
                                   std::string("SEARCH \"sentence number 0\" k=4 mode=lexical")}) {
         aprn_v2_result* r = nullptr;
         EXPECT_EQ(aprn_v2_execute(session, bytes(cql), nullptr, &r), 0) << cql;
@@ -449,7 +449,7 @@ TEST_F(DeletedHitsSessionTest, Cql1NearestAndSearchLeaveTheDeletedRowOut) {
     std::string words = text0_.substr(0, 40);
     for (auto& c : words)
         if (c == '"' || c == '\\') c = ' ';
-    for (const std::string st : {"NEAREST " + std::to_string(*origin) + " k=8", "SEARCH \"" + words + "\" k=4"}) {
+    for (const std::string& st : {"NEAREST " + std::to_string(*origin) + " k=8", "SEARCH \"" + words + "\" k=4"}) {
         const auto r = exec.run(st);
         ASSERT_TRUE(r.success) << st << ": " << r.message;
         const auto* rows = std::get_if<std::vector<query::NodeRow>>(&r.data);

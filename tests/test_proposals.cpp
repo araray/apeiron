@@ -1107,7 +1107,7 @@ TEST_F(ProposalTest, RankMakesAnAcceptanceARankingFeatureAndAssertShowsItInRelat
         for (const auto& k : witnesses()) EXPECT_NE(edges.find(k), std::string::npos) << k;
     }
     std::tie(rc, out) = apeiron::test::run_aprn(rel);
-    if (rc != -1) EXPECT_NE(out.find("\"reviewed_assertions\":[]"), std::string::npos) << out;  // rank does not assert
+    if (rc != -1) { EXPECT_NE(out.find("\"reviewed_assertions\":[]"), std::string::npos) << out; }  // rank does not assert
 }
 
 // Operational signal aprn_proposal_decisions_total: one count per decision

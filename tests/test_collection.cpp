@@ -66,13 +66,6 @@ std::vector<std::byte> image(const std::string& label, const std::string& text =
     return img.value_or(std::vector<std::byte>{});
 }
 
-std::vector<std::byte> slurp(const fs::path& p) {
-    std::ifstream in(p, std::ios::binary);
-    std::vector<char> raw((std::istreambuf_iterator<char>(in)), {});
-    const auto b = std::as_bytes(std::span(raw));
-    return {b.begin(), b.end()};
-}
-
 void flip_first_byte(const fs::path& p) {
     std::fstream io(p, std::ios::binary | std::ios::in | std::ios::out);
     const char c = static_cast<char>(io.get());

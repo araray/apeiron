@@ -101,7 +101,7 @@ TEST(SimdVec, DotProduct_OrthogonalVectors) {
 
 TEST(SimdVec, DotProduct_SmallDimensions) {
     // Test with dim=1, 2, 3, 5, 7 (non-SIMD-aligned sizes)
-    for (std::size_t dim : {1, 2, 3, 5, 7}) {
+    for (const std::size_t dim : std::initializer_list<std::size_t>{1, 2, 3, 5, 7}) {
         auto a = random_vec(dim, 100 + dim);
         auto b = random_vec(dim, 200 + dim);
         float expected = naive_dot(a.data(), b.data(), dim);
@@ -121,7 +121,7 @@ TEST(SimdVec, DotProduct_LargeDimension_1536) {
 
 TEST(SimdVec, DotProduct_NonAlignedDimensions) {
     // Test dims that are not multiples of 8 (AVX2) or 4 (NEON)
-    for (std::size_t dim : {9, 15, 17, 31, 33, 63, 65, 127, 129}) {
+    for (const std::size_t dim : std::initializer_list<std::size_t>{9, 15, 17, 31, 33, 63, 65, 127, 129}) {
         auto a = random_vec(dim, dim * 7);
         auto b = random_vec(dim, dim * 13);
         float expected = naive_dot(a.data(), b.data(), dim);
@@ -169,7 +169,7 @@ TEST(SimdVec, L2Sq_MatchesNaive_1536) {
 }
 
 TEST(SimdVec, L2Sq_SmallDimensions) {
-    for (std::size_t dim : {1, 2, 3, 5, 7, 11}) {
+    for (const std::size_t dim : std::initializer_list<std::size_t>{1, 2, 3, 5, 7, 11}) {
         auto a = random_vec(dim, 300 + dim);
         auto b = random_vec(dim, 400 + dim);
         float expected = naive_l2_sq(a.data(), b.data(), dim);
@@ -358,7 +358,7 @@ TEST(SimdVec, ForcedScalar_MatchesNaive) {
     ASSERT_TRUE(detail::force_backend_for_tests("scalar"));
     EXPECT_STREQ(active_backend(), "scalar");
 
-    for (std::size_t dim : {1, 2, 3, 5, 7, 8, 9, 15, 16, 17, 31, 33, 63, 65,
+    for (const std::size_t dim : std::initializer_list<std::size_t>{1, 2, 3, 5, 7, 8, 9, 15, 16, 17, 31, 33, 63, 65,
                             127, 128, 129, 1536}) {
         auto a = random_vec(dim, 900 + dim);
         auto b = random_vec(dim, 910 + dim);
@@ -395,7 +395,7 @@ void expect_clone_matches_scalar(const char* clone) {
     BackendGuard guard;
 
     // Dims include non-multiples of 8/16 to exercise every tail shape.
-    for (std::size_t dim : {1, 2, 3, 5, 7, 8, 9, 15, 16, 17, 31, 33, 63,
+    for (const std::size_t dim : std::initializer_list<std::size_t>{1, 2, 3, 5, 7, 8, 9, 15, 16, 17, 31, 33, 63,
                             64, 65, 127, 128, 129, 1536}) {
         auto a = random_vec(dim, 950 + dim);
         auto b = random_vec(dim, 960 + dim);

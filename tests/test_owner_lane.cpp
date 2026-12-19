@@ -492,7 +492,7 @@ TEST_F(OwnerLaneIpcTest, CancellationsJoinTheRaceAndEveryRequestHasOneOutcome)
                     ASSERT_TRUE(v.client.send_cancel(id));
                     ++cancels_sent;
                 }
-                if (i % 5 == 0) ASSERT_TRUE(v.client.send_heartbeat());
+                if (i % 5 == 0) { ASSERT_TRUE(v.client.send_heartbeat()); }
                 v.poll(1);
             }
             ASSERT_TRUE(wait_until([&] {

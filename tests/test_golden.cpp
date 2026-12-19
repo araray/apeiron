@@ -263,7 +263,7 @@ TEST(Golden, TheFieldNotesRequestsGiveTheExpectedRecords) {
     for (std::size_t i = 0; i < got.size(); ++i) EXPECT_EQ(got[i], want[i]) << "request " << i + 1;
     // The run itself is a valid stream of records.
     std::string why;
-    if (const auto ok = contract_check(run->raw, why)) EXPECT_TRUE(*ok) << why;
+    if (const auto ok = contract_check(run->raw, why)) { EXPECT_TRUE(*ok) << why; }
     // The capabilities name every variant the session produced.
     {
         const Cwd here(kRoot);
@@ -311,7 +311,7 @@ TEST(Golden, EveryExportedVariantHasAValidSchemaFixture) {
     }
     EXPECT_TRUE(files.empty()) << "a fixture without a variant: " << *files.begin();
     std::string why;
-    if (const auto ok = contract_check(records, why)) EXPECT_TRUE(*ok) << why;
+    if (const auto ok = contract_check(records, why)) { EXPECT_TRUE(*ok) << why; }
 }
 
 // STR-02: each row of a MAPPER sweep is the cover MAPPER computes with that
@@ -347,5 +347,5 @@ TEST(GoldenSweep, EachRowIsTheCoverOfItsSetting) {
     EXPECT_TRUE(differs);
     std::string why;
     const auto verdict = contract_check(run->raw, why);
-    if (verdict) EXPECT_TRUE(*verdict) << why;
+    if (verdict) { EXPECT_TRUE(*verdict) << why; }
 }

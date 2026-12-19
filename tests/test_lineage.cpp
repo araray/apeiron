@@ -177,7 +177,7 @@ TEST(Digest, HardwareAndPortableBlockFunctionsAgree)
         has_ssse3 = line.find(" ssse3") != std::string::npos;
         break;
     }
-    if (has_sha && has_sse41 && has_ssse3) EXPECT_TRUE(core::Sha256::hardware_accelerated());
+    if (has_sha && has_sse41 && has_ssse3) { EXPECT_TRUE(core::Sha256::hardware_accelerated()); }
 #endif
 }
 

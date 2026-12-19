@@ -208,6 +208,6 @@ TEST(Trace, TheCliWritesSpansWithoutTextOrPaths) {
     for (const char* stage : {"\"ingest\"", "\"extraction\"", "\"embedding\"", "\"graph_build\"", "\"validation\"",
                               "\"statement\"", "\"index_search\"", "\"formatting\""})
         EXPECT_NE(all.find("\"stage\":" + std::string(stage)), std::string::npos) << stage;
-    for (const std::string leak : {std::string("estuary"), std::string("Gulls"), arena.string(), text.string()})
+    for (const std::string& leak : {std::string("estuary"), std::string("Gulls"), arena.string(), text.string()})
         EXPECT_EQ(all.find(leak), std::string::npos) << leak;
 }

@@ -34,10 +34,28 @@ const core::HalfEdge* relation(const core::Graph& g, uint32_t u, uint32_t v, cor
     return nullptr;
 }
 
+// An entity's row in this graph. The links below take entities; the
+// graph is read by row, and the two need not be equal.
+std::optional<uint32_t> node_of(const core::Graph& g, EntityId e) {
+    for (uint32_t n = 0; n < g.num_nodes(); ++n)
+        if (g.node_entity(n) == e) return n;
+    return std::nullopt;
+}
+
+const core::HalfEdge* relation(const core::Graph& g, EntityId a, EntityId b, core::EdgeType t) {
+    const auto u = node_of(g, a), v = node_of(g, b);
+    return u && v ? relation(g, *u, *v, t) : nullptr;
+}
+
 const core::HalfEdge* visible(const core::Graph& g, uint32_t u, uint32_t v) {
     for (const auto& e : g.neighbors(u))
         if (e.target == v) return &e;
     return nullptr;
+}
+
+const core::HalfEdge* visible(const core::Graph& g, EntityId a, EntityId b) {
+    const auto u = node_of(g, a), v = node_of(g, b);
+    return u && v ? visible(g, *u, *v) : nullptr;
 }
 
 void remove_companions(const std::filesystem::path& arena) {
@@ -96,7 +114,7 @@ protected:
         const auto& g = *s.committed_graph();
         for (uint32_t u = 0; u < g.num_nodes(); ++u)
             for (const auto& e : g.neighbors(u))
-                if (e.type == core::EdgeType::HNSW && e.target > u) return {u, e.target};
+                if (e.type == core::EdgeType::HNSW && e.target > u) return {g.node_entity(u), g.node_entity(e.target)};
         return {0, 0};
     }
 
@@ -105,7 +123,7 @@ protected:
         const auto& g = *s.committed_graph();
         for (uint32_t u = 0; u < g.num_nodes(); ++u)
             for (uint32_t v = u + 1; v < g.num_nodes(); ++v)
-                if (!visible(g, u, v) && !visible(g, v, u)) return {u, v};
+                if (!visible(g, u, v) && !visible(g, v, u)) return {g.node_entity(u), g.node_entity(v)};
         return {0, 0};
     }
 };

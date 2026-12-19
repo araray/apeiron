@@ -99,7 +99,7 @@ TEST(RegressionCatalog, EveryFixtureIsThereInOrderWithItsContracts) {
     ASSERT_EQ(fixtures.size(), 22u);
     for (std::size_t i = 0; i < fixtures.size(); ++i) {
         const auto& f = fixtures[i];
-        char id[4];
+        char id[24];
         std::snprintf(id, sizeof id, "T%02zu", i + 1);
         EXPECT_EQ(f.at("id").get<std::string>(), id);
         EXPECT_FALSE(f.at("assertion").get<std::string>().empty()) << id;
@@ -111,8 +111,9 @@ TEST(RegressionCatalog, EveryFixtureIsThereInOrderWithItsContracts) {
             EXPECT_TRUE(tested || gap) << id << ": \"" << cl.at("clause").get<std::string>()
                                        << "\" names no test and states no gap";
             // A limit qualifies covered clauses; an uncovered one is a gap.
-            if (cl.contains("limit") && cl.at("limit").is_string())
+            if (cl.contains("limit") && cl.at("limit").is_string()) {
                 EXPECT_TRUE(tested && !gap) << id << ": a limit belongs to a covered clause";
+            }
         }
     }
 }
@@ -144,8 +145,9 @@ TEST(RegressionCatalog, TheReferencePagePrintsTheCatalog) {
             EXPECT_NE(page.find(cl.at("clause").get<std::string>()), std::string::npos) << id;
             for (const auto& t : cl.at("tests")) EXPECT_NE(page.find(t.get<std::string>()), std::string::npos) << id;
             for (const char* note : {"gap", "limit"})
-                if (cl.contains(note) && cl.at(note).is_string())
+                if (cl.contains(note) && cl.at(note).is_string()) {
                     EXPECT_NE(page.find(cl.at(note).get<std::string>()), std::string::npos) << id;
+                }
         }
     }
 }

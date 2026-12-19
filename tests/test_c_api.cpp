@@ -80,7 +80,7 @@ TEST(CApi, Version) {
 
 TEST(CApi, LastErrorInitiallyNull) {
     // After a fresh call sequence, no error should be set
-    const char* err = aprn_last_error();
+    (void)aprn_last_error();
     // May or may not be null depending on previous tests, but calling
     // a valid function should clear it
     TempFile tf(".aprn");

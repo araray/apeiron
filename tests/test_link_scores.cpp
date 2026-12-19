@@ -704,7 +704,7 @@ TEST(LinkScores, HubHeavyGraphsGiveTheSameResultAndCutForAnyWorkerCount) {
             c.max_work = max_work;
             c.threads = 1;
             const auto one = score_links(g, c);
-            if (max_work != kUnlimitedWork) EXPECT_EQ(one.status, PredictStatus::Partial);
+            if (max_work != kUnlimitedWork) { EXPECT_EQ(one.status, PredictStatus::Partial); }
             for (const uint32_t t : {2u, 4u, 8u}) {
                 c.threads = t;
                 const auto many = score_links(g, c);

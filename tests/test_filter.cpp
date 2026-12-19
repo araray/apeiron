@@ -157,7 +157,7 @@ TEST_F(FilterArena, AFilterLeavesRejectedRowsOutOfEveryChannel) {
         ASSERT_EQ(env["result"]["kind"], "hits") << env.dump();
         const auto got = rows(env);
         for (const auto& k : got) EXPECT_TRUE(keys({0, 1}).count(k)) << mode << " " << k;
-        if (mode != "lexical") EXPECT_EQ(got, keys({0, 1})) << mode;
+        if (mode != "lexical") { EXPECT_EQ(got, keys({0, 1})) << mode; }
         bool warned = false;
         for (const auto& w : env["warnings"]) warned |= w.get<std::string>().rfind("FILTERED: 2 row(s) pass filter study", 0) == 0;
         EXPECT_TRUE(warned) << env.dump();

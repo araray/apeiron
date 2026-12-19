@@ -92,7 +92,7 @@ TEST(ShadowMetrics, TasksParseClosedAndChecked) {
     t = shadow::parse_task(R"({"id":"t","question":"q","relevant":[")" + P1 + R"("]})");
     ASSERT_TRUE(t.has_value());
     EXPECT_EQ(t->relevant.at(P1), 1);
-    for (const std::string bad :
+    for (const std::string& bad :
          {std::string("not json"), std::string("[]"), std::string(R"({"question":"q"})"),
           std::string(R"({"id":" ","question":"q"})"), std::string(R"({"id":"t","question":"q","extra":1})"),
           std::string(R"({"schema":"aprn.task/2","id":"t","question":"q"})"),

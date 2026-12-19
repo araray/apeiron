@@ -165,8 +165,8 @@ TEST(GraphTest, DegreeEmpty) {
 
 TEST(GraphTest, NeighborsOutOfRangeThrows) {
     Graph g(3);
-    EXPECT_THROW(g.neighbors(5), std::out_of_range);
-    EXPECT_THROW(g.neighbors_mut(5), std::out_of_range);
+    EXPECT_THROW((void)g.neighbors(5), std::out_of_range);
+    EXPECT_THROW((void)g.neighbors_mut(5), std::out_of_range);
 }
 
 // ---- Bulk iteration ---------------------------------------------------------
@@ -294,8 +294,8 @@ TEST(GraphTest, CommonNeighbors_MatchesBruteForce) {
         }
 
         for (int q = 0; q < 30; ++q) {
-            const uint32_t u = rng() % kN;
-            const uint32_t v = rng() % kN;
+            const auto u = static_cast<uint32_t>(rng() % kN);
+            const auto v = static_cast<uint32_t>(rng() % kN);
 
             auto cn = g.common_neighbors(u, v);
 

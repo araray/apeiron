@@ -36,13 +36,13 @@ namespace {
 constexpr uint64_t kNone = std::numeric_limits<uint64_t>::max();
 
 void put16(std::vector<uint8_t>& b, std::size_t at, uint16_t v) {
-    for (int i = 0; i < 2; ++i) b[at + i] = static_cast<uint8_t>(v >> (8 * i));
+    for (std::size_t i = 0; i < 2; ++i) b[at + i] = static_cast<uint8_t>(v >> (8 * i));
 }
 void put32(std::vector<uint8_t>& b, std::size_t at, uint32_t v) {
-    for (int i = 0; i < 4; ++i) b[at + i] = static_cast<uint8_t>(v >> (8 * i));
+    for (std::size_t i = 0; i < 4; ++i) b[at + i] = static_cast<uint8_t>(v >> (8 * i));
 }
 void put64(std::vector<uint8_t>& b, std::size_t at, uint64_t v) {
-    for (int i = 0; i < 8; ++i) b[at + i] = static_cast<uint8_t>(v >> (8 * i));
+    for (std::size_t i = 0; i < 8; ++i) b[at + i] = static_cast<uint8_t>(v >> (8 * i));
 }
 void append64(std::vector<uint8_t>& b, uint64_t v) {
     b.resize(b.size() + 8);
@@ -70,8 +70,8 @@ struct Section {
     uint32_t stride = 0;
     uint32_t alignment = 64;
     // Overrides for broken fixtures.
-    std::optional<uint64_t> offset;
-    std::optional<uint64_t> raw;
+    std::optional<uint64_t> offset{};
+    std::optional<uint64_t> raw{};
     uint64_t entry_tail = 0;  // bytes 88-95
 };
 

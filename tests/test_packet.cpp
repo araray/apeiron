@@ -251,8 +251,9 @@ TEST(PacketSelection, NeverAboveTheCapAndDeterministic) {
         for (std::size_t i = 0; i < n; ++i) {
             std::vector<uint32_t> ranks(facets);
             for (auto& r : ranks) r = rng() % 3 ? 0 : 1 + rng() % 8;
-            auto x = cand("k" + std::to_string(i), 1 + rng() % 200, ranks, rng() % 2 ? 1 + rng() % 10 : 0,
-                          rng() % 4 ? 0 : 1 + rng() % 6);
+            auto x = cand("k" + std::to_string(i), 1 + rng() % 200, ranks,
+                          static_cast<uint32_t>(rng() % 2 ? 1 + rng() % 10 : 0),
+                          static_cast<uint32_t>(rng() % 4 ? 0 : 1 + rng() % 6));
             if (rng() % 4 == 0) x.family = "fam:shared";
             if (rng() % 6 == 0 && i > 0) x.text_digest = c[rng() % i].text_digest;
             x.stale = rng() % 7 == 0;
@@ -260,7 +261,7 @@ TEST(PacketSelection, NeverAboveTheCapAndDeterministic) {
         }
         PacketRequest rq;
         rq.facets = facets;
-        rq.depth = 1 + rng() % 6;
+        rq.depth = static_cast<uint32_t>(1 + rng() % 6);
         rq.against = rng() % 2;
         rq.evidence = 1 + rng() % 600;
         const auto s = select_packet(c, rq);
@@ -274,7 +275,7 @@ TEST(PacketSelection, NeverAboveTheCapAndDeterministic) {
         EXPECT_EQ(seen.size(), c.size()) << "every candidate is picked or omitted";
         EXPECT_EQ(sum, s.used);
         EXPECT_LE(s.used, rq.evidence) << "round " << round;
-        if (s.larger_budget) EXPECT_GT(*s.larger_budget, rq.evidence);
+        if (s.larger_budget) { EXPECT_GT(*s.larger_budget, rq.evidence); }
         const auto again = select_packet(c, rq);
         EXPECT_EQ(keys(c, again), keys(c, s));
     }
@@ -415,7 +416,7 @@ TEST_F(PacketArena, AForgottenSourceNeverReachesAScopedPacket) {
 
 TEST_F(PacketArena, NoBudgetEverOverrunsItsCap) {
     query::cql2::Session q(*s_, options());
-    for (uint64_t budget : {1, 20, 64, 70, 90, 130, 200, 333, 600, 2000}) {
+    for (const uint64_t budget : std::initializer_list<uint64_t>{1, 20, 64, 70, 90, 130, 200, 333, 600, 2000}) {
         for (const char* tok : {"bytes", "estimate"}) {
             const auto rec = run(q, std::string(kQuestion) + " budget=" + std::to_string(budget + 40) +
                                         " reserve=40 tokenizer=" + tok + R"( against="the ocean is fresh water")");
@@ -456,7 +457,7 @@ TEST_F(PacketArena, AChangedOrMissingSourceIsMarkedStale) {
     for (const auto& w : rec[0]["warnings"]) warned |= w.get<std::string>().starts_with("STALE_SOURCE: 2 ");
     EXPECT_TRUE(warned) << rec[0].dump();
     for (const auto& [k, i] : by)
-        if (k != ice && k != lakes) EXPECT_EQ(i["source_check"], "matches") << k;
+        if (k != ice && k != lakes) { EXPECT_EQ(i["source_check"], "matches") << k; }
     // Without the checks the recorded digests are trusted.
     rec = run(q, std::string(ask) + " sources=skip");
     for (const auto& i : rec[0]["result"]["items"]) {
@@ -606,7 +607,7 @@ TEST_F(PacketArena, AChangedBlockLeavesThePrefixAndADroppedOneIsListed) {
     std::size_t common = 0;
     while (common < sa.size() && common < sb.size() && sa[common] == sb[common]) ++common;
     EXPECT_LE(t["reusable_tokens"].get<uint64_t>() * 3, common + 2) << rec[0].dump();
-    if (before.front() == ice) EXPECT_EQ(t["reusable_tokens"].get<uint64_t>(), 0u);
+    if (before.front() == ice) { EXPECT_EQ(t["reusable_tokens"].get<uint64_t>(), 0u); }
     // A narrower question keeps little of t1: the rest is listed as removed.
     rec = run(q, R"(PACKET "volcanic vents ocean floor" mode=lexical facets="volcanic vents" budget=60 previous=t1)");
     const auto n = rec[0]["result"]["turn"];
@@ -685,7 +686,7 @@ TEST_F(PacketArena, EachRequestedTokenizerReportsItsCostAndThePacketItWouldChoos
         return out;
     };
     bool differed = false, unfit = false;
-    for (uint64_t budget : {20, 64, 90, 130, 200, 333, 600, 2000}) {
+    for (const uint64_t budget : std::initializer_list<uint64_t>{20, 64, 90, 130, 200, 333, 600, 2000}) {
         const std::string head = std::string(kQuestion) + " budget=" + std::to_string(budget);
         const auto rec = run(q, head + R"( tokenizer=estimate tokenizers="estimate,bytes")");
         const auto& r = rec[0]["result"];

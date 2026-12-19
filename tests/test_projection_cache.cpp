@@ -1117,15 +1117,15 @@ TEST_F(NamedProjectionTest, EveryArcKnowsBothInputRanks) {
         for (const bool reload : {false, true}) {
             auto s = reload ? named(name) : named(name, r);
             ASSERT_TRUE(s.has_value());
-            if (reload) EXPECT_EQ(s->probe_projection(), "hit") << name;
+            if (reload) { EXPECT_EQ(s->probe_projection(), "hit") << name; }
             const auto& g = s->graph();
             for (uint32_t u = 0; u < g.num_nodes(); ++u)
                 for (const auto& e : g.neighbors(u)) {
                     const auto got = s->arc_ranks(u, e.target);
                     ASSERT_TRUE(got.has_value()) << name << " " << u << "->" << e.target;
                     EXPECT_EQ(*got, expected(u, e.target)) << name << " " << u << "->" << e.target;
-                    if (r == R::Mutual) EXPECT_TRUE(got->first > 0 && got->second > 0);
-                    if (r == R::Directed) EXPECT_GT(got->first, 0u);
+                    if (r == R::Mutual) { EXPECT_TRUE(got->first > 0 && got->second > 0); }
+                    if (r == R::Directed) { EXPECT_GT(got->first, 0u); }
                     if (r == R::Union && !reload) (got->first && got->second ? both : one_sided) += 1;
                 }
             EXPECT_FALSE(s->arc_ranks(0, 0).has_value());
@@ -1265,7 +1265,7 @@ protected:
         // Tombstones: 8 of the cluster's 10 rows (the index skips them).
         // The two survivors' nearest are then the zero vectors, which are
         // excluded: their first requests fall short and must be widened.
-        for (int i = 38; i < 46; ++i) ASSERT_TRUE(arena.entities().destroy(ids_[i]));
+        for (std::size_t i = 38; i < 46; ++i) ASSERT_TRUE(arena.entities().destroy(ids_[i]));
         arena.flush();
     }
     void TearDown() override {
@@ -1298,7 +1298,7 @@ TEST_F(GeometricLayerTest, RowsAreFilledTiedByPassageAndAccounted) {
     ASSERT_EQ(live.size(), 39u) << "47 rows, 8 destroyed";
     std::map<EntityId, uint32_t> node;
     for (uint32_t i = 0; i < live.size(); ++i) node[live[i]] = i;
-    const auto at = [&](int row) { return node.at(ids_[row]); };
+    const auto at = [&](std::size_t row) { return node.at(ids_[row]); };
     const std::set<uint32_t> zero{at(33), at(34), at(35), at(36)};
 
     // Independently: each row's choices, and what it met.

@@ -445,10 +445,10 @@ TEST(DBSCANPointTest, TwoCloseClusters2D) {
     EXPECT_EQ(result.num_clusters, 2u);
 
     // First 4 points in one cluster, last 4 in another
-    for (int i = 0; i < 4; ++i) {
+    for (std::size_t i = 0; i < 4; ++i) {
         EXPECT_EQ(result.labels[i], result.labels[0]);
     }
-    for (int i = 4; i < 8; ++i) {
+    for (std::size_t i = 4; i < 8; ++i) {
         EXPECT_EQ(result.labels[i], result.labels[4]);
     }
     EXPECT_NE(result.labels[0], result.labels[4]);

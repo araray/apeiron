@@ -183,8 +183,9 @@ TEST(PersistentHomologyDim0, ChainTopology) {
     EXPECT_EQ(stats.total_intervals_0, 5u);
     // All finite bars die at ε=1 (nearest neighbor distance)
     for (auto& iv : result) {
-        if (iv.dimension == 0 && iv.death != kInfiniteBar)
+        if (iv.dimension == 0 && iv.death != kInfiniteBar) {
             EXPECT_FLOAT_EQ(iv.death, 1.0f);
+        }
     }
 }
 

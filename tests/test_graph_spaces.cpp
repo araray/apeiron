@@ -88,6 +88,6 @@ TEST(MaxminLandmarks, FarthestFirstAndCoverage) {
     };
     EXPECT_EQ(systems::maxmin_landmarks(2, 2, 0, apart, &cover), (std::vector<std::size_t>{0, 1}));
     EXPECT_DOUBLE_EQ(cover, 0.0);
-    systems::maxmin_landmarks(2, 1, 0, apart, &cover);
+    EXPECT_EQ(systems::maxmin_landmarks(2, 1, 0, apart, &cover), (std::vector<std::size_t>{0}));
     EXPECT_TRUE(std::isinf(cover));
 }

@@ -1610,7 +1610,7 @@ TEST_F(Cql2Ring, NearestRerankApprovedReordersTheSameRowsByApprovedRelations) {
         const auto& p = *before[re[i].id];
         EXPECT_EQ(re[i].distance, p.distance);  // measured distance kept
         EXPECT_NEAR(re[i].score, p.score + (re[i].witnessed ? 0.075 : 0.0), 1e-12);
-        if (i) EXPECT_GE(re[i - 1].score, re[i].score);
+        if (i) { EXPECT_GE(re[i - 1].score, re[i].score); }
         linked += re[i].witnessed;
     }
     EXPECT_EQ(linked, 5u);  // ring steps ±1 and ±5: rows 2, 4, 8 and 18; 12 one way; not 10

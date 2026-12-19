@@ -124,7 +124,7 @@ protected:
 
         for (std::size_t i = 0; i < n; ++i) {
             EntityId eid = i;
-            arena_->entities().allocate(); // Reserve the entity slot
+            EXPECT_EQ(arena_->entities().allocate(), std::optional<EntityId>(eid));  // the slot is this id
             auto vec = rand_vec(kTestDim, seed + i * 1000);
             store_vector(eid, vec);
             auto result = idx->insert(eid);
@@ -186,7 +186,7 @@ TEST_F(HNSWTest, SearchSingle_ReturnsSelf) {
     [[maybe_unused]] auto _ = arena_->entities().allocate();
     auto vec = rand_vec(kTestDim, 100);
     store_vector(eid, vec);
-    idx.insert(eid);
+    EXPECT_TRUE(idx.insert(eid).has_value());
 
     // Search for the exact vector — should return itself
     auto results = idx.search(vec.data(), 1);
@@ -362,7 +362,7 @@ TEST_F(HNSWTest, PersistenceAcrossReopen) {
 
         for (std::size_t i = 0; i < N; ++i) {
             EntityId eid = i;
-            arena_->entities().allocate();
+            EXPECT_EQ(arena_->entities().allocate(), std::optional<EntityId>(eid));
             auto vec = rand_vec(kTestDim, 42 + i * 1000);
             store_vector(eid, vec);
             auto result = idx.insert(eid);
@@ -442,7 +442,7 @@ TEST_F(HNSWTest, DuplicateVectors) {
     // Insert the same vector twice with different entity IDs
     auto vec = rand_vec(kTestDim, 111);
     for (EntityId eid : {EntityId{0}, EntityId{1}}) {
-        arena_->entities().allocate();
+        EXPECT_EQ(arena_->entities().allocate(), std::optional<EntityId>(eid));
         store_vector(eid, vec);
         auto result = idx.insert(eid);
         ASSERT_TRUE(result.has_value());
@@ -467,12 +467,12 @@ TEST_F(HNSWTest, TwoVectors_NearestIsCorrect) {
     v1[0] = -1.0f;
 
     for (EntityId eid : {EntityId{0}, EntityId{1}}) {
-        arena_->entities().allocate();
+        EXPECT_EQ(arena_->entities().allocate(), std::optional<EntityId>(eid));
     }
     store_vector(0, v0);
     store_vector(1, v1);
-    idx.insert(0);
-    idx.insert(1);
+    EXPECT_TRUE(idx.insert(0).has_value());
+    EXPECT_TRUE(idx.insert(1).has_value());
 
     // Query close to v0
     std::vector<float> q(kTestDim, 0.0f);
@@ -525,10 +525,10 @@ TEST_F(HNSWTest, DeterministicWithSeed) {
         // Insert same vectors
         for (std::size_t i = 0; i < 30; ++i) {
             EntityId eid = i;
-            arena->entities().allocate();
+            EXPECT_EQ(arena->entities().allocate(), std::optional<EntityId>(eid));
             auto vec = rand_vec(kTestDim, 42 + i * 1000);
             vecs[eid] = vec;
-            idx.insert(eid);
+            EXPECT_TRUE(idx.insert(eid).has_value());
         }
 
         auto query = rand_vec(kTestDim, 99999);
@@ -577,7 +577,7 @@ TEST_F(HNSWTest, GraphUsedGrowsWithInserts) {
     std::size_t prev = arena_->graph_used();
     for (std::size_t i = 0; i < 25; ++i) {
         EntityId eid = i;
-        arena_->entities().allocate();
+        EXPECT_EQ(arena_->entities().allocate(), std::optional<EntityId>(eid));
         store_vector(eid, rand_vec(kTestDim, 500 + i));
         ASSERT_TRUE(idx.insert(eid).has_value());
 
