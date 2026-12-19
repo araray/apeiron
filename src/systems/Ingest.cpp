@@ -2657,6 +2657,14 @@ std::expected<IngestResult, std::string> IngestPipeline::ingest_structured_trace
                     ref->length = meta_lengths[static_cast<std::size_t>(src)];
                     ref->_pad = 0;
                     ++result.metadata_refs;
+                } else {
+                    ++result.metadata_dropped;
+                }
+            }
+        } else {
+            for (uint32_t i = 0; i < total_chunks; ++i) {
+                if (meta_lengths[static_cast<std::size_t>(all_chunks[i].source_index)] != 0) {
+                    ++result.metadata_dropped;
                 }
             }
         }

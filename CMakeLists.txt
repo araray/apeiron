@@ -366,6 +366,7 @@ add_library(apeiron_core_obj OBJECT
     src/systems/UnitSheaf.cpp
     src/systems/Monitors.cpp
     src/systems/Exposure.cpp
+    src/systems/CapacityPlan.cpp
 
     # Phase 5: Data Pipeline (Ingestion)
     src/systems/Ingest.cpp

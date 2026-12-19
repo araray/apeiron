@@ -644,6 +644,11 @@ struct IngestResult {
     std::string embedding_provider;  ///< Name of the embedding provider used
     uint32_t structured_vectors = 0; ///< Chunks whose vector came from input (T2-07)
     uint32_t metadata_refs      = 0;  ///< Entities with a MetadataRef written (T2-07)
+    /// Entities whose document carried metadata but got no MetadataRef: the
+    /// arena is read-only or its dense region cannot hold the reference
+    /// array (sized by entity capacity; spec Part 19, `aprn plan`). The
+    /// metadata stays in the blob heap, unreachable from the entity.
+    uint32_t metadata_dropped   = 0;
     std::string lineage_run;          ///< Lineage run key (hex); empty when nothing stored
 };
 

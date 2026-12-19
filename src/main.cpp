@@ -23,6 +23,7 @@
 #include "apeiron/core/FormatV2.hpp"
 #include "apeiron/systems/ExportV2.hpp"
 #include "apeiron/systems/Families.hpp"
+#include "apeiron/systems/CapacityPlan.hpp"
 #include "apeiron/systems/Exposure.hpp"
 #include "apeiron/systems/Proposals.hpp"
 #include "apeiron/systems/Migrate.hpp"
@@ -256,6 +257,8 @@ void print_usage() {
          "its edges)\n"
       << "  aprn retract <path> <source>          Delete a source's passages, "
          "listing what depended on them (--dry-run, --json)\n"
+      << "  aprn plan --passages N --dim D [...]   Capacity before ingestion: region needs, "
+         "the limiting region and the smallest viable size\n"
       << "  aprn exposure <path> record|report|forget  What packets showed and what followed "
          "(record <exposure> --action A --result R; report [--json]; forget --task T)\n"
       << "  aprn tag <path> <id> [tag...]           Set tags (no tags: list "
@@ -3573,6 +3576,7 @@ int cmd_ingest(int argc, char *argv[]) {
                << "  HNSW nodes:      " << result->hnsw_nodes << "\n"
                << "  Input vectors:   " << result->structured_vectors << "\n"
                << "  Metadata refs:   " << result->metadata_refs << "\n"
+               << (result->metadata_dropped ? "  Warning: metadata of " + std::to_string(result->metadata_dropped) + " passages has no reference (the dense region cannot hold the array; see aprn plan)\n" : std::string())
                << "  Elapsed:         " << result->elapsed_ms << " ms\n"
                << "\nArena totals after merge:\n"
                << "  Entities total:  " << session->live_entities().size()
@@ -3633,6 +3637,7 @@ int cmd_ingest(int argc, char *argv[]) {
                 << "  Graph edges:     " << result->graph_edges << "\n"
                 << "  Input vectors:   " << result->structured_vectors << "\n"
                 << "  Metadata refs:   " << result->metadata_refs << "\n"
+               << (result->metadata_dropped ? "  Warning: metadata of " + std::to_string(result->metadata_dropped) + " passages has no reference (the dense region cannot hold the array; see aprn plan)\n" : std::string())
                 << "  Elapsed:         " << result->elapsed_ms << " ms\n";
 
       // T2-01: persist the built graph's edges into the arena's edge store
@@ -6930,6 +6935,142 @@ int cmd_delete(int argc, char *argv[]) {
                      });
 }
 
+/// `aprn plan --passages N --dim D [...]` (spec Part 19, "Capacity
+/// planning"): what a corpus needs, the region that limits an arena of a
+/// given size and the smallest viable size, before ingestion.
+int cmd_plan(int argc, char *argv[]) {
+  namespace sys = apeiron::systems;
+  sys::PlanInput in;
+  bool json_out = false;
+  std::optional<uint64_t> bytes_per_passage;
+  const auto args = collect_positional(argc, argv);
+  const auto usage = [] {
+    std::cerr << "Error: usage: aprn plan --passages N --dim D [--text-bytes T | --bytes-per-passage B] "
+                 "[--metadata-bytes X] [--M 16] [--arcs A] [--workers W] [--entity-capacity C] [--size-mb S] [--json]\n";
+    return 1;
+  };
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    const auto &a = args[i];
+    if (a == "--json") {
+      json_out = true;
+      continue;
+    }
+    if (!a.starts_with("--") || i + 1 >= args.size()) return usage();
+    uint64_t v = 0;
+    try {
+      std::size_t used = 0;
+      v = std::stoull(args[i + 1], &used);
+      if (used != args[i + 1].size() || args[i + 1].starts_with("-")) throw std::invalid_argument("x");
+    } catch (...) {
+      std::cerr << "Error: " << a << " takes a nonnegative integer, not " << args[i + 1] << "\n";
+      return 1;
+    }
+    ++i;
+    if (a == "--passages") in.passages = v;
+    else if (a == "--dim") in.dim = static_cast<uint32_t>(v);
+    else if (a == "--text-bytes") in.text_bytes = v;
+    else if (a == "--bytes-per-passage") bytes_per_passage = v;
+    else if (a == "--metadata-bytes") in.metadata_bytes = v;
+    else if (a == "--M") in.M = static_cast<uint32_t>(v);
+    else if (a == "--arcs") in.arcs = v;
+    else if (a == "--workers") in.workers = static_cast<uint32_t>(v);
+    else if (a == "--entity-capacity") in.entity_capacity = v;
+    else if (a == "--size-mb") in.size_mib = v;
+    else return usage();
+  }
+  if (bytes_per_passage) {
+    if (in.text_bytes) {
+      std::cerr << "Error: give --text-bytes or --bytes-per-passage, not both\n";
+      return 1;
+    }
+    in.text_bytes = *bytes_per_passage * in.passages;
+  } else if (!in.text_bytes) {
+    in.text_bytes = 600 * in.passages;  // the spec's planning default
+  }
+  const auto plan = sys::plan_capacity(in);
+  if (!plan.error.empty()) {
+    std::cerr << "Error: " << plan.error << "\n";
+    return 1;
+  }
+  const auto fits_json = [](apeiron::util::JsonWriter &w, const std::vector<sys::RegionFit> &f) {
+    w.begin_array();
+    for (const auto &r : f) {
+      w.begin_object();
+      w.key("region"); w.value(r.region);
+      w.key("need"); w.value(r.need);
+      w.key("room"); w.value(r.room);
+      w.key("fits"); w.value(r.fits);
+      w.end_object();
+    }
+    w.end_array();
+  };
+  if (json_out) {
+    apeiron::util::JsonWriter w;
+    w.begin_object();
+    w.key("kind"); w.value("capacity_plan");
+    w.key("input");
+    w.begin_object();
+    w.key("passages"); w.value(in.passages);
+    w.key("dim"); w.value(static_cast<uint64_t>(in.dim));
+    w.key("M"); w.value(static_cast<uint64_t>(in.M));
+    w.key("text_bytes"); w.value(in.text_bytes);
+    w.key("metadata_bytes"); w.value(in.metadata_bytes);
+    w.key("arcs"); w.value(in.arcs ? in.arcs : 20 * in.passages);
+    w.key("workers"); w.value(static_cast<uint64_t>(in.workers));
+    w.key("entity_capacity"); w.value(in.entity_capacity ? in.entity_capacity : apeiron::kDefaultEntityCapacity);
+    w.end_object();
+    w.key("units"); w.value("bytes; sizes in MiB");
+    w.key("estimates");
+    w.begin_array();
+    for (const auto &e : plan.estimates) {
+      w.begin_object();
+      w.key("item"); w.value(e.item);
+      w.key("formula"); w.value(e.formula);
+      w.key("bytes"); w.value(e.bytes);
+      w.end_object();
+    }
+    w.end_array();
+    w.key("size_mib");
+    if (in.size_mib) w.value(*in.size_mib); else w.null_value();
+    w.key("at_size");
+    if (in.size_mib) fits_json(w, plan.at_size); else w.null_value();
+    w.key("fits");
+    if (in.size_mib) w.value(plan.fits); else w.null_value();
+    w.key("limiting");
+    if (in.size_mib) w.value(plan.limiting); else w.null_value();
+    w.key("smallest_mib");
+    if (plan.smallest_mib) w.value(*plan.smallest_mib); else w.null_value();
+    w.key("at_smallest");
+    if (plan.smallest_mib) fits_json(w, plan.at_smallest); else w.null_value();
+    w.key("limiting_at_smallest");
+    if (plan.smallest_mib) w.value(plan.limiting_at_smallest); else w.null_value();
+    w.end_object();
+    std::cout << w.str() << "\n";
+  } else {
+    std::cout << "Planning estimates (decimal MB = 10^6 bytes):\n";
+    for (const auto &e : plan.estimates)
+      std::cout << "  " << e.item << " (" << e.formula << "): " << static_cast<double>(e.bytes) / 1e6 << " MB\n";
+    const auto show = [](const std::vector<sys::RegionFit> &f) {
+      for (const auto &r : f)
+        std::cout << "    " << r.region << ": need " << r.need << " of " << r.room << (r.fits ? "" : "  DOES NOT FIT") << "\n";
+    };
+    if (in.size_mib) {
+      std::cout << "An arena of " << *in.size_mib << " MiB " << (plan.fits ? "fits" : "does not fit")
+                << "; limiting region: " << plan.limiting << "\n";
+      show(plan.at_size);
+    }
+    if (plan.smallest_mib) {
+      std::cout << "Smallest viable size: " << *plan.smallest_mib << " MiB (limiting: " << plan.limiting_at_smallest
+                << "); one ingest, before later appends, which repack\n";
+      show(plan.at_smallest);
+    } else {
+      std::cout << "No arena size fits: " << in.passages << " passages exceed the entity capacity\n";
+    }
+  }
+  if (in.size_mib && !plan.fits) return 4;
+  return 0;
+}
+
 /// `aprn retract <path> <source> [--dry-run] [--json]` (spec Part 10):
 /// list what depends on a source, then delete its passages.
 int cmd_retract(int argc, char *argv[]) {
@@ -7905,6 +8046,9 @@ int main(int argc, char *argv[]) {  if (argc < 2) {
   }
   if (cmd == "retract") {
     return curation::cmd_retract(argc, argv);
+  }
+  if (cmd == "plan") {
+    return curation::cmd_plan(argc, argv);
   }
   if (cmd == "exposure") {
     return curation::cmd_exposure(argc, argv);
