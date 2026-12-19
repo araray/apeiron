@@ -111,6 +111,8 @@ public:
     [[nodiscard]] std::string tools_json() const;
 
 private:
+    /// handle() without its guard: may throw on a malformed message.
+    [[nodiscard]] std::optional<std::string> handle_unchecked(std::string_view line, std::stop_token stop);
     struct Call;
     std::string call_tool(const std::string& name, const std::string& args_json, std::stop_token stop);
     std::string run_read(const std::string& statement, std::stop_token stop, bool explain);

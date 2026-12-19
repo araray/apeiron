@@ -11,7 +11,10 @@
 // live in exactly one place). String escaping mirrors the TOML/JSON escape
 // set already used by SchemaDiscoverer.cpp's toml_quote(): quotes,
 // backslashes, the five short escapes, and every other control byte as
-// \u00XX; bytes >= 0x80 (UTF-8 payload) pass through untouched.
+// \u00XX. Well-formed UTF-8 passes through untouched; a byte that does not
+// begin or continue a well-formed sequence (RFC 3629: no overlong forms,
+// surrogates or code points past U+10FFFF) is written as U+FFFD, so the
+// output is always valid JSON even when stored text is not UTF-8.
 //
 // Numbers use std::to_chars shortest round-trip form (e.g. 0.5f -> "0.5"),
 // and non-finite floats serialize as null (JSON has no NaN/Infinity token).
@@ -38,11 +41,41 @@ namespace apeiron::util {
 
 // ---- Scalar emission ---------------------------------------------------------
 
+/// Length of the well-formed UTF-8 sequence at `s[i]` (a lead byte >= 0x80),
+/// or 0 when it is not one (RFC 3629 Table 3-7).
+inline std::size_t utf8_sequence_length(std::string_view s, std::size_t i) {
+    const auto b = [&](std::size_t k) { return i + k < s.size() ? static_cast<unsigned char>(s[i + k]) : 0u; };
+    const unsigned c0 = b(0);
+    const auto cont = [&](std::size_t k, unsigned lo = 0x80, unsigned hi = 0xBF) {
+        const unsigned c = b(k);
+        return i + k < s.size() && c >= lo && c <= hi;
+    };
+    if (c0 >= 0xC2 && c0 <= 0xDF) return cont(1) ? 2 : 0;
+    if (c0 == 0xE0) return cont(1, 0xA0) && cont(2) ? 3 : 0;
+    if ((c0 >= 0xE1 && c0 <= 0xEC) || c0 == 0xEE || c0 == 0xEF) return cont(1) && cont(2) ? 3 : 0;
+    if (c0 == 0xED) return cont(1, 0x80, 0x9F) && cont(2) ? 3 : 0;
+    if (c0 == 0xF0) return cont(1, 0x90) && cont(2) && cont(3) ? 4 : 0;
+    if (c0 >= 0xF1 && c0 <= 0xF3) return cont(1) && cont(2) && cont(3) ? 4 : 0;
+    if (c0 == 0xF4) return cont(1, 0x80, 0x8F) && cont(2) && cont(3) ? 4 : 0;
+    return 0;
+}
+
 /// Append `s` to `out` as the *contents* of a JSON string (no quotes):
 /// escaped per RFC 8259 (control bytes as \u00XX, 0x7F included for
-/// consumer safety, UTF-8 payload bytes untouched).
+/// consumer safety, well-formed UTF-8 untouched, any other byte U+FFFD).
 inline void json_escape(std::string_view s, std::string& out) {
-    for (char c : s) {
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        if (static_cast<unsigned char>(c) >= 0x80) {
+            const std::size_t n = utf8_sequence_length(s, i);
+            if (n == 0) {
+                out += "\xEF\xBF\xBD";
+            } else {
+                out.append(s.substr(i, n));
+                i += n - 1;
+            }
+            continue;
+        }
         switch (c) {
             case '"':  out += "\\\""; break;
             case '\\': out += "\\\\"; break;
