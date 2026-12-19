@@ -767,6 +767,10 @@ std::string render_csv(
 
 } // anonymous namespace
 
+std::optional<Value> metadata_value(std::string_view json, std::string_view key) {
+    return json_top_level_value(json, key);
+}
+
 // ---- QueryResult::format ----------------------------------------------------
 
 std::string QueryResult::format() const {

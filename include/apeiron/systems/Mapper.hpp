@@ -48,6 +48,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace apeiron::systems {
@@ -113,6 +114,14 @@ using LensFunction = std::function<float(uint32_t node_id)>;
 /// that are joined either way themselves. NaN, unmeasurable, for a node
 /// with fewer than two neighbors.
 [[nodiscard]] LensFunction make_density_lens(const core::Graph& graph);
+
+/// A declared event time in days since 1970-01-01T00:00:00Z (spec Part 13,
+/// time lens; Part 06: known times in UTC). Accepts an ISO 8601 calendar
+/// date "YYYY-MM-DD" (midnight UTC) or a date-time
+/// "YYYY-MM-DDTHH:MM[:SS[.fraction]]" ending in "Z" or a "+HH:MM" /
+/// "-HH:MM" offset. A date-time without a zone, an impossible date or any
+/// other text is nullopt: its instant is unknown.
+[[nodiscard]] std::optional<double> parse_event_time_days(std::string_view text);
 
 /// Built-in lens: component membership index.
 /// Returns a unique ID per connected component, normalized to [0, 1].

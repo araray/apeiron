@@ -1046,7 +1046,10 @@
                   "degree",
                   "eccentricity",
                   "density",
-                  "component"
+                  "component",
+                  "time",
+                  "disagreement",
+                  "relevance"
                 ]
               },
               "overlap": {

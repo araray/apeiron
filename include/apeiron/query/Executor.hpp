@@ -88,6 +88,11 @@ struct EdgeRow {
 /// A relation key as 16 lowercase hex digits.
 [[nodiscard]] std::string relation_key_hex(uint64_t key);
 
+/// A top-level value of a metadata blob (compact JSON object), read as
+/// WHERE reads it: numbers as int64 or double, strings unescaped,
+/// true/false as strings; null, absent or malformed is nullopt.
+[[nodiscard]] std::optional<Value> metadata_value(std::string_view json, std::string_view key);
+
 [[nodiscard]] EdgeRow make_edge_row(const core::Graph& g, uint32_t src, const core::HalfEdge& e,
                                     bool visible = true);
 

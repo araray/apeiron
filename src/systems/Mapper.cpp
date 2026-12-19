@@ -139,6 +139,73 @@ LensFunction make_density_lens(const core::Graph &graph) {
   };
 }
 
+std::optional<double> parse_event_time_days(std::string_view t) {
+  std::size_t i = 0;
+  const auto digits = [&](std::size_t n, int &out) {
+    if (i + n > t.size()) return false;
+    out = 0;
+    for (std::size_t k = 0; k < n; ++k) {
+      const char c = t[i + k];
+      if (c < '0' || c > '9') return false;
+      out = out * 10 + (c - '0');
+    }
+    i += n;
+    return true;
+  };
+  const auto expect = [&](char c) {
+    if (i >= t.size() || t[i] != c) return false;
+    ++i;
+    return true;
+  };
+  int y = 0, m = 0, d = 0;
+  if (!digits(4, y) || !expect('-') || !digits(2, m) || !expect('-') || !digits(2, d)) return std::nullopt;
+  if (m < 1 || m > 12 || d < 1) return std::nullopt;
+  const bool leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+  static constexpr int kDays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  if (d > kDays[m - 1] + (m == 2 && leap ? 1 : 0)) return std::nullopt;
+  // Days from the civil date (H. Hinnant's days_from_civil).
+  const int yy = y - (m <= 2 ? 1 : 0);
+  const int era = (yy >= 0 ? yy : yy - 399) / 400;
+  const int yoe = yy - era * 400;
+  const int doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  const int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  double days = static_cast<double>(era) * 146097.0 + doe - 719468.0;
+  if (i == t.size()) return days;
+  int hh = 0, mm = 0, ss = 0;
+  if (!expect('T') || !digits(2, hh) || !expect(':') || !digits(2, mm)) return std::nullopt;
+  double frac = 0.0;
+  if (i < t.size() && t[i] == ':') {
+    ++i;
+    if (!digits(2, ss)) return std::nullopt;
+    if (i < t.size() && t[i] == '.') {
+      ++i;
+      double scale = 0.1;
+      const std::size_t from = i;
+      while (i < t.size() && t[i] >= '0' && t[i] <= '9') {
+        frac += (t[i] - '0') * scale;
+        scale /= 10.0;
+        ++i;
+      }
+      if (i == from) return std::nullopt;
+    }
+  }
+  if (hh > 23 || mm > 59 || ss > 59) return std::nullopt;
+  double offset_minutes = 0.0;
+  if (expect('Z')) {
+  } else if (i < t.size() && (t[i] == '+' || t[i] == '-')) {
+    const double sign = t[i] == '+' ? 1.0 : -1.0;
+    ++i;
+    int oh = 0, om = 0;
+    if (!digits(2, oh) || !expect(':') || !digits(2, om) || oh > 23 || om > 59) return std::nullopt;
+    offset_minutes = sign * (oh * 60 + om);
+  } else {
+    return std::nullopt;  // no zone: the instant is unknown
+  }
+  if (i != t.size()) return std::nullopt;
+  const double seconds = hh * 3600.0 + mm * 60.0 + ss + frac - offset_minutes * 60.0;
+  return days + seconds / 86400.0;
+}
+
 LensFunction make_component_lens(const core::Graph &graph) {
   // Assign each connected component a unique index, normalized to [0, 1].
   uint32_t n = graph.num_nodes();

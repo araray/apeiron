@@ -255,8 +255,12 @@ std::vector<StatementSpec> build_registry() {
     add("MAPPER", "MAPPER options [AS name]", "mapper", "compute",
         {enum_opt("lens",
                   {{"degree", true, ""}, {"eccentricity", true, ""}, {"density", true, ""},
-                   {"component", true, ""}},
+                   {"component", true, ""}, {"time", true, "needs time_field"},
+                   {"disagreement", true, ""}, {"relevance", true, "needs query"}},
                   "degree", "filter function"),
+         typed_opt("time_field", OptType::Text,
+                   "lens=time: the metadata field holding the declared event time (ISO 8601 with a zone, or days)"),
+         typed_opt("query", OptType::Text, "lens=relevance: the question whose per-passage similarity is the lens"),
          uint_opt("intervals", 1, 1000, "8", "cover intervals"),
          num_opt("overlap", 0, 1, "0.3", "interval overlap", false, true),
          num_opt("min_affinity", 0, 1, "0.5", "graph mode: least affinity clustered together"),
@@ -831,9 +835,10 @@ std::optional<Diagnostic> validate(const Statement& s, Checked& out) {
                         if (p.empty() || end != p.c_str() + p.size() || !std::isfinite(v) || v < 0 || v >= 1)
                             return diag("RANGE", "validate", "overlap '" + p + "' is not a number in [0, 1)",
                                         it->second.span, "0 <= overlap < 1");
-                    } else if (p != "degree" && p != "eccentricity" && p != "density" && p != "component") {
+                    } else if (p != "degree" && p != "eccentricity" && p != "density" && p != "component" &&
+                               p != "time" && p != "disagreement" && p != "relevance") {
                         return diag("TYPE", "validate", "unknown lens '" + p + "'", it->second.span,
-                                    "degree, eccentricity, density or component");
+                                    "degree, eccentricity, density, component, time, disagreement or relevance");
                     }
                     if (!seen.insert(p).second)
                         return diag("TYPE", "validate", std::string(name) + " repeats " + p, it->second.span, "each once");
@@ -843,6 +848,17 @@ std::optional<Diagnostic> validate(const Statement& s, Checked& out) {
             if (settings > 16)
                 return diag("RANGE", "validate", "a sweep of " + std::to_string(settings) + " settings; at most 16",
                             o.span, "fewer overlaps or lenses");
+            // A lens that needs an input, named as the lens or in the sweep.
+            std::set<std::string> used{out.options.at("lens").text};
+            if (const auto it = out.options.find("lenses"); it != out.options.end()) {
+                std::stringstream in(it->second.text);
+                for (std::string p; std::getline(in, p, '|');) used.insert(p);
+            }
+            for (const auto& [lens, needs] : {std::pair<const char*, const char*>{"time", "time_field"},
+                                              std::pair<const char*, const char*>{"relevance", "query"}})
+                if (used.count(lens) && (!out.options.count(needs) || out.options.at(needs).text.empty()))
+                    return diag("REQUIRED", "validate", std::string("lens ") + lens + " needs " + needs, o.span,
+                                std::string(needs) + "=");
         }
         if (o.op == Op::Predict) {
             const std::string& u = out.options.at("universe").text;

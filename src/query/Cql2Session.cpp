@@ -2761,7 +2761,18 @@ std::expected<void, Failure> Session::Impl::exec_community(Exec& x) {
 }
 
 /// The formula of a built-in MAPPER lens, reported with its result.
-static std::string mapper_lens_formula(const std::string& lens) {
+static std::string mapper_lens_formula(const std::string& lens, const std::string& time_field,
+                                       const std::string& query) {
+    if (lens == "time")
+        return "declared event time of metadata field " + util::json_quote(time_field) +
+               " in days since 1970-01-01T00:00:00Z: an ISO 8601 date (midnight UTC) or date-time with Z or an "
+               "offset, or a number taken as days; anything else, or a time without a zone, is unmeasurable";
+    if (lens == "disagreement")
+        return "weighted RMS residual of the identity sheaf on stored vectors, sqrt(sum w |F(u) - F(v)|^2 / sum w) "
+               "over the node's relations (CONSISTENCY node_scores); no valid weight is unmeasurable";
+    if (lens == "relevance")
+        return "cosine similarity of the passage vector to the embedded query " + util::json_quote(query) +
+               ", frozen for this run; a passage without a vector is unmeasurable";
     if (lens == "eccentricity")
         return "largest finite hop distance from the node within its reach / the largest over all nodes";
     if (lens == "density")
@@ -2790,6 +2801,65 @@ std::expected<void, Failure> Session::Impl::exec_mapper(Exec& x) {
         }
         if (name == "density") return systems::make_density_lens(g);
         if (name == "component") return systems::make_component_lens(g);
+        const auto table = [](std::vector<float> v) -> systems::LensFunction {
+            return [v = std::move(v)](uint32_t n) {
+                return n < v.size() ? v[n] : std::numeric_limits<float>::quiet_NaN();
+            };
+        };
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        auto& ctx = s.executor_context();
+        if (name == "time") {
+            // Spec Part 13: declared event time projected to a numeric interval.
+            if (!ctx.get_metadata) return std::unexpected(fail("UNAVAILABLE", "MAPPER lens=time: this session reads no metadata"));
+            const std::string field = text_opt(x, "time_field", "");
+            std::vector<float> v(g.num_nodes(), nan);
+            for (uint32_t n = 0; n < g.num_nodes(); ++n) {
+                const std::string blob = ctx.get_metadata(n);
+                if (blob.empty()) continue;
+                const auto mv = metadata_value(blob, field);
+                if (!mv) continue;
+                std::optional<double> days;
+                if (const auto* i = std::get_if<int64_t>(&*mv)) days = static_cast<double>(*i);
+                else if (const auto* d = std::get_if<double>(&*mv)) days = *d;
+                else days = systems::parse_event_time_days(std::get<std::string>(*mv));
+                if (days && std::isfinite(*days)) v[n] = static_cast<float>(*days);
+            }
+            return table(std::move(v));
+        }
+        if (name == "disagreement") {
+            // Spec Part 13: residual under a named relation model, here the
+            // identity sheaf on stored vectors (CONSISTENCY's node score).
+            if (s.embed_dim() == 0) return std::unexpected(fail("UNAVAILABLE", "MAPPER lens=disagreement: no stored vectors"));
+            systems::SheafConfig sc;
+            sc.control = x.control;
+            const auto res = systems::compute_consistency(
+                [this](uint32_t n) { return s.get_node_vector(n); },
+                [&g](uint32_t n) {
+                    std::vector<std::pair<uint32_t, float>> out;
+                    if (n < g.num_nodes())
+                        for (const auto& e : g.neighbors(n)) out.emplace_back(e.target, e.weight);
+                    return out;
+                },
+                g.num_nodes(), s.embed_dim(), sc);
+            if (res.stop_reason != core::StopReason::None) return std::unexpected(stop_failure(res.stop_reason, "MAPPER"));
+            std::vector<float> v(g.num_nodes(), nan);
+            for (const auto& nc : res.node_scores)
+                if (nc.node_id < v.size()) v[nc.node_id] = nc.rms;
+            return table(std::move(v));
+        }
+        if (name == "relevance") {
+            // Spec Part 13: a frozen per-passage score for one question.
+            if (!ctx.embed_text || ctx.embed_dim == 0 || s.embed_dim() != ctx.embed_dim)
+                return std::unexpected(fail("UNAVAILABLE", "MAPPER lens=relevance: no query encoder matching the stored vectors"));
+            std::vector<float> q(ctx.embed_dim, 0.0f);
+            if (!ctx.embed_text(text_opt(x, "query", ""), q))
+                return std::unexpected(fail("UNAVAILABLE", "MAPPER lens=relevance: the encoder failed on the query text"));
+            std::vector<float> v(g.num_nodes(), nan);
+            for (uint32_t n = 0; n < g.num_nodes(); ++n)
+                if (const float* p = s.get_node_vector(n))
+                    v[n] = 1.0f - core::simd::distance_cosine(p, q.data(), q.size());
+            return table(std::move(v));
+        }
         return systems::make_degree_lens(g);
     };
     auto made = make_lens(lens_name);
@@ -2828,7 +2898,7 @@ std::expected<void, Failure> Session::Impl::exec_mapper(Exec& x) {
     w.key("lens"); w.value(lens_name);
     // Spec Part 13: the lens formula and its normalization domain travel
     // with the result, and so do the nodes the lens cannot measure.
-    w.key("lens_formula"); w.value(mapper_lens_formula(lens_name));
+    w.key("lens_formula"); w.value(mapper_lens_formula(lens_name, text_opt(x, "time_field", ""), text_opt(x, "query", "")));
     w.key("lens_domain");
     if (m->intervals.empty()) w.null_value();
     else {
