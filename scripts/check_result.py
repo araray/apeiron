@@ -134,6 +134,26 @@ def semantics(record):
         if rep["distance"] == "angle":
             import math
             assert all(b["death"] is None or b["death"] <= math.pi + 1e-6 for b in r["intervals"])
+    elif kind == "fragility":
+        assert r["tested"] == len(r["removals"])
+        assert r["destroyed"] == sum(1 for m in r["removals"] if m["destroyed"])
+        assert all(m["destroyed"] == (m["failure"] is not None) for m in r["removals"])
+        assert all(m["route"] is not None or m["failure"] == "no_route" for m in r["removals"])
+        assert [m["family"] for m in r["removals"]] == r["families"][: r["tested"]]
+        assert r["capped"] == (r["tested"] < len(r["families"]))
+        if r["status"] == "computed":
+            assert r["baseline"] is not None and r["families"] and r["tested"] > 0
+            assert abs(r["fragility"] - r["destroyed"] / r["tested"]) < 1e-12
+        else:
+            assert r["fragility"] is None and not r["removals"] and r["minimum"] is None
+        assert (r["status"] == "no_route") == (r["baseline"] is None)
+        if r["ceiling"] is not None and r["status"] == "computed":
+            assert r["baseline"]["cost"] <= r["ceiling"]
+        if r["minimum"] is not None:
+            assert len(r["minimum"]["families"]) <= r["max_set"]
+            assert r["refuted_below"] <= len(r["minimum"]["families"])
+            if r["destroyed"]:
+                assert len(r["minimum"]["families"]) == 1
     elif kind == "communities":
         assert r["total"] >= len(r["memberships"])
         assert len(set(m["passage_id"] for m in r["memberships"])) == len(r["memberships"])

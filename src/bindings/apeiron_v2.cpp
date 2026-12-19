@@ -350,8 +350,12 @@ int32_t aprn_v2_capabilities(aprn_v2_session* session, aprn_v2_result** out) {
             w.value(kw);
             variants.insert(s.at("result").get<std::string>());
             // A statement whose mode changes the variant: PATHFIND
-            // mode=alternatives answers with routes.
-            if (kw == "PATHFIND") variants.insert("routes");
+            // mode=alternatives answers with routes, mode=fragility with
+            // fragility.
+            if (kw == "PATHFIND") {
+                variants.insert("routes");
+                variants.insert("fragility");
+            }
         }
         w.end_array();
         w.key("variants");

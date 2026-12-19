@@ -69,6 +69,9 @@
           "$ref": "#/$defs/routes"
         },
         {
+          "$ref": "#/$defs/fragility"
+        },
+        {
           "$ref": "#/$defs/communities"
         },
         {
@@ -671,6 +674,74 @@
           "type": "integer",
           "minimum": 0
         }
+      }
+    },
+    "fragility": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "objective", "direction", "status", "ceiling", "intervention", "baseline", "families",
+                   "unknown_family_rows", "removals", "tested", "destroyed", "fragility", "capped", "minimum",
+                   "refuted_below", "max_set", "searches"],
+      "properties": {
+        "kind": {"const": "fragility"},
+        "objective": {"const": "shortest"},
+        "direction": {"enum": ["out", "in", "both"]},
+        "status": {"enum": ["computed", "no_route", "above_ceiling", "unsupported"]},
+        "ceiling": {"type": ["number", "null"], "minimum": 0},
+        "intervention": {"type": "string", "minLength": 1},
+        "baseline": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/fragility_route"}]},
+        "families": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "unknown_family_rows": {"type": "integer", "minimum": 0},
+        "removals": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["family", "destroyed", "failure", "route", "families", "lost", "gained"],
+            "properties": {
+              "family": {"type": "string", "minLength": 1},
+              "destroyed": {"type": "boolean"},
+              "failure": {"enum": [null, "no_route", "above_ceiling"]},
+              "route": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/fragility_route"}]},
+              "families": {"type": "array", "items": {"type": "string", "minLength": 1}},
+              "lost": {"type": "array", "items": {"$ref": "#/$defs/key"}},
+              "gained": {"type": "array", "items": {"$ref": "#/$defs/key"}}
+            }
+          }
+        },
+        "tested": {"type": "integer", "minimum": 0},
+        "destroyed": {"type": "integer", "minimum": 0},
+        "fragility": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+        "capped": {"type": "boolean"},
+        "minimum": {
+          "oneOf": [
+            {"type": "null"},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["families", "exact", "failure"],
+              "properties": {
+                "families": {"type": "array", "minItems": 1, "maxItems": 3, "items": {"type": "string", "minLength": 1}},
+                "exact": {"type": "boolean"},
+                "failure": {"enum": ["no_route", "above_ceiling"]}
+              }
+            }
+          ]
+        },
+        "refuted_below": {"type": "integer", "minimum": 0, "maximum": 4},
+        "max_set": {"type": "integer", "minimum": 1, "maximum": 3},
+        "searches": {"type": "integer", "minimum": 0}
+      }
+    },
+    "fragility_route": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["nodes", "edges", "cost", "hops"],
+      "properties": {
+        "nodes": {"type": "array", "items": {"$ref": "#/$defs/key"}},
+        "edges": {"type": "array", "items": {"$ref": "#/$defs/key"}},
+        "cost": {"type": ["number", "null"], "minimum": 0},
+        "hops": {"type": "integer", "minimum": 0}
       }
     },
     "routes": {
@@ -1848,6 +1919,9 @@
             },
             {
               "$ref": "#/$defs/routes"
+            },
+            {
+              "$ref": "#/$defs/fragility"
             },
             {
               "$ref": "#/$defs/proposals"

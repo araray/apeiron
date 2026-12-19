@@ -766,6 +766,7 @@ struct Session::Impl {
     std::expected<void, Failure> hits(Exec& x, const std::vector<core::SearchResult>& found, std::size_t k,
                                       std::optional<uint32_t> self);
     void write_hit_citations(JsonWriter& w, uint32_t n);
+    std::expected<void, Failure> exec_fragility(Exec& x, const core::Graph& g, uint32_t a, uint32_t b);
     void write_route(JsonWriter& w, const core::Graph& g, const std::vector<uint32_t>& nodes, double cost,
                      bool with_kind, const std::string& mode, std::optional<bool> converged);
 
@@ -2111,6 +2112,7 @@ std::expected<void, Failure> Session::Impl::exec_pathfind(Exec& x) {
         x.out.variant = "path";
         return {};
     }
+    if (mode == "fragility") return exec_fragility(x, g, *a, *b);
     systems::RouteConfig cfg;
     if (mode == "hops") cfg.mode = systems::RouteMode::Hops;
     else if (mode == "widest") cfg.mode = systems::RouteMode::Widest;
@@ -2202,6 +2204,117 @@ std::expected<void, Failure> Session::Impl::exec_pathfind(Exec& x) {
         x.out.variant = "path";
     }
     x.result = w.take();
+    return {};
+}
+
+// Spec Part 14, "Worked dependency analysis": the shortest route's witness
+// families, each removed alone with the same solver, the share whose
+// removal leaves no route within the ceiling, and the smallest removal
+// set found, with what makes each finding true.
+std::expected<void, Failure> Session::Impl::exec_fragility(Exec& x, const core::Graph& g, uint32_t a, uint32_t b) {
+    systems::FragilityConfig cfg;
+    cfg.route.mode = systems::RouteMode::Shortest;
+    cfg.route.control = x.control;
+    if (const auto* c = option(x, "ceiling"); c && c->explicit_value) cfg.ceiling = c->number;
+    cfg.max_set = static_cast<uint32_t>(uint_opt(x, "max_set", 2));
+    cfg.max_searches = uint_opt(x, "max_searches", 256);
+    const auto f = systems::route_fragility(g, a, b, cfg, [this](uint32_t n) { return family_of(n); });
+    using St = systems::RouteFragility::Status;
+    if (f.status == St::Stopped) return std::unexpected(stop_failure(f.stop_reason, "PATHFIND"));
+    const auto passages = [&](JsonWriter& w, const std::vector<uint32_t>& v) {
+        w.begin_array();
+        for (const auto n : v) w.value(node_key(n));
+        w.end_array();
+    };
+    const auto names = [](JsonWriter& w, const std::vector<std::string>& v) {
+        w.begin_array();
+        for (const auto& s : v) w.value(s);
+        w.end_array();
+    };
+    const auto route = [&](JsonWriter& w, const std::optional<systems::Route>& r) {
+        if (!r) {
+            w.null_value();
+            return;
+        }
+        write_route(w, g, r->nodes, r->cost, false, "shortest", std::nullopt);
+    };
+    JsonWriter w;
+    w.begin_object();
+    w.key("kind"); w.value("fragility");
+    w.key("objective"); w.value("shortest");
+    w.key("direction"); w.value(route_direction_);
+    w.key("status"); w.value(systems::fragility_status_name(f.status));
+    w.key("ceiling");
+    if (cfg.ceiling) w.value(*cfg.ceiling);
+    else w.null_value();
+    w.key("intervention"); w.value("mask: each family's passages hidden, every other relation held fixed");
+    w.key("baseline"); route(w, f.baseline);
+    w.key("families"); names(w, f.families);
+    w.key("unknown_family_rows"); w.value(f.unknown);
+    w.key("removals");
+    w.begin_array();
+    for (const auto& m : f.removals) {
+        w.begin_object();
+        w.key("family"); w.value(m.family);
+        w.key("destroyed"); w.value(m.destroyed);
+        w.key("failure");
+        if (m.failure.empty()) w.null_value();
+        else w.value(m.failure);
+        w.key("route"); route(w, m.route);
+        w.key("families"); names(w, m.families);
+        w.key("lost"); passages(w, m.lost);
+        w.key("gained"); passages(w, m.gained);
+        w.end_object();
+    }
+    w.end_array();
+    w.key("tested"); w.value(static_cast<uint64_t>(f.removals.size()));
+    w.key("destroyed"); w.value(f.destroyed);
+    w.key("fragility");
+    if (f.fragility) w.value(*f.fragility);
+    else w.null_value();
+    w.key("capped"); w.value(f.capped);
+    w.key("minimum");
+    if (f.minimum) {
+        w.begin_object();
+        w.key("families"); names(w, *f.minimum);
+        w.key("exact"); w.value(f.minimum_exact);
+        w.key("failure"); w.value(f.minimum_failure);
+        w.end_object();
+    } else {
+        w.null_value();
+    }
+    w.key("refuted_below"); w.value(static_cast<uint64_t>(f.refuted_below));
+    w.key("max_set"); w.value(static_cast<uint64_t>(cfg.max_set));
+    w.key("searches"); w.value(f.searches);
+    w.end_object();
+    x.result = w.take();
+    x.out.variant = "fragility";
+    switch (f.status) {
+    case St::NoRoute: x.warnings.push_back("NO_PATH"); break;
+    case St::AboveCeiling:
+        x.warnings.push_back("ABOVE_CEILING: the baseline route already costs more than the ceiling; nothing to remove");
+        break;
+    case St::Unsupported:
+        x.warnings.push_back("UNSUPPORTED: the route has no internal passage with a source family; fragility is undefined");
+        break;
+    default: break;
+    }
+    if (f.capped)
+        partial(x, "CAPPED: " + std::to_string(f.removals.size()) + " of " + std::to_string(f.families.size()) +
+                       " witness families tested within max_searches; fragility is over the tested subset");
+    if (f.status == St::Computed && !f.minimum)
+        x.warnings.push_back(f.refuted_below > cfg.max_set
+                                 ? "ROBUST_TO: no set of up to " + std::to_string(cfg.max_set) +
+                                       " families destroys every route within the ceiling"
+                                 : std::string("NO_GUARANTEE: the search budget ran out before a sufficient set was "
+                                               "found; this is no robustness guarantee"));
+    if (f.minimum && !f.minimum_exact)
+        x.warnings.push_back("UPPER_BOUND: the search budget ran out; the removal set found is an upper bound on the minimum");
+    x.trail.push_back("fragility: " + std::to_string(f.removals.size()) + " single-family removals, " +
+                      std::to_string(f.searches) + " route searches with the shortest-route solver; a computational "
+                      "dependency, not real-world causation");
+    x.text << "  fragility " << (f.fragility ? util::json_number(*f.fragility) : std::string("undefined")) << " over "
+           << f.removals.size() << " families\n";
     return {};
 }
 

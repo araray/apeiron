@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <map>
 #include <queue>
 #include <set>
 #include <sstream>
@@ -511,6 +512,197 @@ RouteEvidence route_evidence(const std::vector<Route>& routes,
         for (std::size_t i = 1; i < routes.size(); ++i)
             std::erase_if(shared, [&](const std::string& f) { return !fams[i].count(f); });
         out.shared_families.assign(shared.begin(), shared.end());
+    }
+    return out;
+}
+
+core::Graph masked_view(const core::Graph& graph, const std::function<bool(uint32_t)>& masked) {
+    const uint32_t n = graph.num_nodes();
+    core::Graph view(n);
+    for (uint32_t u = 0; u < n; ++u) view.set_entity_map(u, graph.node_entity(u));
+    const auto put = [&](uint32_t s, const core::HalfEdge& e) {
+        if (masked(s) || masked(e.target)) return;
+        (void)view.add_directed_edge(s, e.target, e.weight, e.length, e.type, e.conductivity);
+    };
+    for (uint32_t u = 0; u < n; ++u)
+        for (const auto& e : graph.neighbors(u)) put(u, e);
+    graph.for_each_suppressed(put);
+    return view;
+}
+
+const char* fragility_status_name(RouteFragility::Status s) noexcept {
+    switch (s) {
+    case RouteFragility::Status::Computed: return "computed";
+    case RouteFragility::Status::NoRoute: return "no_route";
+    case RouteFragility::Status::AboveCeiling: return "above_ceiling";
+    case RouteFragility::Status::Unsupported: return "unsupported";
+    case RouteFragility::Status::Stopped: return "stopped";
+    }
+    return "unknown";
+}
+
+RouteFragility route_fragility(const core::Graph& graph, uint32_t source, uint32_t sink, const FragilityConfig& config,
+                               const std::function<std::optional<std::string>(uint32_t)>& family_of) {
+    RouteFragility out;
+    std::map<std::string, std::vector<uint32_t>> members;
+    std::vector<std::optional<std::string>> fam(graph.num_nodes());
+    for (uint32_t n = 0; n < graph.num_nodes(); ++n) {
+        fam[n] = family_of(n);
+        if (fam[n] && n != source && n != sink) members[*fam[n]].push_back(n);
+    }
+    // One rerun without the given families: the best route, or none.
+    struct Run {
+        std::optional<Route> route;
+        std::string failure;  // "" within the ceiling
+        bool stopped = false;
+        core::StopReason reason = core::StopReason::None;
+    };
+    const auto run = [&](const std::set<std::string>& removed) {
+        Run r;
+        ++out.searches;
+        std::vector<char> hidden(graph.num_nodes(), 0);
+        for (const auto& f : removed)
+            if (const auto it = members.find(f); it != members.end())
+                for (const auto n : it->second) hidden[n] = 1;
+        const auto view = removed.empty() ? graph : masked_view(graph, [&](uint32_t n) { return hidden[n] != 0; });
+        auto cfg = config.route;
+        cfg.k = 1;
+        const auto res = find_routes(view, source, sink, cfg);
+        if (res.status == PathStatus::Stopped || res.status == PathStatus::Limit) {
+            r.stopped = true;
+            r.reason = res.stop_reason;
+            return r;
+        }
+        if (res.routes.empty()) {
+            r.failure = "no_route";
+            return r;
+        }
+        r.route = res.routes.front();
+        if (config.ceiling && r.route->cost > *config.ceiling) r.failure = "above_ceiling";
+        return r;
+    };
+    const auto internal = [](const Route& r) {
+        std::vector<uint32_t> v;
+        for (std::size_t i = 1; i + 1 < r.nodes.size(); ++i) v.push_back(r.nodes[i]);
+        std::sort(v.begin(), v.end());
+        v.erase(std::unique(v.begin(), v.end()), v.end());
+        return v;
+    };
+    const auto witnesses = [&](const Route& r, uint64_t* unknown) {
+        std::set<std::string> f;
+        for (const auto n : internal(r)) {
+            if (fam[n]) f.insert(*fam[n]);
+            else if (unknown) ++*unknown;
+        }
+        return std::vector<std::string>(f.begin(), f.end());
+    };
+    const auto base = run({});
+    if (base.stopped) {
+        out.status = RouteFragility::Status::Stopped;
+        out.stop_reason = base.reason;
+        return out;
+    }
+    out.baseline = base.route;
+    if (!base.route) {
+        out.status = RouteFragility::Status::NoRoute;
+        return out;
+    }
+    if (!base.failure.empty()) {
+        out.status = RouteFragility::Status::AboveCeiling;
+        return out;
+    }
+    out.families = witnesses(*base.route, &out.unknown);
+    if (out.families.empty()) {
+        out.status = RouteFragility::Status::Unsupported;
+        return out;
+    }
+    out.refuted_below = 1;  // the empty set: the baseline is within the ceiling
+    const auto before = internal(*base.route);
+    for (const auto& f : out.families) {
+        if (out.searches >= config.max_searches) {
+            out.capped = true;
+            break;
+        }
+        const auto r = run({f});
+        if (r.stopped) {
+            out.status = RouteFragility::Status::Stopped;
+            out.stop_reason = r.reason;
+            return out;
+        }
+        FamilyRemoval m;
+        m.family = f;
+        m.failure = r.failure;
+        m.destroyed = !r.failure.empty();
+        m.route = r.route;
+        if (r.route) {
+            m.families = witnesses(*r.route, nullptr);
+            const auto after = internal(*r.route);
+            std::set_difference(before.begin(), before.end(), after.begin(), after.end(), std::back_inserter(m.lost));
+            std::set_difference(after.begin(), after.end(), before.begin(), before.end(), std::back_inserter(m.gained));
+        } else {
+            m.lost = before;
+        }
+        out.destroyed += m.destroyed;
+        out.removals.push_back(std::move(m));
+    }
+    out.fragility = static_cast<double>(out.destroyed) / static_cast<double>(out.removals.size());
+    // Minimum removal set: depth 1 is the single removals above.
+    for (const auto& m : out.removals)
+        if (m.destroyed) {
+            out.minimum = std::vector<std::string>{m.family};
+            out.minimum_failure = m.failure;
+            out.minimum_exact = true;
+            return out;
+        }
+    if (out.capped) return out;
+    out.refuted_below = 2;
+    std::set<std::set<std::string>> seen;
+    bool exhausted = false;  // the budget ran out: every later search returns at once
+    std::function<bool(const std::set<std::string>&, uint32_t)> search =
+        [&](const std::set<std::string>& removed, uint32_t left) -> bool {
+        if (!seen.insert(removed).second) return false;
+        if (out.searches >= config.max_searches) {
+            exhausted = true;
+            return false;
+        }
+        const auto r = run(removed);
+        if (r.stopped) {
+            out.status = RouteFragility::Status::Stopped;
+            out.stop_reason = r.reason;
+            exhausted = true;
+            return false;
+        }
+        if (!r.failure.empty()) {
+            out.minimum = std::vector<std::string>(removed.begin(), removed.end());
+            out.minimum_failure = r.failure;
+            return true;
+        }
+        if (left == 0) return false;
+        for (const auto& f : witnesses(*r.route, nullptr)) {
+            if (removed.count(f)) continue;
+            auto next = removed;
+            next.insert(f);
+            if (search(next, left - 1)) return true;
+        }
+        return false;
+    };
+    for (uint32_t size = 2; size <= std::min<uint32_t>(config.max_set, 3); ++size) {
+        seen.clear();
+        bool found = false;
+        for (const auto& f : out.families) {
+            if (search({f}, size - 1)) {
+                found = true;
+                break;
+            }
+        }
+        if (found) {
+            // Every smaller size was refuted in full: a budget that ran out
+            // returned before (an exhausted search finds nothing later).
+            out.minimum_exact = true;
+            return out;
+        }
+        if (exhausted) return out;
+        out.refuted_below = size + 1;
     }
     return out;
 }

@@ -167,4 +167,64 @@ struct RouteEvidence {
 /// Parse "Hallucinated,Physarum" (type names, case-insensitive).
 [[nodiscard]] std::optional<std::vector<core::EdgeType>> parse_edge_types(std::string_view text);
 
+/// The graph without the arcs that touch a masked node (spec Part 14,
+/// "Mask": hide a passage and hold everything else fixed). Suppressed
+/// relations are kept as they were.
+[[nodiscard]] core::Graph masked_view(const core::Graph& graph, const std::function<bool(uint32_t)>& masked);
+
+/// One single-family removal (spec Part 14, "Worked dependency analysis").
+struct FamilyRemoval {
+    std::string family;
+    bool destroyed = false;           ///< No route within the ceiling remains
+    std::string failure;              ///< "" (survived), "no_route" or "above_ceiling"
+    std::optional<Route> route{};     ///< The rerun's best route, when there is one
+    std::vector<std::string> families;  ///< Its witness families, sorted
+    std::vector<uint32_t> lost;       ///< Baseline internal passages it no longer uses
+    std::vector<uint32_t> gained;     ///< Internal passages it newly uses
+};
+
+struct FragilityConfig {
+    RouteConfig route{};                 ///< Shortest or Hops: the cost a ceiling bounds
+    std::optional<double> ceiling{};     ///< Largest acceptable route cost; none: any route
+    uint32_t max_set = 2;                ///< Largest removal set searched (1-3)
+    uint64_t max_searches = 256;         ///< Route searches over the whole analysis
+};
+
+/// How a route rests on its witness families. The baseline is the best
+/// route; its witnesses are the families of its internal passages (the
+/// endpoints are the question and are never removed). Each witness family
+/// is removed alone with an identical solver configuration: fragility is
+/// the share of those removals that leave no route within the ceiling,
+/// over the tested families (fewer than all when the search budget ran
+/// out: `capped`). A route with no attributable support has none.
+///
+/// The minimum removal set is searched by iterative deepening: a set that
+/// destroys every route within the ceiling must take a family from the
+/// best remaining route, so branching on that route's families is exact.
+/// It is `exact` when every smaller set was refuted within the budget;
+/// otherwise a set found is an upper bound, and none found is no
+/// guarantee of robustness. The sufficient set is its own witness: the
+/// rerun without it finds no route within the ceiling.
+struct RouteFragility {
+    enum class Status : uint8_t { Computed, NoRoute, AboveCeiling, Unsupported, Stopped };
+    Status status = Status::Computed;
+    std::optional<Route> baseline{};
+    std::vector<std::string> families;    ///< Baseline witness families, sorted
+    uint64_t unknown = 0;                 ///< Baseline internal passages without a family
+    std::vector<FamilyRemoval> removals;  ///< In family order, tested ones only
+    uint64_t destroyed = 0;
+    std::optional<double> fragility{};
+    bool capped = false;                  ///< Not every witness family was tested
+    std::optional<std::vector<std::string>> minimum{};  ///< Smallest sufficient set found
+    bool minimum_exact = false;
+    std::string minimum_failure;          ///< What the rerun without the set found
+    uint32_t refuted_below = 0;           ///< Every set of fewer families was refuted
+    uint64_t searches = 0;
+    core::StopReason stop_reason = core::StopReason::None;
+};
+[[nodiscard]] const char* fragility_status_name(RouteFragility::Status s) noexcept;
+[[nodiscard]] RouteFragility route_fragility(
+    const core::Graph& graph, uint32_t source, uint32_t sink, const FragilityConfig& config,
+    const std::function<std::optional<std::string>(uint32_t)>& family_of);
+
 }  // namespace apeiron::systems
