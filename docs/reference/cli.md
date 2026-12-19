@@ -717,6 +717,25 @@ aprn delete PATH ID
 
 Deletes an entity: severs every half-edge touching it, clears its tags, notes and metadata references, removes it from the session index, marks its HNSW node retired (no later search returns it, even if the id is reused) and rewrites the store in place. Surviving entities keep their entity IDs; node IDs shift down by one. The same session accepts further operations afterwards. Deleting the last entity of an arena is refused. An accepted [proposal](#propose) that loses its roots with this row is suspended at once, and the message names it. Logged with the severed count in the [provenance log](../guides/operations.md#curation-and-the-provenance-log).
 
+## retract
+
+```text
+aprn retract PATH SOURCE [--dry-run] [--json]
+```
+
+Retracts a source (spec Part 10, "Forgetting without rewriting history"). `SOURCE` is the 64-hex stream digest or revision that [`aprn cite`](#cite) reports. The source's passages are the live entities whose lineage names it, which includes copies ingested from an identical stream.
+
+The report is the reverse dependency index:
+
+- the passages;
+- the committed half-edges touching them;
+- the active assertions on them;
+- the accepted proposals that use one of them as an endpoint or a recorded witness.
+
+`--dry-run` only reports. Otherwise each passage is [deleted](#delete), which retires its assertions and suspends any acceptance left without a whole witness path. Every recorded decision stays in its ledger, rejections included, so a later scan cannot propose a dismissed pair again under an unchanged lineage.
+
+Exit 1 when no live passage comes from the source.
+
 ## tag
 
 ```text
