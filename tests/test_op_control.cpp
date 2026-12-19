@@ -310,6 +310,19 @@ TEST(OpControlExecutor, DeadlineBoundsALongPredict)
     EXPECT_NE(r.message.find("stopped (deadline)"), std::string::npos) << r.message;
     // 5 ms deadline; the bound leaves room for a loaded machine but not
     // for an unchecked phase (the projection build alone took ~170 ms).
-    EXPECT_LT(took, 100ms) << std::chrono::duration_cast<std::chrono::milliseconds>(took).count()
+    // Under AddressSanitizer everything runs several times slower, the
+    // unchecked phase included, so the bound scales with it.
+#if defined(__SANITIZE_ADDRESS__)
+    constexpr int kSlowdown = 5;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+    constexpr int kSlowdown = 5;
+#else
+    constexpr int kSlowdown = 1;
+#endif
+#else
+    constexpr int kSlowdown = 1;
+#endif
+    EXPECT_LT(took, kSlowdown * 100ms) << std::chrono::duration_cast<std::chrono::milliseconds>(took).count()
                            << " ms";
 }

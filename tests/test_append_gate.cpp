@@ -626,3 +626,40 @@ TEST(AppendGate, AnInterruptedCompactionLeavesNoArenaAtTheDestination)
     EXPECT_EQ(slurp(src.path()), before);
     for (const auto& side : systems::companion_paths(dst)) std::filesystem::remove(side);
 }
+
+// ---------------------------------------------------------------------------
+// Alignment: vectors are handed out as float pointers into the blob heap
+// (the C ABI, the bindings, the distance kernels). Each vector block starts
+// on kBlobBlockAlignment, so after any number of appends, whatever text and
+// metadata came before, every vector is aligned for float.
+// ---------------------------------------------------------------------------
+
+TEST(AppendGate, EveryVectorBlockIsAlignedAfterAppends)
+{
+    TempFile file(".aprn");
+    // Odd-length texts and metadata, so the heap ends unaligned after each batch.
+    auto odd = [](uint32_t first, uint32_t n) {
+        auto batch = docs(first, n);
+        for (auto& d : batch) {
+            d.text += std::string(1 + d.text.size() % 7, '!');
+            d.metadata_json = "{\"k\":\"" + std::string(3 + d.text.size() % 5, 'x') + "\"}";
+        }
+        return batch;
+    };
+    create_arena(file, odd(0, 5));
+    auto session = open(file, false);
+    ASSERT_TRUE(session.has_value());
+    for (uint32_t first = 5; first < 20; first += 5) {
+        auto more = append(*session, odd(first, 5));
+        ASSERT_TRUE(more.has_value()) << more.error();
+        for (uint32_t id = 0; id < first + 5; ++id) {
+            const float* v = session->get_vector(id);
+            ASSERT_NE(v, nullptr);
+            EXPECT_EQ(reinterpret_cast<std::uintptr_t>(v) % alignof(float), 0u) << "entity " << id;
+        }
+        // The block of the first live entity starts on the block alignment.
+        const float* v0 = session->get_vector(0);
+        EXPECT_EQ(reinterpret_cast<std::uintptr_t>(v0) % core::HyperArena::kBlobBlockAlignment, 0u);
+    }
+    for (uint32_t id = 0; id < 20; ++id) EXPECT_EQ(session->get_text(id), odd(id - id % 5, 5)[id % 5].text);
+}

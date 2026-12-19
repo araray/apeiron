@@ -158,8 +158,9 @@ std::string read_chunk_text(const HyperArena& arena, uint32_t i) {
     if (table.empty()) {
         return {};
     }
-    const auto* entries = reinterpret_cast<const TextOffsetEntry*>(table.data());
-    const auto& last = entries[sb.text_offset_count - 1];
+    const auto entries = copy_text_offsets(table, sb.text_offset_count);
+    if (entries.size() <= i) return {};
+    const auto& last = entries.back();
     const uint64_t text_end = last.offset + last.length;
     if (text_end > sb.text_offset_table) {
         return {};

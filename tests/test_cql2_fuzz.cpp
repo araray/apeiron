@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <random>
 #include <set>
@@ -201,3 +202,86 @@ TEST(Cql2Fuzz, ExtremesAreRefusedWithinTheLimits) {
     for (const auto& text : extremes)
         for (const bool script : {false, true}) expect_typed(text, script, "extreme of " + std::to_string(text.size()));
 }
+
+#ifndef _WIN32
+#include "apeiron/query/Executor.hpp"
+#include "apeiron/query/Parser.hpp"
+
+#include <pthread.h>
+
+namespace {
+
+// Run f on a thread with a small stack (the size some hosts give secondary
+// threads); a recursion that outgrows it crashes the test.
+// AddressSanitizer pads every frame with redzones (several times the
+// Release frame), so the same depth needs a proportionally larger stack.
+#if defined(__SANITIZE_ADDRESS__)
+constexpr std::size_t kStackScale = 8;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+constexpr std::size_t kStackScale = 8;
+#else
+constexpr std::size_t kStackScale = 1;
+#endif
+#else
+constexpr std::size_t kStackScale = 1;
+#endif
+
+void on_small_stack(std::function<void()> f, std::size_t bytes = 256 * 1024 * kStackScale) {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, bytes);
+    pthread_t t;
+    ASSERT_EQ(pthread_create(
+                  &t, &attr, [](void* p) -> void* { (*static_cast<std::function<void()>*>(p))(); return nullptr; },
+                  &f),
+              0);
+    pthread_join(t, nullptr);
+    pthread_attr_destroy(&attr);
+}
+
+} // namespace
+
+TEST(Cql2Fuzz, NestingIsCappedAtACeilingThatFitsASmallStack) {
+    // Spec CQL-02 limits AST depth. A depth of 0, or one above the ceiling,
+    // means the ceiling in both dialects, and a statement at the ceiling
+    // parses on a 256 KB stack. Before, dialect 2 read 0 as unbounded and
+    // dialect 1's ceiling of 1024 overflowed a 1 MB stack.
+    using apeiron::query::kMaxConditionDepthCeiling;
+    ASSERT_EQ(kMaxAstDepthCeiling, kMaxConditionDepthCeiling);
+    const auto nested = [](const std::string& head, uint32_t depth) {
+        return head + std::string(depth, '(') + "degree > 1" + std::string(depth, ')');
+    };
+    for (const uint32_t configured : {0u, 64u, kMaxAstDepthCeiling, kMaxAstDepthCeiling + 1, 100000u}) {
+        SCOPED_TRACE("max_ast_depth " + std::to_string(configured));
+        const uint32_t cap = configured == 0 || configured > kMaxAstDepthCeiling ? kMaxAstDepthCeiling : configured;
+        on_small_stack([&] {
+            Limits l;
+            l.max_ast_depth = configured;
+            l.max_tokens = 1000000;
+            l.max_statement_bytes = 1000000;
+            // "deeper than" counts the outermost expression as a level.
+            EXPECT_FALSE(check(nested("SELECT * FROM nodes WHERE ", cap - 1), false, env(), l).error);
+            for (const uint32_t past : {cap, 100000u}) {
+                const auto r = check(nested("SELECT * FROM nodes WHERE ", past), false, env(), l);
+                ASSERT_TRUE(r.error);
+                EXPECT_EQ(r.error->code, "LIMIT") << r.error->message;
+            }
+            std::string nots = "degree > 1";
+            for (int i = 0; i < 50000; ++i) nots = "NOT " + nots;
+            const auto r = check("SELECT * FROM nodes WHERE " + nots, false, env(), l);
+            ASSERT_TRUE(r.error);
+            EXPECT_EQ(r.error->code, "LIMIT");
+        });
+    }
+    // Dialect 1 at its ceiling on the same stack.
+    on_small_stack([&] {
+        apeiron::query::ExecutorContext ctx;
+        ctx.limits.max_ast_depth = 0;
+        apeiron::query::Executor exec(std::move(ctx));
+        const auto at = exec.run(nested("SELECT * FROM nodes WHERE ", kMaxConditionDepthCeiling));
+        EXPECT_NE(at.status, apeiron::query::Status::Limit) << at.message;
+        EXPECT_EQ(exec.run(nested("SELECT * FROM nodes WHERE ", 100000)).status, apeiron::query::Status::Limit);
+    });
+}
+#endif

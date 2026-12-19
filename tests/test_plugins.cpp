@@ -199,6 +199,15 @@ TEST_F(PluginManagerTest, InProcessRegistrationThroughCAbiEntry) {
     EXPECT_NE(g_last_api->log, nullptr);
     EXPECT_GT(g_log_calls, 0u);
 
+    // The table belongs to the manager, not to the registration call: a
+    // plugin that kept the pointer can still log through it afterwards
+    // (it used to live on finish_registration's stack).
+    ::testing::internal::CaptureStderr();
+    g_last_api->log(g_last_api->host, "logged after registration returned");
+    EXPECT_NE(::testing::internal::GetCapturedStderr().find(
+                  "logged after registration returned"),
+              std::string::npos);
+
     // All capability hooks landed in the registry.
     EXPECT_EQ(pm.graph_algorithms().size(), 1u);
     EXPECT_EQ(pm.graph_algorithms()[0].name, "test_algorithm");

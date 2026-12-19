@@ -627,6 +627,7 @@ if(BUILD_TESTING)
         tests/test_exposure.cpp
         tests/test_capacity_plan.cpp
         tests/test_cql2_fuzz.cpp
+        tests/test_ipc_fuzz.cpp
         tests/test_homology_oracle.cpp
         tests/test_regression_catalog.cpp
         tests/test_cql_lexer.cpp
