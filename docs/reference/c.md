@@ -45,7 +45,7 @@ When reopening an existing file (`create=0`), the supplied `size_mb` is ignored 
 
 | Call | Contract |
 | --- | --- |
-| `aprn_hnsw_create(a, dim, M, ef_con, ef_srch)` | Owned `aprn_hnsw_t*` or `NULL`. Zero tuning values select defaults on creation. Existing headers supply geometry. Match `dim` to the stored width. |
+| `aprn_hnsw_create(a, dim, M, ef_con, ef_srch)` | Owned `aprn_hnsw_t*` or `NULL`. Zero tuning values select defaults on creation. Existing headers supply geometry. `dim` must equal the stored width; a different one is refused (`NULL`), as is a damaged header. |
 | `aprn_hnsw_node_count(idx)` | u32 count of indexed nodes |
 | `aprn_hnsw_insert(idx, eid)` | Internal u32 slot or `UINT32_MAX`. Requires writable storage and an existing vector. |
 | `aprn_hnsw_search(idx, query, k, results)` | u32 number written, up to k. Supply `dim` float inputs and storage for k result structures. |
