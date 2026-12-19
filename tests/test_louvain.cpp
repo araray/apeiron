@@ -369,3 +369,39 @@ TEST(LouvainCommunityTest, SignedPolicyNamesRoundTrip) {
     EXPECT_STREQ(signed_weights_name(SignedWeights::Absolute), "absolute");
     EXPECT_FALSE(parse_signed_weights("negate").has_value());
 }
+
+TEST(PartitionModularity, ScoresAGivenLabelingUnderLouvainsConventions) {
+    apeiron::core::Graph g(4);
+    g.add_edge(0, 1, 1.0f, 1.0f, apeiron::core::EdgeType::Original);
+    g.add_edge(2, 3, 1.0f, 1.0f, apeiron::core::EdgeType::Original);
+    LouvainConfig cfg;
+    // m2 = 4; each pair: in 2, tot 2 → 2 (2/4 − (2/4)²) = 0.5.
+    EXPECT_DOUBLE_EQ(*partition_modularity(g, {0, 0, 1, 1}, cfg), 0.5);
+    EXPECT_DOUBLE_EQ(*partition_modularity(g, {0, 0, 0, 0}, cfg), 0.0);
+    // The same labeling Louvain finds scores what Louvain reports.
+    const auto r = louvain(g, cfg);
+    EXPECT_NEAR(*partition_modularity(g, r.community_ids, cfg), r.modularity, 1e-6);
+    cfg.resolution = 2.0;
+    EXPECT_DOUBLE_EQ(*partition_modularity(g, {0, 0, 1, 1}, cfg), 0.0) << "γ = 2: 2 (1/2 − 2 · 1/4)";
+    // A one-way relation weighs as its symmetric projection.
+    apeiron::core::Graph d(2);
+    d.add_directed_edge(0, 1, 1.0f, 1.0f, apeiron::core::EdgeType::Original);
+    EXPECT_DOUBLE_EQ(*partition_modularity(d, {0, 0}, LouvainConfig{}), 0.0);
+    EXPECT_DOUBLE_EQ(*partition_modularity(d, {0, 1}, LouvainConfig{}), -0.5);
+    // Signed weights follow the policy; no relations has no modularity.
+    apeiron::core::Graph s(4);
+    s.add_edge(0, 1, 1.0f, 1.0f, apeiron::core::EdgeType::Original);
+    s.add_edge(2, 3, 1.0f, 1.0f, apeiron::core::EdgeType::Original);
+    s.add_edge(1, 2, -5.0f, 1.0f, apeiron::core::EdgeType::Original);
+    LouvainConfig rej;
+    EXPECT_FALSE(partition_modularity(s, {0, 0, 1, 1}, rej).has_value());
+    LouvainConfig drop;
+    drop.signed_weights = SignedWeights::DropNegative;
+    EXPECT_DOUBLE_EQ(*partition_modularity(s, {0, 0, 1, 1}, drop), 0.5);
+    EXPECT_FALSE(partition_modularity(apeiron::core::Graph(3), {0, 1, 2}, cfg).has_value());
+    apeiron::core::Graph bad(2);
+    bad.add_edge(0, 1, std::numeric_limits<float>::infinity(), 1.0f, apeiron::core::EdgeType::Original);
+    EXPECT_FALSE(partition_modularity(bad, {0, 0}, drop).has_value()) << "a non-finite weight is refused";
+    EXPECT_THROW((void)partition_modularity(g, {0, 0, 1}, cfg), std::invalid_argument);
+    EXPECT_THROW((void)partition_modularity(g, {0, 0, 1, 4}, cfg), std::invalid_argument);
+}

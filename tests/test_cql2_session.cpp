@@ -2702,3 +2702,26 @@ TEST_F(Cql2Ring, CommunitySeedsReportStabilityByMembershipAndMarkUnstableCommuni
     EXPECT_EQ(last(q.run("COMMUNITY seeds=65", false)).code, "RANGE");
     expect_contract(jsons(r));
 }
+
+TEST_F(Cql2Ring, CommunitySplitReportsComponentsBesideTheUnmodifiedPartition) {
+    Session q(*s_, options());
+    const auto r = ok(q, "COMMUNITY seed=7; COMMUNITY seed=7 split=components");
+    EXPECT_FALSE(has(r.outcomes[0].json, "\"split\":{")) << "no split unless asked";
+    const auto& j = r.outcomes[1].json;
+    // Louvain's communities on the ring are connected: the split changes
+    // nothing, and its recomputed modularity is the reported one.
+    EXPECT_TRUE(has(j, "\"disconnected\":0,\"split\":{\"method\":\"components\",\"count\":" + token(j, "count") +
+                           ",\"split\":0,\"modularity\":")) << j;
+    EXPECT_NEAR(std::stod(token(j.substr(j.find("\"split\":{")), "modularity")), std::stod(token(j, "modularity")), 1e-6) << j;
+    EXPECT_EQ(token(j, "modularity"), token(r.outcomes[0].json, "modularity")) << "the unmodified partition stays";
+    // A hidden passage stands alone and is not listed.
+    const auto cut = ok(q, "FORK m FROM base; USE m; EXCLUDE PASSAGE \"3\"; COMMUNITY seed=7 split=components");
+    const auto& c = last(cut).json;
+    EXPECT_TRUE(has(c, "\"split\":{\"method\":\"components\"")) << c;
+    const std::string block = c.substr(c.find("\"split\":{"));
+    const auto own = block.find("\"memberships\":[");
+    const auto main_list = block.find("\"memberships\":[", own + 1);  // the unmodified partition's
+    EXPECT_EQ(count(block.substr(0, main_list), "\"passage_id\""), 19u) << c;
+    expect_contract(jsons(r));
+    expect_contract(jsons(cut));
+}

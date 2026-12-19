@@ -127,3 +127,21 @@ TEST(SeedStability, RelabelledRunsAgreeAndMovedMembersLowerTheMatchedOverlap) {
     EXPECT_DOUBLE_EQ(none.jaccard_mean[0], 1.0);
     EXPECT_DOUBLE_EQ(none.jaccard_min[0], 1.0);
 }
+
+TEST(SplitDisconnected, ARelationJoinsEitherWayAndDisconnectedCommunitiesSplitIntoParts) {
+    apeiron::core::Graph g(6);
+    g.add_directed_edge(1, 0, 1.0f, 1.0f, apeiron::core::EdgeType::Original);  // one way, toward the first member
+    g.add_edge(2, 3, 1.0f, 1.0f, apeiron::core::EdgeType::Original);
+    g.add_edge(4, 5, 1.0f, 1.0f, apeiron::core::EdgeType::Original);
+    // {0,1} joined only by 1 → 0; {2,3,4,5} is two parts; 5 hidden in one test.
+    const Partition p{0u, 0u, 1u, 1u, 1u, 1u};
+    EXPECT_EQ(systems::disconnected_communities(g, p), 1u) << "a one-way relation still joins its ends";
+    const auto s = systems::split_disconnected(g, p);
+    EXPECT_EQ(s.communities, 3u);
+    EXPECT_EQ(s.split, 1u);
+    EXPECT_EQ(s.partition, (Partition{0u, 0u, 1u, 1u, 2u, 2u})) << "parts by community, then smallest member";
+    const Partition hidden{0u, 0u, 1u, 1u, std::nullopt, 1u};
+    const auto h = systems::split_disconnected(g, hidden);
+    EXPECT_EQ(h.partition, (Partition{0u, 0u, 1u, 1u, std::nullopt, 2u})) << "a hidden row joins nothing";
+    EXPECT_EQ(systems::disconnected_communities(g, hidden), 1u);
+}
