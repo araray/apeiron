@@ -375,7 +375,10 @@ std::vector<StatementSpec> build_registry() {
                                    "a named path result (paths, source_coverage), hits result (ranks) or "
                                    "homology result (topology, optional)");
         ref.result_kind = "path";
-        add("COMPARE", "COMPARE name WITH name options", "comparison", "read", {m, ref},
+        OptionSpec against = typed_opt("against", OptType::Text,
+                                       "a third branch: the original reference of a three-way report (spec Part 14), "
+                                       "each side compared with it");
+        add("COMPARE", "COMPARE name WITH name options", "comparison", "read", {m, ref, against},
             "Compare two branches.");
     }
     add("SAVE", "SAVE name AS string", "saved", "file", {},

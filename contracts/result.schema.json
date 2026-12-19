@@ -2285,6 +2285,49 @@
         }
       }
     },
+    "three_way_side": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["branch", "head", "same_baseline", "changes", "added", "removed", "path"],
+      "properties": {
+        "branch": {"type": "string", "minLength": 1},
+        "head": {"type": "string", "pattern": "^snapshot:"},
+        "same_baseline": {"type": "boolean"},
+        "changes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["in", "op", "digest", "target", "shared"],
+            "properties": {
+              "in": {"enum": ["reference", "branch"]},
+              "op": {"enum": ["apply", "exclude"]},
+              "digest": {"type": "string", "minLength": 1},
+              "target": {"type": "string", "minLength": 1},
+              "shared": {"type": "boolean"}
+            }
+          }
+        },
+        "added": {"type": "integer", "minimum": 0},
+        "removed": {"type": "integer", "minimum": 0},
+        "path": {
+          "oneOf": [
+            {"type": "null"},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["status", "cost", "hops", "changed"],
+              "properties": {
+                "status": {"type": "string", "minLength": 1},
+                "cost": {"type": ["number", "null"], "minimum": 0},
+                "hops": {"type": "integer", "minimum": 0},
+                "changed": {"type": "boolean"}
+              }
+            }
+          ]
+        }
+      }
+    },
     "comparison": {
       "type": "object",
       "additionalProperties": false,
@@ -2304,9 +2347,45 @@
         "topology",
         "communities",
         "conditional",
-        "conditional_reason"
+        "conditional_reason",
+        "three_way"
       ],
       "properties": {
+        "three_way": {
+          "oneOf": [
+            {"type": "null"},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["reference", "reference_head", "left", "right", "missing_roots", "conditional"],
+              "properties": {
+                "reference": {"type": "string", "minLength": 1},
+                "reference_head": {"type": "string", "pattern": "^snapshot:"},
+                "left": {"$ref": "#/$defs/three_way_side"},
+                "right": {"$ref": "#/$defs/three_way_side"},
+                "missing_roots": {
+                  "oneOf": [
+                    {"type": "null"},
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["route_on", "root", "excluded_on"],
+                        "properties": {
+                          "route_on": {"type": "string", "minLength": 1},
+                          "root": {"type": "string", "pattern": "^family:"},
+                          "excluded_on": {"type": "string", "minLength": 1}
+                        }
+                      }
+                    }
+                  ]
+                },
+                "conditional": {"type": "boolean"}
+              }
+            }
+          ]
+        },
         "kind": {
           "const": "comparison"
         },

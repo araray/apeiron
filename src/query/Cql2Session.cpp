@@ -4971,6 +4971,105 @@ std::expected<void, Failure> Session::Impl::run_branch_op(Exec& x) {
         w.key("conditional_reason");
         if (conditional) w.value(conditional_reason.empty() ? std::string("conditional") : conditional_reason);
         else w.null_value();
+        // Spec Part 14: a three-way report is two pairwise comparisons with
+        // the same original reference. A bridge one side's route rests on
+        // whose root family the other side excludes is a missing root: the
+        // proposal must be recomputed before it is eligible there.
+        w.key("three_way");
+        if (const auto* ag = option(x, "against"); ag && ag->explicit_value) {
+            if (ag->text == st.name || ag->text == st.other)
+                return std::unexpected(fail("RANGE", "against= names a third branch, not a side of the comparison", ag->span));
+            std::array<systems::CompareReport, 2> vs;
+            const std::array<std::string, 2> sides{st.name, st.other};
+            for (std::size_t i = 0; i < 2; ++i) {
+                auto c = exp->compare(ag->text, sides[i], co);
+                if (!c) return std::unexpected(branch_failure(c.error(), ag->span));
+                vs[i] = std::move(*c);
+            }
+            // Operations each side made beyond the reference, by content.
+            std::array<std::set<std::string>, 2> made;
+            for (std::size_t i = 0; i < 2; ++i)
+                for (const auto& c : vs[i].changes)
+                    if (!c.left && c.input == "operation") made[i].insert(c.digest);
+            std::array<std::set<std::string>, 2> excluded;  // family names excluded beyond the reference
+            for (std::size_t i = 0; i < 2; ++i)
+                for (const auto& c : vs[i].changes)
+                    if (!c.left && c.op == "exclude" && c.target.starts_with("family "))
+                        excluded[i].insert(c.target.substr(7));
+            bool any_conditional = false;
+            const auto side_json = [&](std::size_t i) {
+                const auto& c = vs[i];
+                any_conditional = any_conditional || c.conditional;
+                w.begin_object();
+                w.key("branch"); w.value(sides[i]);
+                w.key("head"); w.value("snapshot:" + c.right_head);
+                w.key("same_baseline"); w.value(c.same_baseline);
+                w.key("changes");
+                w.begin_array();
+                for (const auto& ch : c.changes) {
+                    if (ch.input != "operation") continue;
+                    w.begin_object();
+                    w.key("in"); w.value(ch.left ? "reference" : "branch");
+                    w.key("op"); w.value(ch.op);
+                    w.key("digest"); w.value(ch.digest);
+                    w.key("target"); w.value(ch.target);
+                    w.key("shared"); w.value(!ch.left && made[1 - i].count(ch.digest) > 0);
+                    w.end_object();
+                }
+                w.end_array();
+                w.key("added"); w.value(static_cast<uint64_t>(c.added.size()));
+                w.key("removed"); w.value(static_cast<uint64_t>(c.removed.size()));
+                w.key("path");
+                if (c.right_path) {
+                    w.begin_object();
+                    w.key("status"); w.value(c.right_path->status);
+                    w.key("cost");
+                    if (c.right_path->rows.empty()) w.null_value();
+                    else w.value(std::max(0.0, c.right_path->cost));
+                    w.key("hops"); w.value(c.right_path->hops);
+                    w.key("changed"); w.value(c.path_changed);
+                    w.end_object();
+                } else {
+                    w.null_value();
+                }
+                w.end_object();
+            };
+            w.begin_object();
+            w.key("reference"); w.value(ag->text);
+            w.key("reference_head"); w.value("snapshot:" + vs[0].left_head);
+            w.key("left"); side_json(0);
+            w.key("right"); side_json(1);
+            w.key("missing_roots");
+            uint64_t missing = 0;
+            if (co.paths || co.coverage) {
+                w.begin_array();
+                for (std::size_t i = 0; i < 2; ++i) {
+                    if (!vs[i].right_path) continue;
+                    for (const auto& root : vs[i].right_path->inferred_roots)
+                        if (excluded[1 - i].count(root)) {
+                            w.begin_object();
+                            w.key("route_on"); w.value(sides[i]);
+                            w.key("root"); w.value(family_key(root));
+                            w.key("excluded_on"); w.value(sides[1 - i]);
+                            w.end_object();
+                            ++missing;
+                        }
+                }
+                w.end_array();
+            } else {
+                w.null_value();
+            }
+            w.key("conditional"); w.value(any_conditional);
+            w.end_object();
+            if (missing > 0)
+                x.warnings.push_back("MISSING_ROOT: " + std::to_string(missing) +
+                                     " bridge(s) on one side rest on a family the other excludes; recompute the "
+                                     "proposal before it is eligible there");
+            if (any_conditional) x.warnings.push_back("CONDITIONAL: a side's comparison with " + ag->text + " is conditional");
+            x.trail.push_back("three-way: " + st.name + " and " + st.other + " each compared with " + ag->text);
+        } else {
+            w.null_value();
+        }
         x.text << "  " << r->right << " against " << r->left << ": " << r->added.size() << " relations added, "
                << r->removed.size() << " removed";
         if (co.paths && ref) x.text << "; route " << (r->path_changed ? "changed" : "unchanged");
