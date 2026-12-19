@@ -1,0 +1,1063 @@
+{
+  "fixtures": [
+    {
+      "id": "T01",
+      "assertion": "Ordered and shuffled line agree or explicitly stop. Square completes at √2",
+      "contracts": [
+        "TDA-01"
+      ],
+      "clauses": [
+        {
+          "clause": "Ordered and shuffled line agree or explicitly stop",
+          "tests": [
+            "PersistentHomologyGrades.OrderedAndShuffledLineAgreeOrExplicitlyStop",
+            "PersistentHomologyGrades.LineNeverGetsLoopsFromACappedTriangleList"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Square completes at √2",
+          "tests": [
+            "PersistentHomologyGrades.UnitSquareCompletesAtSqrt2",
+            "PersistencePanelCompute.SquareCompletesAtSqrt2"
+          ],
+          "gap": null,
+          "limit": null
+        }
+      ]
+    },
+    {
+      "id": "T02",
+      "assertion": "Zero-length pair has no nonfinite state or sentinel. Direct unit flow is conserved",
+      "contracts": [
+        "PTH-01",
+        "PTH-02"
+      ],
+      "clauses": [
+        {
+          "clause": "Zero-length pair has no nonfinite state or sentinel",
+          "tests": [
+            "PhysarumTest.ZeroLengthPairHasNoNonfiniteStateOrSentinel",
+            "PhysarumTest.ZeroLengthComponentsAreContractedAndExpanded"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Direct unit flow is conserved",
+          "tests": [
+            "PhysarumTest.DirectUnitFlowIsConservedAndTheFieldStaysAtOne"
+          ],
+          "gap": null,
+          "limit": null
+        }
+      ]
+    },
+    {
+      "id": "T03",
+      "assertion": "Repeated scan, duplicate operation, expiry and copy of evidence cannot inflate support",
+      "contracts": [
+        "EVO-01",
+        "EVO-02"
+      ],
+      "clauses": [
+        {
+          "clause": "Repeated scan cannot inflate support",
+          "tests": [
+            "ProposalTest.AProposalSetIsRecordedOnceAndChangesNoRelation",
+            "LinkEvidence.RepeatedScansOverUnchangedEvidenceAreStable",
+            "ProposalTest.TheSetReadsOnlyCommittedEvidence"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Duplicate operation cannot inflate support",
+          "tests": [
+            "ProposalTest.DecisionsCarryRevisionsReasonsAndOperationIds",
+            "CurationTest.RetryWithTheSameOperationIdChangesNothing",
+            "RingBranches.OperationIdsMakeRetriesSafe"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Expiry cannot inflate support",
+          "tests": [
+            "ProposalTest.ExpiryIsReadAtTheEvaluationTimeAndThenRecorded"
+          ],
+          "gap": null,
+          "limit": "The test shows that expired proposals and acceptances become Expired and cannot be reviewed; it does not assert a support count after expiry."
+        },
+        {
+          "clause": "Copy of evidence cannot inflate support",
+          "tests": [
+            "ProposalTest.ACopiedSourceRaisesTheScoreButAddsNoRoot",
+            "EvidenceFamilies.SourcesAndCopiesFormFamiliesNamedByTheirEarliestRow",
+            "ProposalTest.EachSourceIsAFamilyAndACopyJoinsItsOriginal"
+          ],
+          "gap": null,
+          "limit": null
+        }
+      ]
+    },
+    {
+      "id": "T04",
+      "assertion": "CH motifs, cap zero, late high score and worker counts agree with independent enumeration",
+      "contracts": [
+        "LNK-01",
+        "LNK-02",
+        "LNK-03"
+      ],
+      "clauses": [
+        {
+          "clause": "CH motifs agree with independent enumeration",
+          "tests": [
+            "LinkScores.EveryMethodMatchesTheIndependentEnumerator",
+            "LinkBounds.ExactTopKAgreesWithIndependentEnumerationForEveryWorkerCount",
+            "LinkScores.WorkedControlsOnADiamond"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Cap zero",
+          "tests": [
+            "LinkScores.CapZeroReturnsAnEmptyCompleteSetWithoutScanning",
+            "LinkBounds.ZeroCapScansNothingAndInsertsNothing"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Late high score",
+          "tests": [
+            "LinkScores.ALateHighScoreWinsTheOnlySlot",
+            "LinkBounds.LateHighScoreWinsAtKOne"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Worker counts agree",
+          "tests": [
+            "LinkScores.WorkerCountsAgree",
+            "LinkScores.MaxWorkGivesTheSamePartialCutForAnyWorkerCount",
+            "LinkBounds.ExactTopKAgreesWithIndependentEnumerationForEveryWorkerCount"
+          ],
+          "gap": null,
+          "limit": null
+        }
+      ]
+    },
+    {
+      "id": "T05",
+      "assertion": "Pinned reads survive branch replacement, cancellation and callbacks",
+      "contracts": [
+        "ARC-01",
+        "ARC-02",
+        "ARC-03"
+      ],
+      "clauses": [
+        {
+          "clause": "Pinned reads survive branch replacement",
+          "tests": [
+            "PinnedViewTest.PinnedReadsSurviveEveryKindOfChange",
+            "RingBranches.ANewerParentLeavesOldReadsCoherentAndRefusesOldWrites",
+            "py:test_session.py::test_pinned_executor_reads_one_generation"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Pinned reads survive cancellation",
+          "tests": [
+            "PinnedViewTest.ResultsCarryTheGenerationTheyWereAdmittedAt",
+            "Cql2Ring.AV2ResultOutlivesItsSessionAndACancelStopsOnlyItsCall"
+          ],
+          "gap": null,
+          "limit": "No test pins a view and then cancels: a cancelled operation leaves the generation unchanged, and a held result survives a cancelled call and the session closing."
+        },
+        {
+          "clause": "Pinned reads survive callbacks",
+          "tests": [
+            "PinnedViewTest.ContextOutlivesTheViewAndReadsStayConstantAcrossThreads"
+          ],
+          "gap": null,
+          "limit": null
+        }
+      ]
+    },
+    {
+      "id": "T06",
+      "assertion": "Old generation remains valid at every failed migration checkpoint",
+      "contracts": [
+        "STO-01",
+        "STO-02",
+        "STO-03"
+      ],
+      "clauses": [
+        {
+          "clause": "Old generation remains valid at every failed migration checkpoint",
+          "tests": [
+            "Migrate.EveryFailedCheckpointKeepsTheOldFileAndNamesNothing",
+            "Migrate.AFileDamagedBetweenWritingAndCheckingFailsAndIsRemoved",
+            "FormatV2Writer.PublishingIsWholeAndNeverReplacesAFile"
+          ],
+          "gap": null,
+          "limit": "The checkpoints are those of the file-level migration (the old file stays byte-identical); the STO-03 objects, generations and CURRENT layout is not implemented."
+        }
+      ]
+    },
+    {
+      "id": "T07",
+      "assertion": "Unicode reconstruction, traceable source spans, missing and reordered batches",
+      "contracts": [
+        "ID-01",
+        "ID-02",
+        "ING-01",
+        "ING-02",
+        "ING-03"
+      ],
+      "clauses": [
+        {
+          "clause": "Unicode reconstruction",
+          "tests": [
+            "UnicodeChunking.ChunksAreWholeClustersThatCoverTheText",
+            "Grapheme.ChunksNeverCutACluster",
+            "Grapheme.UnicodeConformanceSuite",
+            "UnicodeChunking.AnOversizedClusterIsKeptWhole"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Traceable source spans",
+          "tests": [
+            "LineageTest.EveryPassageCitesItsSourceBytes",
+            "LineageTest.UnknownStaleAndChangedSourcesAreReported"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Missing batches",
+          "tests": [
+            "IngestCheckpoints.AFailedCheckpointKeepsTheEarlierOnesAndResumeFinishes",
+            "LineageTest.PassageKeysIgnoreOrderAndMissingSources",
+            "IngestRejections.DefaultRunWritesNothingPartialRunRecordsTheLedger"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Reordered batches",
+          "tests": [
+            "LineageTest.PassageKeysIgnoreOrderAndMissingSources",
+            "CliIngest.ParallelThreadsByteIdenticalAndSameCql",
+            "IngestCheckpoints.ACheckpointedRunHoldsWhatOneRunHolds"
+          ],
+          "gap": null,
+          "limit": "Covered by thread-count determinism and stable passage keys under reordered sources; there is no explicit retry with batches completing out of order (ING-03)."
+        }
+      ]
+    },
+    {
+      "id": "T08",
+      "assertion": "Negative IP, duplicate ties, filtering, self exclusion and rank witnesses",
+      "contracts": [
+        "RET-01",
+        "RET-02",
+        "GRA-01",
+        "GRA-02",
+        "GRA-03"
+      ],
+      "clauses": [
+        {
+          "clause": "Negative IP",
+          "tests": [
+            "SearchHarnessTest.NegativeInnerProductsRankAndProjectSafely",
+            "HnswSelectionTest.AllNegativeInnerProductKeepsTheNearestOnOverflow",
+            "HnswSelectionTest.NegativeDistanceOverflowEvictsTheFarthestNotSlotZero"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Duplicate ties",
+          "tests": [
+            "SearchHarnessTest.DuplicateTiesRankByEntityIdEveryTime",
+            "HnswSelectionTest.DuplicatesAndTiesBuildReproducibly"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Filtering",
+          "tests": [
+            "SearchHarnessTest.RetiredEntitiesAreFilteredAndUnderfillIsReported"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Self exclusion",
+          "tests": [
+            "SearchHarnessTest.RecallCurveExcludesSelfAndWitnessesRealMisses",
+            "Cql2Ring.NearestLeavesOutItselfAndMaskedRows"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Rank witnesses",
+          "tests": [
+            "SearchHarnessTest.RecallCurveExcludesSelfAndWitnessesRealMisses",
+            "GraphQualityTest.ExactRowsScoreOneAndALostNeighborIsTheWitness"
+          ],
+          "gap": null,
+          "limit": null
+        }
+      ]
+    },
+    {
+      "id": "T09",
+      "assertion": "Noise-only Mapper, change of units, reversed orientation and isolated communities",
+      "contracts": [
+        "STR-01",
+        "STR-02"
+      ],
+      "clauses": [
+        {
+          "clause": "Noise-only Mapper",
+          "tests": [
+            "MapperT09.NoiseOnlyStaysUnassignedWithNoFallbackGroup"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Change of units",
+          "tests": [
+            "MapperT09.AChangeOfUnitsInTheLensChangesNothing"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Reversed orientation",
+          "tests": [
+            "MapperT09.ReversingEveryRelationChangesNothing",
+            "LouvainT09.ReversingEveryRelationGivesTheSamePartition"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Isolated communities",
+          "tests": [
+            "LouvainT09.IsolatedRowsAreSingletonsAndNoRelationsIsUndefined",
+            "Cql2Ring.CommunityExportsTheObjectiveAndSaysWhenItIsUndefined"
+          ],
+          "gap": null,
+          "limit": null
+        }
+      ]
+    },
+    {
+      "id": "T10",
+      "assertion": "Script errors, API parity, stable result lifetimes and exported replay",
+      "contracts": [
+        "CQL-01",
+        "CQL-02",
+        "API-01",
+        "API-02",
+        "EXP-01",
+        "EXP-02"
+      ],
+      "clauses": [
+        {
+          "clause": "Script errors",
+          "tests": [
+            "Cql2Ring.ACheckErrorRunsNothingAndHasNoContext",
+            "Cql2Ring.ARuntimeErrorStopsTheScriptAndEarlierWorkStays",
+            "py:test_cql2.py::test_errors_are_typed_with_byte_ranges"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "API parity",
+          "tests": [
+            "Cql2Ring.TheCAbiRunsTheSameRecordsAsTheCppSession",
+            "py:test_cql2.py::test_python_and_the_cli_produce_the_same_records",
+            "rust:cql2_parity.rs::rust_and_the_cli_produce_the_same_records"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Stable result lifetimes",
+          "tests": [
+            "Cql2Ring.CResultsAndSessionsOutliveTheHandlesTheyCameFrom",
+            "Cql2Ring.NamedResultsAreImmutableAcrossSubmissions",
+            "py:test_cql2.py::test_results_are_frozen_and_outlive_the_session",
+            "rust:cql2_parity.rs::state_persists_and_outlives_the_arena_session"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Exported replay",
+          "tests": [
+            "Cql2Ring.RestoreReopensASavedBranchInAnotherSession",
+            "RingBranches.ASavedExperimentReopensInAFreshSessionWithTheSameHeadViewAndWitnesses",
+            "Bundle.AReviewBundleHoldsTheWitnessesARecipeAndOnlySharedText",
+            "py:test_cql2.py::test_a_terminal_and_a_notebook_reopen_the_same_experiment"
+          ],
+          "gap": null,
+          "limit": null
+        }
+      ]
+    },
+    {
+      "id": "T11",
+      "assertion": "Scoped packets, host bypass, forgotten source and token overrun",
+      "contracts": [
+        "ID-03",
+        "INT-01"
+      ],
+      "clauses": [
+        {
+          "clause": "Scoped packets",
+          "tests": [
+            "PacketArena.AForgottenSourceNeverReachesAScopedPacket",
+            "PacketArena.APacketIsReproducibleAndNamesItsRequest"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Host bypass",
+          "tests": [
+            "RerankArena.OnDriftTheUpstreamOrderIsReturnedUnchanged",
+            "RerankArena.TheReceiptBindsTheRevisionTheOrderAndTheGeneration"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Forgotten source",
+          "tests": [
+            "PacketArena.AForgottenSourceNeverReachesAScopedPacket",
+            "PacketArena.AChangedOrMissingSourceIsMarkedStale"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Token overrun",
+          "tests": [
+            "PacketArena.NoBudgetEverOverrunsItsCap",
+            "PacketSelection.NeverAboveTheCapAndDeterministic"
+          ],
+          "gap": null,
+          "limit": null
+        }
+      ]
+    },
+    {
+      "id": "T12",
+      "assertion": "No demo fallback, presentation accessibility, declared limits and resolved settings",
+      "contracts": [
+        "UX-01",
+        "UX-02",
+        "OPS-01"
+      ],
+      "clauses": [
+        {
+          "clause": "No demo fallback",
+          "tests": [
+            "ArenaSessionTest.NamedArenaNeverFallsBackToTheDemo"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Presentation accessibility",
+          "tests": [
+            "AccessibleRender.EdgeTypesReadWithoutColor",
+            "AccessibleRender.DescriptionIsAPlainTextEquivalent",
+            "AccessibleRender.LinePatternsSetTheirShareOfSteps"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Declared limits",
+          "tests": [
+            "MapCeiling.AboveItGroupsCarryMemberCountsAndTheNeighbourhoodIsDrawnInFull",
+            "QueryLimits.ReturnedRowListsAreCutWithPartialStatus",
+            "Cql2Ring.CLimitsApplyToLaterSubmissionsAndPartialIsExitFive"
+          ],
+          "gap": null,
+          "limit": "The spec does not define the phrase; this maps it to the UX-02 visible-node ceiling and the CQL row and plan limits that report partial results."
+        },
+        {
+          "clause": "Resolved settings",
+          "tests": [
+            "Doctor.ReportsBuildIpcAndConfigurationSources"
+          ],
+          "gap": null,
+          "limit": "The doctor shows each value and the layer it came from, not the component that consumes it."
+        }
+      ]
+    },
+    {
+      "id": "T13",
+      "assertion": "Predict then annotate. Verify note survives and reopened committed relations equal the original. Repeat with flow, tags, metadata and retries",
+      "contracts": [
+        "PRD-04",
+        "EVO-03"
+      ],
+      "clauses": [
+        {
+          "clause": "Predict then annotate; note survives and reopened committed relations equal the original",
+          "tests": [
+            "PersistenceIsolationTest.NoteAfterPredictCommitsOnlyTheNote",
+            "PersistenceIsolationTest.ShellPredictThenNoteLeavesNoHallucinatedEdge"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Repeat with flow",
+          "tests": [
+            "PersistenceIsolationTest.PathfindFlowStateIsNotCommittedByANote"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Repeat with tags and metadata",
+          "tests": [
+            "PersistenceIsolationTest.TagsAndMetadataAfterPredictCommitNoEdges"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Repeat with retries",
+          "tests": [
+            "PersistenceIsolationTest.RepeatedNotesNeverLeakPredictions"
+          ],
+          "gap": null,
+          "limit": null
+        }
+      ]
+    },
+    {
+      "id": "T14",
+      "assertion": "Distinguish absent, ambiguous, explicitly empty, partial, invalid and populated stores. Never silently reconstruct curated state",
+      "contracts": [
+        "STO-04",
+        "GRA-04"
+      ],
+      "clauses": [
+        {
+          "clause": "Absent store",
+          "tests": [
+            "StoreStatesTest.AbsentStoreDerivesALabelledProjection"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Ambiguous store",
+          "tests": [
+            "StoreStatesTest.LegacyZeroCountStaysAmbiguousNotEmpty",
+            "StoreStatesTest.FreshArenaWithoutSaveIsUnsavedNotEmpty"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Explicitly empty store",
+          "tests": [
+            "StoreStatesTest.CommittedEmptyLoadsZeroArcsAndNeverDerives",
+            "StoreStatesTest.NoteOnCommittedEmptyKeepsItEmpty"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Partial store",
+          "tests": [
+            "Corruptions/WithheldStoreTest.ViewIsWithheldAndNoWriterOverwritesTheStore/InconsistentHeader"
+          ],
+          "gap": "No test names or distinguishes a partial store state; the nearest is a header whose used-bytes overstates the records, which is treated as invalid (withheld), not as partial.",
+          "limit": null
+        },
+        {
+          "clause": "Invalid store",
+          "tests": [
+            "Corruptions/WithheldStoreTest.ViewIsWithheldAndNoWriterOverwritesTheStore/NonFiniteWeight",
+            "Corruptions/WithheldStoreTest.VerificationIsTracedAsWithheld/UnknownType"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Populated store",
+          "tests": [
+            "StoreStatesTest.PopulatedStoreLoadsVerified"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Never silently reconstruct curated state",
+          "tests": [
+            "Corruptions/WithheldStoreTest.ViewIsWithheldAndNoWriterOverwritesTheStore/EndpointOutOfRange",
+            "Corruptions/WithheldStoreTest.RawIngestMergeRefusesBeforeWriting/InconsistentHeader",
+            "StoreStatesTest.CommittedEmptyLoadsZeroArcsAndNeverDerives"
+          ],
+          "gap": null,
+          "limit": null
+        }
+      ]
+    },
+    {
+      "id": "T15",
+      "assertion": "Delete entity 0, query its vector at k=1 and k=4, check every adapter, recycle its slot and reject a stale selection",
+      "contracts": [
+        "ID-04",
+        "RET-03"
+      ],
+      "clauses": [
+        {
+          "clause": "Delete entity 0 and query its vector at k=1 and k=4",
+          "tests": [
+            "DeletedHitsSessionTest.QueryDeletedVectorAtK1AndK4",
+            "DeletedHitsIndexTest.DestroyedEntityIsNeverEmittedEvenUnretired"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Check every adapter",
+          "tests": [
+            "DeletedHitsSessionTest.CliQueryExcludesTheDeletedRow",
+            "py:test_hnsw.py::test_search_skips_destroyed_entities"
+          ],
+          "gap": "Only the core index, session, `aprn query` CLI and nanobind are checked; no deleted-row query test runs through the C ABI, ctypes, Rust, CQL/agent or graph expansion.",
+          "limit": null
+        },
+        {
+          "clause": "Recycle its slot",
+          "tests": [
+            "DeletedHitsSessionTest.RecycledSlotIsNotAnsweredByTheOldNode",
+            "DeletedHitsIndexTest.RetiredNodeIsNeverEmittedAfterRecycle"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Reject a stale selection",
+          "tests": [
+            "CQLDmlTest.StaleProtectedReferenceIsRefusedAndWritesNothing"
+          ],
+          "gap": null,
+          "limit": null
+        }
+      ]
+    },
+    {
+      "id": "T16",
+      "assertion": "Compare one batch with 6+6. Validate survivors, source spans, generation, policy and explicit canonical rebuild. Fail after each staging boundary",
+      "contracts": [
+        "ING-04",
+        "STO-01"
+      ],
+      "clauses": [
+        {
+          "clause": "Compare one batch with 6+6",
+          "tests": [
+            "AppendGate.SixPlusSixMatchesOneBatchOfTwelve"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Validate survivors",
+          "tests": [
+            "AppendGate.SixPlusSixMatchesOneBatchOfTwelve",
+            "AppendGate.TailDeletionsInAnyOrderStillAppendContiguously"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Validate source spans",
+          "tests": [],
+          "gap": "The 6+6 comparison checks ids, texts, vectors and HNSW hits only; no test compares lineage source spans between the single batch and the split append.",
+          "limit": null
+        },
+        {
+          "clause": "Validate generation",
+          "tests": [],
+          "gap": "No test checks the generation (or receipt/run record) after a 6+6 append against the single-batch result.",
+          "limit": null
+        },
+        {
+          "clause": "Validate policy",
+          "tests": [
+            "RepresentationProfile.AppendUnderAnotherEncoderIsRefusedBeforeAnyWrite",
+            "AppendGate.IngestIntoAGappedArenaWritesNothing",
+            "AppendGate.InsertMayFillOneHoleButNotTwo"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Explicit canonical rebuild",
+          "tests": [
+            "AppendGate.CompactionClosesGapsAndKeepsRowsFieldsAndCuratedRelations"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Fail after each staging boundary",
+          "tests": [
+            "WriteJournalTest.ALoadInterruptedAtAnyBoundaryRollsBackAndThenReplaysTheSame",
+            "AppendGate.AnInterruptedCompactionLeavesNoArenaAtTheDestination",
+            "IngestCheckpoints.AFailedCheckpointKeepsTheEarlierOnesAndResumeFinishes"
+          ],
+          "gap": null,
+          "limit": null
+        }
+      ]
+    },
+    {
+      "id": "T17",
+      "assertion": "Existing CQL grammar remains usable. Reject unknown options and unused keys. A zero-work limit emits no changes. Distinguish write and export",
+      "contracts": [
+        "CQL-03",
+        "INT-02"
+      ],
+      "clauses": [
+        {
+          "clause": "Existing CQL grammar remains usable",
+          "tests": [
+            "CqlContract.DocumentedStatementsStillParse"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Reject unknown options",
+          "tests": [
+            "CqlContract.UnknownOptionsAreRefusedByName",
+            "TypedReads.UnknownOptionPointsAtItsBytesAndSuggests"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Reject unused keys",
+          "tests": [
+            "CqlContract.AcceptedButIgnoredKeysAreRefused",
+            "ConfigRegistry.TyposAndDeadSectionsAreReportedWithSuggestions"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "A zero-work limit emits no changes",
+          "tests": [
+            "CqlContract.ZeroWorkLimitsEmitNoChanges",
+            "py:test_cql.py::test_predict_reports_exact_topk_and_refuses_unknown_options"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Distinguish write and export",
+          "tests": [
+            "CqlContract.WriteAndExportAreDistinctEffects"
+          ],
+          "gap": null,
+          "limit": null
+        }
+      ]
+    },
+    {
+      "id": "T18",
+      "assertion": "Exercise owner queue, UI, IPC capture, callback and cancellation concurrently. Verify one command outcome per request and matching frame watermark",
+      "contracts": [
+        "ARC-04",
+        "API-03"
+      ],
+      "clauses": [
+        {
+          "clause": "Exercise owner queue, UI, IPC capture, callback and cancellation concurrently",
+          "tests": [
+            "OwnerLaneIpcTest.UiCommandsAndCapturesRaceToOneConsistentTimeline",
+            "Cancel.IpcCancelDropsAQueuedCommandAndStopsTheRunningOne",
+            "OwnerLaneIpcTest.RequestQueuedAtShutdownIsAnsweredOnceAndNeverRun"
+          ],
+          "gap": "The race test runs the owner lane, a UI thread, IPC commands and heartbeat captures together, but cancellation is exercised only in separate tests, so no single run combines cancellation with the concurrent traffic.",
+          "limit": null
+        },
+        {
+          "clause": "One command outcome per request",
+          "tests": [
+            "OwnerLaneIpcTest.UiCommandsAndCapturesRaceToOneConsistentTimeline",
+            "OwnerLaneIpcTest.RequestQueuedAtShutdownIsAnsweredOnceAndNeverRun",
+            "OwnerLaneIpcTest.UnreadRequestsAreCancelledWhenTheServerStops"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Matching frame watermark",
+          "tests": [
+            "OwnerLaneIpcTest.UiCommandsAndCapturesRaceToOneConsistentTimeline"
+          ],
+          "gap": null,
+          "limit": null
+        }
+      ]
+    },
+    {
+      "id": "T19",
+      "assertion": "Old file, bounded history, repeated and missing events, restart and slow subscriber. No double insertion or unlabeled reconstruction",
+      "contracts": [
+        "UX-03",
+        "UX-04",
+        "EXP-03"
+      ],
+      "clauses": [
+        {
+          "clause": "Old file",
+          "tests": [
+            "LiveViewFiles.OldFileSaysItsHistoryIsUnknown"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Bounded history",
+          "tests": [
+            "LiveViewFiles.BoundedHistoryNamesItsLeftBoundaryInBothFormats"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Repeated events",
+          "tests": [
+            "LiveViewClient.RepeatsDropHolesAskForAFrameAndNothingIsAppendedTwice",
+            "LiveSequencer.OverlappingBatchSkipsOnlyTheRepeatedPrefix",
+            "LiveViewClient.ConflictingRepeatResynchronizes"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Missing events",
+          "tests": [
+            "LiveViewClient.RepeatsDropHolesAskForAFrameAndNothingIsAppendedTwice",
+            "LiveSequencer.WorkedStreamFromTheSpec"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Restart",
+          "tests": [
+            "LiveSequencer.RestartIsANewStream",
+            "LiveViewServer.RestartedEngineIsANewStream"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Slow subscriber",
+          "tests": [
+            "LiveViewServer.SlowSubscriberIsResynchronizedWithoutBlockingTheRecorder"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "No double insertion",
+          "tests": [
+            "LiveViewClient.RepeatsDropHolesAskForAFrameAndNothingIsAppendedTwice",
+            "OwnerLaneIpcTest.UiCommandsAndCapturesRaceToOneConsistentTimeline"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "No unlabeled reconstruction",
+          "tests": [
+            "LiveSequencer.LegacyAndOfflineAreLabeledHonestly",
+            "LiveViewFiles.OldFileSaysItsHistoryIsUnknown"
+          ],
+          "gap": null,
+          "limit": null
+        }
+      ]
+    },
+    {
+      "id": "T20",
+      "assertion": "Constant triangle, zero-weight coordinates, invalid projection and three distinct categories. Report residual, dimension and parity separately",
+      "contracts": [
+        "STR-03"
+      ],
+      "clauses": [
+        {
+          "clause": "Constant triangle",
+          "tests": [
+            "SheafTriangle.ConstantTriangleGivesThreeDifferentAnswers"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Zero-weight coordinates",
+          "tests": [
+            "SheafTriangle.ZeroWeightRowsAreAbsentAndRepeatsAreSeparateRows",
+            "SheafRestriction.ZeroWeightDropsCoordinate"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Invalid projection",
+          "tests": [
+            "SheafRestriction.InvalidSpecIsRefusedUnderStrict",
+            "SheafRestriction.InvalidSpecFallsBackToIdentity"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Three distinct categories",
+          "tests": [
+            "SheafTriangle.CategoriesChangeResidualAndParityButNotDimension"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Report residual, dimension and parity separately",
+          "tests": [
+            "SheafTriangle.ConstantTriangleGivesThreeDifferentAnswers",
+            "SheafTriangle.CategoriesChangeResidualAndParityButNotDimension"
+          ],
+          "gap": null,
+          "limit": null
+        }
+      ]
+    },
+    {
+      "id": "T21",
+      "assertion": "Compare graph source and live result identities across CLI, nanobind, ctypes, agent, C and Rust. Test absent callbacks and a closed owner",
+      "contracts": [
+        "API-03",
+        "INT-02"
+      ],
+      "clauses": [
+        {
+          "clause": "Compare graph source and live result identities across CLI, nanobind, ctypes, agent, C and Rust",
+          "tests": [
+            "py:test_session_parity.py::test_every_client_resolves_the_same_session",
+            "SessionResolverTest.CSessionMatchesTheCppSession",
+            "rust:session_identity.rs::session_reports_identity_and_stamps_results",
+            "rust:cql2_parity.rs::rust_and_the_cli_produce_the_same_records"
+          ],
+          "gap": null,
+          "limit": "Rust is compared with the CLI only through dialect-2 records; its graph source is not compared field by field with the other clients."
+        },
+        {
+          "clause": "Test absent callbacks",
+          "tests": [
+            "py:test_session_parity.py::test_absent_callbacks_are_visible_before_use",
+            "ContextCapabilities.NameExactlyWhatIsWired"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Test a closed owner",
+          "tests": [
+            "py:test_session_parity.py::test_a_closed_owner_refuses_work_and_pins_survive",
+            "py:test_cql2.py::test_a_shared_session_may_close_first"
+          ],
+          "gap": null,
+          "limit": null
+        }
+      ]
+    },
+    {
+      "id": "T22",
+      "assertion": "Minimal and optional builds, available SIMD paths, JSON output and effective configuration. Separate socket-denied and socket-enabled hosts",
+      "contracts": [
+        "OPS-02",
+        "UX-01"
+      ],
+      "clauses": [
+        {
+          "clause": "Minimal and optional builds",
+          "tests": [
+            "BuildInfo.DescribesThisBuild"
+          ],
+          "gap": "No test builds or runs minimal versus optional build profiles; BuildInfo only describes the one build under test.",
+          "limit": null
+        },
+        {
+          "clause": "Available SIMD paths",
+          "tests": [
+            "SimdVec.BackendSupportFollowsTheCpuNotTheSelection",
+            "SimdVec.ForcedBackend_ScalarVsAvx2_Equivalence",
+            "SimdVec.ForcedBackend_ScalarVsAvx512_Equivalence",
+            "BuildInfo.DescribesThisBuild"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "JSON output",
+          "tests": [
+            "Doctor.ReportsBuildIpcAndConfigurationSources",
+            "Cql2Cli.TheFieldNotesScriptRunsAsJsonLines",
+            "Doctor.ReadsAnArenaWithoutWritingIt"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Effective configuration",
+          "tests": [
+            "Doctor.ReportsBuildIpcAndConfigurationSources"
+          ],
+          "gap": null,
+          "limit": null
+        },
+        {
+          "clause": "Separate socket-denied and socket-enabled hosts",
+          "tests": [
+            "BuildInfo.SocketProbeTellsPermittedFromDenied",
+            "Doctor.ReportsBuildIpcAndConfigurationSources"
+          ],
+          "gap": null,
+          "limit": null
+        }
+      ]
+    }
+  ]
+}
