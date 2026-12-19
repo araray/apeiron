@@ -672,3 +672,61 @@ TEST_F(PacketArena, ALoggedPacketRecordsWhatItShowedAndTheHostRecordsWhatFollowe
     EXPECT_TRUE(log->shown().empty() && log->outcomes().empty());
     std::filesystem::remove(log_path);
 }
+
+TEST_F(PacketArena, EachRequestedTokenizerReportsItsCostAndThePacketItWouldChoose) {
+    // Spec Part 18, routing: "The adapter returns packet differences and
+    // token costs for each requested tokenizer." Each cost entry is the
+    // packet that tokenizer chooses under the same cap, compared with the
+    // primary one.
+    query::cql2::Session q(*s_, options());
+    const auto items = [](const confy::Value& r) {
+        std::set<std::string> out;
+        for (const auto& i : r["items"]) out.insert(i["passage_id"].get<std::string>());
+        return out;
+    };
+    bool differed = false, unfit = false;
+    for (uint64_t budget : {20, 64, 90, 130, 200, 333, 600, 2000}) {
+        const std::string head = std::string(kQuestion) + " budget=" + std::to_string(budget);
+        const auto rec = run(q, head + R"( tokenizer=estimate tokenizers="estimate,bytes")");
+        const auto& r = rec[0]["result"];
+        ASSERT_EQ(r["costs"].size(), 2u);
+        const auto& same = r["costs"][0];
+        const auto& bytes = r["costs"][1];
+        EXPECT_EQ(same["tokenizer"].get<std::string>(), "estimate");
+        EXPECT_TRUE(same["entered"].empty() && same["dropped"].empty()) << budget;
+        EXPECT_EQ(same["segment_tokens"], r["budget"]["used"]);
+        EXPECT_EQ(same["primary_tokens"], r["budget"]["used"]);
+        EXPECT_TRUE(same["primary_fits"].get<bool>());
+        // The bytes entry is the packet tokenizer=bytes builds.
+        const auto direct = run(q, head + " tokenizer=bytes")[0]["result"];
+        EXPECT_EQ(bytes["tokenizer"].get<std::string>(), "bytes");
+        EXPECT_EQ(bytes["segment_tokens"], direct["budget"]["used"]) << budget;
+        EXPECT_EQ(bytes["larger_budget"], direct["larger_budget"]) << budget;
+        EXPECT_EQ(bytes["status"].get<std::string>() == "PARTIAL", !direct["larger_budget"].is_null());
+        EXPECT_EQ(bytes["items"].get<uint64_t>(), direct["items"].size());
+        const auto mine = items(r), theirs = items(direct);
+        std::set<std::string> entered, dropped;
+        for (const auto& k : theirs)
+            if (!mine.count(k)) entered.insert(k);
+        for (const auto& k : mine)
+            if (!theirs.count(k)) dropped.insert(k);
+        std::set<std::string> e, d;
+        for (const auto& k : bytes["entered"]) e.insert(k.get<std::string>());
+        for (const auto& k : bytes["dropped"]) d.insert(k.get<std::string>());
+        EXPECT_EQ(e, entered) << budget;
+        EXPECT_EQ(d, dropped) << budget;
+        // What the estimated packet would cost counted in bytes.
+        const uint64_t segment_bytes = r["segment"].get<std::string>().size();
+        EXPECT_EQ(bytes["primary_tokens"].get<uint64_t>(), segment_bytes);
+        EXPECT_EQ(bytes["primary_fits"].get<bool>(), segment_bytes <= budget);
+        differed = differed || !entered.empty() || !dropped.empty();
+        unfit = unfit || !bytes["primary_fits"].get<bool>();
+    }
+    EXPECT_TRUE(differed) << "some budget packs differently in bytes";
+    EXPECT_TRUE(unfit) << "some estimated packet overruns the cap in bytes";
+
+    // Without the option there are no costs; an unknown tokenizer is refused.
+    EXPECT_TRUE(run(q, std::string(kQuestion) + " budget=200")[0]["result"]["costs"].is_null());
+    const auto bad = q.run(std::string(kQuestion) + R"( budget=200 tokenizers="bpe")", false);
+    EXPECT_EQ(bad.outcomes.back().code, "RANGE");
+}
