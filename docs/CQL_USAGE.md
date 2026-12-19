@@ -516,7 +516,7 @@ value      = number | string | name | "TRUE" | "FALSE" | "NULL" ;
 | `NEAREST node` | `k` (5), `ef`, `rerank` (none, approved) |
 | `EXPLORE "text"` | `k` (10), `hops` (2, 0–8), `additions` (128), `mode` (`hybrid`, `dense`, `lexical`) |
 | `PATHFIND node TO node` | `mode` (shortest, hops, widest, alternatives, flow), `view` (current, baseline), `direction` (out, in, both), `iterations` (200, flow only), `alternatives` (3, alternatives only) |
-| `PREDICT` | `method` (ch3_l2_v1, ch3_l3_v1, ch2_l2_v1, common_neighbors, resource_allocation), `max` (100, may be 0), `threshold` (0), `universe` (global, local with `seed_node`, rerank with `pairs` = a named proposal result) |
+| `PREDICT` | `method` (ch3_l2_v1, ch3_l3_v1, ch2_l2_v1, common_neighbors, resource_allocation, legacy_cn_v1), `max` (100, may be 0), `max_work` (unlimited), `threshold` (0), `universe` (global, local with `seed_node`, rerank with `pairs` = a named proposal result), `target_relation` (useful_bridge) |
 | `HOMOLOGY` | `space` (`vectors`, `graph_distance`, `flag`), `mode` (`exact`, `prefix`, `landmarks`), `max_dim` (1, 0–1), `sample`, `threshold` (0 is the zero grade; omitted is the full range), `seed` (42) |
 | `COMMUNITY` | `method` (louvain), `seed` (42), `resolution` (1, above 0: γ in Q = Σ σin/2m − γ(σtot/2m)², applied to every move and to the reported `modularity`; higher favours smaller communities). `count` and the labels cover communities with a visible member: a masked row is cut off and its singleton is not counted |
 | `MAPPER` | `lens` (degree, eccentricity, density, component, time, disagreement, relevance), `time_field` (lens=time), `query` (lens=relevance), `intervals` (8), `overlap` (0.3, in [0,1)), `min_affinity` (0.5), `min_pts` (3), `overlaps` (a sweep: `"0.1\|0.3"`, at most 8), `lenses` (a sweep: `"degree\|density"`, at most 4; at most 16 settings in all) |
@@ -528,6 +528,15 @@ value      = number | string | name | "TRUE" | "FALSE" | "NULL" ;
 | `APPLY name` | `max` (1), `edge` (`"A-B"`) |
 | `EXCLUDE EDGE\|PASSAGE\|FAMILY "target"` | `mode` (mask, recompute; recompute is for a passage or a family), `max_work` (recompute only) |
 | `COMPARE a WITH b` | `measures` (`"edges"`; paths and source_coverage need `reference` = a named path result; ranks needs `reference` = a named hits result, so it is compared in its own statement; communities needs none; topology takes an optional `reference` = a named homology result) |
+
+A dialect 2 PREDICT result states what its scores answer and how they were obtained (spec Part 09, LNK-01, LNK-02):
+
+- **`target`**: the `relation` (`target_relation`, default `useful_bridge`), the eligible `population` of the chosen universe, and `horizon` and `label_source`. Both stay null until a labelled target exists.
+- **`universe`** and **`projection`**: the candidate universe, and the projection the scores read (the unweighted, undirected, simple projection of the committed evidence).
+- **`work`**: the `max_work` bound, `complete`, the eligible count, the two cost estimates (`wedge_estimate` Σ C(d,2) and `l3_estimate` Σ (d_a−1)(d_b−1)) and `incomplete_pairs`.
+- **Each row**: its `paths` and `internal` vertex counts.
+
+Reaching `max_work` makes the result PARTIAL. `next_row` then names the first row not examined, and the proposals are no global top-k.
 
 `SELECT` tables expose `nodes(id, passage_id, degree, community)`, `edges(edge_id, src, dst, layer, relation, affinity, length, disposition, rank_out, rank_in)`, `clusters(id, size, cell)` (the Mapper interval), `proposals(id, src, dst, score, eligible)` and `evidence(id, kind, family, status)`. Numbers compare with all six operators, strings and booleans with `=` and `!=`. A comparison with `NULL` is unknown and never selects a row; use `missing("field")`. `connected_to(node)` and `isolated()` need `FROM nodes`. Unknown fields and functions are errors. `rank_out` and `rank_in` are the two input ranks of a derived k-NN arc (spec GRA-02). `rank_out` is the destination's 1-based place among the source row's own k choices, and `rank_in` the source's place among the destination's; 0 means that row did not choose the other. So a union arc chosen from one side has one 0, and a mutual arc none. Both are null where the graph does not know them: a committed edge store, or a layer other than `hnsw`.
 
