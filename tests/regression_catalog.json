@@ -649,10 +649,15 @@
           "clause": "Check every adapter",
           "tests": [
             "DeletedHitsSessionTest.CliQueryExcludesTheDeletedRow",
-            "py:test_hnsw.py::test_search_skips_destroyed_entities"
+            "py:test_hnsw.py::test_search_skips_destroyed_entities",
+            "DeletedHitsSessionTest.TheCAbiAttachedIndexExcludesTheDeletedRow",
+            "DeletedHitsSessionTest.TheV2AbiLeavesTheDeletedRowOut",
+            "DeletedHitsSessionTest.EveryCql2RetrievalLeavesTheDeletedRowOut",
+            "py:test_ctypes_layer.py::test_a_deleted_row_stays_out_of_the_ctypes_search",
+            "rust:hnsw_search.rs::a_deleted_row_stays_out_of_the_search"
           ],
-          "gap": "Only the core index, session, `aprn query` CLI and nanobind are checked; no deleted-row query test runs through the C ABI, ctypes, Rust, CQL/agent or graph expansion.",
-          "limit": null
+          "gap": null,
+          "limit": "The agent reaches the arena through CQL text, covered by the CQL 2 statements (NEAREST, SEARCH in every mode, EXPLORE); it has no search path of its own."
         },
         {
           "clause": "Recycle its slot",

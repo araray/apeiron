@@ -22,6 +22,9 @@
 
 #include "apeiron/Apeiron.hpp"
 
+#include "apeiron/bindings/apeiron_c.h"
+#include "apeiron/bindings/apeiron_v2.h"
+#include "apeiron/query/Cql2Session.hpp"
 #include "test_helpers.hpp"
 
 #include <gtest/gtest.h>
@@ -215,6 +218,10 @@ protected:
     static constexpr uint32_t kDim = 8;
     TempFile arena_file_;
     std::vector<float> vec0_;
+    EntityId neighbour_ = 0;
+    std::string text0_;
+    std::string key0_;  ///< The first 24 characters of row 0's passage key
+    std::string full_key0_;
 
     void SetUp() override {
         core::ArenaOptions opts;
@@ -262,6 +269,25 @@ protected:
         ASSERT_NE(v, nullptr);
         vec0_.assign(v, v + kDim);
         ASSERT_EQ(s->hnsw().search(vec0_.data(), 1).at(0).entity_id, 0u);
+        // Before the delete: the nearest other row (whose neighbourhood
+        // holds row 0), row 0's text, and row 0's passage key as CQL 2
+        // reports it.
+        neighbour_ = s->hnsw().search(vec0_.data(), 2).at(1).entity_id;
+        text0_ = std::string(s->get_text(0));
+        {
+            query::cql2::Session q(*s, {});
+            const auto r = q.run("NEAREST " + std::to_string(neighbour_) + " k=8", false);
+            ASSERT_TRUE(r.complete);
+            const auto& t = r.outcomes.back().text;
+            const auto at = t.find(". row 0  ");
+            ASSERT_NE(at, std::string::npos) << "row 0 is near its nearest neighbour: " << t;
+            key0_ = t.substr(at + 9, 24);
+            ASSERT_EQ(key0_.size(), 24u);
+            const auto& j = r.outcomes.back().json;
+            const auto k = j.find(key0_);
+            ASSERT_NE(k, std::string::npos);
+            full_key0_ = j.substr(k, j.find('"', k) - k);
+        }
         ASSERT_TRUE(systems::delete_entity(*s, 0).has_value());
         EXPECT_TRUE(s->hnsw().node_retired(0) ||
                     !s->hnsw().node_eligible(0));
@@ -325,5 +351,114 @@ TEST_F(DeletedHitsSessionTest, CliQueryExcludesTheDeletedRow) {
             ++rows;
         }
         EXPECT_EQ(rows, static_cast<std::size_t>(k)) << out;
+    }
+}
+
+// ---- T15 through every adapter (spec Part 20; ID-04, RET-03) -----------------
+// The deleted row stays out of every surface that answers a nearest or text
+// query: the C ABI, the v2 C ABI, and CQL 2's dense, exact, lexical and
+// hybrid search, NEAREST and EXPLORE's graph expansion. Python's ctypes layer
+// and Rust are covered in their own suites.
+
+TEST_F(DeletedHitsSessionTest, TheCAbiAttachedIndexExcludesTheDeletedRow) {
+    delete_zero();
+    aprn_arena_t* arena = aprn_arena_open(arena_file_.string().c_str(), 0, 0, 0, 1);
+    ASSERT_NE(arena, nullptr);
+    aprn_hnsw_t* idx = aprn_hnsw_create(arena, kDim, 0, 0, 0);
+    ASSERT_NE(idx, nullptr);
+    for (std::size_t k : {1u, 4u}) {
+        std::vector<aprn_search_result_t> out(k);
+        const uint32_t n = aprn_hnsw_search(idx, vec0_.data(), k, out.data());
+        EXPECT_EQ(n, k);
+        for (uint32_t i = 0; i < n; ++i) EXPECT_NE(out[i].entity_id, 0u) << "k=" << k;
+    }
+    aprn_hnsw_destroy(idx);
+    aprn_arena_destroy(arena);
+}
+
+TEST_F(DeletedHitsSessionTest, EveryCql2RetrievalLeavesTheDeletedRowOut) {
+    delete_zero();
+    auto s = open(true);
+    ASSERT_TRUE(s.has_value());
+    query::cql2::Session q(*s, {});
+    // Row 0's own words: lexically it would be the best match.
+    std::string words = text0_.substr(0, 60);
+    for (auto& c : words)
+        if (c == '"' || c == '\\') c = ' ';
+    const std::vector<std::string> statements = {
+        "NEAREST " + std::to_string(neighbour_) + " k=8",
+        "SEARCH \"" + words + "\" k=4 mode=lexical",
+        "SEARCH \"" + words + "\" k=4 mode=dense",
+        "SEARCH \"" + words + "\" k=4 mode=exact",
+        "SEARCH \"" + words + "\" k=4 mode=hybrid",
+        "EXPLORE \"" + words + "\" k=8 hops=2 mode=lexical",
+        "EXPLORE \"" + words + "\" k=8 hops=2 mode=dense",
+    };
+    for (const auto& st : statements) {
+        const auto r = q.run(st, false);
+        const auto& o = r.outcomes.back();
+        ASSERT_TRUE(r.complete) << st << ": " << o.json;
+        // Rows are numbered by graph position, which the delete compacts:
+        // the deleted passage is known by its key.
+        EXPECT_EQ(o.json.find(key0_), std::string::npos) << st << ": " << o.text;
+        EXPECT_NE(o.json.find("\"passage_id\""), std::string::npos) << st << " returned no rows";
+    }
+    // The deleted passage is not a query origin either.
+    ASSERT_GT(full_key0_.size(), key0_.size());
+    const auto r = q.run("NEAREST \"" + full_key0_ + "\" k=4", false);
+    EXPECT_FALSE(r.complete) << r.outcomes.back().json;
+    EXPECT_NE(r.outcomes.back().json.find("\"code\":\"UNKNOWN_NODE\""), std::string::npos) << r.outcomes.back().json;
+}
+
+TEST_F(DeletedHitsSessionTest, TheV2AbiLeavesTheDeletedRowOut) {
+    delete_zero();
+    const std::string path = arena_file_.string();
+    const auto bytes = [](const std::string& t) { return aprn_v2_bytes{reinterpret_cast<const uint8_t*>(t.data()), t.size()}; };
+    aprn_v2_options o{};
+    o.struct_size = sizeof(aprn_v2_options);
+    o.abi_major = APRN_V2_ABI_MAJOR;
+    aprn_v2_session* session = nullptr;
+    aprn_v2_result* error = nullptr;
+    ASSERT_EQ(aprn_v2_open(bytes(path), &o, &session, &error), 0);
+    for (const std::string cql : {"NEAREST " + std::to_string(neighbour_) + " k=8",
+                                  std::string("SEARCH \"sentence number 0\" k=4 mode=lexical")}) {
+        aprn_v2_result* r = nullptr;
+        EXPECT_EQ(aprn_v2_execute(session, bytes(cql), nullptr, &r), 0) << cql;
+        aprn_v2_bytes b{};
+        ASSERT_EQ(aprn_v2_result_json(r, &b), 0);
+        const std::string json(reinterpret_cast<const char*>(b.data), b.size);
+        EXPECT_NE(json.find("\"passage_id\""), std::string::npos) << cql << ": " << json;
+        EXPECT_EQ(json.find(key0_), std::string::npos) << cql << ": " << json;
+        aprn_v2_result_release(r);
+    }
+    aprn_v2_close(session);
+    aprn_v2_result_release(error);
+}
+
+TEST_F(DeletedHitsSessionTest, Cql1NearestAndSearchLeaveTheDeletedRowOut) {
+    // Dialect 1, the one the agent backend runs: node ids are local to the
+    // view (the delete compacts them), so each row is mapped back to its
+    // entity before the check.
+    delete_zero();
+    auto s = open(true);
+    ASSERT_TRUE(s.has_value());
+    EXPECT_FALSE(s->node_of(0).has_value()) << "the deleted entity has no node";
+    const auto origin = s->node_of(neighbour_);
+    ASSERT_TRUE(origin.has_value());
+    query::Executor exec(s->executor_context());
+    std::string words = text0_.substr(0, 40);
+    for (auto& c : words)
+        if (c == '"' || c == '\\') c = ' ';
+    for (const std::string st : {"NEAREST " + std::to_string(*origin) + " k=8", "SEARCH \"" + words + "\" k=4"}) {
+        const auto r = exec.run(st);
+        ASSERT_TRUE(r.success) << st << ": " << r.message;
+        const auto* rows = std::get_if<std::vector<query::NodeRow>>(&r.data);
+        ASSERT_NE(rows, nullptr) << st;
+        ASSERT_FALSE(rows->empty()) << st;
+        for (const auto& row : *rows) {
+            const EntityId e = s->entity_of(row.node_id);
+            EXPECT_NE(e, 0u) << st << ": node " << row.node_id;
+            EXPECT_TRUE(s->arena().entities().is_alive(e)) << st << ": node " << row.node_id;
+        }
     }
 }

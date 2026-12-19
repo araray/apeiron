@@ -143,3 +143,27 @@ def test_ctypes_graph_context_manager():
         assert graph.degree(3) == 0
         graph.close()
         assert "closed" in repr(graph)
+
+
+def test_a_deleted_row_stays_out_of_the_ctypes_search(ingested_path, aprn_cli):
+    """Spec T15 through the ctypes adapter (ID-04, RET-03): after
+    ``aprn delete`` the attached index answers k=1 and k=4 without row 0,
+    each hit a live row."""
+    if aprn_cli is None:
+        pytest.skip("needs the aprn CLI")
+    path, chunks = ingested_path
+    assert chunks >= 5
+    with ap.Arena(path, create=False, read_only=True) as arena:
+        q = arena.get_vector(0, 8).copy()
+        idx = ap.Hnsw(arena, 8)
+        assert idx.search(q, 1)[0][0] == 0
+        del idx
+    done = subprocess.run([str(aprn_cli), "delete", path, "0"], capture_output=True, text=True)
+    assert done.returncode == 0, done.stdout + done.stderr
+    with ap.Arena(path, create=False, read_only=True) as arena:
+        idx = ap.Hnsw(arena, 8)
+        for k in (1, 4):
+            hits = [eid for eid, _ in idx.search(q, k)]
+            assert len(hits) == k
+            assert 0 not in hits
+        del idx

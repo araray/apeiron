@@ -100,3 +100,43 @@ fn search_hits_carry_real_entity_ids() {
         );
     }
 }
+
+/// Spec T15 through the Rust adapter (ID-04, RET-03): after `aprn delete`
+/// the attached index answers k=1 and k=4 without row 0.
+#[test]
+fn a_deleted_row_stays_out_of_the_search() {
+    let cli = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../build/bin/aprn");
+    if !cli.is_file() {
+        eprintln!("skipped: needs the aprn CLI");
+        return;
+    }
+    let tmp = common::TempDir::new("deleted");
+    let path = tmp.arena_path();
+    let query = {
+        let arena = Arena::create(&path, 8, 1024).expect("arena");
+        let txt = tmp.write("input.txt", &common::make_prose_text(4000));
+        let mut pipeline = apeiron::pipeline::Pipeline::create_stub(&arena, 16, 256, 5).expect("stub pipeline");
+        pipeline.ingest_file(&txt).expect("ingest");
+        drop(pipeline);
+        let q = arena.get_vector(0, 16).expect("row 0");
+        let hnsw = Hnsw::create(&arena, 16, 0, 0, 0).expect("attach");
+        assert_eq!(hnsw.search(&q, 1).expect("search")[0].entity_id, 0);
+        drop(hnsw);
+        arena.flush();
+        q
+    };
+    let out = std::process::Command::new(&cli)
+        .arg("delete")
+        .arg(&path)
+        .arg("0")
+        .output()
+        .expect("aprn delete");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let arena = Arena::open_read_only(&path).expect("reopen");
+    let hnsw = Hnsw::create(&arena, 16, 0, 0, 0).expect("attach");
+    for k in [1usize, 4] {
+        let hits = hnsw.search(&query, k).expect("search");
+        assert_eq!(hits.len(), k);
+        assert!(hits.iter().all(|h| h.entity_id != 0), "k={k}: {hits:?}");
+    }
+}
