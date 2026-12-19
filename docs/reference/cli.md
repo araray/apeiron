@@ -737,6 +737,34 @@ The report is the reverse dependency index:
 Exit 1 when no live passage comes from the source.
 
 
+## plan
+
+`aprn plan --passages N --dim D` estimates, before ingestion, what a corpus needs (spec Part 19, "Capacity planning"). Its options:
+
+- `--text-bytes T`, or `--bytes-per-passage B` (default 600);
+- `--metadata-bytes X`;
+- `--M 16`, the HNSW upper degree;
+- `--arcs A`, directed traversal arcs (default 20N);
+- `--workers W`;
+- `--entity-capacity C` (default 1,048,576);
+- `--size-mb S`, an arena size to check;
+- `--json`.
+
+It prints the spec's planning table, in decimal MB:
+
+- vectors, 4Nd;
+- v1 layer-zero slots, N(16+8M);
+- v2 rows, 104N;
+- the projection, 8(N+1)+16A;
+- visitation arrays, 4NW;
+- the text, T.
+
+Then it checks the v1 arena regions with the arena's own layout: the entity bitmask (rows, not room), the dense component arrays, the HNSW node entries and upper pool, the edge-store reservation, and the blob heap. The blob heap holds the vectors, the text, the 16-byte offset rows and the metadata, one page short of the backup superblock. For a given size it reports the limiting region, and it finds the smallest viable size in MiB. When `--size-mb` does not fit, the exit code is 4.
+
+The plan covers one ingest. A later append repacks vectors and texts into the heap, so leave headroom. The entity capacity advertised by the bitmask cannot promise vector room.
+
+Component arrays are sized by entity capacity, not passage count. With the default capacity, the metadata references alone need 16 MiB of dense space. When an arena is too small for them, `aprn ingest` still stores the metadata, but it cannot attach it to the passages. It says so: "Warning: metadata of N passages has no reference".
+
 ## exposure
 
 `aprn exposure <path> record|report|forget` keeps the exposure record of spec Part 18, "Feedback with an exposure record". The record lives in its own file, `<arena>.exposures.jsonl`, apart from the evidence. Nothing in it becomes a passage, a relation or memory.
