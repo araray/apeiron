@@ -87,6 +87,16 @@ struct DBSCANResult {
 
     /// Number of points classified as noise.
     uint32_t noise_count = 0;
+
+    /// Graph-subset mode (spec Part 13): a border point reachable from the
+    /// cores of several clusters keeps the cluster with the smallest key and
+    /// lists the others here (index into the input, the other labels
+    /// ascending). Empty in the other modes.
+    struct BorderChoice {
+        uint32_t index = 0;
+        std::vector<int32_t> alternatives;
+    };
+    std::vector<BorderChoice> border_alternatives;
 };
 
 // ---- Distance function type -----------------------------------------------
@@ -141,6 +151,16 @@ public:
     ///
     /// This is the primary interface used by the Mapper algorithm, which
     /// needs to cluster only the nodes falling within a cover interval.
+    ///
+    /// Deterministic and independent of the subset's order (spec Part 13):
+    /// a node's neighbors are the distinct other subset nodes it reaches by a
+    /// relation of weight >= epsilon (min_affinity); it is a core when it
+    /// and its neighbors number at least min_points (itself counted once).
+    /// Cores joined by such a relation form a cluster; clusters are labelled
+    /// by ascending key, the smallest node id among their cores, so a chain
+    /// of non-core points never joins two dense groups. A border point goes
+    /// to the smallest key among the cores that reach it; the others are in
+    /// border_alternatives.
     ///
     /// @param graph          Full graph (neighborhoods are still looked up here).
     /// @param node_indices   Subset of node IDs to cluster.

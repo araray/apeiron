@@ -17,6 +17,7 @@
 #include "apeiron/core/SimdVec.hpp"
 
 #include <algorithm>
+#include <numeric>
 #include <cmath>
 #include <stdexcept>
 #include <unordered_set>
@@ -260,103 +261,78 @@ DBSCANResult DBSCAN::cluster_graph(const core::Graph &graph) const {
 DBSCANResult
 DBSCAN::cluster_graph_subset(const core::Graph &graph,
                              std::span<const uint32_t> node_indices) const {
-  if (node_indices.empty()) {
-    return DBSCANResult{};
-  }
-
-  // Build a set for O(1) membership lookup
-  std::unordered_set<uint32_t> subset(node_indices.begin(), node_indices.end());
-  uint32_t n = static_cast<uint32_t>(node_indices.size());
-
-  // Build local index: local_idx -> global_node_id
-  // and reverse: global_node_id -> local_idx
-  std::vector<uint32_t> local_to_global(node_indices.begin(),
-                                        node_indices.end());
-  std::unordered_map<uint32_t, uint32_t> global_to_local;
-  for (uint32_t li = 0; li < n; ++li) {
-    global_to_local[local_to_global[li]] = li;
-  }
-
   DBSCANResult result;
+  const auto n = static_cast<uint32_t>(node_indices.size());
   result.labels.assign(n, -1);
+  if (n == 0) return result;
 
-  std::vector<bool> visited(n, false);
-  int32_t current_cluster = 0;
+  std::unordered_map<uint32_t, uint32_t> local;
+  for (uint32_t li = 0; li < n; ++li) local.emplace(node_indices[li], li);
 
+  // Distinct other subset nodes reached by an eligible relation.
+  std::vector<std::vector<uint32_t>> nbrs(n);
   for (uint32_t li = 0; li < n; ++li) {
-    if (visited[li])
-      continue;
-    visited[li] = true;
-
-    uint32_t global_i = local_to_global[li];
-
-    // Find neighbors: edges from global_i that connect to nodes in the subset
-    std::vector<uint32_t> neighbors_local; // local indices
-    neighbors_local.push_back(li);         // self
-
-    if (global_i < graph.num_nodes()) {
-      auto edges = graph.neighbors(global_i);
-      for (const auto &e : edges) {
-        if (e.weight >= config_.epsilon) {
-          auto it = global_to_local.find(e.target);
-          if (it != global_to_local.end()) {
-            neighbors_local.push_back(it->second);
-          }
-        }
-      }
+    const uint32_t g = node_indices[li];
+    if (g >= graph.num_nodes()) continue;
+    for (const auto &e : graph.neighbors(g)) {
+      if (!(e.weight >= config_.epsilon)) continue;
+      if (const auto it = local.find(e.target); it != local.end() && it->second != li)
+        nbrs[li].push_back(it->second);
     }
+    std::sort(nbrs[li].begin(), nbrs[li].end());
+    nbrs[li].erase(std::unique(nbrs[li].begin(), nbrs[li].end()), nbrs[li].end());
+  }
+  std::vector<char> core(n, 0);
+  for (uint32_t li = 0; li < n; ++li)
+    core[li] = (1 + nbrs[li].size() >= config_.min_points) ? 1 : 0;
 
-    if (neighbors_local.size() < config_.min_points) {
-      result.labels[li] = -1; // noise
-    } else {
-      // Expand cluster
-      result.labels[li] = current_cluster;
-
-      for (std::size_t qi = 1; qi < neighbors_local.size(); ++qi) {
-        uint32_t q_local = neighbors_local[qi];
-
-        if (!visited[q_local]) {
-          visited[q_local] = true;
-
-          uint32_t q_global = local_to_global[q_local];
-
-          // Get q's neighbors within subset
-          std::vector<uint32_t> q_nbrs_local;
-          q_nbrs_local.push_back(q_local);
-
-          if (q_global < graph.num_nodes()) {
-            auto edges = graph.neighbors(q_global);
-            for (const auto &e : edges) {
-              if (e.weight >= config_.epsilon) {
-                auto it = global_to_local.find(e.target);
-                if (it != global_to_local.end()) {
-                  q_nbrs_local.push_back(it->second);
-                }
-              }
-            }
-          }
-
-          if (q_nbrs_local.size() >= config_.min_points) {
-            for (uint32_t nn_local : q_nbrs_local) {
-              if (result.labels[nn_local] < 0) {
-                neighbors_local.push_back(nn_local);
-              }
-            }
-          }
+  // Core components through core-to-core relations (either direction).
+  std::vector<uint32_t> parent(n);
+  std::iota(parent.begin(), parent.end(), 0u);
+  const auto find = [&](uint32_t x) {
+    while (parent[x] != x) x = parent[x] = parent[parent[x]];
+    return x;
+  };
+  for (uint32_t li = 0; li < n; ++li)
+    if (core[li])
+      for (const auto q : nbrs[li])
+        if (core[q]) {
+          const auto a = find(li), b = find(q);
+          if (a != b) parent[std::max(a, b)] = std::min(a, b);
         }
-
-        if (result.labels[q_local] < 0) {
-          result.labels[q_local] = current_cluster;
-        }
-      }
-      ++current_cluster;
+  // Key: the smallest node id among a component's cores.
+  std::unordered_map<uint32_t, uint32_t> key_of_root;
+  for (uint32_t li = 0; li < n; ++li)
+    if (core[li]) {
+      const auto r = find(li);
+      const auto it = key_of_root.find(r);
+      if (it == key_of_root.end() || node_indices[li] < it->second) key_of_root[r] = node_indices[li];
     }
+  std::vector<uint32_t> keys;
+  for (const auto &[r, k] : key_of_root) keys.push_back(k);
+  std::sort(keys.begin(), keys.end());
+  std::unordered_map<uint32_t, int32_t> label_of_key;
+  for (std::size_t i = 0; i < keys.size(); ++i) label_of_key[keys[i]] = static_cast<int32_t>(i);
+  for (uint32_t li = 0; li < n; ++li)
+    if (core[li]) result.labels[li] = label_of_key[key_of_root[find(li)]];
+
+  // Border points: reached by a core; the smallest label wins.
+  std::vector<std::vector<int32_t>> reach(n);
+  for (uint32_t li = 0; li < n; ++li)
+    if (core[li])
+      for (const auto q : nbrs[li])
+        reach[q].push_back(result.labels[li]);  // read for non-cores only
+  for (uint32_t li = 0; li < n; ++li) {
+    if (core[li] || reach[li].empty()) continue;
+    auto &r = reach[li];
+    std::sort(r.begin(), r.end());
+    r.erase(std::unique(r.begin(), r.end()), r.end());
+    result.labels[li] = r.front();
+    if (r.size() > 1) result.border_alternatives.push_back({li, std::vector<int32_t>(r.begin() + 1, r.end())});
   }
 
-  result.num_clusters = static_cast<uint32_t>(current_cluster);
-  result.noise_count = static_cast<uint32_t>(
-      std::count(result.labels.begin(), result.labels.end(), -1));
-
+  result.num_clusters = static_cast<uint32_t>(keys.size());
+  result.noise_count = static_cast<uint32_t>(std::count(result.labels.begin(), result.labels.end(), -1));
   return result;
 }
 

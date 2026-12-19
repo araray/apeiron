@@ -2715,6 +2715,27 @@ std::expected<void, Failure> Session::Impl::exec_mapper(Exec& x) {
     else w.null_value();
     w.key("complete"); w.value(nerve.complete);
     w.end_object();
+    // Border points reached from several clusters' cores (spec Part 13):
+    // each joined the smallest key; the others are listed.
+    w.key("border_alternatives");
+    w.begin_array();
+    uint64_t borders = 0;
+    for (const auto& b : m->border_alternatives) {
+        if (!visible(b.node)) continue;
+        ++borders;
+        w.begin_object();
+        w.key("node"); w.value(node_key(b.node));
+        w.key("cluster"); w.value(b.cluster);
+        w.key("alternatives");
+        w.begin_array();
+        for (const auto a : b.alternatives) w.value(a);
+        w.end_array();
+        w.end_object();
+    }
+    w.end_array();
+    if (borders > 0)
+        x.trail.push_back(std::to_string(borders) +
+                          " border point(s) reachable from several clusters joined the smallest core key");
     if (!nerve.complete)
         partial(x, "NERVE_TRUNCATED: more than " + std::to_string(max_triples) +
                        " membership triples; the triangles listed are a lower bound");

@@ -147,6 +147,15 @@ struct MapperResult {
     /// Graph nodes in no Reeb node at all (ascending): unassigned.
     std::vector<uint32_t> unassigned;
 
+    /// Border points that the cores of several clusters in one cell reach:
+    /// the point, the cluster it joined (smallest key) and the others.
+    struct BorderAlternative {
+        uint32_t node = 0;
+        uint32_t cluster = 0;
+        std::vector<uint32_t> alternatives;
+    };
+    std::vector<BorderAlternative> border_alternatives;
+
     /// Why the run stopped early (None when it finished). A stopped result
     /// holds nothing else.
     core::StopReason stop_reason = core::StopReason::None;

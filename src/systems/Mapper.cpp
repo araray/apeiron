@@ -319,7 +319,8 @@ MapperResult Mapper::compute(const core::Graph &graph,
 
     // Create Reeb nodes from clusters
     // Gather members per cluster (skip noise points: label == -1)
-    std::unordered_map<int32_t, std::vector<uint32_t>> clusters_map;
+    // Ordered by label, so Reeb ids follow the clusters' stable keys.
+    std::map<int32_t, std::vector<uint32_t>> clusters_map;
     std::vector<uint32_t> cell_noise;
     for (uint32_t li = 0; li < static_cast<uint32_t>(preimage_nodes.size());
          ++li) {
@@ -340,8 +341,10 @@ MapperResult Mapper::compute(const core::Graph &graph,
     }
     for (uint32_t v : cell_noise) was_noise[v] = 1;
 
+    std::map<int32_t, uint32_t> reeb_of_label;
     for (auto &[cluster_label, members] : clusters_map) {
       uint32_t reeb_id = reeb_node_counter++;
+      reeb_of_label[cluster_label] = reeb_id;
 
       ReebNode rn;
       rn.id = reeb_id;
@@ -356,6 +359,14 @@ MapperResult Mapper::compute(const core::Graph &graph,
       }
 
       result.nodes.push_back(std::move(rn));
+    }
+    for (const auto &b : clustering.border_alternatives) {
+      const auto own = reeb_of_label.find(clustering.labels[b.index]);
+      if (own == reeb_of_label.end()) continue;
+      MapperResult::BorderAlternative alt{preimage_nodes[b.index], own->second, {}};
+      for (const auto l : b.alternatives)
+        if (const auto it = reeb_of_label.find(l); it != reeb_of_label.end()) alt.alternatives.push_back(it->second);
+      if (!alt.alternatives.empty()) result.border_alternatives.push_back(std::move(alt));
     }
   }
 

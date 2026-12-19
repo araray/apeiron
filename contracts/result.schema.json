@@ -875,6 +875,19 @@
             }
           }
         },
+        "border_alternatives": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["node", "cluster", "alternatives"],
+            "properties": {
+              "node": {"type": "string", "minLength": 1},
+              "cluster": {"type": "integer", "minimum": 0},
+              "alternatives": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1}
+            }
+          }
+        },
         "simplices": {
           "type": "object",
           "additionalProperties": false,
