@@ -760,6 +760,33 @@
           "type": "integer",
           "minimum": 0
         },
+        "stability": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["seeds", "ari", "nmi", "threshold", "unstable", "communities"],
+          "properties": {
+            "seeds": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2},
+            "ari": {"type": "object", "additionalProperties": false, "required": ["mean", "min"], "properties": {"mean": {"type": "number"}, "min": {"type": "number"}}},
+            "nmi": {"type": "object", "additionalProperties": false, "required": ["mean", "min"], "properties": {"mean": {"type": "number"}, "min": {"type": "number"}}},
+            "threshold": {"type": "number", "minimum": 0, "maximum": 1},
+            "unstable": {"type": "integer", "minimum": 0},
+            "communities": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["community", "size", "jaccard_mean", "jaccard_min", "unstable"],
+                "properties": {
+                  "community": {"type": "integer", "minimum": 0},
+                  "size": {"type": "integer", "minimum": 1},
+                  "jaccard_mean": {"type": "number", "minimum": 0, "maximum": 1},
+                  "jaccard_min": {"type": "number", "minimum": 0, "maximum": 1},
+                  "unstable": {"type": "boolean"}
+                }
+              }
+            }
+          }
+        },
         "memberships": {
           "type": "array",
           "items": {

@@ -47,4 +47,21 @@ struct CommunityAlignment {
 /// graph's links among themselves.
 [[nodiscard]] uint64_t disconnected_communities(const core::Graph& graph, const Partition& p);
 
+/// Stability of a partition across seeds (spec Part 13, STR-01: "Compare
+/// different partitions using adjusted Rand index, normalized mutual
+/// information and matched overlap. Never use numeric label equality"; "A
+/// cluster that moves wildly across seeds deserves a visible uncertainty
+/// marker"). All labelings cover the same items in the same order (a
+/// labeling of another length throws std::invalid_argument); `base` labels
+/// are dense (0 .. communities - 1).
+struct SeedStability {
+    std::vector<double> ari;            ///< Per other run (1 below two items)
+    std::vector<double> nmi;            ///< Per other run
+    std::vector<uint64_t> size;         ///< Per base community
+    std::vector<double> jaccard_mean;   ///< Per base community: its best match's Jaccard, averaged over runs
+    std::vector<double> jaccard_min;    ///< Per base community: the worst of those
+};
+[[nodiscard]] SeedStability seed_stability(const std::vector<uint32_t>& base,
+                                           const std::vector<std::vector<uint32_t>>& others);
+
 }  // namespace apeiron::systems

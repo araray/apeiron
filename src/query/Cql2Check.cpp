@@ -240,7 +240,11 @@ std::vector<StatementSpec> build_registry() {
                   "reject", "relations of negative weight (spec: rejected unless a named transformation is supplied)"),
          typed_opt("layers", OptType::Text,
                   "mixed layers: Type:coefficient,... (e.g. Manual:1,HNSW:0.5); within a layer the maximum per pair, "
-                  "across layers a fixed denominator with missing layers as zero")},
+                  "across layers a fixed denominator with missing layers as zero"),
+         uint_opt("seeds", 1, 64, "1",
+                  "runs at seed, seed+1, ...; above 1 the result reports stability (ARI, NMI, matched overlap)"),
+         num_opt("stability_threshold", 0, 1, "0.5",
+                 "a community whose best-match Jaccard averages below this across runs is marked unstable")},
         "Labels with the objective and memberships.");
     add("MAPPER", "MAPPER options [AS name]", "mapper", "compute",
         {enum_opt("lens",

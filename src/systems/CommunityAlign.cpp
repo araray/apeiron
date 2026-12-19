@@ -1,8 +1,10 @@
 #include "apeiron/systems/CommunityAlign.hpp"
+#include "apeiron/systems/GraphComparison.hpp"
 
 #include <algorithm>
 #include <map>
 #include <set>
+#include <stdexcept>
 #include <unordered_map>
 
 namespace apeiron::systems {
@@ -128,6 +130,43 @@ uint64_t disconnected_communities(const core::Graph& graph, const Partition& p) 
         }
         if (reached != nodes.size()) ++out;
     }
+    return out;
+}
+
+SeedStability seed_stability(const std::vector<uint32_t>& base,
+                             const std::vector<std::vector<uint32_t>>& others) {
+    SeedStability out;
+    uint32_t k = 0;
+    for (const auto l : base) k = std::max(k, l + 1);
+    out.size.assign(k, 0);
+    for (const auto l : base) ++out.size[l];
+    out.jaccard_mean.assign(k, 0.0);
+    out.jaccard_min.assign(k, others.empty() ? 1.0 : 2.0);
+    for (const auto& o : others) {
+        if (o.size() != base.size())
+            throw std::invalid_argument("seed_stability: every labeling must cover the same items");
+        const std::size_t n = base.size();
+        out.ari.push_back(adjusted_rand_index(base, o).value_or(1.0));
+        out.nmi.push_back(normalized_mutual_information(base, o));
+        // Matched overlap: each base community's best Jaccard in this run.
+        std::map<uint32_t, uint64_t> other_size;
+        std::map<std::pair<uint32_t, uint32_t>, uint64_t> both;
+        for (std::size_t i = 0; i < n; ++i) {
+            ++other_size[o[i]];
+            ++both[{base[i], o[i]}];
+        }
+        std::vector<double> best(k, 0.0);
+        for (const auto& [cd, shared] : both) {
+            const double j = static_cast<double>(shared) /
+                             static_cast<double>(out.size[cd.first] + other_size[cd.second] - shared);
+            best[cd.first] = std::max(best[cd.first], j);
+        }
+        for (uint32_t c = 0; c < k; ++c) {
+            out.jaccard_mean[c] += best[c] / static_cast<double>(others.size());
+            out.jaccard_min[c] = std::min(out.jaccard_min[c], best[c]);
+        }
+    }
+    if (others.empty()) out.jaccard_mean.assign(k, 1.0);
     return out;
 }
 

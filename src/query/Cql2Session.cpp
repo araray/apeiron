@@ -2504,6 +2504,39 @@ std::expected<void, Failure> Session::Impl::exec_community(Exec& x) {
     for (uint32_t n = 0; n < x.g->num_nodes() && n < labels.size(); ++n)
         if (!x.masked.count(n)) part[n] = labels[n];
     const uint64_t disconnected = systems::disconnected_communities(walked, part);
+    // Stability across seeds (spec Part 13): rerun at the following seeds
+    // and compare memberships, never numeric labels, over the visible rows.
+    const uint64_t seeds = uint_opt(x, "seeds", 1);
+    const double threshold = option(x, "stability_threshold") ? option(x, "stability_threshold")->number : 0.5;
+    std::vector<uint64_t> seed_list{cfg.seed};
+    std::optional<systems::SeedStability> stability;
+    if (seeds > 1) {
+        std::vector<uint32_t> base;
+        for (uint32_t n = 0; n < x.g->num_nodes() && n < labels.size(); ++n)
+            if (!x.masked.count(n)) base.push_back(labels[n]);
+        std::vector<std::vector<uint32_t>> others;
+        for (uint64_t i = 1; i < seeds; ++i) {
+            systems::LouvainConfig c = cfg;
+            c.seed = cfg.seed + i;  // wraps modulo 2^64
+            seed_list.push_back(c.seed);
+            const auto o = systems::louvain(walked, c);
+            if (o.stop_reason != core::StopReason::None) return std::unexpected(stop_failure(o.stop_reason, "COMMUNITY"));
+            std::vector<uint32_t> v;
+            for (uint32_t n = 0; n < x.g->num_nodes() && n < o.community_ids.size(); ++n)
+                if (!x.masked.count(n)) v.push_back(o.community_ids[n]);
+            others.push_back(std::move(v));
+        }
+        stability = systems::seed_stability(base, others);
+    }
+    // One rule for the per-community marker and the count.
+    const auto is_unstable = [threshold](double jaccard_mean) { return jaccard_mean < threshold; };
+    uint64_t unstable = 0;
+    if (stability)
+        for (const auto j : stability->jaccard_mean) unstable += is_unstable(j) ? 1 : 0;
+    if (unstable > 0)
+        x.warnings.push_back("UNSTABLE_COMMUNITIES: " + std::to_string(unstable) + " of " +
+                             std::to_string(community_count) + " communities average a best-match Jaccard below " +
+                             util::json_number(threshold) + " across " + std::to_string(seeds) + " seeds");
     const char* end = r.end == systems::LouvainEnd::NoRelations ? "no_relations"
                       : r.end == systems::LouvainEnd::LevelCap  ? "level_cap"
                       : r.end == systems::LouvainEnd::PassCap   ? "pass_cap"
@@ -2573,6 +2606,43 @@ std::expected<void, Failure> Session::Impl::exec_community(Exec& x) {
     w.key("levels"); w.value(r.levels);
     w.key("end"); w.value(end);
     w.key("disconnected"); w.value(disconnected);
+    if (stability) {
+        const auto stat = [&](const char* key, const std::vector<double>& v) {
+            w.key(key);
+            w.begin_object();
+            double sum = 0, lo = 1;
+            for (const auto d : v) {
+                sum += d;
+                lo = std::min(lo, d);
+            }
+            w.key("mean"); w.value(v.empty() ? 1.0 : sum / static_cast<double>(v.size()));
+            w.key("min"); w.value(lo);
+            w.end_object();
+        };
+        w.key("stability");
+        w.begin_object();
+        w.key("seeds");
+        w.begin_array();
+        for (const auto sd : seed_list) w.value(sd);
+        w.end_array();
+        stat("ari", stability->ari);
+        stat("nmi", stability->nmi);
+        w.key("threshold"); w.value(threshold);
+        w.key("unstable"); w.value(unstable);
+        w.key("communities");
+        w.begin_array();
+        for (std::size_t c = 0; c < stability->size.size(); ++c) {
+            w.begin_object();
+            w.key("community"); w.value(static_cast<uint64_t>(c));
+            w.key("size"); w.value(stability->size[c]);
+            w.key("jaccard_mean"); w.value(stability->jaccard_mean[c]);
+            w.key("jaccard_min"); w.value(stability->jaccard_min[c]);
+            w.key("unstable"); w.value(is_unstable(stability->jaccard_mean[c]));
+            w.end_object();
+        }
+        w.end_array();
+        w.end_object();
+    }
     w.key("memberships");
     w.begin_array();
     uint64_t total = 0, listed = 0;
