@@ -813,16 +813,18 @@
         {
           "clause": "Exercise owner queue, UI, IPC capture, callback and cancellation concurrently",
           "tests": [
+            "OwnerLaneIpcTest.CancellationsJoinTheRaceAndEveryRequestHasOneOutcome",
             "OwnerLaneIpcTest.UiCommandsAndCapturesRaceToOneConsistentTimeline",
             "Cancel.IpcCancelDropsAQueuedCommandAndStopsTheRunningOne",
             "OwnerLaneIpcTest.RequestQueuedAtShutdownIsAnsweredOnceAndNeverRun"
           ],
-          "gap": "The race test runs the owner lane, a UI thread, IPC commands and heartbeat captures together, but cancellation is exercised only in separate tests, so no single run combines cancellation with the concurrent traffic.",
+          "gap": null,
           "limit": null
         },
         {
           "clause": "One command outcome per request",
           "tests": [
+            "OwnerLaneIpcTest.CancellationsJoinTheRaceAndEveryRequestHasOneOutcome",
             "OwnerLaneIpcTest.UiCommandsAndCapturesRaceToOneConsistentTimeline",
             "OwnerLaneIpcTest.RequestQueuedAtShutdownIsAnsweredOnceAndNeverRun",
             "OwnerLaneIpcTest.UnreadRequestsAreCancelledWhenTheServerStops"

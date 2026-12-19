@@ -228,6 +228,26 @@ struct Model {
         return cap;
     }
 
+    /// "toggle u v" or "slow u v" under a stop token (T18): a slow command
+    /// works for a while, checking the token, before it is admitted; a
+    /// stopped one changes nothing.
+    std::pair<bool, std::string> command_stoppable(const std::string& cql, std::stop_token stop)
+    {
+        std::istringstream in(cql);
+        std::string verb;
+        in >> verb;
+        if (verb == "slow") {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(3);
+            while (std::chrono::steady_clock::now() < until) {
+                if (stop.stop_requested()) return {false, "stopped (cancelled)"};
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+            return command("toggle" + cql.substr(4));
+        }
+        if (stop.stop_requested()) return {false, "stopped (cancelled)"};
+        return command(cql);
+    }
+
     /// "toggle u v" under remote admission.
     std::pair<bool, std::string> command(const std::string& cql)
     {
@@ -406,6 +426,123 @@ TEST_F(OwnerLaneIpcTest, UiCommandsAndCapturesRaceToOneConsistentTimeline)
         EXPECT_EQ(timeline(v.replay.events()), expected);
         EXPECT_EQ(edge_set(v.snap), engine_edges);
     }
+}
+
+TEST_F(OwnerLaneIpcTest, CancellationsJoinTheRaceAndEveryRequestHasOneOutcome)
+{
+    // T18 with cancellation in the same run: the local owner changes the
+    // graph, three clients send commands (some slow, checking their stop
+    // token) with heartbeats, and one of them cancels every third command
+    // it sent, queued or running. Each request has exactly one outcome; a
+    // cancelled command leaves no event, so the engine holds the UI's
+    // changes plus one per successful reply; every client's replay still
+    // matches the engine's timeline and its capture the engine's edges.
+    server_->stop();
+    model_.log.set_event_hook(nullptr);
+    server_ = IpcServer::start(
+        cfg_, IpcServer::Delegates{
+                  {}, {}, [this] { return model_.capture(); },
+                  [this](uint32_t, const std::string& cql, std::stop_token stop) {
+                      return model_.command_stoppable(cql, std::move(stop));
+                  }});
+    ASSERT_NE(server_, nullptr);
+    model_.log.set_event_hook([this](const GraphEvent& ev) { server_->enqueue(ev, model_.log.recorded_total()); });
+
+    constexpr int kClients = 3;
+    constexpr uint32_t kCommandsPerClient = 90;
+    constexpr int kUiChanges = 400;
+    constexpr int kCanceller = 1;
+    std::vector<std::unique_ptr<Viz>> viz;
+    for (int c = 0; c < kClients; ++c) {
+        viz.push_back(std::make_unique<Viz>(cfg_.resolved_socket_path()));
+        ASSERT_TRUE(viz.back()->client.connect());
+    }
+    // Two distinct nodes: a self-pair is a no-op that records nothing, and
+    // the event count below relies on one event per change.
+    const auto pair = [](std::mt19937& rng) {
+        std::uniform_int_distribution<uint32_t> node(0, kNodes - 1);
+        const uint32_t u = node(rng);
+        uint32_t v = node(rng);
+        while (v == u) v = node(rng);
+        return std::pair{u, v};
+    };
+    std::thread ui([&] {
+        std::mt19937 rng(11);
+        for (int i = 0; i < kUiChanges; ++i) {
+            {
+                auto access = model_.lane.acquire();
+                const auto [u, v] = pair(rng);
+                model_.toggle(u, v);
+            }
+            if (i % 8 == 0) std::this_thread::sleep_for(200us);
+        }
+    });
+    std::atomic<uint32_t> cancels_sent{0};
+    std::vector<std::thread> remotes;
+    for (int c = 0; c < kClients; ++c) {
+        remotes.emplace_back([&, c] {
+            Viz& v = *viz[static_cast<std::size_t>(c)];
+            std::mt19937 rng(static_cast<uint32_t>(200 + c));
+            for (uint32_t i = 0; i < kCommandsPerClient; ++i) {
+                const uint32_t id = static_cast<uint32_t>(c) * 1000u + i;
+                const std::string verb = i % 2 == 0 ? "slow " : "toggle ";
+                const auto [a, b] = pair(rng);
+                ASSERT_TRUE(v.client.send_command(id, verb + std::to_string(a) + " " + std::to_string(b)));
+                if (c == kCanceller && i % 3 == 0) {
+                    ASSERT_TRUE(v.client.send_cancel(id));
+                    ++cancels_sent;
+                }
+                if (i % 5 == 0) ASSERT_TRUE(v.client.send_heartbeat());
+                v.poll(1);
+            }
+            ASSERT_TRUE(wait_until([&] {
+                v.poll(5);
+                return v.reply_count() == kCommandsPerClient;
+            }));
+        });
+    }
+    ui.join();
+    for (auto& t : remotes) t.join();
+    ASSERT_EQ(cancels_sent.load(), (kCommandsPerClient + 2) / 3);
+
+    std::vector<GraphEvent> engine_events;
+    std::set<std::pair<uint32_t, uint32_t>> engine_edges;
+    {
+        auto access = model_.lane.acquire();
+        engine_events.assign(model_.log.events().begin(), model_.log.events().end());
+        engine_edges = model_.edges;
+    }
+    int ok_total = 0, cancelled = 0;
+    for (int c = 0; c < kClients; ++c) {
+        SCOPED_TRACE("client " + std::to_string(c));
+        Viz& v = *viz[static_cast<std::size_t>(c)];
+        ASSERT_TRUE(wait_until([&] {
+            v.poll(5);
+            return v.replay.events().size() >= engine_events.size();
+        }));
+        v.poll(20);
+        EXPECT_EQ(v.replies.size(), kCommandsPerClient);
+        for (const auto& [id, count] : v.replies) EXPECT_EQ(count, 1) << "request " << id;
+        for (const auto& [id, message] : v.messages) {
+            const bool was_cancelled = message == "cancelled: stopped before it ran" || message == "stopped (cancelled)";
+            if (was_cancelled) {
+                ++cancelled;
+                EXPECT_EQ(c, kCanceller) << "request " << id << " was cancelled but nobody asked";
+                EXPECT_EQ((id % 1000u) % 3, 0u) << "request " << id;
+            } else {
+                EXPECT_EQ(message, "toggled") << "request " << id;
+            }
+        }
+        ok_total += v.ok;
+        EXPECT_EQ(timeline(v.replay.events()), timeline(engine_events));
+        EXPECT_EQ(edge_set(v.snap), engine_edges);
+    }
+    // Every request ran or was cancelled, and only what ran left an event.
+    EXPECT_EQ(ok_total + cancelled, static_cast<int>(kClients * kCommandsPerClient));
+    EXPECT_EQ(engine_events.size(), static_cast<std::size_t>(kUiChanges + ok_total));
+    // A cancel that arrives after its command finished is too late; some
+    // must still have landed while the command was queued or running.
+    EXPECT_GT(cancelled, 0);
 }
 
 TEST_F(OwnerLaneIpcTest, RequestQueuedAtShutdownIsAnsweredOnceAndNeverRun)
