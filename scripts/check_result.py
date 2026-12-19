@@ -358,6 +358,15 @@ def semantics(record):
         for w in r["witnesses"]:
             assert w["roles"] == sorted(set(w["roles"]))
     elif kind == "packet":
+        turn = r["turn"]
+        if turn is not None:
+            ids = [i["passage_id"] for i in r["items"]]
+            assert ids[: len(turn["kept"])] == turn["kept"], "kept blocks lead"
+            assert set(turn["added"]) | set(turn["changed"]) == set(ids[len(turn["kept"]):])
+            assert not set(turn["removed"]) & set(ids)
+            assert turn["reusable_tokens"] <= turn["prefix_tokens"] or not turn["kept"]
+            if not turn["same_tokenizer"]:
+                assert turn["reusable_tokens"] == 0
         b = r["budget"]
         assert b["evidence"] == b["total"] - b["reserve"]
         assert b["used"] + b["remaining"] == b["evidence"]

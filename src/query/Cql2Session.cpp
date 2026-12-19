@@ -174,6 +174,10 @@ struct Stored {
     std::vector<uint32_t> labels;                            ///< communities, per node
     std::shared_ptr<const systems::MapperResult> mapper;
     std::shared_ptr<const Checked> query;  ///< hits, homology: the statement, for COMPARE replays
+    /// packet: each item's passage key and exact serialized block, in order,
+    /// and the tokenizer id (a later PACKET previous= keeps a stable prefix).
+    std::vector<std::pair<std::string, std::string>> packet_blocks;
+    std::string packet_tokenizer;
 };
 
 // ---- Three-valued SELECT logic ---------------------------------------------------------
@@ -1504,9 +1508,88 @@ std::expected<void, Failure> Session::Impl::exec_packet(Exec& x) {
     rq.depth = depth;
     rq.against = against.has_value();
     rq.evidence = evidence;
-    const auto sel = systems::select_packet(cands, rq);
+    auto sel = systems::select_packet(cands, rq);
+    // Spec Part 18, "Stable context across turns": the blocks an earlier
+    // packet already carried, byte for byte, lead in its order; newly
+    // selected or changed ones follow. Selection is unchanged: only the
+    // order of the same picks moves, so the segment's size does not.
+    struct Turn {
+        std::string previous;
+        std::vector<std::string> kept, changed, added, removed;
+        uint64_t prefix_tokens = 0, suffix_tokens = 0, reusable_tokens = 0;
+        std::string prefix_digest;
+        bool same_tokenizer = true, same_branch = true;
+    };
+    std::optional<Turn> turn;
+    if (const auto* pv = option(x, "previous"); pv && pv->explicit_value) {
+        const auto it = named.find(pv->text);
+        if (it == named.end() || it->second->variant != "packet")
+            return std::unexpected(fail("UNDEFINED_NAME", "no packet named " + pv->text, pv->span));
+        const auto& prev = *it->second;
+        Turn t;
+        t.previous = pv->text;
+        t.same_tokenizer = prev.packet_tokenizer == systems::packet_tokenizer_id(tok);
+        t.same_branch = prev.branch == x.branch;
+        std::map<std::string, std::size_t> now;  // key -> index in sel.picks
+        for (std::size_t i = 0; i < sel.picks.size(); ++i) now.emplace(cands[sel.picks[i].candidate].key, i);
+        std::vector<systems::PacketPick> lead, tail;
+        std::set<std::size_t> placed;
+        for (const auto& [key, block] : prev.packet_blocks) {
+            const auto f = now.find(key);
+            if (f == now.end()) {
+                t.removed.push_back(key);
+                continue;
+            }
+            if (blocks[sel.picks[f->second].candidate] != block) {
+                t.changed.push_back(key);
+                continue;
+            }
+            t.kept.push_back(key);
+            lead.push_back(sel.picks[f->second]);
+            placed.insert(f->second);
+        }
+        std::set<std::string> before;
+        for (const auto& [key, block] : prev.packet_blocks) before.insert(key);
+        for (std::size_t i = 0; i < sel.picks.size(); ++i) {
+            if (placed.count(i)) continue;
+            tail.push_back(sel.picks[i]);
+            if (!before.count(cands[sel.picks[i].candidate].key)) t.added.push_back(cands[sel.picks[i].candidate].key);
+        }
+        std::string prefix, suffix;
+        for (const auto& p : lead) prefix += blocks[p.candidate];
+        for (const auto& p : tail) suffix += blocks[p.candidate];
+        t.prefix_tokens = systems::count_tokens(tok, prefix);
+        t.suffix_tokens = systems::count_tokens(tok, suffix);
+        core::FramedDigest d("aprn/packet-prefix/1");
+        d.bytes(systems::packet_tokenizer_id(tok));
+        d.bytes(prefix);
+        t.prefix_digest = "sha256:" + core::to_hex(d.finish());
+        // What a host cache can reuse: the blocks the two segments share
+        // from their start.
+        std::vector<systems::PacketPick> ordered = lead;
+        ordered.insert(ordered.end(), tail.begin(), tail.end());
+        std::string common;
+        for (std::size_t i = 0; i < ordered.size() && i < prev.packet_blocks.size(); ++i) {
+            if (blocks[ordered[i].candidate] != prev.packet_blocks[i].second) break;
+            common += blocks[ordered[i].candidate];
+        }
+        t.reusable_tokens = t.same_tokenizer ? systems::count_tokens(tok, common) : 0;
+        sel.picks = std::move(ordered);
+        if (!t.same_branch)
+            x.warnings.push_back("PREVIOUS_SCOPE: " + pv->text + " was packed on branch " + prev.branch +
+                                 "; its prefix is reused by bytes only");
+        if (!t.same_tokenizer)
+            x.warnings.push_back("PREVIOUS_TOKENIZER: " + pv->text + " was counted with " + prev.packet_tokenizer +
+                                 "; no cached state is reusable across tokenizers");
+        x.trail.push_back("turn: " + std::to_string(t.kept.size()) + " block(s) kept from " + pv->text + " as the prefix, " +
+                          std::to_string(t.added.size()) + " added, " + std::to_string(t.changed.size()) + " changed, " +
+                          std::to_string(t.removed.size()) + " removed");
+        turn = std::move(t);
+    }
     std::string segment;
     for (const auto& p : sel.picks) segment += blocks[p.candidate];
+    for (const auto& p : sel.picks) x.out.packet_blocks.emplace_back(cands[p.candidate].key, blocks[p.candidate]);
+    x.out.packet_tokenizer = systems::packet_tokenizer_id(tok);
     const uint64_t segment_tokens = systems::count_tokens(tok, segment);
     if (segment_tokens > evidence)  // the recipe's invariant
         return std::unexpected(fail("INTERNAL", "the packet segment counts " + std::to_string(segment_tokens) +
@@ -1636,6 +1719,29 @@ std::expected<void, Failure> Session::Impl::exec_packet(Exec& x) {
     if (sel.larger_budget) w.value(*sel.larger_budget); else w.null_value();
     w.key("replay");
     w.value("replay:" + hex_of("aprn/packet-replay/1", {corpus_key, head_of(x.branch), x.branch, recipe_of(x.c)}));
+    w.key("turn");
+    if (turn) {
+        const auto keys = [&w](const std::vector<std::string>& v) {
+            w.begin_array();
+            for (const auto& k : v) w.value(k);
+            w.end_array();
+        };
+        w.begin_object();
+        w.key("previous"); w.value(turn->previous);
+        w.key("kept"); keys(turn->kept);
+        w.key("changed"); keys(turn->changed);
+        w.key("added"); keys(turn->added);
+        w.key("removed"); keys(turn->removed);
+        w.key("prefix_tokens"); w.value(turn->prefix_tokens);
+        w.key("suffix_tokens"); w.value(turn->suffix_tokens);
+        w.key("reusable_tokens"); w.value(turn->reusable_tokens);
+        w.key("prefix"); w.value(turn->prefix_digest);
+        w.key("same_tokenizer"); w.value(turn->same_tokenizer);
+        w.key("same_branch"); w.value(turn->same_branch);
+        w.end_object();
+    } else {
+        w.null_value();
+    }
     w.end_object();
     x.result = w.take();
     x.out.variant = "packet";

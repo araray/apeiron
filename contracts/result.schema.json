@@ -3269,9 +3269,34 @@
         "stale",
         "candidate_count",
         "larger_budget",
-        "replay"
+        "replay",
+        "turn"
       ],
       "properties": {
+        "turn": {
+          "oneOf": [
+            {"type": "null"},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["previous", "kept", "changed", "added", "removed", "prefix_tokens", "suffix_tokens",
+                           "reusable_tokens", "prefix", "same_tokenizer", "same_branch"],
+              "properties": {
+                "previous": {"type": "string", "minLength": 1},
+                "kept": {"type": "array", "items": {"type": "string", "pattern": "^(passage|row):[0-9a-f]{64}$"}},
+                "changed": {"type": "array", "items": {"type": "string", "pattern": "^(passage|row):[0-9a-f]{64}$"}},
+                "added": {"type": "array", "items": {"type": "string", "pattern": "^(passage|row):[0-9a-f]{64}$"}},
+                "removed": {"type": "array", "items": {"type": "string", "pattern": "^(passage|row):[0-9a-f]{64}$"}},
+                "prefix_tokens": {"type": "integer", "minimum": 0},
+                "suffix_tokens": {"type": "integer", "minimum": 0},
+                "reusable_tokens": {"type": "integer", "minimum": 0},
+                "prefix": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+                "same_tokenizer": {"type": "boolean"},
+                "same_branch": {"type": "boolean"}
+              }
+            }
+          ]
+        },
         "kind": {
           "const": "packet"
         },

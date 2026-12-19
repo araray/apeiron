@@ -167,7 +167,10 @@ std::vector<StatementSpec> build_registry() {
                    {"skip", true, "trust the recorded digests"}},
                   "check", "source file checks"),
          typed_opt("candidates", OptType::Text,
-                   "a fixed candidate pool: passage keys, separated by commas; only these are ranked and packed")},
+                   "a fixed candidate pool: passage keys, separated by commas; only these are ranked and packed"),
+         typed_opt("previous", OptType::Text,
+                   "a named earlier packet: its unchanged blocks lead, in its order, as a stable prefix, and newly "
+                   "selected ones follow (spec Part 18, stable context across turns)")},
         "An evidence packet for a question (recipe aprn.pack/1): a facet cover, an optional counterexample and "
         "context by utility per token, with locators, reasons, omissions and missing facets, never above the "
         "token cap.");
