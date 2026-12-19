@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 
 namespace apeiron::core {
 
@@ -36,6 +37,26 @@ void ComponentRegistry::resync() noexcept {
       }
     }
   }
+}
+
+std::string ComponentRegistry::problem() const {
+  for (uint32_t i = 0; i < kMaxComponentTypes; ++i) {
+    const ComponentMeta &m = registry_[i];
+    if (!(m.flags & kComponentRegistered)) continue;
+    const std::string at = "entry " + std::to_string(i);
+    const auto* end = static_cast<const char*>(std::memchr(m.name, '\0', sizeof m.name));
+    if (end == nullptr) return at + " has a name with no terminator";
+    if (end == m.name) return at + " has an empty name";
+    const std::string name(m.name, end);
+    if (m.element_size == 0) return at + " (" + name + ") has elements of size 0";
+    // Accessors index the array by entity id up to the capacity.
+    if (m.array_size / m.element_size < entity_capacity_)
+      return at + " (" + name + ") holds " + std::to_string(m.array_size / m.element_size) +
+             " elements for " + std::to_string(entity_capacity_) + " entities";
+    if (m.array_offset > dense_capacity_ || m.array_size > dense_capacity_ - m.array_offset)
+      return at + " (" + name + ") lies outside the dense arrays region";
+  }
+  return {};
 }
 
 // ---- Registration ---------------------------------------------------------

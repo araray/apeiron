@@ -24,7 +24,9 @@
 #include "apeiron/core/HyperArena.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
+#include <string>
 #include <stdexcept>
 
 namespace apeiron::core {
@@ -32,6 +34,34 @@ namespace apeiron::core {
 // ============================================================================
 // Construction
 // ============================================================================
+
+std::string HNSWIndex::header_problem(const HNSWHeader &h, std::size_t capacity) {
+  const auto n = [](auto v) { return std::to_string(v); };
+  if (h.M == 0) return "M is 0";
+  // layer0_count and the upper counts are single bytes.
+  if (h.M0 == 0 || h.M0 > 255) return "M0 is " + n(h.M0) + " (1 to 255)";
+  if (h.M > 255) return "M is " + n(h.M) + " (at most 255)";
+  if (h.max_layers == 0) return "max_layers is 0";
+  if (h.current_max_layer > h.max_layers)
+    return "current layer " + n(unsigned{h.current_max_layer}) + " is above max_layers " +
+           n(unsigned{h.max_layers});
+  if (h.metric > 2) return "metric " + n(unsigned{h.metric}) + " is unknown";
+  if (h.max_nodes == 0) return "max_nodes is 0";
+  if (h.node_count > h.max_nodes)
+    return n(h.node_count) + " nodes exceed max_nodes " + n(h.max_nodes);
+  if (h.node_count == 0 ? h.entry_point != kInvalidNode : h.entry_point >= h.node_count)
+    return "entry point " + n(h.entry_point) + " is not one of the " + n(h.node_count) +
+           " nodes";
+  if (h.node_count != 0 && h.dim == 0) return "dim is 0";
+  const std::size_t entry = sizeof(HNSWNodeMeta) + std::size_t{h.M0} * sizeof(uint32_t);
+  const std::size_t room = capacity - sizeof(HNSWHeader); // capacity checked by the caller
+  if (std::size_t{h.max_nodes} > room / entry)
+    return n(h.max_nodes) + " node entries of " + n(entry) + " bytes overrun the " + n(room) +
+           "-byte graph region";
+  if (std::size_t{h.upper_pool_used} > room - std::size_t{h.max_nodes} * entry)
+    return "the upper-layer pool's " + n(h.upper_pool_used) + " bytes overrun the graph region";
+  return {};
+}
 
 HNSWIndex::HNSWIndex(HyperArena &arena, const HNSWConfig &config,
                      std::function<const float *(EntityId)> get_vector)
@@ -55,7 +85,20 @@ HNSWIndex::HNSWIndex(HyperArena &arena, const HNSWConfig &config,
 
   header_ = reinterpret_cast<HNSWHeader *>(base);
 
-  bool is_new = (header_->magic != kHNSWMagic);
+  // A graph region that was never written is all zeros: only then is a
+  // fresh index laid down. Any other magic is a damaged header, and
+  // initializing over it would silently wipe a populated index (or, on a
+  // read-only mapping, fault on the first write).
+  const bool is_new = header_->magic == 0;
+  if (!is_new && header_->magic != kHNSWMagic) {
+    char found[16];
+    std::snprintf(found, sizeof found, "0x%08x", header_->magic);
+    throw std::runtime_error(std::string("damaged HNSW index: the graph region's header has magic ") +
+                             found + ", not HNSW; restore the arena from a backup or rebuild it");
+  }
+  if (is_new && arena.read_only()) {
+    throw std::runtime_error("the arena has no HNSW index, and a read-only open cannot create one");
+  }
 
   if (is_new) {
     // Spec v1.1 "Repairing HNSW" step 1: validate before narrowing.
@@ -109,8 +152,20 @@ HNSWIndex::HNSWIndex(HyperArena &arena, const HNSWConfig &config,
     sync_graph_used();
   } else {
     // ---- Reopen existing HNSW index ----
-    if (header_->magic != kHNSWMagic) {
-      throw std::runtime_error("Invalid HNSW magic in graph region");
+    // Every header field that becomes a size, a count or a pointer is
+    // checked against the region before it is used: a damaged header is
+    // refused here instead of steering reads outside the mapping.
+    // Measured against the whole graph region: an index built before the
+    // edge store was carved from the region's tail (legacy migration) was
+    // sized against all of it, and every byte of the region is mapped.
+    if (const std::string why = header_problem(*header_, arena.graph_capacity()); !why.empty()) {
+      throw std::runtime_error("damaged HNSW index: " + why);
+    }
+    // Distances read header_->dim floats from each stored vector, which
+    // holds the arena's width: a header claiming more would read past it.
+    if (config.dim != 0 && header_->dim != config.dim) {
+      throw std::runtime_error("damaged HNSW index: its dimension " + std::to_string(header_->dim) +
+                               " is not the arena's " + std::to_string(config.dim));
     }
 
     node_entry_size_ = sizeof(HNSWNodeMeta) +
@@ -213,12 +268,28 @@ std::string HNSWIndex::link_problem() const {
     }
     for (int l = 0; l <= static_cast<int>(level); ++l) {
       const auto layer = static_cast<uint8_t>(l);
-      const auto links = get_neighbors(u, layer);
-      const std::size_t cap = layer == 0 ? header_->M0 : header_->M;
-      if (links.size() > cap) {
-        return "node " + std::to_string(u) + " layer " + std::to_string(l) + " holds " +
-               std::to_string(links.size()) + " links (cap " + std::to_string(cap) + ")";
+      // The stored links as they are (get_neighbors clamps and filters),
+      // their count checked against the cap before any is read.
+      std::size_t stored = 0;
+      const uint32_t *first = nullptr;
+      if (layer == 0) {
+        stored = node_meta(u)->layer0_count;
+        first = layer0_neighbors(u);
+      } else {
+        const auto [count, ptr] = upper_neighbors(u, layer);
+        if (ptr == nullptr) {
+          return "node " + std::to_string(u) + " layer " + std::to_string(l) +
+                 " has its links outside the upper-layer pool";
+        }
+        stored = count;
+        first = ptr;
       }
+      const std::size_t cap = layer == 0 ? header_->M0 : header_->M;
+      if (stored > cap) {
+        return "node " + std::to_string(u) + " layer " + std::to_string(l) + " holds " +
+               std::to_string(stored) + " links (cap " + std::to_string(cap) + ")";
+      }
+      const std::vector<uint32_t> links(first, first + stored);
       for (std::size_t i = 0; i < links.size(); ++i) {
         const uint32_t v = links[i];
         const std::string at = "node " + std::to_string(u) + " layer " + std::to_string(l);
@@ -329,12 +400,20 @@ std::optional<uint32_t> HNSWIndex::alloc_upper(uint8_t level) {
   return offset;
 }
 
+// The block must lie inside the used part of the upper pool (the pool
+// itself was checked against the region when the index was opened).
+bool HNSWIndex::upper_block_ok(const HNSWNodeMeta &meta) const noexcept {
+  return std::size_t{meta.upper_offset} + upper_block_size(meta.level, header_->M) <=
+         std::size_t{header_->upper_pool_used};
+}
+
 std::pair<uint8_t, const uint32_t *>
 HNSWIndex::upper_neighbors(uint32_t node_id, uint8_t layer) const {
   const auto *meta = node_meta(node_id);
   if (layer == 0 || layer > meta->level) {
     return {0, nullptr};
   }
+  if (!upper_block_ok(*meta)) return {0, nullptr};
 
   auto *block_base = upper_base_ + meta->upper_offset;
   uint8_t level = meta->level;
@@ -401,15 +480,26 @@ float HNSWIndex::compute_distance(const float *query, uint32_t node_id) const {
 
 std::vector<uint32_t> HNSWIndex::get_neighbors(uint32_t node_id,
                                                uint8_t layer) const {
+  // Links come from the file: a count above its cap is clamped and an id
+  // that names no node is dropped, so a damaged entry can degrade a
+  // search but never send it outside the node table.
+  const uint32_t n = header_->node_count;
+  const auto keep_valid = [n](const uint32_t *first, std::size_t count) {
+    std::vector<uint32_t> out;
+    out.reserve(count);
+    for (std::size_t i = 0; i < count; ++i)
+      if (first[i] < n) out.push_back(first[i]);
+    return out;
+  };
   if (layer == 0) {
     const auto *meta = node_meta(node_id);
     const auto *nbrs = layer0_neighbors(node_id);
-    return {nbrs, nbrs + meta->layer0_count};
+    return keep_valid(nbrs, std::min<std::size_t>(meta->layer0_count, header_->M0));
   } else {
     auto [count, ptr] = upper_neighbors(node_id, layer);
     if (!ptr)
       return {};
-    return {ptr, ptr + count};
+    return keep_valid(ptr, std::min<std::size_t>(count, header_->M));
   }
 }
 
@@ -649,10 +739,20 @@ uint8_t HNSWIndex::prune_into(uint32_t src, uint32_t *nbrs, uint8_t count,
 void HNSWIndex::connect(uint32_t from, uint32_t to, float dist, uint8_t layer) {
   auto add_link = [this](uint32_t src, uint32_t dst, float d, uint8_t l) {
     if (src == dst) return;  // never a self link
+    // Damaged links read from the file are repaired before any write: a
+    // count above its cap is clamped and ids that name no node dropped.
+    const uint32_t n = header_->node_count;
+    const auto repair = [n](uint32_t *list, uint8_t count) {
+      uint8_t kept = 0;
+      for (uint8_t i = 0; i < count; ++i)
+        if (list[i] < n) list[kept++] = list[i];
+      return kept;
+    };
     if (l == 0) {
       auto *meta = node_meta(src);
       auto *nbrs = layer0_neighbors(src);
       uint8_t &count = meta->layer0_count;
+      count = repair(nbrs, std::min(count, static_cast<uint8_t>(header_->M0)));
       for (uint8_t i = 0; i < count; ++i) {
         if (nbrs[i] == dst) return;  // already connected
       }
@@ -663,7 +763,10 @@ void HNSWIndex::connect(uint32_t from, uint32_t to, float dist, uint8_t layer) {
         count = prune_into(src, nbrs, count, static_cast<uint8_t>(header_->M0), dst, d);
       }
     } else {
+      const auto *meta = node_meta(src);
+      if (l > meta->level || !upper_block_ok(*meta)) return;  // no block to link into
       auto [count_ref, nbrs] = upper_neighbors_mut(src, l);
+      count_ref = repair(nbrs, std::min(count_ref, static_cast<uint8_t>(header_->M)));
       const uint8_t count = count_ref;
       for (uint8_t i = 0; i < count; ++i) {
         if (nbrs[i] == dst) return;  // already connected

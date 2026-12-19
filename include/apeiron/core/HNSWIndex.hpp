@@ -345,6 +345,14 @@ public:
     /// target, a target out of range or a target missing that layer.
     [[nodiscard]] std::string link_problem() const;
 
+    /// What is wrong with a persisted header for a graph region of
+    /// `capacity` bytes (the whole region: an index built before the edge
+    /// store was carved may extend into it), or empty.
+    /// Checks every field that becomes a size, count or offset; a reopen
+    /// refuses a header with a problem rather than read past the region.
+    [[nodiscard]] static std::string header_problem(const HNSWHeader& header,
+                                                    std::size_t capacity);
+
     /// Get the EntityId for an internal node ID.
     [[nodiscard]] EntityId node_entity(uint32_t node_id) const;
 
@@ -412,6 +420,9 @@ private:
     /// @returns {count, pointer_to_neighbor_ids}, or {0, nullptr} if not on that layer.
     [[nodiscard]] std::pair<uint8_t, const uint32_t*>
     upper_neighbors(uint32_t node_id, uint8_t layer) const;
+
+    /// Whether a node's upper-layer block lies inside the used upper pool.
+    [[nodiscard]] bool upper_block_ok(const HNSWNodeMeta& meta) const noexcept;
 
     /// Get mutable upper neighbor array.
     [[nodiscard]] std::pair<uint8_t&, uint32_t*>

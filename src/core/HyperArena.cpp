@@ -10,8 +10,49 @@
 #include <cstring>
 #include <filesystem>
 #include <stdexcept>
+#include <string>
 
 namespace apeiron::core {
+
+namespace {
+
+/// What is wrong with the superblock's regions for a file of `file_size`
+/// bytes, or empty. Sums are compared without overflowing.
+std::string region_problem(const Superblock &sb, std::size_t file_size) {
+  const auto inside = [file_size](uint64_t offset, uint64_t size) {
+    return offset <= file_size && size <= file_size - offset;
+  };
+  struct Region { const char *name; uint64_t offset, size; };
+  const Region regions[] = {
+      {"entity bitmask", sb.bitmask_offset, sb.bitmask_size},
+      {"component registry", sb.registry_offset, sb.registry_size},
+      {"dense arrays", sb.dense_arrays_offset, sb.dense_arrays_size},
+      {"graph region", sb.graph_offset, sb.graph_size},
+      {"blob heap", sb.blob_heap_offset, sb.blob_heap_size},
+  };
+  for (const Region &r : regions) {
+    if (!inside(r.offset, r.size)) {
+      return std::string(r.name) + " (" + std::to_string(r.size) + " bytes at " +
+             std::to_string(r.offset) + ") lies outside the " + std::to_string(file_size) +
+             "-byte file";
+    }
+  }
+  if (sb.bitmask_size < (sb.entity_capacity + 7) / 8) {
+    return "entity bitmask of " + std::to_string(sb.bitmask_size) + " bytes cannot hold " +
+           std::to_string(sb.entity_capacity) + " entities";
+  }
+  if (sb.registry_size < uint64_t{kMaxComponentTypes} * sizeof(ComponentMeta)) {
+    return "component registry of " + std::to_string(sb.registry_size) +
+           " bytes is smaller than its table";
+  }
+  if (sb.entity_count > sb.entity_capacity) {
+    return std::to_string(sb.entity_count) + " entities exceed the capacity of " +
+           std::to_string(sb.entity_capacity);
+  }
+  return {};
+}
+
+} // namespace
 
 namespace {
 
@@ -114,6 +155,12 @@ HyperArena::HyperArena(const ArenaOptions &opts) {
       throw std::runtime_error(
           "Invalid arena file: backup superblock lies outside the file");
     }
+    // Every region the readers map through must lie inside the file and be
+    // large enough for what is indexed in it; validate_superblock checks
+    // only their order. Checked before any sub-system dereferences them.
+    if (const std::string why = region_problem(*sb_, mmap_.size()); !why.empty()) {
+      throw std::runtime_error("Invalid arena file: " + why);
+    }
     // T2-02 legacy migration: first writable open arms the CoW protocol.
     // Read-only opens never migrate.
     if (!opts.read_only && sb_->backup_sb_offset == 0) {
@@ -146,6 +193,11 @@ HyperArena::HyperArena(const ArenaOptions &opts) {
   components_ = std::make_unique<ComponentRegistry>(
       registry_ptr, dense_ptr, static_cast<std::size_t>(sb_->dense_arrays_size),
       sb_->entity_capacity);
+  if (!is_new) {
+    if (const std::string why = components_->problem(); !why.empty()) {
+      throw std::runtime_error("Invalid arena file: damaged component registry: " + why);
+    }
+  }
 
   // Blob heap
   blob_base_ = base + sb_->blob_heap_offset;

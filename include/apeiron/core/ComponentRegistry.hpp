@@ -118,6 +118,12 @@ public:
     /// registry bytes (after they were restored in place).
     void resync() noexcept;
 
+    /// What is wrong with the registered entries read from the file, or
+    /// empty: a name without a terminator, elements of size 0, fewer
+    /// elements than entities, or an array outside the dense region.
+    /// An arena whose registry has a problem is refused when it opens.
+    [[nodiscard]] std::string problem() const;
+
     // -- Data Access --------------------------------------------------------
 
     /// Get a raw pointer to the start of a component's array.
