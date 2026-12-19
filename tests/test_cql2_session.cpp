@@ -19,6 +19,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <deque>
 #include <map>
 #include <filesystem>
@@ -3097,4 +3098,113 @@ TEST_F(Cql2Ring, StatsReportsThePart10MonitorsAndABranchComparesWithItsBase) {
     EXPECT_TRUE(has(b, "\"base\":{\"nodes\":20,\"relations\":40,")) << b;
     EXPECT_FALSE(has(b, "MONITOR ")) << b;
     expect_contract(jsons(r));
+}
+
+TEST_F(Cql2Ring, HomologyNamesItsSpaceFrameAndLimitsAndReadsUnitVectors) {
+    Session q(*s_, options());
+    auto r = ok(q, "HOMOLOGY threshold=1.5");
+    const auto& v = last(r).json;
+    // TDA-01: the report names distance, units, normalization, frame, field,
+    // requested radius, simplex counts and caps.
+    EXPECT_TRUE(has(v, "\"report\":{\"distance\":\"euclidean\",\"units\":\"vector units\",\"normalization\":"
+                       "\"none (raw vectors)\",\"frame\":\"seeded\",\"eligible\":20,\"sampled\":20,"
+                       "\"excluded_zero_vectors\":0,\"field\":\"F2\",\"requested_radius\":1.5,"))
+        << v;
+    EXPECT_TRUE(has(v, "\"landmark_coverage\":null}")) << v;
+    expect_contract(jsons(r));
+    // Unit vectors: chord and angle order every pair alike (chord =
+    // 2 sin(angle/2)), so the first H0 death of one maps to the other's.
+    r = ok(q, "HOMOLOGY space=unit_vectors max_dim=0; HOMOLOGY space=unit_vectors distance=angle max_dim=0");
+    const auto& c = r.outcomes[0].json;
+    const auto& a = r.outcomes[1].json;
+    EXPECT_TRUE(has(c, "\"distance\":\"chord\",\"units\":\"vector units\",\"normalization\":\"unit length\"")) << c;
+    EXPECT_TRUE(has(a, "\"distance\":\"angle\",\"units\":\"radians\"")) << a;
+    const double chord = std::stod(token(c.substr(c.find("\"end_kind\":\"finite\"") - 40), "death"));
+    const double theta = std::stod(token(a.substr(a.find("\"end_kind\":\"finite\"") - 40), "death"));
+    EXPECT_NEAR(chord, 2.0 * std::sin(theta / 2.0), 1e-5) << c << "\n" << a;
+    expect_contract(jsons(r));
+    // Frames: a prefix is the first rows and says it is biased; stratified
+    // draws in proportion to the source families (one per row here).
+    r = ok(q, "HOMOLOGY sample=5 frame=prefix max_dim=0", false);
+    EXPECT_TRUE(has(last(r).json, "BIASED_SAMPLE")) << last(r).json;
+    EXPECT_TRUE(has(last(r).json, "\"frame\":\"prefix\",\"eligible\":20,\"sampled\":5,")) << last(r).json;
+    const auto prefix_sample = token(last(r).json, "sample");
+    r = ok(q, "HOMOLOGY sample=5 max_dim=0", false);
+    EXPECT_NE(token(last(r).json, "sample"), prefix_sample) << "a seeded draw is not the first five rows";
+    r = ok(q, "HOMOLOGY sample=10 frame=stratified max_dim=0", false);
+    EXPECT_TRUE(has(last(r).json, "\"frame\":\"stratified\",\"eligible\":20,\"sampled\":10,")) << last(r).json;
+    // Landmarks report their coverage.
+    r = ok(q, "HOMOLOGY mode=landmarks sample=4 max_dim=0", false);
+    EXPECT_TRUE(has(last(r).json, "\"frame\":\"landmarks\"")) << last(r).json;
+    EXPECT_NE(token(last(r).json, "landmark_coverage"), "null") << last(r).json;
+    for (const auto* bad : {"HOMOLOGY frame=nope", "HOMOLOGY mode=landmarks sample=4 frame=prefix",
+                            "HOMOLOGY distance=angle"}) {
+        const auto e = q.run(bad, false);
+        EXPECT_EQ(last(e).status, "ERROR") << bad << ": " << last(e).json;
+    }
+}
+
+// Four rows with chosen vectors: A=(1,0) and B=(3,0) share a direction,
+// C=(0,5) is perpendicular and D is the zero vector, which has none.
+TEST(Cql2Homology, UnitVectorsNormalizeExcludeTheZeroVectorAndAPrefixFrameIsTheFirstRows) {
+    TempFile file;
+    {
+        core::ArenaOptions opts;
+        opts.path = file.path();
+        opts.size_mb = 8;
+        opts.entity_capacity = 64;
+        core::HyperArena arena(opts);
+        systems::IngestConfig cfg;
+        cfg.chunk.chunk_size = 256;
+        cfg.chunk.chunk_overlap = 0;
+        cfg.chunk.min_chunk_len = 4;
+        cfg.build_graph = false;
+        cfg.hnsw.dim = 4;
+        cfg.hnsw.metric = core::simd::Metric::L2;
+        const std::vector<std::vector<float>> vs{{1, 0, 0, 0}, {3, 0, 0, 0}, {0, 5, 0, 0}, {0, 0, 0, 0}};
+        std::vector<systems::StructuredDocument> batch;
+        for (std::size_t i = 0; i < vs.size(); ++i) batch.push_back({"Chosen row " + std::to_string(i) + ".", vs[i], ""});
+        systems::IngestPipeline pipeline(arena, std::make_unique<systems::StubEmbeddingProvider>(4), cfg);
+        ASSERT_TRUE(pipeline.ingest_structured(batch).has_value());
+        arena.flush();
+    }
+    ArenaSession::Options o;
+    o.read_only = true;
+    o.graph_k = 1;
+    auto s = ArenaSession::open(file.string(), o);
+    ASSERT_TRUE(s.has_value());
+    SessionOptions so;
+    so.clock = [] { return std::string("2026-12-16T00:00:00Z"); };
+    Session q(*s, so);
+    const auto bars = [](const std::string& j) {
+        std::vector<std::string> out;
+        for (std::size_t at = j.find("\"death\":"); at != std::string::npos; at = j.find("\"death\":", at + 1))
+            out.push_back(j.substr(at + 8, j.find_first_of(",}", at) - at - 8));
+        return out;
+    };
+    // Unit vectors: A and B coincide (dies at 0), C is a chord of sqrt 2 or
+    // an angle of pi/2 away; D is excluded and counted.
+    auto r = q.run("HOMOLOGY space=unit_vectors max_dim=0", false);
+    ASSERT_TRUE(r.complete) << r.outcomes.back().json;
+    auto j = r.outcomes.back().json;
+    EXPECT_TRUE(j.find("\"eligible\":3,\"sampled\":3,\"excluded_zero_vectors\":1,") != std::string::npos) << j;
+    EXPECT_TRUE(j.find("ZERO_VECTOR: 1 row") != std::string::npos) << j;
+    auto b = bars(j);
+    ASSERT_EQ(b.size(), 3u) << j;
+    EXPECT_EQ(b[0], "0") << j;
+    EXPECT_NEAR(std::stod(b[1]), std::sqrt(2.0), 1e-6) << j;
+    EXPECT_EQ(b[2], "null") << j;
+    r = q.run("HOMOLOGY space=unit_vectors distance=angle max_dim=0", false);
+    b = bars(r.outcomes.back().json);
+    ASSERT_EQ(b.size(), 3u) << r.outcomes.back().json;
+    EXPECT_NEAR(std::stod(b[1]), M_PI / 2, 1e-6) << r.outcomes.back().json;
+    // Raw vectors keep D and the scale: A-B is 2 apart.
+    r = q.run("HOMOLOGY max_dim=0", false);
+    j = r.outcomes.back().json;
+    EXPECT_TRUE(j.find("\"eligible\":4,\"sampled\":4,\"excluded_zero_vectors\":0,") != std::string::npos) << j;
+    // frame=prefix takes the first two rows, A and B (2 apart), not C and D (5).
+    r = q.run("HOMOLOGY sample=2 frame=prefix max_dim=0", false);
+    b = bars(r.outcomes.back().json);
+    ASSERT_EQ(b.size(), 2u) << r.outcomes.back().json;
+    EXPECT_EQ(b[0], "2") << r.outcomes.back().json;
 }
