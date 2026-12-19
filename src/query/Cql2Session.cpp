@@ -24,6 +24,7 @@
 #include "apeiron/systems/Curation.hpp"
 #include "apeiron/systems/Families.hpp"
 #include "apeiron/systems/LinkScores.hpp"
+#include "apeiron/systems/Monitors.hpp"
 #include "apeiron/systems/Lineage.hpp"
 #include "apeiron/systems/LayerMix.hpp"
 #include "apeiron/systems/Louvain.hpp"
@@ -3751,6 +3752,52 @@ std::expected<void, Failure> Session::Impl::exec_stats(Exec& x) {
     w.key("unknown_family_rows"); w.value(families.unknown);
     w.key("named_results"); w.value(static_cast<uint64_t>(named.size()));
     w.key("branches"); w.value(static_cast<uint64_t>(exp->branches().size()));
+    // Spec Part 10 monitors: diagnostics of this graph and, on a branch,
+    // the signals of its change against the base. Each is a hypothesis.
+    w.key("monitors");
+    if (graph) {
+        const auto fam = [this](uint32_t n) { return family_of(n); };
+        const auto now = systems::graph_monitors(g, fam, [&x](uint32_t n) { return x.masked.count(n) > 0; });
+        std::optional<systems::GraphMonitors> against;
+        if (x.branch != systems::kBaseBranch && base) against = systems::graph_monitors(*base, fam);
+        const auto put = [&w](const systems::GraphMonitors& m) {
+            w.begin_object();
+            w.key("nodes"); w.value(m.nodes);
+            w.key("relations"); w.value(m.relations);
+            w.key("density"); w.value(m.density);
+            w.key("isolates"); w.value(m.isolates);
+            w.key("components"); w.value(m.components);
+            w.key("degree_gini"); w.value(m.degree_gini);
+            w.key("degree_entropy"); w.value(m.degree_entropy);
+            w.key("cross_family_share");
+            if (m.cross_family_share) w.value(*m.cross_family_share);
+            else w.null_value();
+            w.key("nonfinite"); w.value(m.nonfinite);
+            w.end_object();
+        };
+        const auto signals = systems::monitor_signals(now, against);
+        w.begin_object();
+        w.key("current"); put(now);
+        w.key("base");
+        if (against) put(*against);
+        else w.null_value();
+        w.key("signals");
+        w.begin_array();
+        for (const auto& sgn : signals) {
+            w.begin_object();
+            w.key("name"); w.value(sgn.name);
+            w.key("interpretation"); w.value(sgn.interpretation);
+            w.key("response"); w.value(sgn.response);
+            w.end_object();
+            x.warnings.push_back((sgn.name == "nonfinite_weights" ? "INVARIANT " : "MONITOR ") + sgn.name + ": " +
+                                 sgn.interpretation + "; " + sgn.response +
+                                 (sgn.name == "nonfinite_weights" ? "" : " (a hypothesis to evaluate, not an intervention)"));
+        }
+        w.end_array();
+        w.end_object();
+    } else {
+        w.null_value();
+    }
     w.end_object();
     x.result = w.take();
     x.out.variant = "stats";

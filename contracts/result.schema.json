@@ -1484,6 +1484,23 @@
         }
       }
     },
+    "graph_monitors": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["nodes", "relations", "density", "isolates", "components", "degree_gini", "degree_entropy",
+                   "cross_family_share", "nonfinite"],
+      "properties": {
+        "nodes": {"type": "integer", "minimum": 0},
+        "relations": {"type": "integer", "minimum": 0},
+        "density": {"type": "number", "minimum": 0, "maximum": 1},
+        "isolates": {"type": "integer", "minimum": 0},
+        "components": {"type": "integer", "minimum": 0},
+        "degree_gini": {"type": "number", "minimum": 0, "maximum": 1},
+        "degree_entropy": {"type": "number", "minimum": 0},
+        "cross_family_share": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+        "nonfinite": {"type": "integer", "minimum": 0}
+      }
+    },
     "stats": {
       "type": "object",
       "additionalProperties": false,
@@ -1502,9 +1519,37 @@
         "families",
         "unknown_family_rows",
         "named_results",
-        "branches"
+        "branches",
+        "monitors"
       ],
       "properties": {
+        "monitors": {
+          "oneOf": [
+            {"type": "null"},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["current", "base", "signals"],
+              "properties": {
+                "current": {"$ref": "#/$defs/graph_monitors"},
+                "base": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/graph_monitors"}]},
+                "signals": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["name", "interpretation", "response"],
+                    "properties": {
+                      "name": {"enum": ["nonfinite_weights", "same_origin", "redundant_shortcuts", "fragmentation"]},
+                      "interpretation": {"type": "string", "minLength": 1},
+                      "response": {"type": "string", "minLength": 1}
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        },
         "kind": {
           "const": "stats"
         },
