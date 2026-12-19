@@ -67,6 +67,13 @@ struct MapperConfig {
     /// DBSCAN configuration for clustering within each cover interval.
     DBSCANConfig dbscan = {.epsilon = 0.0f, .min_points = 2};
 
+    /// Point mode (spec Part 13, `eps_distance`): when set, a cell is
+    /// clustered on stored vectors of `point_dim` components, with
+    /// dbscan.epsilon the largest L2 distance between neighbors, instead of
+    /// on relations of affinity at least dbscan.epsilon.
+    std::function<const float*(uint32_t)> point_vector;
+    uint32_t point_dim = 0;
+
     /// Legacy behavior: a cover cell whose members are all noise becomes one
     /// Reeb node holding all of them. Off by default (spec STR-02;
     /// conformance review 7fea3c6, finding 11): an absence of connection
@@ -155,6 +162,10 @@ struct MapperResult {
         std::vector<uint32_t> alternatives;
     };
     std::vector<BorderAlternative> border_alternatives;
+
+    /// Point mode: graph nodes of some cell with no stored vector
+    /// (ascending), left out of the clustering.
+    std::vector<uint32_t> unmeasured;
 
     /// Why the run stopped early (None when it finished). A stopped result
     /// holds nothing else.

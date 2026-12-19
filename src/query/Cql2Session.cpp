@@ -2624,13 +2624,28 @@ std::expected<void, Failure> Session::Impl::exec_mapper(Exec& x) {
     systems::MapperConfig cfg;
     cfg.num_intervals = static_cast<uint32_t>(uint_opt(x, "intervals", 8));
     cfg.overlap = static_cast<float>(option(x, "overlap") ? option(x, "overlap")->number : 0.3);
-    cfg.dbscan.epsilon = static_cast<float>(option(x, "min_affinity") ? option(x, "min_affinity")->number : 0.5);
+    // Point mode (spec Part 13): eps_distance over stored vectors; graph
+    // mode: min_affinity over relations. Naming both is ambiguous.
+    const auto* eps = option(x, "eps_distance");
+    const bool points = eps && eps->explicit_value;
+    if (points) {
+        if (const auto* a = option(x, "min_affinity"); a && a->explicit_value)
+            return std::unexpected(fail("INVALID_INPUT", "eps_distance (point mode) and min_affinity (graph mode) "
+                                                         "cannot both be given"));
+        if (s.embed_dim() == 0) return std::unexpected(fail("UNAVAILABLE", "point mode needs stored vectors"));
+        cfg.point_vector = [this](uint32_t n) { return s.get_node_vector(n); };
+        cfg.point_dim = s.embed_dim();
+        cfg.dbscan.epsilon = static_cast<float>(eps->number);
+    } else {
+        cfg.dbscan.epsilon = static_cast<float>(option(x, "min_affinity") ? option(x, "min_affinity")->number : 0.5);
+    }
     cfg.dbscan.min_points = static_cast<uint32_t>(uint_opt(x, "min_pts", 3));
     cfg.control = x.control;
     auto m = std::make_shared<systems::MapperResult>(systems::Mapper(cfg).compute(g, lens));
     if (m->stop_reason != core::StopReason::None) return std::unexpected(stop_failure(m->stop_reason, "MAPPER"));
     x.trail.push_back("cover of " + std::to_string(cfg.num_intervals) + " intervals, overlap " +
-                      util::json_number(static_cast<double>(cfg.overlap)) + "; relations of affinity at least " +
+                      util::json_number(static_cast<double>(cfg.overlap)) +
+                      (points ? "; stored vectors within L2 distance " : "; relations of affinity at least ") +
                       util::json_number(static_cast<double>(cfg.dbscan.epsilon)) + " join a cluster, cores of " +
                       std::to_string(cfg.dbscan.min_points));
     JsonWriter w;
@@ -2639,7 +2654,13 @@ std::expected<void, Failure> Session::Impl::exec_mapper(Exec& x) {
     w.key("lens"); w.value(lens_name);
     w.key("intervals"); w.value(cfg.num_intervals);
     w.key("overlap"); w.value(static_cast<double>(cfg.overlap));
-    w.key("min_affinity"); w.value(static_cast<double>(cfg.dbscan.epsilon));
+    w.key("clustering"); w.value(points ? "points" : "graph");
+    w.key("min_affinity");
+    if (points) w.null_value();
+    else w.value(static_cast<double>(cfg.dbscan.epsilon));
+    w.key("eps_distance");
+    if (points) w.value(static_cast<double>(cfg.dbscan.epsilon));
+    else w.null_value();
     w.key("min_pts"); w.value(cfg.dbscan.min_points);
     w.key("clusters");
     w.begin_array();
@@ -2717,6 +2738,12 @@ std::expected<void, Failure> Session::Impl::exec_mapper(Exec& x) {
     w.end_object();
     // Border points reached from several clusters' cores (spec Part 13):
     // each joined the smallest key; the others are listed.
+    // Point mode: nodes with no stored vector are left out, and listed.
+    w.key("unmeasured");
+    w.begin_array();
+    for (const auto n : m->unmeasured)
+        if (visible(n)) w.value(node_key(n));
+    w.end_array();
     w.key("border_alternatives");
     w.begin_array();
     uint64_t borders = 0;

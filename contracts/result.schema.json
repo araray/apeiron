@@ -848,10 +848,13 @@
           "type": "number",
           "minimum": 0
         },
+        "clustering": {"enum": ["graph", "points"]},
         "min_affinity": {
-          "type": "number",
+          "type": ["number", "null"],
           "minimum": 0
         },
+        "eps_distance": {"type": ["number", "null"], "exclusiveMinimum": 0},
+        "unmeasured": {"type": "array", "items": {"type": "string", "minLength": 1}},
         "min_pts": {
           "type": "integer",
           "minimum": 0

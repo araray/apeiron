@@ -169,6 +169,23 @@ public:
         const core::Graph& graph,
         std::span<const uint32_t> node_indices) const;
 
+    /// Point mode over a subset (spec Part 13, `eps_distance`): the same
+    /// deterministic rule as cluster_graph_subset, with neighbors the other
+    /// subset nodes whose stored vectors lie within L2 distance `epsilon`.
+    /// A node with no vector (`vector_of` returns null) is unmeasured: never
+    /// a neighbor, labelled -1, and listed in `unmeasured` (input indices).
+    [[nodiscard]] DBSCANResult cluster_points_subset(
+        std::span<const uint32_t> node_indices,
+        const std::function<const float*(uint32_t)>& vector_of, uint32_t dim,
+        std::vector<uint32_t>* unmeasured = nullptr) const;
+
+    /// The shared rule: from each node's distinct neighbors (input indices,
+    /// ascending) and its key (a node id), cores, core components by key,
+    /// border points by smallest key with the alternatives.
+    [[nodiscard]] static DBSCANResult cluster_neighborhoods(
+        const std::vector<std::vector<uint32_t>>& neighbors,
+        std::span<const uint32_t> keys, uint32_t min_points);
+
     // -- Point-based clustering -----------------------------------------------
 
     /// Cluster points in Euclidean space using L2 distance.

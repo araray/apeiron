@@ -282,9 +282,46 @@ DBSCAN::cluster_graph_subset(const core::Graph &graph,
     std::sort(nbrs[li].begin(), nbrs[li].end());
     nbrs[li].erase(std::unique(nbrs[li].begin(), nbrs[li].end()), nbrs[li].end());
   }
+  return cluster_neighborhoods(nbrs, node_indices, config_.min_points);
+}
+
+DBSCANResult DBSCAN::cluster_points_subset(std::span<const uint32_t> node_indices,
+                                           const std::function<const float *(uint32_t)> &vector_of,
+                                           uint32_t dim, std::vector<uint32_t> *unmeasured) const {
+  const auto n = static_cast<uint32_t>(node_indices.size());
+  std::vector<const float *> v(n, nullptr);
+  for (uint32_t li = 0; li < n; ++li) {
+    v[li] = dim > 0 ? vector_of(node_indices[li]) : nullptr;
+    if (!v[li] && unmeasured) unmeasured->push_back(li);
+  }
+  const double eps2 = static_cast<double>(config_.epsilon) * static_cast<double>(config_.epsilon);
+  std::vector<std::vector<uint32_t>> nbrs(n);
+  for (uint32_t a = 0; a < n; ++a) {
+    if (!v[a]) continue;
+    for (uint32_t b = a + 1; b < n; ++b) {
+      if (!v[b]) continue;
+      double d2 = 0.0;
+      for (uint32_t k = 0; k < dim && d2 <= eps2; ++k) {
+        const double t = static_cast<double>(v[a][k]) - static_cast<double>(v[b][k]);
+        d2 += t * t;
+      }
+      if (d2 <= eps2) {
+        nbrs[a].push_back(b);
+        nbrs[b].push_back(a);
+      }
+    }
+  }
+  return cluster_neighborhoods(nbrs, node_indices, config_.min_points);
+}
+
+DBSCANResult DBSCAN::cluster_neighborhoods(const std::vector<std::vector<uint32_t>> &nbrs,
+                                           std::span<const uint32_t> node_indices, uint32_t min_points) {
+  DBSCANResult result;
+  const auto n = static_cast<uint32_t>(nbrs.size());
+  result.labels.assign(n, -1);
   std::vector<char> core(n, 0);
   for (uint32_t li = 0; li < n; ++li)
-    core[li] = (1 + nbrs[li].size() >= config_.min_points) ? 1 : 0;
+    core[li] = (1 + nbrs[li].size() >= min_points) ? 1 : 0;
 
   // Core components through core-to-core relations (either direction).
   std::vector<uint32_t> parent(n);

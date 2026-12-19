@@ -315,7 +315,12 @@ MapperResult Mapper::compute(const core::Graph &graph,
     // Cluster the preimage nodes using DBSCAN
     // We use the subset-based graph clustering so that only edges
     // within the preimage are considered.
-    auto clustering = dbscan.cluster_graph_subset(graph, preimage_nodes);
+    std::vector<uint32_t> cell_unmeasured;
+    auto clustering = config_.point_vector
+                          ? dbscan.cluster_points_subset(preimage_nodes, config_.point_vector, config_.point_dim,
+                                                         &cell_unmeasured)
+                          : dbscan.cluster_graph_subset(graph, preimage_nodes);
+    for (const auto li : cell_unmeasured) result.unmeasured.push_back(preimage_nodes[li]);
 
     // Create Reeb nodes from clusters
     // Gather members per cluster (skip noise points: label == -1)
@@ -327,8 +332,8 @@ MapperResult Mapper::compute(const core::Graph &graph,
       int32_t label = clustering.labels[li];
       if (label >= 0) {
         clusters_map[label].push_back(preimage_nodes[li]);
-      } else {
-        cell_noise.push_back(preimage_nodes[li]);
+      } else if (!std::binary_search(cell_unmeasured.begin(), cell_unmeasured.end(), li)) {
+        cell_noise.push_back(preimage_nodes[li]);  // unmeasured is not noise
       }
     }
 
@@ -369,6 +374,9 @@ MapperResult Mapper::compute(const core::Graph &graph,
       if (!alt.alternatives.empty()) result.border_alternatives.push_back(std::move(alt));
     }
   }
+
+  std::sort(result.unmeasured.begin(), result.unmeasured.end());
+  result.unmeasured.erase(std::unique(result.unmeasured.begin(), result.unmeasured.end()), result.unmeasured.end());
 
   // Step 4: Build the Reeb graph (nerve)
   // Two Reeb nodes are connected if they share at least one original node.
