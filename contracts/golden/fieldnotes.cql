@@ -34,3 +34,4 @@ RERANK "salt" candidates="passage:b9b1098c60f7ac5db58fe9b8e95abfd8329f880f8a4d92
 MAPPER intervals=4 overlaps="0.1|0.3" lenses="degree|density"
 LINK 0 TO 7 method=ch3_l3_v1
 LINK 0 TO 7 exclude="1|2" exclude_edges="3-4"
+PATHFIND 0 TO 7 mode=fragility ceiling=3

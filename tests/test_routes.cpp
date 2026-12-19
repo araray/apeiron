@@ -18,7 +18,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
+#include <map>
+#include <optional>
+#include <string>
 #include <random>
 #include <vector>
 
@@ -664,4 +668,219 @@ TEST(RouteEvidence, OneRouteHasNoIndependentAlternativeAndNoneHaveNoRoles) {
     ev = systems::route_evidence({route_through({0, 9}, 1.0)}, family);
     EXPECT_TRUE(ev.routes[0].families.empty());
     EXPECT_EQ(ev.routes[0].unknown, 0u);
+}
+
+// ---- Route fragility (spec Part 14, "Worked dependency analysis") ----
+
+namespace {
+std::function<std::optional<std::string>(uint32_t)> fams(std::map<uint32_t, std::string> m) {
+    return [m](uint32_t n) -> std::optional<std::string> {
+        const auto it = m.find(n);
+        return it == m.end() ? std::nullopt : std::optional<std::string>(it->second);
+    };
+}
+}  // namespace
+
+TEST(RouteFragility, AChainRestsOnEachWitnessAndOneRemovalIsTheExactMinimum) {
+    Graph g(4);
+    g.add_edge(0, 1, 1, 1);
+    g.add_edge(1, 2, 1, 1);
+    g.add_edge(2, 3, 1, 1);
+    const auto f = route_fragility(g, 0, 3, {}, fams({{1, "F"}, {2, "G"}}));
+    ASSERT_EQ(f.status, RouteFragility::Status::Computed);
+    EXPECT_EQ(f.families, (std::vector<std::string>{"F", "G"}));
+    ASSERT_EQ(f.removals.size(), 2u);
+    EXPECT_TRUE(f.removals[0].destroyed);
+    EXPECT_EQ(f.removals[0].failure, "no_route");
+    EXPECT_FALSE(f.removals[0].route.has_value());
+    EXPECT_EQ(f.removals[0].lost, (std::vector<uint32_t>{1, 2}));
+    EXPECT_DOUBLE_EQ(*f.fragility, 1.0);
+    ASSERT_TRUE(f.minimum.has_value());
+    EXPECT_EQ(*f.minimum, (std::vector<std::string>{"F"}));
+    EXPECT_TRUE(f.minimum_exact);
+    EXPECT_EQ(f.refuted_below, 1u);
+    EXPECT_EQ(f.searches, 3u) << "the baseline and one rerun per witness family";
+}
+
+TEST(RouteFragility, ADetourSurvivesOneRemovalAndThePairIsTheMinimum) {
+    // 0-1-3 costs 2; 0-2-3 costs 4.
+    Graph g(4);
+    g.add_edge(0, 1, 1, 1);
+    g.add_edge(1, 3, 1, 1);
+    g.add_edge(0, 2, 1, 2);
+    g.add_edge(2, 3, 1, 2);
+    const auto fam = fams({{1, "F"}, {2, "G"}});
+    auto f = route_fragility(g, 0, 3, {}, fam);
+    ASSERT_EQ(f.status, RouteFragility::Status::Computed);
+    EXPECT_EQ(f.families, (std::vector<std::string>{"F"}));
+    ASSERT_EQ(f.removals.size(), 1u);
+    const auto& m = f.removals[0];
+    EXPECT_FALSE(m.destroyed);
+    EXPECT_TRUE(m.failure.empty());
+    ASSERT_TRUE(m.route.has_value()) << "a surviving route is its own witness";
+    EXPECT_DOUBLE_EQ(m.route->cost, 4.0);
+    EXPECT_EQ(m.families, (std::vector<std::string>{"G"}));
+    EXPECT_EQ(m.lost, (std::vector<uint32_t>{1}));
+    EXPECT_EQ(m.gained, (std::vector<uint32_t>{2}));
+    EXPECT_DOUBLE_EQ(*f.fragility, 0.0);
+    ASSERT_TRUE(f.minimum.has_value());
+    EXPECT_EQ(*f.minimum, (std::vector<std::string>{"F", "G"}));
+    EXPECT_TRUE(f.minimum_exact);
+    EXPECT_EQ(f.minimum_failure, "no_route");
+    EXPECT_EQ(f.refuted_below, 2u);
+    // A ceiling of 3 rejects the detour: one removal is then enough.
+    FragilityConfig c;
+    c.ceiling = 3.0;
+    f = route_fragility(g, 0, 3, c, fam);
+    ASSERT_EQ(f.removals.size(), 1u);
+    EXPECT_TRUE(f.removals[0].destroyed);
+    EXPECT_EQ(f.removals[0].failure, "above_ceiling");
+    ASSERT_TRUE(f.removals[0].route.has_value()) << "the route over the ceiling is still shown";
+    EXPECT_EQ(*f.minimum, (std::vector<std::string>{"F"}));
+    // A ceiling under the baseline: nothing to remove.
+    c.ceiling = 1.5;
+    f = route_fragility(g, 0, 3, c, fam);
+    EXPECT_EQ(f.status, RouteFragility::Status::AboveCeiling);
+    EXPECT_FALSE(f.fragility.has_value());
+    EXPECT_TRUE(f.removals.empty());
+    // max_set=1 searches no pair: robust to single removals only.
+    FragilityConfig one;
+    one.max_set = 1;
+    f = route_fragility(g, 0, 3, one, fam);
+    EXPECT_FALSE(f.minimum.has_value());
+    EXPECT_EQ(f.refuted_below, 2u);
+}
+
+TEST(RouteFragility, ThreeIndependentRoutesNeedThreeRemovalsFoundByBranching) {
+    // Three disjoint two-hop routes of costs 2, 3 and 4 through A, B, C.
+    Graph g(5);
+    const std::vector<std::pair<uint32_t, float>> mids{{1, 1.0f}, {2, 1.5f}, {3, 2.0f}};
+    for (const auto& [m, l] : mids) {
+        g.add_edge(0, m, 1, l);
+        g.add_edge(m, 4, 1, l);
+    }
+    const auto fam = fams({{1, "A"}, {2, "B"}, {3, "C"}});
+    FragilityConfig c;
+    c.max_set = 3;
+    auto f = route_fragility(g, 0, 4, c, fam);
+    ASSERT_TRUE(f.minimum.has_value());
+    EXPECT_EQ(*f.minimum, (std::vector<std::string>{"A", "B", "C"}));
+    EXPECT_TRUE(f.minimum_exact);
+    EXPECT_EQ(f.refuted_below, 3u);
+    c.max_set = 2;
+    f = route_fragility(g, 0, 4, c, fam);
+    EXPECT_FALSE(f.minimum.has_value());
+    EXPECT_EQ(f.refuted_below, 3u) << "every pair was refuted";
+    // The baseline, A alone, {A} again and {A, B}: four searches refute
+    // every pair (only {A, B} can matter) and the triple goes unsearched.
+    c.max_set = 3;
+    c.max_searches = 4;
+    f = route_fragility(g, 0, 4, c, fam);
+    EXPECT_FALSE(f.minimum.has_value());
+    EXPECT_EQ(f.refuted_below, 3u);
+    EXPECT_EQ(f.searches, 4u);
+    // Three cannot reach {A, B}: no pair is refuted, no guarantee either way.
+    c.max_searches = 3;
+    f = route_fragility(g, 0, 4, c, fam);
+    EXPECT_FALSE(f.minimum.has_value());
+    EXPECT_EQ(f.refuted_below, 2u);
+    EXPECT_EQ(f.searches, 3u);
+}
+
+TEST(RouteFragility, OneFamilyOnEveryRouteIsASingleRemoval) {
+    Graph g(4);
+    g.add_edge(0, 1, 1, 1);
+    g.add_edge(1, 3, 1, 1);
+    g.add_edge(0, 2, 1, 2);
+    g.add_edge(2, 3, 1, 2);
+    const auto f = route_fragility(g, 0, 3, {}, fams({{1, "F"}, {2, "F"}}));
+    ASSERT_EQ(f.removals.size(), 1u);
+    EXPECT_TRUE(f.removals[0].destroyed) << "removing a family hides every passage of it";
+    EXPECT_EQ(f.removals[0].lost, (std::vector<uint32_t>{1}));
+}
+
+TEST(RouteFragility, EndpointsAreNeverRemovedAndUnattributedRoutesHaveNoStatistic) {
+    // The endpoint 0 shares family F with the internal passage 1; a direct
+    // relation 0-2 of cost 5 survives F's removal.
+    Graph g(3);
+    g.add_edge(0, 1, 1, 1);
+    g.add_edge(1, 2, 1, 1);
+    g.add_edge(0, 2, 1, 5);
+    auto f = route_fragility(g, 0, 2, {}, fams({{0, "F"}, {1, "F"}}));
+    ASSERT_EQ(f.removals.size(), 1u);
+    EXPECT_FALSE(f.removals[0].destroyed);
+    ASSERT_TRUE(f.removals[0].route.has_value());
+    EXPECT_EQ(f.removals[0].route->nodes, (std::vector<uint32_t>{0, 2}));
+    // No family on the internal passage: the statistic is undefined.
+    f = route_fragility(g, 0, 2, {}, fams({}));
+    EXPECT_EQ(f.status, RouteFragility::Status::Unsupported);
+    EXPECT_EQ(f.unknown, 1u);
+    EXPECT_FALSE(f.fragility.has_value());
+    // Disconnected: no route.
+    Graph h(3);
+    h.add_edge(0, 1, 1, 1);
+    f = route_fragility(h, 0, 2, {}, fams({{1, "F"}}));
+    EXPECT_EQ(f.status, RouteFragility::Status::NoRoute);
+    EXPECT_FALSE(f.baseline.has_value());
+}
+
+TEST(RouteFragility, ABudgetCapsTheTestedFamiliesAndSaysSo) {
+    Graph g(5);
+    for (uint32_t i = 0; i < 4; ++i) g.add_edge(i, i + 1, 1, 1);
+    FragilityConfig c;
+    c.max_searches = 2;
+    const auto f = route_fragility(g, 0, 4, c, fams({{1, "A"}, {2, "B"}, {3, "C"}}));
+    EXPECT_TRUE(f.capped);
+    ASSERT_EQ(f.removals.size(), 1u);
+    EXPECT_EQ(f.removals[0].family, "A");
+    EXPECT_DOUBLE_EQ(*f.fragility, 1.0) << "over the tested subset";
+    // Capped with a surviving removal: no pair search, and no claim that
+    // every single removal was refuted.
+    Graph d(4);
+    d.add_edge(0, 1, 1, 1);
+    d.add_edge(1, 2, 1, 1);
+    d.add_edge(2, 3, 1, 1);
+    d.add_edge(0, 3, 1, 10);
+    const auto e = route_fragility(d, 0, 3, c, fams({{1, "A"}, {2, "B"}}));
+    EXPECT_TRUE(e.capped);
+    ASSERT_EQ(e.removals.size(), 1u);
+    EXPECT_FALSE(e.removals[0].destroyed);
+    EXPECT_FALSE(e.minimum.has_value());
+    EXPECT_EQ(e.refuted_below, 1u);
+    EXPECT_EQ(e.searches, 2u);
+}
+
+TEST(RouteFragility, ASetReachedByTwoBranchesIsSearchedOnce) {
+    // 0-1-2-5 costs 3 (A, B); without A, 0-3-2-5 (C, B); without B,
+    // 0-1-4-5 (A, D); 0-6-5 (E) costs 10 and survives every pair tried.
+    Graph g(7);
+    g.add_edge(0, 1, 1, 1);
+    g.add_edge(1, 2, 1, 1);
+    g.add_edge(2, 5, 1, 1);
+    g.add_edge(0, 3, 1, 1.5f);
+    g.add_edge(3, 2, 1, 1.5f);
+    g.add_edge(1, 4, 1, 1.5f);
+    g.add_edge(4, 5, 1, 1.5f);
+    g.add_edge(0, 6, 1, 5);
+    g.add_edge(6, 5, 1, 5);
+    const auto f = route_fragility(g, 0, 5, {}, fams({{1, "A"}, {2, "B"}, {3, "C"}, {4, "D"}, {6, "E"}}));
+    EXPECT_FALSE(f.minimum.has_value());
+    EXPECT_EQ(f.refuted_below, 3u);
+    // The baseline, A, B; then {A}, {A,B}, {A,C}, {B}, {B,D}: {B,A} again
+    // is not searched.
+    EXPECT_EQ(f.searches, 8u);
+}
+
+TEST(RouteFragility, AMaskedViewDropsEveryArcTouchingAMaskedNode) {
+    Graph g(3);
+    g.add_edge(0, 1, 1, 1);
+    g.add_edge(1, 2, 1, 1);
+    g.add_edge(0, 2, 1, 1);
+    const auto v = masked_view(g, [](uint32_t n) { return n == 1; });
+    EXPECT_FALSE(v.has_edge(0, 1));
+    EXPECT_FALSE(v.has_edge(2, 1));
+    EXPECT_FALSE(v.has_edge(1, 0)) << "nor any arc leaving it";
+    EXPECT_FALSE(v.has_edge(1, 2));
+    EXPECT_TRUE(v.has_edge(0, 2));
+    EXPECT_TRUE(v.has_edge(2, 0));
 }

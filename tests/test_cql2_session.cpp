@@ -3208,3 +3208,33 @@ TEST(Cql2Homology, UnitVectorsNormalizeExcludeTheZeroVectorAndAPrefixFrameIsTheF
     ASSERT_EQ(b.size(), 2u) << r.outcomes.back().json;
     EXPECT_EQ(b[0], "2") << r.outcomes.back().json;
 }
+
+TEST_F(Cql2Ring, FragilityRemovesEachWitnessFamilyAndFindsTheSmallestSufficientSet) {
+    Session q(*s_, options());
+    // 0 to 7 within 3 hops: 0-5-6-7, 0-1-6-7 and 0-1-2-7 (each passage its
+    // own family). No single removal destroys all three; a pair does, and
+    // longer routes remain, so the failure is the ceiling.
+    auto r = ok(q, "PATHFIND 0 TO 7 mode=fragility ceiling=3", false);
+    const auto& j = last(r).json;
+    EXPECT_TRUE(has(j, "\"kind\":\"fragility\",\"objective\":\"shortest\",\"direction\":\"out\",\"status\":\"computed\","
+                       "\"ceiling\":3,"))
+        << j;
+    EXPECT_TRUE(has(j, "\"tested\":2,\"destroyed\":0,\"fragility\":0,\"capped\":false,")) << j;
+    EXPECT_TRUE(has(j, "\"exact\":true,\"failure\":\"above_ceiling\"},\"refuted_below\":2,\"max_set\":2,")) << j;
+    expect_contract(jsons(r));
+    // Without a ceiling the ring has detours around any pair.
+    r = ok(q, "PATHFIND 0 TO 7 mode=fragility", false);
+    EXPECT_TRUE(has(last(r).json, "\"minimum\":null")) << last(r).json;
+    EXPECT_TRUE(has(last(r).json, "ROBUST_TO: no set of up to 2 families")) << last(r).json;
+    // A ceiling under the baseline: nothing to remove.
+    r = ok(q, "PATHFIND 0 TO 7 mode=fragility ceiling=2", false);
+    EXPECT_TRUE(has(last(r).json, "\"status\":\"above_ceiling\"")) << last(r).json;
+    EXPECT_TRUE(has(last(r).json, "ABOVE_CEILING")) << last(r).json;
+    // A budget too small for every witness is PARTIAL and says so.
+    r = q.run("PATHFIND 0 TO 7 mode=fragility max_searches=2", false);
+    EXPECT_EQ(last(r).status, "PARTIAL") << last(r).json;
+    EXPECT_TRUE(has(last(r).json, "\"capped\":true")) << last(r).json;
+    expect_contract(jsons(r));
+    // Options belong to the mode.
+    EXPECT_EQ(last(q.run("PATHFIND 0 TO 7 ceiling=3", false)).status, "ERROR");
+}
