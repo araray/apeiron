@@ -562,3 +562,83 @@ TEST(DBSCANConfigTest, CustomConfig) {
     EXPECT_FLOAT_EQ(dbscan.config().epsilon, 2.5f);
     EXPECT_EQ(dbscan.config().min_points, 10u);
 }
+
+// Spec Part 13: graph mode is deterministic and order-free; a border point
+// reached from two clusters' cores joins the smallest key and reports the
+// other; a chain of non-core points never joins two dense groups.
+namespace {
+apeiron::core::Graph two_triangles_and_a_bridge() {
+    // Triangles {0,1,2} and {4,5,6}; 3 touches 2 and 4 (a border of both);
+    // 7-8-9 is a sparse chain from 6 to 0 through non-core points.
+    apeiron::core::Graph g(10);
+    for (auto [u, v] : std::vector<std::pair<uint32_t, uint32_t>>{
+             {0, 1}, {1, 2}, {0, 2}, {4, 5}, {5, 6}, {4, 6}, {2, 3}, {3, 4}, {6, 7}, {7, 8}, {8, 9}, {9, 0}})
+        g.add_edge(u, v, 1.0f, 1.0f, apeiron::core::EdgeType::Original);
+    return g;
+}
+}  // namespace
+
+TEST(DBSCANSubsetTest, BorderPointsJoinTheSmallestCoreKeyAndReportTheOther) {
+    const auto g = two_triangles_and_a_bridge();
+    std::vector<uint32_t> all(10);
+    std::iota(all.begin(), all.end(), 0u);
+    // min_points 4: cores 0 (1,2,9), 2 (0,1,3), 4 (3,5,6) and 6 (4,5,7);
+    // 1, 3, 5, 7, 8 and 9 have two neighbors.
+    DBSCAN strict({.epsilon = 0.5f, .min_points = 4});
+    const auto s = strict.cluster_graph_subset(g, all);
+    ASSERT_EQ(s.num_clusters, 2u) << "0-2 and 4-6 are core pairs; 3 is a border, not a bridge";
+    EXPECT_EQ(s.labels[0], 0);
+    EXPECT_EQ(s.labels[2], 0);
+    EXPECT_EQ(s.labels[4], 1);
+    EXPECT_EQ(s.labels[6], 1);
+    EXPECT_EQ(s.labels[3], 0) << "reached from cores 2 (key 0) and 4 (key 4): the smallest key";
+    ASSERT_EQ(s.border_alternatives.size(), 1u);
+    EXPECT_EQ(s.border_alternatives[0].index, 3u);
+    EXPECT_EQ(s.border_alternatives[0].alternatives, (std::vector<int32_t>{1}));
+    EXPECT_EQ(s.labels[8], -1) << "the chain's middle is reached by no core";
+    EXPECT_EQ(s.labels[7], 1);
+    EXPECT_EQ(s.labels[9], 0);
+
+    // Reordering the subset changes nothing, by node.
+    std::vector<uint32_t> rev(all.rbegin(), all.rend());
+    const auto t = strict.cluster_graph_subset(g, rev);
+    for (uint32_t i = 0; i < 10; ++i) EXPECT_EQ(t.labels[9 - i], s.labels[i]) << "node " << i;
+    ASSERT_EQ(t.border_alternatives.size(), 1u);
+    EXPECT_EQ(t.border_alternatives[0].index, 6u) << "node 3 at position 6";
+}
+
+TEST(DBSCANSubsetTest, ItselfCountsOnceAndParallelRelationsOnce) {
+    apeiron::core::Graph g(3);
+    g.add_edge(0, 1, 1.0f, 1.0f, apeiron::core::EdgeType::Original);
+    g.add_edge(0, 1, 1.0f, 1.0f, apeiron::core::EdgeType::HNSW);  // parallel
+    g.add_directed_edge(0, 0, 1.0f, 1.0f, apeiron::core::EdgeType::Manual);  // loop
+    g.add_edge(1, 2, 0.1f, 1.0f, apeiron::core::EdgeType::Original);  // below min_affinity
+    DBSCAN dbscan({.epsilon = 0.5f, .min_points = 3});
+    std::vector<uint32_t> all{0, 1, 2};
+    const auto r = dbscan.cluster_graph_subset(g, all);
+    EXPECT_EQ(r.num_clusters, 0u) << "0 has itself and 1: two, whatever the loop and the parallel arc";
+    EXPECT_EQ(r.noise_count, 3u);
+    DBSCAN two({.epsilon = 0.5f, .min_points = 2});
+    const auto q = two.cluster_graph_subset(g, all);
+    EXPECT_EQ(q.num_clusters, 1u);
+    EXPECT_EQ(q.labels[2], -1) << "a weak relation is no neighbor";
+}
+
+TEST(DBSCANSubsetTest, ClusterKeysAreTheSmallestCoreWhateverTheOrder) {
+    // Two 4-cliques whose rows interleave: A = {0,5,6,7}, B = {1,2,3,4}.
+    apeiron::core::Graph g(8);
+    const auto clique = [&](std::vector<uint32_t> c) {
+        for (std::size_t i = 0; i < c.size(); ++i)
+            for (std::size_t j = i + 1; j < c.size(); ++j) g.add_edge(c[i], c[j], 1.0f, 1.0f, apeiron::core::EdgeType::Original);
+    };
+    clique({0, 5, 6, 7});
+    clique({1, 2, 3, 4});
+    DBSCAN dbscan({.epsilon = 0.5f, .min_points = 4});
+    // B's first core in this order (1) comes before A's (7), but A holds 0.
+    std::vector<uint32_t> order{7, 6, 5, 1, 2, 3, 4, 0};
+    const auto r = dbscan.cluster_graph_subset(g, order);
+    ASSERT_EQ(r.num_clusters, 2u);
+    EXPECT_EQ(r.labels[7], 0) << "node 0 keys cluster 0";
+    EXPECT_EQ(r.labels[0], 0);
+    EXPECT_EQ(r.labels[3], 1) << "node 1 keys cluster 1";
+}

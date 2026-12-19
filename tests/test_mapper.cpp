@@ -666,3 +666,43 @@ TEST(MapperNerve, InvertsMembershipsAndFillsOnlyTrueTriples) {
     EXPECT_TRUE(none.links.empty());
     EXPECT_EQ(none.hollow_triples, 0u);
 }
+
+TEST(MapperNerve, BorderAlternativesNameReebClustersAndIdsFollowStableKeys) {
+    // Two triangles {0,1,2}, {4,5,6} with 3 touching both: a border of each.
+    Graph g(7);
+    for (auto [u, v] : std::vector<std::pair<uint32_t, uint32_t>>{{0, 1}, {1, 2}, {0, 2}, {4, 5}, {5, 6}, {4, 6}, {2, 3}, {3, 4}})
+        g.add_edge(u, v, 1.0f, 1.0f, EdgeType::Original);
+    MapperConfig cfg;
+    cfg.num_intervals = 1;
+    // min_points 4: 2 (0,1,3) and 4 (3,5,6) are the cores, not linked to
+    // each other; 3 is a border reached from 2 (key 2) and 4 (key 4).
+    cfg.dbscan = {.epsilon = 0.5f, .min_points = 4};
+    const auto r = Mapper(cfg).compute(g, [](uint32_t) { return 0.0f; });
+    ASSERT_EQ(r.nodes.size(), 2u);
+    EXPECT_EQ(r.nodes[0].members, (std::vector<uint32_t>{0, 1, 2, 3})) << "cluster 0 holds the smaller key";
+    EXPECT_EQ(r.nodes[1].members, (std::vector<uint32_t>{4, 5, 6}));
+    ASSERT_EQ(r.border_alternatives.size(), 1u);
+    EXPECT_EQ(r.border_alternatives[0].node, 3u);
+    EXPECT_EQ(r.border_alternatives[0].cluster, 0u);
+    EXPECT_EQ(r.border_alternatives[0].alternatives, (std::vector<uint32_t>{1u}));
+}
+
+TEST(MapperNerve, BorderAlternativesAreReebIdsInALaterCell) {
+    // A 4-clique alone in the first cell takes Reeb id 0; the two triangles
+    // with the border 3 fall in the second cell as Reeb ids 1 and 2.
+    Graph g(11);
+    for (auto [u, v] : std::vector<std::pair<uint32_t, uint32_t>>{{0, 1}, {1, 2}, {0, 2}, {4, 5}, {5, 6}, {4, 6}, {2, 3}, {3, 4},
+                                                                   {7, 8}, {7, 9}, {7, 10}, {8, 9}, {8, 10}, {9, 10}})
+        g.add_edge(u, v, 1.0f, 1.0f, EdgeType::Original);
+    MapperConfig cfg;
+    cfg.num_intervals = 2;
+    cfg.overlap = 0.0f;
+    cfg.dbscan = {.epsilon = 0.5f, .min_points = 4};
+    const auto r = Mapper(cfg).compute(g, [](uint32_t n) { return n >= 7 ? 0.0f : 1.0f; });
+    ASSERT_EQ(r.nodes.size(), 3u);
+    EXPECT_EQ(r.nodes[0].members, (std::vector<uint32_t>{7, 8, 9, 10}));
+    ASSERT_EQ(r.border_alternatives.size(), 1u);
+    EXPECT_EQ(r.border_alternatives[0].node, 3u);
+    EXPECT_EQ(r.border_alternatives[0].cluster, 1u);
+    EXPECT_EQ(r.border_alternatives[0].alternatives, (std::vector<uint32_t>{2u}));
+}
