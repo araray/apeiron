@@ -2784,3 +2784,65 @@ TEST_F(Cql2Ring, CommunityResolutionSweepComparesEachRunWithTheReportedPartition
         EXPECT_EQ(last(q.run(bad, false)).code, "RANGE") << bad;
     EXPECT_EQ(last(q.run("COMMUNITY resolutions=\"1|1.0\"", false)).code, "TYPE");
 }
+
+TEST_F(Cql2Ring, MapperLensesReadDeclaredTimeDisagreementAndQueryRelevance) {
+    Session q(*s_, options());
+    // Inputs a lens needs are required up front.
+    EXPECT_EQ(last(q.run("MAPPER lens=time", false)).code, "REQUIRED");
+    EXPECT_EQ(last(q.run("MAPPER lens=relevance", false)).code, "REQUIRED");
+    EXPECT_EQ(last(q.run("MAPPER lenses=\"degree|time\"", false)).code, "REQUIRED");
+    EXPECT_EQ(last(q.run("MAPPER lenses=\"degree|relevance\" time_field=t", false)).code, "REQUIRED");
+    // The ring was ingested from plain text: no metadata to read.
+    EXPECT_EQ(last(q.run("MAPPER lens=time time_field=t", false)).code, "UNAVAILABLE");
+    // Rows 0-17 hold a date (one with an offset, one as a number of days),
+    // row 18 a date-time without a zone, row 19 nothing.
+    s_->executor_context().get_metadata = [](uint32_t n) -> std::string {
+        if (n == 5) return R"({"t":"2026-01-06T12:00:00+12:00"})";
+        if (n == 6) return R"({"t":20460})";
+        if (n < 18) return "{\"t\":\"2026-01-" + std::string(n + 1 < 10 ? "0" : "") + std::to_string(n + 1) + "\"}";
+        if (n == 18) return R"({"t":"2026-01-19T00:00"})";
+        return "{}";
+    };
+    const auto t = ok(q, "MAPPER lens=time time_field=t intervals=3");
+    const auto& tj = last(t).json;
+    EXPECT_TRUE(has(tj, "\"lens\":\"time\"")) << tj;
+    EXPECT_TRUE(has(tj, "declared event time of metadata field \\\"t\\\" in days since 1970-01-01")) << tj;
+    EXPECT_TRUE(has(tj, "\"lens_domain\":[20454,20471]")) << tj;
+    EXPECT_EQ(count(tj.substr(tj.find("\"lens_excluded\":["), tj.find(']', tj.find("\"lens_excluded\":[")) -
+                                                                   tj.find("\"lens_excluded\":[")),
+                    "passage:"),
+              2u)
+        << tj;
+    expect_contract(jsons(t));
+    // Disagreement: CONSISTENCY's weighted RMS node score.
+    const auto d = ok(q, "MAPPER lens=disagreement intervals=2; CONSISTENCY");
+    const auto& dj = d.outcomes[0].json;
+    EXPECT_TRUE(has(dj, "\"lens_excluded\":[]")) << dj;
+    EXPECT_TRUE(has(dj, "weighted RMS residual of the identity sheaf")) << dj;
+    const auto& cj = d.outcomes[1].json;
+    const std::string top = token(cj.substr(cj.find("\"highest\":[")), "rms");
+    const auto dom = dj.find("\"lens_domain\":[");
+    const std::string hi = dj.substr(dj.find(',', dom) + 1, dj.find(']', dom) - dj.find(',', dom) - 1);
+    EXPECT_NEAR(std::stod(hi), std::stod(top), 1e-6) << "the lens peaks at the highest node score";
+    expect_contract(jsons(d));
+    // Relevance: frozen cosine similarity to one embedded question.
+    const auto r = ok(q, "MAPPER lens=relevance query=\"station marker 2\" intervals=2");
+    const auto& rj = last(r).json;
+    EXPECT_TRUE(has(rj, "cosine similarity of the passage vector to the embedded query \\\"station marker 2\\\"")) << rj;
+    EXPECT_TRUE(has(rj, "\"lens_excluded\":[]")) << rj;
+    const auto rd = rj.find("\"lens_domain\":[");
+    const double lo = std::stod(rj.substr(rd + 15));
+    EXPECT_GE(lo, -1.0) << rj;
+    expect_contract(jsons(r));
+    // A passage's own text embeds to its own vector: similarity 1 at the top.
+    const auto self = ok(q, "MAPPER lens=relevance query=\"Station 0 logs reading 7 near marker 0.\" intervals=2");
+    const auto& sj = last(self).json;
+    const auto sd = sj.find("\"lens_domain\":[");
+    EXPECT_NEAR(std::stod(sj.substr(sj.find(',', sd) + 1)), 1.0, 1e-5) << sj;
+    const auto other = ok(q, "MAPPER lens=relevance query=\"reading 98\" intervals=2");
+    EXPECT_NE(last(other).json.substr(last(other).json.find("\"lens_domain\"")),
+              rj.substr(rj.find("\"lens_domain\""))) << "another question, another coordinate system";
+    // The sweep takes the new lenses too.
+    const auto sw = ok(q, "MAPPER intervals=2 lenses=\"degree|time|relevance\" time_field=t query=\"station\"");
+    EXPECT_EQ(count(last(sw).json, "\"co_membership_with_base\""), 3u) << last(sw).json;
+}

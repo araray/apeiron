@@ -801,3 +801,27 @@ TEST(MapperLensTest, DensityCountsDistinctNeighborsEitherWayAndEachPairOnce) {
     EXPECT_FLOAT_EQ(lens(1), 1.0f);
     EXPECT_TRUE(std::isnan(lens(3))) << "one neighbor";
 }
+
+// Spec Part 13, time lens: a declared event time in days since the epoch,
+// UTC; Part 06: an instant without a zone is unknown.
+TEST(EventTime, ParsesDatesAndZonedDateTimesIntoDaysSinceTheEpoch) {
+    using apeiron::systems::parse_event_time_days;
+    EXPECT_EQ(parse_event_time_days("1970-01-01"), 0.0);
+    EXPECT_EQ(parse_event_time_days("2000-03-01"), 11017.0);
+    EXPECT_EQ(parse_event_time_days("2026-01-18"), 20471.0);
+    EXPECT_EQ(parse_event_time_days("0001-01-01"), -719162.0);
+    EXPECT_EQ(parse_event_time_days("0000-01-01"), -719528.0) << "year 0 is a leap year before year 1";
+    EXPECT_EQ(parse_event_time_days("1970-01-02T12:00Z"), 1.5);
+    EXPECT_EQ(parse_event_time_days("1970-01-02T12:00:00Z"), 1.5);
+    EXPECT_DOUBLE_EQ(*parse_event_time_days("1970-01-01T00:00:00.5Z"), 0.5 / 86400.0);
+    EXPECT_DOUBLE_EQ(*parse_event_time_days("1970-01-01T00:00:00+01:00"), -1.0 / 24.0);
+    EXPECT_DOUBLE_EQ(*parse_event_time_days("1970-01-01T23:30:00-00:30"), 1.0);
+    EXPECT_TRUE(parse_event_time_days("2024-02-29").has_value());
+    EXPECT_TRUE(parse_event_time_days("2000-02-29").has_value());
+    for (const char* bad : {"2023-02-29", "1900-02-29", "2024-04-31", "2024-13-01", "2024-00-10", "2024-01-00",
+                            "1970-01-01T00:00", "1970-01-01T00:00:00", "1970-01-01T24:00Z", "1970-01-01T00:60Z",
+                            "1970-01-01T00:00:60Z", "1970-01-01T00:00:00.Z", "1970-01-01T00:00+24:00",
+                            "1970-01-01T00:00+01", "1970-01-01Z", "1970-1-01", "1970-01-01x", "1970-01-01T00:00Zx",
+                            "", "yesterday"})
+        EXPECT_FALSE(parse_event_time_days(bad).has_value()) << bad;
+}
