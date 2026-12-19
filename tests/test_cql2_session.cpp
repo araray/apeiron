@@ -2751,3 +2751,36 @@ TEST_F(Cql2Ring, ConsistencyEvaluatesEveryRelationOnceAndScoresNodesByWeightedRm
     const auto& k = e.outcomes.back().json;
     EXPECT_TRUE(has(k, "\"scored\":15,\"unscored\":1,")) << k;
 }
+
+TEST_F(Cql2Ring, CommunityResolutionSweepComparesEachRunWithTheReportedPartition) {
+    Session q(*s_, options());
+    const auto r = ok(q, "COMMUNITY seed=7; COMMUNITY seed=7 resolutions=\"0.25|1|4\"");
+    const auto& plain = r.outcomes[0].json;
+    const auto& j = r.outcomes[1].json;
+    EXPECT_FALSE(has(plain, "resolution_sweep")) << plain;
+    // The sweep leaves the reported partition as it was.
+    EXPECT_EQ(plain.substr(plain.find("\"memberships\":[")), j.substr(j.find("\"memberships\":["))) << j;
+    const std::string count = token(plain, "count");
+    const std::string modularity = token(plain, "modularity");
+    // At the reported resolution the run is the reported partition.
+    EXPECT_TRUE(has(j, "{\"resolution\":1,\"count\":" + count + ",\"modularity\":" + modularity + ",")) << j;
+    const auto at1 = j.find("{\"resolution\":1,");
+    const std::string row1 = j.substr(at1, j.find('}', at1) - at1);
+    EXPECT_EQ(token(row1, "ari"), "1") << j;
+    EXPECT_NEAR(std::stod(token(row1, "nmi")), 1.0, 1e-12) << j;
+    // A lower resolution merges, a higher one splits.
+    const auto count_at = [&](const std::string& g) {
+        const auto at = j.find("{\"resolution\":" + g + ",\"count\":");
+        return at == std::string::npos ? -1 : std::stoi(j.substr(at + 23 + g.size()));
+    };
+    EXPECT_LT(count_at("0.25"), std::stoi(count)) << j;
+    EXPECT_GT(count_at("4"), std::stoi(count)) << j;
+    expect_contract(jsons(r));
+    // An excluded passage is left out of every comparison.
+    const auto cut = ok(q, "FORK m FROM base; USE m; EXCLUDE PASSAGE \"3\"; COMMUNITY seed=7 resolutions=\"1\"");
+    EXPECT_EQ(token(last(cut).json, "ari"), "1") << last(cut).json;
+    for (const char* bad : {"COMMUNITY resolutions=\"0|1\"", "COMMUNITY resolutions=\"1|\"",
+                            "COMMUNITY resolutions=\"x\"", "COMMUNITY resolutions=\"1|2|3|4|5|6|7|8|9\""})
+        EXPECT_EQ(last(q.run(bad, false)).code, "RANGE") << bad;
+    EXPECT_EQ(last(q.run("COMMUNITY resolutions=\"1|1.0\"", false)).code, "TYPE");
+}
