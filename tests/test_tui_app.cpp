@@ -39,6 +39,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -243,6 +244,16 @@ TEST(TuiApp, RenderGraph_Standalone_NonEmpty) {
     auto g = make_path(5);
     auto output = render_graph(g, 80, 40);
     EXPECT_FALSE(output.empty());
+}
+
+TEST(TuiApp, RenderGraph_RefusesASideOutsideTheCanvasLimit) {
+    // `aprn render -w -1` passed 4294967295 here and crashed.
+    auto g = make_path(5);
+    EXPECT_THROW((void)render_graph(g, 0, 40), std::invalid_argument);
+    EXPECT_THROW((void)render_graph(g, 80, 0), std::invalid_argument);
+    EXPECT_THROW((void)render_graph(g, kMaxRenderSide + 1, 40), std::invalid_argument);
+    EXPECT_THROW((void)render_graph(g, 80, UINT32_MAX), std::invalid_argument);
+    EXPECT_FALSE(render_graph(g, kMaxRenderSide, 4).empty());
 }
 
 TEST(TuiApp, RenderGraph_EmptyGraph_Empty) {

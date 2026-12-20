@@ -23,6 +23,7 @@
 #include "apeiron/query/Executor.hpp"
 #include "apeiron/query/Parser.hpp"
 #include "apeiron/query/Status.hpp"
+#include "apeiron/util/Args.hpp"
 
 #include "test_helpers.hpp"
 
@@ -462,6 +463,131 @@ TEST(ConfigRegistry, TheCliRefusesUnusableValuesFromTheFileAndTheEnvironment)
     EXPECT_EQ(rc, 0) << out;
     EXPECT_NE(out.find("Size:     8 MiB"), std::string::npos) << out;
     EXPECT_NE(out.find("Capacity: 64 entities"), std::string::npos) << out;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// T17: numeric command-line options read their whole argument
+// ---------------------------------------------------------------------------
+
+TEST(CliArgs, WholeNumbersAreDigitsOnlyAndInRange)
+{
+    EXPECT_EQ(util::whole_arg("-k", "5", 1, 10), 5u);
+    EXPECT_EQ(util::whole_arg("-k", "10", 1, 10), 10u);
+    EXPECT_EQ(util::whole_arg("--seed", "18446744073709551615", 0, UINT64_MAX), UINT64_MAX);
+    EXPECT_EQ(util::whole_arg("--top", "007", 0, 10), 7u);
+    // atoi, stoul and strtol took each of these, in part or wrapped.
+    for (const char* bad : {"", "abc", "5x", "-1", "+5", " 5", "5 ", "3.5", "1e3", "0x10", "-0",
+                            "18446744073709551616", "99999999999999999999"}) {
+        EXPECT_THROW((void)util::whole_arg("-k", bad, 0, UINT64_MAX), std::invalid_argument) << bad;
+    }
+    EXPECT_THROW((void)util::whole_arg("-k", "0", 1, 10), std::invalid_argument);
+    EXPECT_THROW((void)util::whole_arg("-k", "11", 1, 10), std::invalid_argument);
+    try {
+        (void)util::whole_arg("--dim", "abc", 1, 1048576);
+        ADD_FAILURE();
+    } catch (const std::invalid_argument& e) {
+        EXPECT_STREQ(e.what(), "--dim takes a whole number from 1 to 1048576 (got 'abc')");
+    }
+    try {
+        (void)util::whole_arg("--dim", std::string(100, '9'), 1, 2);
+        ADD_FAILURE();
+    } catch (const std::invalid_argument& e) {
+        EXPECT_NE(std::string(e.what()).find("..."), std::string::npos) << e.what();  // shortened
+    }
+}
+
+TEST(CliArgs, RealNumbersAreWholeFiniteAndInRange)
+{
+    EXPECT_DOUBLE_EQ(util::real_arg("--target", "0.95", 0.0, 1.0, true), 0.95);
+    EXPECT_DOUBLE_EQ(util::real_arg("--target", "1", 0.0, 1.0, true), 1.0);
+    EXPECT_DOUBLE_EQ(util::real_arg("--weight", "2.5e-1", 0.0, 10.0, true), 0.25);
+    EXPECT_DOUBLE_EQ(util::real_arg("--below", "0", 0.0, 1.0), 0.0);  // closed below
+    for (const char* bad : {"", "abc", "0.5x", " 0.5", "\t0.5", "0.5 ", "nan", "inf", "-inf", "1e400"}) {
+        EXPECT_THROW((void)util::real_arg("--target", bad, 0.0, 1.0, true), std::invalid_argument) << bad;
+    }
+    EXPECT_THROW((void)util::real_arg("--target", "0", 0.0, 1.0, true), std::invalid_argument);  // open below
+    EXPECT_THROW((void)util::real_arg("--target", "-0.1", 0.0, 1.0), std::invalid_argument);
+    EXPECT_THROW((void)util::real_arg("--target", "1.0000001", 0.0, 1.0), std::invalid_argument);
+    try {
+        (void)util::real_arg("--target", "2", 0.0, 1.0, true);
+        ADD_FAILURE();
+    } catch (const std::invalid_argument& e) {
+        EXPECT_STREQ(e.what(), "--target takes a number above 0 up to 1 (got '2')");
+    }
+}
+
+#ifndef _WIN32
+TEST(CliArgs, HostileNumericOptionsEndWithAStatusNotACrash)
+{
+    if (test::aprn_binary_path().empty()) GTEST_SKIP() << "aprn binary not built";
+    test::TempFile arena(".aprn");
+    test::TempFile doc(".txt");
+    {
+        std::ofstream out(doc.path());
+        for (int i = 0; i < 12; ++i) out << "river " << i << " carries silt to the delta every season\n\n";
+    }
+    auto [rc, out] = test::run_aprn("ingest \"" + doc.string() + "\" -o \"" + arena.string() + "\" --dim 8",
+                                    "APRN_ARENA_SIZE_MB=8 APRN_ARENA_ENTITY_CAPACITY=256");
+    ASSERT_EQ(rc, 0) << out;
+    const std::string a = "\"" + arena.string() + "\"";
+    test::TempFile never_made(".aprn");  // a refused ingest must not create it
+    struct Case {
+        std::string args;
+        int status;
+        std::string says;  // the refusal names what went wrong
+    };
+    // render -w -1 crashed (SIGSEGV) and -h -1 hung; the others took
+    // garbage as 0, a prefix, or a wrapped huge count.
+    const std::vector<Case> cases = {
+        {"render " + a + " -w -1", 1, "-w takes a whole number from 1 to 4096"},
+        {"render " + a + " -h 99999999999999999999", 1, "-h takes a whole number from 1 to 4096"},
+        {"render " + a + " --width 4097", 1, "(got '4097')"},
+        {"recall " + a + " -k abc", 1, "-k takes a whole number"},
+        {"recall " + a + " --samples -1", 1, "--samples takes"},
+        {"recall " + a + " --ef 16,,32", 1, "--ef takes"},
+        {"recall " + a + " --target nan", 1, "--target takes a number above 0 up to 1"},
+        {"graph-quality " + a + " --seed 5x", 1, "--seed takes"},
+        {"graph build " + a + " --neighbors -1", 2, "--neighbors takes a whole number from 1 to 65535"},
+        {"graph build " + a + " --name p --repair 16 --repair-below abc", 2, "--repair-below takes"},
+        {"ingest \"" + doc.string() + "\" -o \"" + never_made.string() + "\" --dim -1", 1, "--dim takes a whole number from 1 to 1048576"},
+        {"ingest \"" + doc.string() + "\" -o \"" + never_made.string() + "\" --dim 8 --threads 0", 1, "--threads takes a whole number from 1"},
+        {"link " + a + " 1 2 --weight 5x", 1, "--weight takes a number above 0"},
+        {"link " + a + " 1 2 --weight inf", 1, "(got 'inf')"},
+        {"cite " + a + " -1", 1, "not an entity id"},
+        {"cite " + a + " \" 5\"", 1, "not an entity id"},
+        {"resize " + a + " 4294967297", 1, "the size in MiB takes a whole number from 1 to 67108864"},
+        {"resize " + a + " 99999999999999999999", 1, "the size in MiB takes"},
+        {"plan --passages 10 --dim 4294967297", 1, "--dim takes a whole number from 0 to 4294967295"},
+        {"query " + a + " x.bin -k 0", 1, "-k takes a whole number from 1 to 65535"},
+        {"query " + a + " x.bin --bogus", 1, "unknown option: --bogus"},
+        {"analyze \"" + doc.string() + "\" --bogus", 1, "unknown option: --bogus"},
+        // Arguments that were ignored, or (tag) stored as data.
+        {"render " + a + " --bogus", 1, "unexpected argument: --bogus"},
+        {"render " + a + " " + a, 1, "unexpected argument"},
+        {"render " + a + " -w", 1, "unexpected argument: -w"},
+        {"info " + a + " extra", 1, "usage: aprn info"},
+        {"resize " + a + " 16 extra", 1, "usage: aprn resize"},
+        {"tag " + a + " 1 keep --json", 1, "a tag cannot start with --"},
+    };
+    for (const auto& c : cases) {
+        std::tie(rc, out) = test::run_aprn(c.args, {}, /*with_stderr=*/true);
+        EXPECT_EQ(rc, c.status) << c.args << "\n" << out;
+        EXPECT_NE(out.find(c.says), std::string::npos) << c.args << "\n" << out;
+    }
+    EXPECT_FALSE(std::filesystem::exists(never_made.path()));
+    // The arena is untouched by the refused resizes, and in-range values work.
+    std::tie(rc, out) = test::run_aprn("render " + a + " -w 4096 -h 8");
+    EXPECT_EQ(rc, 0) << out;
+    std::tie(rc, out) = test::run_aprn("recall " + a + " -k 3 --samples 4 --ef 8,16 --target 0.5");
+    EXPECT_EQ(rc, 0) << out;
+    // --config before the path: info read "--config" as the arena.
+    test::TempFile cfg(".toml");
+    { std::ofstream(cfg.path()) << "[arena]\nsize_mb = 8\n"; }
+    std::tie(rc, out) = test::run_aprn("info --config \"" + cfg.string() + "\" " + a);
+    EXPECT_EQ(rc, 0) << out;
+    std::tie(rc, out) = test::run_aprn("tag " + a + " 1");
+    EXPECT_EQ(out, "(no tags)\n");  // the refused tag list was not written
 }
 #endif
 

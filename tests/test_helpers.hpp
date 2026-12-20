@@ -74,12 +74,14 @@ inline std::filesystem::path aprn_binary_path() {
 
 /// Run `[env] aprn <args>` through the shell: exit code and stdout. The
 /// code is -1 when the binary is missing or did not exit normally.
+/// with_stderr captures stderr too, for checking an error message.
 inline std::pair<int, std::string> run_aprn(const std::string& args,
-                                            const std::string& env = {}) {
+                                            const std::string& env = {},
+                                            bool with_stderr = false) {
     const auto bin = aprn_binary_path();
     if (bin.empty()) return {-1, {}};
     const std::string cmd = env + (env.empty() ? "" : " ") + "\"" + bin.string() +
-                            "\" " + args + " 2>/dev/null";
+                            "\" " + args + (with_stderr ? " 2>&1" : " 2>/dev/null");
     FILE* pipe = popen(cmd.c_str(), "r");
     if (pipe == nullptr) return {-1, {}};
     std::string out;

@@ -226,7 +226,9 @@ TEST_F(ShellTest, RenderEscapeRendersTheSessionGraph) {
 
 TEST_F(ShellTest, RenderEscapeRejectsBadArguments) {
     for (const std::string bad :
-         {":render -w abc", ":render -w", ":render -w 0", ":render -x 5"}) {
+         {":render -w abc", ":render -w", ":render -w 0", ":render -x 5",
+          // Above the 4096 side the canvas would not be drawn.
+          ":render -w 4097", ":render -h 4294967295"}) {
         auto r = shell->handle_line(bad);
         EXPECT_EQ(r.action, Action::Continue) << "line <" << bad << ">";
         EXPECT_NE(r.output.find("usage: :render"), std::string::npos)

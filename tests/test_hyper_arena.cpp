@@ -282,4 +282,13 @@ TEST(HyperArena, RefusesSizesWhoseArithmeticWouldWrap) {
                  std::invalid_argument);
     HyperArena ok(ArenaOptions{.path = tmp.path(), .size_mb = 8, .entity_capacity = 64});
     EXPECT_EQ(ok.entities().capacity(), 64u);
+    // resize keeps to the same ceiling: `aprn resize A 4294967297` grew the
+    // file until the file-size limit killed the process.
+    const auto before = std::filesystem::file_size(tmp.path());
+    for (const std::size_t mib : {kMaxArenaSizeMiB + 1, std::size_t{1} << 40}) {
+        EXPECT_THROW(ok.resize(mib * 1024 * 1024), std::invalid_argument) << mib;
+    }
+    EXPECT_EQ(std::filesystem::file_size(tmp.path()), before);
+    ok.resize(16ULL * 1024 * 1024);
+    EXPECT_EQ(std::filesystem::file_size(tmp.path()), 16ULL * 1024 * 1024);
 }

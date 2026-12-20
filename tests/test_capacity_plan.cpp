@@ -147,10 +147,67 @@ TEST(CapacityPlan, TheCliPlansAndRefusesBadInput) {
     EXPECT_EQ(ok, 0) << fine;
     for (const auto* bad : {"plan --dim 64", "plan --passages 10 --dim x", "plan --passages 10 --dim 4 --text-bytes 1 "
                                                                              "--bytes-per-passage 2",
-                            "plan --passages 10 --dim 4 --bogus 1", "plan --passages 10 --dim 4 --size-mb -3"}) {
+                            "plan --passages 10 --dim 4 --bogus 1", "plan --passages 10 --dim 4 --size-mb -3",
+                            // 32-bit fields: 2^32 + 1 used to plan for a dim of 1.
+                            "plan --passages 10 --dim 4294967297", "plan --passages 10 --dim 4 --M 4294967312",
+                            "plan --passages 10 --dim 4 --workers ' 2'",
+                            "plan --passages 10 --dim 4 --entity-capacity 18446744073709551615",
+                            "plan --passages 10 --dim 4 --size-mb 67108865"}) {
         const auto& [rc, msg] = test::run_aprn(bad);
         EXPECT_EQ(rc, 1) << bad;
     }
+    // Products of huge counts saturate instead of wrapping to small sizes:
+    // 600 * (2^63 + 1) wrapped to 600 bytes of text and 20N to 20 arcs.
+    const auto& [big, huge] = test::run_aprn("plan --passages 9223372036854775809 --dim 8 --json");
+    EXPECT_EQ(big, 4) << huge;
+    const auto h = confy::Value::parse(huge);
+    EXPECT_EQ(h["input"]["text_bytes"].get<uint64_t>(), UINT64_MAX);
+    EXPECT_EQ(h["input"]["arcs"].get<uint64_t>(), UINT64_MAX);
+    const auto& [per, given] = test::run_aprn("plan --passages 9223372036854775809 --dim 8 --bytes-per-passage 2 --json");
+    EXPECT_EQ(confy::Value::parse(given)["input"]["text_bytes"].get<uint64_t>(), UINT64_MAX) << per;
+}
+
+TEST(CapacityPlan, PlansKeepToTheArenasOwnCeilings) {
+    // A capacity of 2^64 - 1 wrapped the layout's (capacity + 7) / 8, and
+    // the search went past the largest arena HyperArena opens.
+    PlanInput in;
+    in.passages = 1000;
+    in.dim = 8;
+    for (const uint64_t cap : {core::kMaxEntityCapacity + 1, UINT64_MAX}) {
+        in.entity_capacity = cap;
+        EXPECT_NE(plan_capacity(in).error.find("entity capacity"), std::string::npos) << cap;
+    }
+    in.entity_capacity = 0;
+    for (const uint64_t mib : {uint64_t{0}, uint64_t{core::kMaxArenaSizeMiB} + 1, UINT64_MAX}) {
+        in.size_mib = mib;
+        EXPECT_NE(plan_capacity(in).error.find("size must be"), std::string::npos) << mib;
+    }
+    in.size_mib = core::kMaxArenaSizeMiB;
+    EXPECT_TRUE(plan_capacity(in).error.empty());
+    in.size_mib.reset();
+    in.M = 128;
+    EXPECT_FALSE(plan_capacity(in).error.empty());
+    in.M = 127;
+    EXPECT_TRUE(plan_capacity(in).error.empty());
+    in.M = 16;
+
+    // More passages than rows: no size, and the reason says so.
+    in.passages = kDefaultEntityCapacity + 1;
+    auto p = plan_capacity(in);
+    EXPECT_FALSE(p.smallest_mib);
+    EXPECT_NE(p.no_fit.find("exceed the entity capacity of 1048576"), std::string::npos) << p.no_fit;
+    // Rows enough, but text past the ceiling: the search stops there.
+    in.entity_capacity = in.passages;
+    in.text_bytes = uint64_t{core::kMaxArenaSizeMiB} * 1024 * 1024;
+    p = plan_capacity(in);
+    EXPECT_FALSE(p.smallest_mib);
+    EXPECT_NE(p.no_fit.find("ceiling"), std::string::npos) << p.no_fit;
+    // Well under it, a size is found, and it is within the ceiling.
+    in.text_bytes = uint64_t{core::kMaxArenaSizeMiB / 4} * 1024 * 1024;  // other regions take their share
+    p = plan_capacity(in);
+    ASSERT_TRUE(p.smallest_mib) << p.no_fit;
+    EXPECT_LE(*p.smallest_mib, core::kMaxArenaSizeMiB);
+    EXPECT_TRUE(p.no_fit.empty());
 }
 
 TEST(CapacityPlan, MetadataReferencesAreSizedByEntityCapacityAndCanLimitTheDense) {
