@@ -1173,3 +1173,70 @@ TEST(CQLParser, SnapshotExportLayoutFrom) {
         EXPECT_FALSE(parse(bad).has_value()) << bad;
     }
 }
+
+// ---------------------------------------------------------------------------
+// Numeric literals out of range (spec T17): std::stoll and std::stod threw
+// std::out_of_range out of the parser (aprn shell died with SIGABRT, aprn cql
+// reported "Error loading arena: stoll"), and casts to uint32_t wrapped the
+// rest (LIMIT 5000000000, PATHFIND 0 TO 4294967296 read node 0).
+// ---------------------------------------------------------------------------
+
+namespace {
+std::string parse_error_of(const std::string& text) {
+    std::string message;
+    EXPECT_NO_THROW({
+        auto r = parse(text);
+        EXPECT_FALSE(r.has_value()) << text;
+        if (!r) message = r.error().message;
+    }) << text;
+    return message;
+}
+const std::string kPast64 = "18446744073709551616";
+const std::string kHuge = "1" + std::string(400, '0') + ".5";  // finite text, infinite double
+}  // namespace
+
+TEST(CQLParser, IntegersPastTheirFieldAreParseErrors) {
+    EXPECT_EQ(parse_error_of("SELECT * FROM nodes LIMIT " + kPast64), "LIMIT is out of range (got " + kPast64 + ")");
+    EXPECT_EQ(parse_error_of("SELECT * FROM nodes LIMIT 4294967296"), "LIMIT must be at most 4294967295 (got 4294967296)");
+    EXPECT_NE(parse_error_of("SELECT * FROM nodes LIMIT 5 OFFSET 4294967296").find("OFFSET must be at most"), std::string::npos);
+    EXPECT_NE(parse_error_of("SELECT * FROM nodes LIMIT 5 OFFSET " + kPast64).find("OFFSET is out of range"), std::string::npos);
+    EXPECT_EQ(parse_error_of("SELECT * FROM nodes LIMIT -1"), "LIMIT must be non-negative");
+    for (const auto* q : {"PATHFIND 4294967296 TO 0", "PATHFIND 0 TO 4294967296", "NEAREST 4294967297", "DELETE 4294967296",
+                          "UNLINK 0 4294967296"}) {
+        EXPECT_NE(parse_error_of(q).find("a node id must be at most 4294967295"), std::string::npos) << q;
+    }
+    EXPECT_NE(parse_error_of("NEAREST " + kPast64).find("a node id is out of range"), std::string::npos);
+    EXPECT_EQ(parse_error_of("NEAREST -1"), "node/entity ids must be non-negative");
+    EXPECT_NE(parse_error_of("DELETE 0@4294967296").find("an incarnation must be at most"), std::string::npos);
+    EXPECT_NE(parse_error_of("DELETE 0@" + kPast64).find("an incarnation is out of range"), std::string::npos);
+    EXPECT_NE(parse_error_of("SEARCH \"ocean\" FILTER IN community[4294967296]").find("a community label must be at most"),
+              std::string::npos);
+    EXPECT_EQ(parse_error_of("SEARCH \"ocean\" FILTER IN community[-1]"), "a community label must be non-negative");
+    EXPECT_NE(parse_error_of("LOAD \"c.txt\" AS c MAPPING \"m.toml\" DIM 1048577").find("DIM must be at most 1048576"),
+              std::string::npos);
+    EXPECT_EQ(parse_error_of("LOAD \"c.txt\" AS c MAPPING \"m.toml\" DIM 0"), "DIM must be a positive integer");
+    EXPECT_NE(parse_error_of("SELECT * FROM nodes WHERE degree > " + kPast64).find("an integer is out of range"),
+              std::string::npos);
+}
+
+TEST(CQLParser, NumbersPastADoubleAreParseErrors) {
+    EXPECT_NE(parse_error_of("LINK 3 7 WEIGHT " + kHuge).find("WEIGHT is out of range"), std::string::npos);
+    EXPECT_NE(parse_error_of("INSERT NODE \"x\" VECTOR [0.5, " + kHuge + "]").find("a VECTOR value is out of range"),
+              std::string::npos);
+    EXPECT_NE(parse_error_of("SELECT * FROM nodes WHERE degree > " + kHuge).find("a number is out of range"),
+              std::string::npos);
+}
+
+TEST(CQLParser, NumbersAtTheirBoundsStillParse) {
+    const auto sel = std::get<SelectStmt>(parse_ok("SELECT * FROM nodes LIMIT 4294967295 OFFSET 4294967295"));
+    EXPECT_EQ(sel.limit, 4294967295u);
+    EXPECT_EQ(sel.offset, 4294967295u);
+    const auto path = std::get<PathfindStmt>(parse_ok("PATHFIND 0 TO 4294967295"));
+    EXPECT_EQ(path.target, 4294967295u);
+    EXPECT_EQ(std::get<NearestStmt>(parse_ok("NEAREST 4294967295")).node_id, 4294967295u);
+    (void)parse_ok("LOAD \"c.txt\" AS c MAPPING \"m.toml\" DIM 1048576");
+    (void)parse_ok("SELECT * FROM nodes WHERE degree > 9223372036854775807");
+    (void)parse_ok("DELETE 0@4294967295");
+    // A tiny number underflows to the nearest double; it is still a number.
+    (void)parse_ok(("LINK 3 7 WEIGHT 0." + std::string(400, '0') + "1").c_str());
+}

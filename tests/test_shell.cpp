@@ -31,6 +31,8 @@
 
 #include <fstream>
 #include <iterator>
+#include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -383,4 +385,27 @@ TEST_F(ShellTest, TuiEscapeWithoutALauncher) {
     auto r = shell->handle_line(":tui");
     EXPECT_EQ(r.action, Action::Continue);
     EXPECT_NE(r.output.find(":tui is unavailable"), std::string::npos);
+}
+
+// Spec T17: an exception from one line is that line's error, and the shell
+// goes on. Executor::run lets host-callback exceptions through (the Python
+// binding raises its own); the shell died of one with SIGABRT.
+TEST_F(ShellTest, AnExceptionFromALineIsThatLinesError) {
+    auto calls = std::make_shared<int>(0);
+    ctx.prepare = [calls](const query::Statement&) {
+        if ((*calls)++ == 0) throw std::runtime_error("boom");  // the first statement only
+    };
+    query::Executor throwing(ctx);
+    Shell sh(throwing);
+    ShellResponse r;
+    EXPECT_NO_THROW(r = sh.handle_line("STATS"));
+    EXPECT_EQ(r.action, Action::Continue);
+    EXPECT_NE(r.output.find("internal error: boom"), std::string::npos) << r.output;
+    EXPECT_NE(sh.handle_line("STATS").output.find("Nodes:"), std::string::npos);
+
+    // Escapes too: a launcher that throws.
+    sh.set_tui_launcher([]() -> std::string { throw std::runtime_error("no screen"); });
+    EXPECT_NO_THROW(r = sh.handle_line(":tui"));
+    EXPECT_NE(r.output.find("internal error: no screen"), std::string::npos) << r.output;
+    EXPECT_EQ(sh.handle_line(":q").action, Action::Exit);
 }

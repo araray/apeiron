@@ -591,6 +591,47 @@ TEST(CliArgs, HostileNumericOptionsEndWithAStatusNotACrash)
 }
 #endif
 
+#ifndef _WIN32
+TEST(CliArgs, TheShellAndTheDashboardNameTheirArenaAndNeedNoTerminalToRefuse)
+{
+    if (test::aprn_binary_path().empty()) GTEST_SKIP() << "aprn binary not built";
+    test::TempFile arena(".aprn");
+    test::TempFile doc(".txt");
+    { std::ofstream(doc.path()) << "a river carries silt\n\nthe delta grows\n\nreeds hold the bank\n"; }
+    auto [rc, out] = test::run_aprn("ingest \"" + doc.string() + "\" -o \"" + arena.string() + "\" --dim 8",
+                                    "APRN_ARENA_SIZE_MB=8 APRN_ARENA_ENTITY_CAPACITY=64");
+    ASSERT_EQ(rc, 0) << out;
+    const std::string a = "\"" + arena.string() + "\"";
+    // A path without -f opened the demo graph.
+    std::tie(rc, out) = test::run_aprn("shell " + a + " < /dev/null", {}, true);
+    EXPECT_EQ(rc, 1) << out;
+    EXPECT_NE(out.find("unexpected argument"), std::string::npos) << out;
+    EXPECT_NE(out.find("name the arena with -f"), std::string::npos) << out;
+
+    // Piped lines: a LIMIT past 2^64 aborted the shell (std::out_of_range
+    // from stoll); :tui waited for a terminal that was not there.
+    test::TempFile script(".cql");
+    { std::ofstream(script.path()) << ":tui\nSELECT * FROM nodes LIMIT 18446744073709551616\nSTATS\n:q\n"; }
+    std::tie(rc, out) = test::run_aprn("shell -f " + a + " < \"" + script.string() + "\"", {}, true);
+    EXPECT_EQ(rc, 0) << out;
+    EXPECT_NE(out.find("LIMIT is out of range"), std::string::npos) << out;
+    EXPECT_NE(out.find("Nodes:"), std::string::npos) << out;  // the next statement ran
+#ifdef APEIRON_HAS_TUI
+    EXPECT_NE(out.find("the dashboard needs a terminal"), std::string::npos) << out;
+    std::tie(rc, out) = test::run_aprn("tui -f " + a + " < /dev/null", {}, true);
+    EXPECT_EQ(rc, 1) << out;
+    EXPECT_NE(out.find("the dashboard needs a terminal"), std::string::npos) << out;
+    std::tie(rc, out) = test::run_aprn("tui " + a + " < /dev/null", {}, true);
+    EXPECT_EQ(rc, 1) << out;
+    EXPECT_NE(out.find("name the arena with -f"), std::string::npos) << out;
+#endif
+    // cql named the parser's exception as an arena that failed to load.
+    std::tie(rc, out) = test::run_aprn("cql -f " + a + " \"SELECT * FROM nodes LIMIT 18446744073709551616\"", {}, true);
+    EXPECT_NE(out.find("LIMIT is out of range"), std::string::npos) << out;
+    EXPECT_EQ(out.find("Error loading arena"), std::string::npos) << out;
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // CQL-02 limits: statement bytes, tokens, condition depth, requested rows
 // ---------------------------------------------------------------------------
