@@ -590,3 +590,175 @@ TEST(CApi, ArenaOpenIgnoresMismatchedSizeMb) {
 
     EXPECT_EQ(std::filesystem::file_size(tf.path()), 8ull * 1024 * 1024);
 }
+
+// ============================================================================
+// Hostile arguments (spec T17): every call returns its error value with
+// aprn_last_error set; none crashes, hangs or answers from the wrong place.
+// ============================================================================
+
+namespace {
+
+/// An arena with 16-dimensional stub vectors and the index ingest built.
+struct IngestedArena {
+    TempFile file{".aprn"};
+    aprn_arena_t* arena = nullptr;
+    uint64_t count = 0;
+    explicit IngestedArena(int read_only = 0) {
+        TempFile txt(".txt");
+        { std::ofstream(txt.path()) << make_prose_text(4000); }
+        auto* a = aprn_arena_open(file.path().c_str(), 8, 1024, 1, 0);
+        auto* p = aprn_pipeline_create_stub(a, 16, 256, 5);
+        uint32_t chunks = 0, nodes = 0;
+        if (p == nullptr || aprn_pipeline_ingest_file(p, txt.path().c_str(), &chunks, &nodes) != 0) {
+            ADD_FAILURE() << "fixture ingest failed: " << (aprn_last_error() ? aprn_last_error() : "");
+        }
+        aprn_pipeline_destroy(p);
+        count = aprn_arena_entity_count(a);
+        aprn_arena_destroy(a);
+        arena = aprn_arena_open(file.path().c_str(), 0, 0, 0, read_only);
+    }
+    ~IngestedArena() { aprn_arena_destroy(arena); }
+};
+
+std::string last_error() { return aprn_last_error() ? aprn_last_error() : ""; }
+
+}  // namespace
+
+TEST(CApiHostile, BlobReadsNeverWrapPastTheHeap) {
+    IngestedArena f;
+    ASSERT_NE(f.arena, nullptr);
+    const void* p = nullptr;
+    EXPECT_GT(aprn_blob_read(f.arena, 0, 16, &p), 0u);
+    // offset + length wrapped below the heap's end and read wild memory.
+    EXPECT_EQ(aprn_blob_read(f.arena, UINT64_MAX, 16, &p), 0u);
+    EXPECT_EQ(aprn_blob_read(f.arena, UINT64_MAX - 3, 16, &p), 0u);
+    EXPECT_EQ(aprn_blob_read(f.arena, uint64_t{1} << 63, UINT32_MAX, &p), 0u);
+}
+
+TEST(CApiHostile, VectorsAreReadOnlyForTheArenasDimensionAndIds) {
+    IngestedArena f;
+    ASSERT_NE(f.arena, nullptr);
+    ASSERT_EQ(aprn_arena_embedding_dim(f.arena), 16u);
+    const float* v = nullptr;
+    const float* w = nullptr;
+    ASSERT_EQ(aprn_get_vector(f.arena, 1, 16, &v), 1);
+    ASSERT_EQ(aprn_get_vector(f.arena, f.count - 1, 16, &w), 1);
+    EXPECT_NE(v, w);
+    // 2^59 * 64 bytes wrapped to offset 0 and returned vector 0.
+    for (const uint64_t id : {uint64_t{1} << 58, uint64_t{1} << 59, UINT64_MAX, aprn_arena_entity_capacity(f.arena)}) {
+        EXPECT_EQ(aprn_get_vector(f.arena, id, 16, &v), 0) << id;
+        EXPECT_NE(last_error().find("capacity"), std::string::npos) << id;
+    }
+    // A damaged vector base near 2^64: base + id * 64 wrapped to a small,
+    // readable offset.
+    {
+        aprn_arena_destroy(f.arena);
+        {
+            apeiron::core::HyperArena raw(apeiron::core::ArenaOptions{.path = f.file.path()});
+            raw.superblock().vector_base_offset = UINT64_MAX - 10;
+            raw.flush();
+        }
+        f.arena = aprn_arena_open(f.file.path().c_str(), 0, 0, 0, 0);
+        ASSERT_NE(f.arena, nullptr);
+        EXPECT_EQ(aprn_get_vector(f.arena, 1, 16, &v), 0);
+        EXPECT_EQ(aprn_get_vector(f.arena, 0, 16, &v), 0);
+    }
+    // A dimension other than the arena's read across vector boundaries.
+    for (const uint32_t dim : {0u, 8u, 17u, UINT32_MAX}) {
+        EXPECT_EQ(aprn_get_vector(f.arena, 1, dim, &v), 0) << dim;
+        EXPECT_NE(last_error().find("dim"), std::string::npos) << dim;
+    }
+}
+
+TEST(CApiHostile, IndexesTakeTheArenasDimensionAndARefusedInsertLeavesThemAsTheyWere) {
+    {
+        IngestedArena f;
+        ASSERT_NE(f.arena, nullptr);
+        // dim 0 attached and read every vector as empty.
+        for (const uint32_t dim : {0u, 8u, (1u << 20) + 1, UINT32_MAX}) {
+            EXPECT_EQ(aprn_hnsw_create(f.arena, dim, 0, 0, 0), nullptr) << dim;
+            EXPECT_NE(last_error().find("dim"), std::string::npos) << dim;
+        }
+        auto* idx = aprn_hnsw_create(f.arena, 16, 0, 0, 0);
+        ASSERT_NE(idx, nullptr);
+        std::vector<float> q(16, 0.25f);
+        std::vector<aprn_search_result_t> res(f.count);
+        EXPECT_EQ(aprn_hnsw_search(idx, q.data(), 0, res.data()), 0u);
+        EXPECT_EQ(aprn_hnsw_search(idx, q.data(), SIZE_MAX, res.data()), static_cast<uint32_t>(f.count));
+        aprn_hnsw_destroy(idx);
+    }
+    // A read-only arena: the insert wrote into the read-only mapping (SIGSEGV).
+    IngestedArena ro(1);
+    ASSERT_NE(ro.arena, nullptr);
+    auto* idx = aprn_hnsw_create(ro.arena, 16, 0, 0, 0);
+    ASSERT_NE(idx, nullptr);
+    const uint32_t before = aprn_hnsw_node_count(idx);
+    EXPECT_EQ(aprn_hnsw_insert(idx, 0), UINT32_MAX);
+    EXPECT_NE(last_error().find("read-only"), std::string::npos) << last_error();
+    EXPECT_EQ(aprn_hnsw_node_count(idx), before);
+    aprn_hnsw_destroy(idx);
+}
+
+TEST(CApiHostile, GraphsKeepToTheirNodesAndASizeTheyCanHold) {
+    // 2^32 - 1 nodes ran for minutes; an edge past the nodes aborted.
+    EXPECT_EQ(aprn_graph_create(UINT32_MAX), nullptr);
+    EXPECT_NE(last_error().find("at most"), std::string::npos);
+    EXPECT_EQ(aprn_graph_create((1u << 28) + 1), nullptr);
+    auto* empty = aprn_graph_create(0);
+    ASSERT_NE(empty, nullptr);
+    aprn_graph_add_edge(empty, 0, 0, 1.0f, 1.0f);
+    EXPECT_EQ(aprn_graph_num_edges(empty), 0u);
+    aprn_graph_destroy(empty);
+
+    auto* g = aprn_graph_create(3);
+    ASSERT_NE(g, nullptr);
+    aprn_graph_add_edge(g, 5, 7, 1.0f, 1.0f);
+    EXPECT_NE(last_error().find("outside"), std::string::npos);
+    aprn_graph_add_edge(g, 0, UINT32_MAX, 1.0f, 1.0f);
+    aprn_graph_add_edge(g, 3, 0, 1.0f, 1.0f);  // n itself is past the last node
+    aprn_graph_add_edge_full(g, 0, 1, 1.0f, 1.0f, 1.0f, 5);
+    EXPECT_EQ(aprn_graph_num_edges(g), 0u);
+    aprn_graph_add_edge(g, 0, 2, 1.0f, 1.0f);
+    EXPECT_EQ(last_error(), "");
+    EXPECT_EQ(aprn_graph_num_edges(g), 2u);  // one arc each way
+    EXPECT_EQ(aprn_graph_degree(g, 0), 1u);
+    EXPECT_EQ(aprn_graph_degree(g, 3), 0u);
+    EXPECT_EQ(aprn_graph_degree(g, UINT32_MAX), 0u);
+    aprn_graph_destroy(g);
+}
+
+TEST(CApiHostile, PipelinesTakeAUsableDimensionAndIngestErrorsComeBackAsStatuses) {
+    TempFile tf(".aprn");
+    auto* arena = aprn_arena_open(tf.path().c_str(), 8, 1024, 1, 0);
+    ASSERT_NE(arena, nullptr);
+    for (const uint32_t dim : {0u, (1u << 20) + 1, UINT32_MAX}) {
+        EXPECT_EQ(aprn_pipeline_create_stub(arena, dim, 256, 5), nullptr) << dim;
+        EXPECT_NE(last_error().find("dim must be from 1 to 1048576"), std::string::npos) << dim;
+        EXPECT_EQ(aprn_pipeline_create_external(arena, "cat", dim, 256, 5), nullptr) << dim;
+    }
+    // An embeddings file declaring 2^21 floats a vector.
+    TempFile emb(".bin");
+    {
+        std::ofstream out(emb.path(), std::ios::binary);
+        const uint32_t header[2] = {1, 1u << 21};
+        out.write(reinterpret_cast<const char*>(header), sizeof header);
+        std::vector<float> row(1u << 21, 0.5f);
+        out.write(reinterpret_cast<const char*>(row.data()), static_cast<std::streamsize>(row.size() * sizeof(float)));
+    }
+    EXPECT_EQ(aprn_pipeline_create_file(arena, emb.path().c_str(), 0, 256, 5), nullptr);
+    EXPECT_NE(last_error().find("embeddings file: dim"), std::string::npos) << last_error();
+
+    auto* p = aprn_pipeline_create_stub(arena, 16, 256, 5);
+    ASSERT_NE(p, nullptr);
+    // A directory threw out of the call and aborted the process.
+    EXPECT_EQ(aprn_pipeline_ingest_file(p, std::filesystem::temp_directory_path().c_str(), nullptr, nullptr), 1);
+    EXPECT_NE(last_error(), "");
+    TempFile txt(".txt");
+    { std::ofstream(txt.path()) << make_prose_text(2000); }
+    EXPECT_EQ(aprn_pipeline_ingest_file(p, txt.path().c_str(), nullptr, nullptr), 0) << last_error();
+    aprn_pipeline_destroy(p);
+    // The arena now records 16: another dimension is refused before any work.
+    EXPECT_EQ(aprn_pipeline_create_stub(arena, 8, 256, 5), nullptr);
+    EXPECT_NE(last_error().find("arena's embedding dimension 16"), std::string::npos) << last_error();
+    aprn_arena_destroy(arena);
+}

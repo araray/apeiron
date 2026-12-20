@@ -12,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <span>
 #include <string>
 
 using namespace apeiron;
@@ -187,6 +188,19 @@ TEST(HyperArena, BlobReadOutOfBoundsReturnsEmpty) {
 
     auto sv = arena.blob_read_string(999999, 10);
     EXPECT_TRUE(sv.empty());
+
+    // offset + length wrapped past 2^64 to a small sum, which passed the
+    // check: a damaged offset row read far outside the mapping.
+    const std::string text = "some stored text";
+    ASSERT_TRUE(arena.blob_append(std::as_bytes(std::span(text.data(), text.size()))).has_value());
+    for (const uint64_t off : {UINT64_MAX, UINT64_MAX - 3, uint64_t{1} << 63}) {
+        EXPECT_TRUE(arena.blob_read(off, 16).empty()) << off;
+        EXPECT_TRUE(arena.blob_read_string(off, 16).empty()) << off;
+    }
+    const auto used = arena.superblock().blob_heap_used;
+    EXPECT_EQ(arena.blob_read(used - 4, 4).size(), 4u);  // the last bytes are readable
+    EXPECT_TRUE(arena.blob_read(used - 4, 5).empty());   // one past is not
+    EXPECT_TRUE(arena.blob_read(used, 0).empty());
 }
 
 // ---- End-to-end: entity + component + blob --------------------------------
