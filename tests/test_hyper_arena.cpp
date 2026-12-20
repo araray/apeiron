@@ -10,6 +10,8 @@
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <filesystem>
+#include <limits>
 #include <string>
 
 using namespace apeiron;
@@ -257,4 +259,27 @@ TEST(HyperArena, RejectsTooSmallArena) {
         }),
         std::invalid_argument
     );
+}
+
+TEST(HyperArena, RefusesSizesWhoseArithmeticWouldWrap) {
+    // An entity capacity of 2^64 - 1 (a config's -1 through a cast) made
+    // (capacity + 7) / 8 wrap to 0, so the size check passed and the run
+    // spun; a size past 2^44 MiB wraps size_mb * 2^20 the same way.
+    TempFile tmp;
+    for (const uint64_t capacity : {std::numeric_limits<uint64_t>::max(), kMaxEntityCapacity + 1}) {
+        EXPECT_THROW(HyperArena(ArenaOptions{.path = tmp.path(), .size_mb = 8, .entity_capacity = capacity}),
+                     std::invalid_argument)
+            << capacity;
+    }
+    for (const std::size_t mib : {std::numeric_limits<std::size_t>::max(), kMaxArenaSizeMiB + 1}) {
+        EXPECT_THROW(HyperArena(ArenaOptions{.path = tmp.path(), .size_mb = mib, .entity_capacity = 64}),
+                     std::invalid_argument)
+            << mib;
+    }
+    EXPECT_FALSE(std::filesystem::exists(tmp.path()));
+    // The limits themselves only fail as "too small" (here) or on the disk.
+    EXPECT_THROW(HyperArena(ArenaOptions{.path = tmp.path(), .size_mb = 1, .entity_capacity = kMaxEntityCapacity}),
+                 std::invalid_argument);
+    HyperArena ok(ArenaOptions{.path = tmp.path(), .size_mb = 8, .entity_capacity = 64});
+    EXPECT_EQ(ok.entities().capacity(), 64u);
 }

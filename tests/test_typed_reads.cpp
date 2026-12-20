@@ -26,9 +26,17 @@
 
 #include "test_helpers.hpp"
 
+#include <confy/Config.hpp>
+#include <confy/Loader.hpp>
+#include <confy/Value.hpp>
+
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <filesystem>
+#include <limits>
+#include <tuple>
+#include <vector>
 #include <fstream>
 #include <string>
 
@@ -239,6 +247,223 @@ TEST(ConfigRegistry, RetiredKeysNameTheirReplacement)
     EXPECT_NE(msg.find("physarum.decay_rate (retired with fixed-pressure Physarum; use physarum.eta)"),
               std::string::npos) << msg;
 }
+
+namespace {
+
+/// The problems of a one-key tree `{section: {name: value}}`.
+std::vector<ConfigValueProblem> problems_of(const std::string& key, const confy::Value& value)
+{
+    const auto dot = key.find('.');
+    confy::Value tree = confy::Value::object();
+    tree[key.substr(0, dot)][key.substr(dot + 1)] = value;
+    return config_value_problems(tree);
+}
+
+bool refused(const std::string& key, const confy::Value& value) { return !problems_of(key, value).empty(); }
+
+} // namespace
+
+TEST(ConfigRegistry, EveryKeyRefusesATableOrAListOfNumbers)
+{
+    // No key takes a table, and the one list key takes strings: every key
+    // has a type, so these two are refused everywhere.
+    for (const auto key : known_config_keys()) {
+        EXPECT_TRUE(refused(std::string(key), confy::Value::object())) << key;
+        EXPECT_TRUE(refused(std::string(key), confy::Value::array({1, 2}))) << key;
+    }
+    // The shipped file's values all pass (checked whole, keys and values).
+    EXPECT_EQ(check_config_file((config_dir() / "apeiron.toml").string()), "");
+}
+
+TEST(ConfigRegistry, IntegersHaveTheirTypeAndRange)
+{
+    EXPECT_FALSE(refused("arena.size_mb", 1));
+    EXPECT_FALSE(refused("arena.size_mb", int64_t{1} << 26));
+    EXPECT_TRUE(refused("arena.size_mb", 0));
+    EXPECT_TRUE(refused("arena.size_mb", -1));
+    EXPECT_TRUE(refused("arena.size_mb", (int64_t{1} << 26) + 1));
+    EXPECT_TRUE(refused("arena.size_mb", 8.0));  // a TOML float is not an integer
+    EXPECT_TRUE(refused("arena.size_mb", "8"));
+    EXPECT_TRUE(refused("arena.size_mb", true));
+    EXPECT_FALSE(refused("arena.entity_capacity", int64_t{1} << 40));
+    EXPECT_TRUE(refused("arena.entity_capacity", (int64_t{1} << 40) + 1));
+    EXPECT_TRUE(refused("arena.entity_capacity", -1));
+    // The HNSW bounds are HNSWConfig::error()'s, checked before narrowing.
+    EXPECT_TRUE(refused("hnsw.M", 1));
+    EXPECT_FALSE(refused("hnsw.M", 2));
+    EXPECT_FALSE(refused("hnsw.M", 127));
+    EXPECT_TRUE(refused("hnsw.M", 128));
+    EXPECT_TRUE(refused("hnsw.M", 65538));  // wrapped to 2 through uint16_t before
+    EXPECT_TRUE(refused("hnsw.max_layers", 33));
+    EXPECT_TRUE(refused("hnsw.ef_search", 65536));
+    // Any integer seeds; an unsigned value past INT64_MAX is out of range.
+    EXPECT_FALSE(refused("hnsw.seed", std::numeric_limits<int64_t>::min()));
+    EXPECT_FALSE(refused("hnsw.seed", std::numeric_limits<int64_t>::max()));
+    EXPECT_TRUE(refused("hnsw.seed", std::numeric_limits<uint64_t>::max()));
+    // Zero means zero where the reference gives it a meaning; not below.
+    EXPECT_FALSE(refused("query.max_rows", 0));
+    EXPECT_TRUE(refused("query.max_rows", -1));
+    EXPECT_FALSE(refused("query.deadline_ms", std::numeric_limits<int64_t>::max()));
+    EXPECT_TRUE(refused("ingest.chunk_size", 0));
+    EXPECT_FALSE(refused("ingest.chunk_overlap", 0));
+    EXPECT_TRUE(refused("ingest.threads", 0));
+    EXPECT_TRUE(refused("tui.command_history_lines", 0));
+    EXPECT_TRUE(refused("observability.log_retain", 1001));
+    // A key read as int stops at INT32_MAX.
+    EXPECT_FALSE(refused("ingest.graph_k", std::numeric_limits<int32_t>::max()));
+    EXPECT_TRUE(refused("ingest.graph_k", int64_t{std::numeric_limits<int32_t>::max()} + 1));
+}
+
+TEST(ConfigRegistry, NumbersAreFiniteAndInRange)
+{
+    EXPECT_FALSE(refused("physarum.eta", 1.0));
+    EXPECT_FALSE(refused("physarum.eta", 1));  // an integer is a number
+    EXPECT_FALSE(refused("physarum.eta", 0.2));
+    EXPECT_TRUE(refused("physarum.eta", 0.0));  // 0 < eta
+    EXPECT_TRUE(refused("physarum.eta", 1.0000001));
+    EXPECT_TRUE(refused("physarum.eta", std::nan("")));
+    EXPECT_TRUE(refused("physarum.eta", "0.2"));
+    EXPECT_TRUE(refused("query.graph_rerank_weight", std::numeric_limits<double>::infinity()));
+    EXPECT_TRUE(refused("query.graph_rerank_weight", -0.5));
+    EXPECT_TRUE(refused("query.graph_rerank_weight", 1e308));  // past FLT_MAX: a float reader gets inf
+    EXPECT_FALSE(refused("dbscan.auto_epsilon_percentile", 0.0));
+    EXPECT_TRUE(refused("dbscan.auto_epsilon_percentile", 1.5));
+    EXPECT_TRUE(refused("viz.edge_dash_length", 0.0));
+    EXPECT_FALSE(refused("viz.edge_dash_gap", 0.0));
+    EXPECT_TRUE(refused("viz.zoom_threshold_labels", 0.0));
+}
+
+TEST(ConfigRegistry, StringsBooleansChoicesAndLists)
+{
+    EXPECT_FALSE(refused("hnsw.selection", "simple"));
+    EXPECT_TRUE(refused("hnsw.selection", "fast"));
+    EXPECT_TRUE(refused("hnsw.selection", 1));
+    EXPECT_FALSE(refused("viz.theme", "high-contrast"));
+    EXPECT_TRUE(refused("viz.theme", "neon"));
+    EXPECT_TRUE(refused("ingest.embedding_provider", "openai"));
+    EXPECT_TRUE(refused("community.algorithm", "leiden"));
+    EXPECT_FALSE(refused("ingest.embedding_file", ""));
+    EXPECT_TRUE(refused("ingest.embedding_file", 0));
+    EXPECT_FALSE(refused("automata.auto_insert", false));
+    EXPECT_TRUE(refused("automata.auto_insert", 1));
+    EXPECT_TRUE(refused("automata.auto_insert", "true"));
+    EXPECT_FALSE(refused("plugins.libraries", confy::Value::array()));
+    EXPECT_FALSE(refused("plugins.libraries", confy::Value::array({"a.so", "b.so"})));
+    EXPECT_TRUE(refused("plugins.libraries", confy::Value::array({"a.so", 1})));
+    EXPECT_TRUE(refused("plugins.libraries", "a.so"));
+}
+
+TEST(ConfigRegistry, AFileWithUnusableValuesIsRefusedWithEachNamed)
+{
+    test::TempFile tmp(".toml");
+    {
+        std::ofstream out(tmp.path());
+        out << "[arena]\nsize_mb = \"big\"\nentity_capacity = -1\n"
+               "[physarum]\neta = nan\n[hnsw]\nselection = \"fast\"\nM = 16\n";
+    }
+    const auto msg = check_config_file(tmp.path());
+    EXPECT_NE(msg.find("sets 4 values no command can use"), std::string::npos) << msg;
+    EXPECT_NE(msg.find("arena.size_mb = \"big\": takes an integer from 1 to 67108864"), std::string::npos) << msg;
+    EXPECT_NE(msg.find("arena.entity_capacity = -1: takes an integer from 1 to 1099511627776"), std::string::npos)
+        << msg;
+    EXPECT_NE(msg.find("physarum.eta = "), std::string::npos) << msg;
+    EXPECT_NE(msg.find("takes a finite number above 0 up to 1"), std::string::npos) << msg;
+    EXPECT_NE(msg.find("hnsw.selection = \"fast\": takes one of \"diversified\", \"simple\""), std::string::npos)
+        << msg;
+    EXPECT_EQ(msg.find("hnsw.M"), std::string::npos) << msg;
+    // Unknown keys are reported first, alone: a typo is the likelier fault.
+    {
+        std::ofstream out(tmp.path());
+        out << "[arena]\nsize_mb = \"big\"\nsize_mbb = 8\n";
+    }
+    const auto first = check_config_file(tmp.path());
+    EXPECT_NE(first.find("no command reads"), std::string::npos) << first;
+    EXPECT_EQ(first.find("no command can use"), std::string::npos) << first;
+    // Long values are shortened in the message.
+    const auto many = problems_of("hnsw.selection", std::string(500, 'x'));
+    ASSERT_EQ(many.size(), 1u);
+    EXPECT_LE(many[0].value.size(), 40u);
+}
+
+#ifndef _WIN32
+TEST(ConfigRegistry, EnvironmentOverridesApplyWhateverTheFileHolds)
+{
+    EXPECT_EQ(config_environment_name("arena.size_mb"), "APRN_ARENA_SIZE_MB");
+    EXPECT_EQ(config_environment_name("hnsw.M"), "APRN_HNSW_M");
+    EXPECT_EQ(config_environment_name("viz.zoom_threshold_labels"), "APRN_VIZ_ZOOM_THRESHOLD_LABELS");
+
+    test::TempFile file(".toml");
+    {
+        std::ofstream out(file.path());
+        out << "[arena]\nentity_capacity = 64\n[query]\nmax_rows = 5\n";
+    }
+    ::setenv("APRN_ARENA_SIZE_MB", "8", 1);
+    ::setenv("APRN_QUERY_MAX_TOKENS", "abc", 1);
+    ::setenv("APRN_PHYSARUM_ETA", "0.5", 1);
+    ::setenv("APRN_HNSW_SEED", "99999999999999999999999", 1);  // past int64
+    confy::LoadOptions opts;
+    opts.defaults = {{"arena", {{"size_mb", 256}, {"entity_capacity", 1048576}}},
+                     {"query", {{"max_rows", 10000}, {"max_tokens", 100000}}}};
+    opts.file_path = file.string();
+    opts.prefix = "APRN";
+    opts.load_dotenv_file = false;
+    confy::Config cfg = confy::Config::load(opts);
+    // confy alone matched APRN_ names against the file's keys only: the
+    // overrides of keys the file's sections do not set were lost.
+    EXPECT_EQ(cfg.get<int>("arena.size_mb", 0), 256);
+    EXPECT_EQ(apply_registry_environment(cfg), 4u);
+    EXPECT_EQ(cfg.get<int>("arena.size_mb", 0), 8);
+    EXPECT_EQ(cfg.get<int>("arena.entity_capacity", 0), 64);
+    EXPECT_DOUBLE_EQ(cfg.get<double>("physarum.eta", 0.0), 0.5);
+    const auto problems = config_value_problems(cfg.data());
+    ASSERT_EQ(problems.size(), 2u);
+    EXPECT_EQ(problems[0].key, "hnsw.seed");
+    EXPECT_EQ(problems[1].key, "query.max_tokens");
+    const auto msg = check_config_environment(cfg.data());
+    EXPECT_NE(msg.find("the APRN_ environment sets 2 values"), std::string::npos) << msg;
+    for (const char* name : {"APRN_ARENA_SIZE_MB", "APRN_QUERY_MAX_TOKENS", "APRN_PHYSARUM_ETA", "APRN_HNSW_SEED"})
+        ::unsetenv(name);
+}
+#endif
+
+#ifndef _WIN32
+TEST(ConfigRegistry, TheCliRefusesUnusableValuesFromTheFileAndTheEnvironment)
+{
+    if (test::aprn_binary_path().empty()) GTEST_SKIP() << "aprn binary not built";
+    test::TempFile arena(".aprn");
+    test::TempFile cfg(".toml");
+    // Each of these aborted (wrong type) or spun (wrapped capacity) before.
+    for (const std::string body : {"[arena]\nsize_mb = \"x\"\n", "[arena]\nentity_capacity = -1\n",
+                                   "[ingest]\nchunk_size = [1, 2]\n", "[query]\nmax_rows = true\n"}) {
+        {
+            std::ofstream out(cfg.path());
+            out << body;
+        }
+        auto [rc, out] = test::run_aprn("init \"" + arena.string() + "\" --config \"" + cfg.string() + "\"");
+        EXPECT_EQ(rc, 1) << body;
+        EXPECT_FALSE(std::filesystem::exists(arena.path())) << body;
+    }
+    auto [rc, out] = test::run_aprn("init \"" + arena.string() + "\"", "APRN_ARENA_SIZE_MB=abc");
+    EXPECT_EQ(rc, 1);
+    EXPECT_FALSE(std::filesystem::exists(arena.path()));
+    std::tie(rc, out) = test::run_aprn("init \"" + arena.string() + "\"", "APRN_HNSW_SELECTION=fast");
+    EXPECT_EQ(rc, 1);
+    std::tie(rc, out) = test::run_aprn("init \"" + arena.string() + "\"", "APRN_ARENA_SIZE_MB=8 APRN_ARENA_ENTITY_CAPACITY=64");
+    EXPECT_EQ(rc, 0) << out;
+    std::filesystem::remove(arena.path());
+    // A file whose [arena] sets only the capacity no longer hides the size
+    // override (it was silently 256 MiB).
+    {
+        std::ofstream o(cfg.path());
+        o << "[arena]\nentity_capacity = 64\n";
+    }
+    std::tie(rc, out) = test::run_aprn("init \"" + arena.string() + "\" --config \"" + cfg.string() + "\"",
+                                       "APRN_ARENA_SIZE_MB=8");
+    EXPECT_EQ(rc, 0) << out;
+    EXPECT_NE(out.find("Size:     8 MiB"), std::string::npos) << out;
+    EXPECT_NE(out.find("Capacity: 64 entities"), std::string::npos) << out;
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // CQL-02 limits: statement bytes, tokens, condition depth, requested rows

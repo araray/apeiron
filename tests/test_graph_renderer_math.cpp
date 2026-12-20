@@ -686,3 +686,20 @@ TEST(GraphRendererMath, InsertOpacityNonFiniteScoreReadsAsFloor) {
     EXPECT_FLOAT_EQ(GraphRenderer::insert_opacity(-inf, 10'000'000, 0),
                     GraphRenderer::kInsertAlphaFloor);
 }
+
+TEST(GraphRendererMath, DashPatternsThatCannotAdvanceDrawSolid) {
+    // A stride of zero or less never ended the dash loop; one too small to
+    // advance a float position never ended it either. Those edges draw solid.
+    EXPECT_TRUE(GraphRenderer::dash_pattern_usable(4.0f, 2.0f));
+    EXPECT_TRUE(GraphRenderer::dash_pattern_usable(1.0f, 0.0f));
+    EXPECT_TRUE(GraphRenderer::dash_pattern_usable(0.5f, 0.5f));
+    EXPECT_FALSE(GraphRenderer::dash_pattern_usable(0.0f, 0.0f));
+    EXPECT_FALSE(GraphRenderer::dash_pattern_usable(0.0f, 4.0f));  // all gap: nothing to draw
+    EXPECT_FALSE(GraphRenderer::dash_pattern_usable(4.0f, -4.0f));
+    EXPECT_FALSE(GraphRenderer::dash_pattern_usable(-1.0f, 3.0f));
+    EXPECT_FALSE(GraphRenderer::dash_pattern_usable(1e-30f, 1e-30f));
+    EXPECT_FALSE(GraphRenderer::dash_pattern_usable(0.4f, 0.4f));
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_FALSE(GraphRenderer::dash_pattern_usable(nan, 2.0f));
+    EXPECT_FALSE(GraphRenderer::dash_pattern_usable(4.0f, nan));
+}

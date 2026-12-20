@@ -22,7 +22,12 @@
 
 #include "test_helpers.hpp"
 
+// As in GraphSnapshot.cpp: msgpack's byte-swap macros trip
+// -Wsign-conversion while its headers are parsed.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wsign-conversion"
 #include <msgpack.hpp>
+#pragma GCC diagnostic pop
 #include <gtest/gtest.h>
 
 #include <algorithm>
