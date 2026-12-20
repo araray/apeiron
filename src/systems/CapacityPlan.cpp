@@ -1,6 +1,7 @@
 #include "apeiron/systems/CapacityPlan.hpp"
 #include "apeiron/core/EdgeStore.hpp"
 #include "apeiron/core/HNSWIndex.hpp"
+#include "apeiron/core/HyperArena.hpp"
 #include "apeiron/core/Superblock.hpp"
 #include "apeiron/core/Types.hpp"
 #include "apeiron/components/Components.hpp"
@@ -82,8 +83,13 @@ CapacityPlan plan_capacity(const PlanInput& in) {
     CapacityPlan plan;
     if (in.passages == 0) plan.error = "passages must be at least 1";
     else if (in.dim == 0) plan.error = "dim must be at least 1";
-    else if (in.M < 2) plan.error = "M must be at least 2";
+    else if (in.M < 2 || in.M > 127) plan.error = "M must be from 2 to 127 (the index's own limits)";
     else if (in.workers == 0) plan.error = "workers must be at least 1";
+    // The arena's own ceilings: past them its layout arithmetic would wrap.
+    else if (in.entity_capacity > core::kMaxEntityCapacity)
+        plan.error = "entity capacity must be at most " + std::to_string(core::kMaxEntityCapacity);
+    else if (in.size_mib && (*in.size_mib == 0 || *in.size_mib > core::kMaxArenaSizeMiB))
+        plan.error = "size must be from 1 to " + std::to_string(core::kMaxArenaSizeMiB) + " MiB";
     if (!plan.error.empty()) return plan;
     const uint64_t N = in.passages, d = in.dim, M = in.M, A = arcs_of(in), W = in.workers;
     plan.estimates = {
@@ -109,11 +115,17 @@ CapacityPlan plan_capacity(const PlanInput& in) {
     // Smallest viable size: the entity count is fixed by capacity, not
     // size; otherwise every region grows with the file, so double to a
     // size that fits and bisect.
-    if (N > capacity_of(in)) return plan;
+    if (N > capacity_of(in)) {
+        plan.no_fit = std::to_string(N) + " passages exceed the entity capacity of " + std::to_string(capacity_of(in));
+        return plan;
+    }
     uint64_t hi = 1;
     while (!all_fit(region_fits(in, hi))) {
-        if (hi > (1ull << 40)) return plan;  // a petabyte-scale arena: not planned
-        hi *= 2;
+        if (hi >= core::kMaxArenaSizeMiB) {
+            plan.no_fit = "no arena up to the " + std::to_string(core::kMaxArenaSizeMiB) + " MiB ceiling holds them";
+            return plan;
+        }
+        hi = std::min(hi * 2, static_cast<uint64_t>(core::kMaxArenaSizeMiB));
     }
     uint64_t lo = hi / 2;  // lo does not fit (or is 0)
     while (hi - lo > 1) {

@@ -45,6 +45,7 @@ struct CapacityPlan {
     std::string limiting;                  ///< The most loaded region at size_mib
     bool fits = false;                     ///< Every region fits at size_mib
     std::optional<uint64_t> smallest_mib;  ///< Smallest arena size where all fit
+    std::string no_fit;                    ///< Without smallest_mib: why no size fits
     std::vector<RegionFit> at_smallest;
     std::string limiting_at_smallest;
     std::string error;                     ///< Non-empty: the input cannot be planned

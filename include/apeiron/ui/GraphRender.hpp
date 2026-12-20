@@ -123,6 +123,12 @@ MapSummary draw_map(BrailleCanvas &canvas, const core::Graph &graph,
                                          const std::vector<uint32_t> &communities = {},
                                          std::size_t max_edges = 50);
 
+/// Largest canvas side render_graph draws, in pixels (Braille dots).
+inline constexpr uint32_t kMaxRenderSide = 4096;
+
+/// Render `graph` to a Braille canvas of canvas_w x canvas_h pixels.
+/// @throws std::invalid_argument if a side is 0 or above kMaxRenderSide
+///         (a wrapped -1 used to overflow the canvas and crash).
 [[nodiscard]] std::string render_graph(
     const core::Graph &graph,
     uint32_t canvas_w = 160,

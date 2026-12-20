@@ -87,7 +87,8 @@ ShellResponse reply(std::string output) {
 }
 
 constexpr std::string_view kRenderUsage =
-    "usage: :render [-w N] [-h N]  (dot sizes, default 160 x 80)";
+    "usage: :render [-w N] [-h N]  (dot sizes from 1 to 4096, default 160 x 80)";
+static_assert(kMaxRenderSide == 4096, "keep kRenderUsage in step with kMaxRenderSide");
 
 }  // namespace
 
@@ -383,7 +384,7 @@ ShellResponse Shell::render_escape(const std::string& args) {
             return reply("Error: " + std::string(kRenderUsage));
         }
         const auto value = parse_uint(token);
-        if (!value || *value == 0) {
+        if (!value || *value == 0 || *value > kMaxRenderSide) {
             return reply("Error: " + std::string(kRenderUsage));
         }
         *target = *value;

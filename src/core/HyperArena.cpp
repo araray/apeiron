@@ -420,6 +420,10 @@ void HyperArena::resize(std::size_t new_size) {
     throw std::invalid_argument(
         "HyperArena::resize: size must be a non-zero multiple of 4096");
   }
+  if (new_size / (1024ULL * 1024ULL) > kMaxArenaSizeMiB) {
+    throw std::invalid_argument("HyperArena::resize: size above the " + std::to_string(kMaxArenaSizeMiB) +
+                                " MiB ceiling");
+  }
   if (new_size == mmap_.size()) {
     return; // Nothing to do.
   }

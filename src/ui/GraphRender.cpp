@@ -16,6 +16,8 @@
 #include <functional>
 #include <map>
 #include <set>
+#include <stdexcept>
+#include <string>
 #include <cstdint>
 
 namespace apeiron::ui {
@@ -427,6 +429,10 @@ std::string render_graph(const core::Graph &graph, uint32_t canvas_w,
                        uint32_t canvas_h,
                        const std::vector<uint32_t> &communities,
                        bool ansi_color, ForceLayoutParams params) {
+  if (canvas_w == 0 || canvas_h == 0 || canvas_w > kMaxRenderSide || canvas_h > kMaxRenderSide) {
+    throw std::invalid_argument("render canvas " + std::to_string(canvas_w) + "x" + std::to_string(canvas_h) +
+                                " is outside 1.." + std::to_string(kMaxRenderSide) + " on a side");
+  }
   if (graph.num_nodes() == 0)
     return "";
 

@@ -184,8 +184,8 @@ public:
     /// consistent file.
     ///
     /// Shrinking is refused (std::invalid_argument) when it would clip any
-    /// used region or the backup page; growing is limited only by the
-    /// filesystem. The new size must be a non-zero multiple of 4096 (the
+    /// used region or the backup page; growing is limited by the filesystem and
+    /// by kMaxArenaSizeMiB. The new size must be a non-zero multiple of 4096 (the
     /// superblock page). The remap may move the mapping base — sub-system
     /// objects (EntityManager/ComponentRegistry) are re-wired
     /// internally, but external objects holding pointers into the arena

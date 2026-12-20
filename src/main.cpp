@@ -12,6 +12,7 @@
 #include "apeiron/core/Trace.hpp"
 #include "apeiron/BuildInfo.hpp"
 #include "apeiron/ConfigKeys.hpp"
+#include "apeiron/util/Args.hpp"
 #include "apeiron/util/Json.hpp"
 #include "apeiron/query/Cql2.hpp"
 #include "apeiron/mcp/McpServer.hpp"
@@ -63,6 +64,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -78,6 +80,41 @@
 #include <unistd.h>
 
 namespace {
+
+using apeiron::util::real_arg;
+using apeiron::util::whole_arg;
+
+/// Largest k a CLI search option takes: the index's own search widths stop
+/// at 65535, and a larger k only sizes allocations.
+constexpr uint64_t kMaxCliK = UINT16_MAX;
+
+/// a * b, or UINT64_MAX where the product would wrap (as the capacity plan
+/// itself saturates): a wrapped product read as a tiny size.
+uint64_t saturating_mul(uint64_t a, uint64_t b) {
+  return b != 0 && a > UINT64_MAX / b ? UINT64_MAX : a * b;
+}
+
+/// whole_arg for option loops without a try: prints the error and returns
+/// nullopt, so the command returns its own bad-argument status.
+std::optional<uint64_t> checked_whole(const std::string &option, const char *text, uint64_t lo, uint64_t hi) {
+  try {
+    return whole_arg(option, text, lo, hi);
+  } catch (const std::invalid_argument &e) {
+    std::cerr << "Error: " << e.what() << "\n";
+    return std::nullopt;
+  }
+}
+
+/// real_arg for option loops without a try (see checked_whole).
+std::optional<double> checked_real(const std::string &option, const char *text, double lo, double hi,
+                                   bool lo_open = false) {
+  try {
+    return real_arg(option, text, lo, hi, lo_open);
+  } catch (const std::invalid_argument &e) {
+    std::cerr << "Error: " << e.what() << "\n";
+    return std::nullopt;
+  }
+}
 
 /// Locate the config file. Search order:
 ///   1. Explicit --config CLI path
@@ -372,10 +409,8 @@ int cmd_cite(int argc, char *argv[]) {
       arena_path = arg;
     } else {
       try {
-        std::size_t used = 0;
-        const auto id = std::stoull(arg, &used);
-        if (used != arg.size()) throw std::invalid_argument(arg);
-        entities.push_back(static_cast<apeiron::EntityId>(id));
+        // Digits only: stoull read "-1" as 2^64 - 1 and skipped spaces.
+        entities.push_back(whole_arg("ENTITY", arg, 0, apeiron::kInvalidEntity - 1));
       } catch (const std::exception &) {
         std::cerr << "Error: not an entity id: " << arg << "\n";
         return 1;
@@ -574,15 +609,10 @@ int cmd_resize(const std::string &path_str, const std::string &size_str) {
   }
 
   // Parse the requested size (MiB).
-  char *end = nullptr;
-  const long long mib = std::strtoll(size_str.c_str(), &end, 10);
-  if (size_str.empty() || end == nullptr || *end != '\0' || mib <= 0) {
-    std::cerr << "Error: invalid size (expected a positive number of MiB): "
-              << size_str << "\n";
-    return 1;
-  }
+  const auto mib = checked_whole("the size in MiB", size_str.c_str(), 1, apeiron::core::kMaxArenaSizeMiB);
+  if (!mib) return 1;
   const std::size_t new_bytes =
-      static_cast<std::size_t>(mib) * 1024ULL * 1024ULL;
+      static_cast<std::size_t>(*mib) * 1024ULL * 1024ULL;
 
   try {
     auto file_size = std::filesystem::file_size(path);
@@ -684,7 +714,8 @@ int cmd_index(int argc, char *argv[]) {
     if (arg == "--config" && i + 1 < argc) {
       config_path = argv[++i];
     } else if (!arg.empty() && arg[0] == '-') {
-      std::cerr << "Warning: ignoring unknown option: " << arg << "\n";
+      std::cerr << "Error: unknown option: " << arg << "\n";
+      return 1;  // spec T17: unknown options are refused, not ignored
     } else {
       positional.push_back(arg);
     }
@@ -859,22 +890,23 @@ int cmd_recall(int argc, char *argv[]) {
     for (int i = 2; i < argc; ++i) {
       const std::string arg = argv[i];
       if ((arg == "-k" || arg == "--k") && i + 1 < argc) {
-        k = std::stoul(argv[++i]);
+        k = whole_arg(arg, argv[++i], 1, kMaxCliK);
       } else if (arg == "--samples" && i + 1 < argc) {
-        samples = std::stoul(argv[++i]);
+        samples = whole_arg(arg, argv[++i], 0, UINT32_MAX);
       } else if (arg == "--seed" && i + 1 < argc) {
-        seed = std::stoull(argv[++i]);
+        seed = whole_arg(arg, argv[++i], 0, UINT64_MAX);
       } else if (arg == "--ef" && i + 1 < argc) {
         efs.clear();
-        std::stringstream list(argv[++i]);
-        for (std::string item; std::getline(list, item, ',');) efs.push_back(std::stoul(item));
+        const std::string list_text = argv[++i];
+        std::stringstream list(list_text);
+        for (std::string item; std::getline(list, item, ',');) efs.push_back(whole_arg("--ef", item, 1, UINT16_MAX));
+        if (list_text.empty() || list_text.back() == ',') whole_arg("--ef", "", 1, UINT16_MAX);  // an empty width
       } else if (arg == "--json") {
         json_out = true;
       } else if (arg == "--write") {
         write = true;
       } else if (arg == "--target" && i + 1 < argc) {
-        target = std::stod(argv[++i]);
-        if (!(target > 0.0 && target <= 1.0)) throw std::invalid_argument("--target must be in (0, 1]");
+        target = real_arg(arg, argv[++i], 0.0, 1.0, /*lo_open=*/true);
       } else if (arg == "--config") {
         ++i;
       } else if (arena_path.empty()) {
@@ -998,17 +1030,17 @@ int cmd_graph_quality(int argc, char *argv[], const std::string &config_path) {
     for (int i = 2; i < argc; ++i) {
       const std::string arg = argv[i];
       if ((arg == "-k" || arg == "--k") && i + 1 < argc) {
-        k = std::stoul(argv[++i]);
+        k = whole_arg(arg, argv[++i], 1, kMaxCliK);
       } else if (arg == "--graph-k" && i + 1 < argc) {
-        graph_k = std::stoul(argv[++i]);
+        graph_k = whole_arg(arg, argv[++i], 0, kMaxCliK);
       } else if (arg == "--top" && i + 1 < argc) {
-        top_n = std::stoul(argv[++i]);
+        top_n = whole_arg(arg, argv[++i], 0, UINT32_MAX);
       } else if (arg == "--compare-max" && i + 1 < argc) {
-        compare_max = std::stoul(argv[++i]);
+        compare_max = whole_arg(arg, argv[++i], 0, UINT32_MAX);
       } else if (arg == "--samples" && i + 1 < argc) {
-        samples = std::stoul(argv[++i]);
+        samples = whole_arg(arg, argv[++i], 0, UINT32_MAX);
       } else if (arg == "--seed" && i + 1 < argc) {
-        seed = std::stoull(argv[++i]);
+        seed = whole_arg(arg, argv[++i], 0, UINT64_MAX);
       } else if (arg == "--json") {
         json_out = true;
       } else if (arg == "--config") {
@@ -1426,7 +1458,7 @@ int cmd_collection(int argc, char *argv[]) {
     else if (a == "--generation" && i + 1 < argc) generation = argv[++i];
     else if (a == "--branch" && i + 1 < argc) branch = argv[++i];
     else if (a == "--retain" && i + 1 < argc) {
-      try { retain = static_cast<std::size_t>(std::stoul(argv[++i])); } catch (...) { return usage(); }
+      try { retain = static_cast<std::size_t>(whole_arg(a, argv[++i], 0, UINT32_MAX)); } catch (...) { return usage(); }
     }
     else if (a == "--json") json_out = true;
     else if (a == "--full") full = true;
@@ -2170,6 +2202,7 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
   long repair_ef = -1, repair_sample = -1;
   double repair_below = -1.0;
   std::string radius_text;
+  try {
   for (int i = 4; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--json") {
@@ -2185,19 +2218,23 @@ int cmd_graph(int argc, char *argv[], const std::string &config_path) {
     } else if (arg == "--radius" && i + 1 < argc) {
       radius_text = argv[++i];
     } else if (arg == "--repair" && i + 1 < argc) {
-      repair_ef = std::strtol(argv[++i], nullptr, 10);
+      repair_ef = static_cast<long>(whole_arg(arg, argv[++i], 1, 65535));
     } else if (arg == "--repair-below" && i + 1 < argc) {
-      repair_below = std::strtod(argv[++i], nullptr);
+      repair_below = real_arg(arg, argv[++i], 0.0, 1.0, /*lo_open=*/true);
     } else if (arg == "--repair-sample" && i + 1 < argc) {
-      repair_sample = std::strtol(argv[++i], nullptr, 10);
+      repair_sample = static_cast<long>(whole_arg(arg, argv[++i], 1, 1000000));
     } else if (arg == "--neighbors" && i + 1 < argc) {
-      neighbors = std::atoi(argv[++i]);
+      neighbors = static_cast<int>(whole_arg(arg, argv[++i], 1, kMaxCliK));
     } else if (arg == "--config" && i + 1 < argc) {
       ++i;
     } else {
       std::cerr << "Error: unknown graph option: " << arg << "\n";
       return usage();
     }
+  }
+  } catch (const std::invalid_argument &e) {
+    std::cerr << "Error: " << e.what() << "\n";
+    return 2;
   }
   if (action != "info" && action != "build") return usage();
   if (!std::filesystem::exists(arena_path)) {
@@ -3092,16 +3129,27 @@ int cmd_ingest(int argc, char *argv[]) {
       std::cerr << "Error: empty --hnsw-params value\n";
       return 1;
     } else if (arg == "--dim" && i + 1 < argc) {
-      embed_dim = static_cast<uint32_t>(std::atoi(argv[++i]));
+      // The ranges are the config keys' (ingest.embedding_dim, ...).
+      const auto v = checked_whole(arg, argv[++i], 1, uint64_t{1} << 20);
+      if (!v) return 1;
+      embed_dim = static_cast<uint32_t>(*v);
       dim_explicit = true;
     } else if (arg == "--chunk-size" && i + 1 < argc) {
-      chunk_size = static_cast<uint32_t>(std::atoi(argv[++i]));
+      const auto v = checked_whole(arg, argv[++i], 1, INT32_MAX);
+      if (!v) return 1;
+      chunk_size = static_cast<uint32_t>(*v);
     } else if (arg == "--chunk-overlap" && i + 1 < argc) {
-      chunk_overlap = static_cast<uint32_t>(std::atoi(argv[++i]));
+      const auto v = checked_whole(arg, argv[++i], 0, INT32_MAX);
+      if (!v) return 1;
+      chunk_overlap = static_cast<uint32_t>(*v);
     } else if (arg == "--graph-k" && i + 1 < argc) {
-      graph_k = static_cast<uint32_t>(std::atoi(argv[++i]));
+      const auto v = checked_whole(arg, argv[++i], 0, INT32_MAX);
+      if (!v) return 1;
+      graph_k = static_cast<uint32_t>(*v);
     } else if (arg == "--threads" && i + 1 < argc) {
-      threads = static_cast<uint32_t>(std::atoi(argv[++i]));
+      const auto v = checked_whole(arg, argv[++i], 1, INT32_MAX);
+      if (!v) return 1;
+      threads = static_cast<uint32_t>(*v);
     } else if (arg == "--embeddings" && i + 1 < argc) {
       embed_provider = "file";
       embed_file = argv[++i];
@@ -5886,7 +5934,8 @@ int cmd_ask(int argc, char *argv[]) {
     } else if (arg == "--config") {
       ++i; // Handled globally in main()
     } else if (!arg.empty() && arg[0] == '-') {
-      std::cerr << "Warning: ignoring unknown option: " << arg << "\n";
+      std::cerr << "Error: unknown option: " << arg << "\n";
+      return 1;  // spec T17: unknown options are refused, not ignored
     } else if (arena_path.empty()) {
       arena_path = arg;
     } else {
@@ -6266,7 +6315,8 @@ int cmd_shell(int argc, char *argv[], const std::string &config_path) {
     } else if (arg == "--config") {
       ++i; // Handled globally in main()
     } else if (!arg.empty() && arg[0] == '-') {
-      std::cerr << "Warning: ignoring unknown option: " << arg << "\n";
+      std::cerr << "Error: unknown option: " << arg << "\n";
+      return 1;  // spec T17: unknown options are refused, not ignored
     }
   }
 
@@ -6414,9 +6464,13 @@ int cmd_render(int argc, char *argv[]) {
   for (int i = 2; i < argc; i++) {
     std::string arg = argv[i];
     if ((arg == "-w" || arg == "--width") && i + 1 < argc) {
-      canvas_w = static_cast<uint32_t>(std::atoi(argv[++i]));
+      const auto v = checked_whole(arg, argv[++i], 1, apeiron::ui::kMaxRenderSide);
+      if (!v) return 1;
+      canvas_w = static_cast<uint32_t>(*v);
     } else if ((arg == "-h" || arg == "--height") && i + 1 < argc) {
-      canvas_h = static_cast<uint32_t>(std::atoi(argv[++i]));
+      const auto v = checked_whole(arg, argv[++i], 1, apeiron::ui::kMaxRenderSide);
+      if (!v) return 1;
+      canvas_h = static_cast<uint32_t>(*v);
     } else if (arg == "--no-color") {
       use_color = false;
     } else if (arg == "--describe") {
@@ -6427,6 +6481,11 @@ int cmd_render(int argc, char *argv[]) {
       ++i; // Handled globally in main()
     } else if (arena_path.empty() && !arg.empty() && arg[0] != '-') {
       arena_path = arg;
+    } else {
+      // An unknown option, a second path, or -w/-h without a value.
+      std::cerr << "Error: unexpected argument: " << arg << "\n"
+                << "Usage: aprn render [PATH] [-w N] [-h N] [--no-color] [--legend] [--describe]\n";
+      return 1;
     }
   }
 
@@ -6522,7 +6581,8 @@ int cmd_analyze(int argc, char* argv[]) {
     } else if (arg == "--config") {
       ++i; // Handled globally in main()
     } else if (!arg.empty() && arg[0] == '-') {
-      std::cerr << "Warning: ignoring unknown option: " << arg << "\n";
+      std::cerr << "Error: unknown option: " << arg << "\n";
+      return 1;  // spec T17: unknown options are refused, not ignored
     } else if (file_path.empty()) {
       file_path = arg;
     }
@@ -6667,7 +6727,10 @@ int cmd_link(int argc, char *argv[]) {
   for (int i = 2; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--weight" && i + 1 < argc) {
-      weight = static_cast<float>(std::atof(argv[++i]));
+      const auto v = checked_real(arg, argv[++i], 0.0,
+                                  static_cast<double>(std::numeric_limits<float>::max()), /*lo_open=*/true);
+      if (!v) return 1;
+      weight = static_cast<float>(*v);
     } else if (arg == "--rationale" && i + 1 < argc) {
       opts.rationale = argv[++i];
     } else if (arg == "--op-id" && i + 1 < argc) {
@@ -6962,15 +7025,12 @@ int cmd_plan(int argc, char *argv[]) {
       continue;
     }
     if (!a.starts_with("--") || i + 1 >= args.size()) return usage();
-    uint64_t v = 0;
-    try {
-      std::size_t used = 0;
-      v = std::stoull(args[i + 1], &used);
-      if (used != args[i + 1].size() || args[i + 1].starts_with("-")) throw std::invalid_argument("x");
-    } catch (...) {
-      std::cerr << "Error: " << a << " takes a nonnegative integer, not " << args[i + 1] << "\n";
-      return 1;
-    }
+    // 32-bit fields stop at UINT32_MAX instead of wrapping; the rest are
+    // 64-bit and the plan saturates its own products.
+    const bool narrow = a == "--dim" || a == "--M" || a == "--workers";
+    const auto parsed = checked_whole(a, args[i + 1].c_str(), 0, narrow ? UINT32_MAX : UINT64_MAX);
+    if (!parsed) return 1;
+    const uint64_t v = *parsed;
     ++i;
     if (a == "--passages") in.passages = v;
     else if (a == "--dim") in.dim = static_cast<uint32_t>(v);
@@ -6989,9 +7049,9 @@ int cmd_plan(int argc, char *argv[]) {
       std::cerr << "Error: give --text-bytes or --bytes-per-passage, not both\n";
       return 1;
     }
-    in.text_bytes = *bytes_per_passage * in.passages;
+    in.text_bytes = saturating_mul(*bytes_per_passage, in.passages);
   } else if (!in.text_bytes) {
-    in.text_bytes = 600 * in.passages;  // the spec's planning default
+    in.text_bytes = saturating_mul(600, in.passages);  // the spec's planning default
   }
   const auto plan = sys::plan_capacity(in);
   if (!plan.error.empty()) {
@@ -7021,7 +7081,7 @@ int cmd_plan(int argc, char *argv[]) {
     w.key("M"); w.value(static_cast<uint64_t>(in.M));
     w.key("text_bytes"); w.value(in.text_bytes);
     w.key("metadata_bytes"); w.value(in.metadata_bytes);
-    w.key("arcs"); w.value(in.arcs ? in.arcs : 20 * in.passages);
+    w.key("arcs"); w.value(in.arcs ? in.arcs : saturating_mul(20, in.passages));
     w.key("workers"); w.value(static_cast<uint64_t>(in.workers));
     w.key("entity_capacity"); w.value(in.entity_capacity ? in.entity_capacity : apeiron::kDefaultEntityCapacity);
     w.end_object();
@@ -7050,6 +7110,8 @@ int cmd_plan(int argc, char *argv[]) {
     if (plan.smallest_mib) fits_json(w, plan.at_smallest); else w.null_value();
     w.key("limiting_at_smallest");
     if (plan.smallest_mib) w.value(plan.limiting_at_smallest); else w.null_value();
+    w.key("no_fit");
+    if (plan.smallest_mib) w.null_value(); else w.value(plan.no_fit);
     w.end_object();
     std::cout << w.str() << "\n";
   } else {
@@ -7070,10 +7132,11 @@ int cmd_plan(int argc, char *argv[]) {
                 << "); one ingest, before later appends, which repack\n";
       show(plan.at_smallest);
     } else {
-      std::cout << "No arena size fits: " << in.passages << " passages exceed the entity capacity\n";
+      std::cout << "No arena size fits: " << plan.no_fit << "\n";
     }
   }
-  if (in.size_mib && !plan.fits) return 4;
+  // 4: the arena does not fit at --size-mb, or at any size.
+  if ((in.size_mib && !plan.fits) || !plan.smallest_mib) return 4;
   return 0;
 }
 
@@ -7271,6 +7334,13 @@ int cmd_tag(int argc, char *argv[]) {
                         });
   }
   std::vector<std::string> tags(positional.begin() + 2, positional.end());
+  for (const auto &t : tags) {
+    // A mistyped option (`--json`) would replace the whole tag list.
+    if (t.starts_with("--")) {
+      std::cerr << "Error: unknown option " << t << " (a tag cannot start with --)\n";
+      return 1;
+    }
+  }
   return with_session(positional[0], false,
                      [&](apeiron::ArenaSession &s) {
                        return report(apeiron::systems::set_tags(s, *id, tags));
@@ -7932,18 +8002,22 @@ int main(int argc, char *argv[]) {  if (argc < 2) {
     return cmd_cite(argc, argv);
   }
   if (cmd == "info") {
-    if (argc < 3) {
-      std::cerr << "Error: missing <path> argument\n";
+    // Positionals past --config: `info --config F A` read "--config" as
+    // the path, and extra arguments were ignored.
+    const auto positional = curation::collect_positional(argc, argv);
+    if (positional.size() != 1) {
+      std::cerr << "Error: usage: aprn info <path>\n";
       return 1;
     }
-    return cmd_info(argv[2]);
+    return cmd_info(positional[0]);
   }
   if (cmd == "resize") {
-    if (argc < 4) {
+    const auto positional = curation::collect_positional(argc, argv);
+    if (positional.size() != 2) {
       std::cerr << "Error: usage: aprn resize <path> <size-mib>\n";
       return 1;
     }
-    return cmd_resize(argv[2], argv[3]);
+    return cmd_resize(positional[0], positional[1]);
   }
   if (cmd == "index") {
     return cmd_index(argc, argv);
@@ -7961,13 +8035,16 @@ int main(int argc, char *argv[]) {  if (argc < 2) {
       if (arg == "--config") {
         ++i; // Handled globally above
       } else if ((arg == "-k" || arg == "--k") && i + 1 < argc) {
-        k = std::atoi(argv[++i]);
+        const auto v = checked_whole(arg, argv[++i], 1, kMaxCliK);
+        if (!v) return 1;
+        k = static_cast<int>(*v);
       } else if (arg == "--json") {
         json_out = true;
       } else if (arg == "--exact") {
         exact = true;
       } else if (!arg.empty() && arg[0] == '-') {
-        std::cerr << "Warning: ignoring unknown option: " << arg << "\n";
+        std::cerr << "Error: unknown option: " << arg << "\n";
+      return 1;  // spec T17: unknown options are refused, not ignored
       } else {
         positional.push_back(arg);
       }
