@@ -20,9 +20,8 @@ fn insert_without_vectors_fails() {
     assert_eq!(hnsw.node_count(), 0);
 
     let err = hnsw.insert(0).unwrap_err();
-    // The C side returns UINT32_MAX without setting aprn_last_error on
-    // this path, so the message is a placeholder.
-    assert!(matches!(err, Error::LastApi(_)), "got {err:?}");
+    // The C side names the reason (it used to say "the index is full").
+    assert_eq!(err, Error::LastApi("entity 0 has no vector".into()));
 }
 
 #[test]

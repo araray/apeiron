@@ -762,3 +762,23 @@ TEST(CApiHostile, PipelinesTakeAUsableDimensionAndIngestErrorsComeBackAsStatuses
     EXPECT_NE(last_error().find("arena's embedding dimension 16"), std::string::npos) << last_error();
     aprn_arena_destroy(arena);
 }
+
+// Wave 197: every refused insert said "the index is full"; it names the
+// reason, and an id past the capacity is refused before any read.
+TEST(CApiHostile, ARefusedInsertNamesItsReason) {
+    IngestedArena f;
+    ASSERT_NE(f.arena, nullptr);
+    auto* idx = aprn_hnsw_create(f.arena, 16, 0, 0, 0);
+    ASSERT_NE(idx, nullptr);
+    const uint32_t before = aprn_hnsw_node_count(idx);
+    const uint64_t cap = aprn_arena_entity_capacity(f.arena);
+    for (const uint64_t id : {cap, cap + 1, UINT64_MAX}) {
+        EXPECT_EQ(aprn_hnsw_insert(idx, id), UINT32_MAX) << id;
+        EXPECT_EQ(last_error(), "entity " + std::to_string(id) + " is past the arena's capacity of " +
+                                    std::to_string(cap));
+    }
+    EXPECT_EQ(aprn_hnsw_insert(idx, cap - 1), UINT32_MAX);
+    EXPECT_EQ(last_error(), "entity " + std::to_string(cap - 1) + " has no vector");
+    EXPECT_EQ(aprn_hnsw_node_count(idx), before);
+    aprn_hnsw_destroy(idx);
+}
