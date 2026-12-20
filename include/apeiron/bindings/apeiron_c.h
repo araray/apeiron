@@ -183,8 +183,10 @@ aprn_hnsw_t* aprn_hnsw_create(aprn_arena_t* arena,
                               uint16_t ef_srch);
 
 /// Insert an entity into the HNSW index.
-/// @returns The internal node ID, or UINT32_MAX on failure (the index is
-///          full, or the arena is open read-only).
+/// @returns The internal node ID, or UINT32_MAX on failure, with
+///          aprn_last_error naming the reason: the id is at or past the
+///          arena's entity capacity, the entity has no vector, the index is
+///          full, or the arena is open read-only.
 uint32_t aprn_hnsw_insert(aprn_hnsw_t* idx, uint64_t entity_id);
 
 /// Search result entry.

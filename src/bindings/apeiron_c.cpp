@@ -316,9 +316,19 @@ uint32_t aprn_hnsw_insert(aprn_hnsw_t* idx, uint64_t entity_id) {
     clear_error();
     if (!idx || !idx->index) return UINT32_MAX;
     try {
+        if (idx->arena && entity_id >= idx->arena->superblock().entity_capacity) {
+            set_error("entity " + std::to_string(entity_id) + " is past the arena's capacity of " +
+                      std::to_string(idx->arena->superblock().entity_capacity));
+            return UINT32_MAX;
+        }
         // Refused on a read-only arena (it faulted on the write).
         auto result = idx->index->insert(static_cast<apeiron::EntityId>(entity_id));
-        if (!result) set_error("the index is full");
+        if (!result) {
+            // Every failure was reported as a full index, a missing vector too.
+            const bool no_vector = idx->index->node_count() < idx->index->max_nodes() && idx->get_vec &&
+                                   idx->get_vec(static_cast<apeiron::EntityId>(entity_id)) == nullptr;
+            set_error(no_vector ? "entity " + std::to_string(entity_id) + " has no vector" : std::string("the index is full"));
+        }
         return result.value_or(UINT32_MAX);
     } catch (const std::exception& e) {
         set_error(e.what());
