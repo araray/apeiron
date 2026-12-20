@@ -405,3 +405,20 @@ TEST(GraphRelations, AssignmentKeepsSuppressedRelations) {
     EXPECT_EQ(moved.num_suppressed(), 2u);
     EXPECT_EQ(g.num_suppressed(), 0u);  // NOLINT(bugprone-use-after-move)
 }
+
+// Spec T17 (wave 196): a graph holds at most Graph::kMaxNodes nodes, and
+// set_entity_map maps only nodes that exist (node + 1 wrapped to 0 for
+// 2^32 - 1, and the write landed past the map).
+TEST(Graph, NodeCountsPastTheCeilingAreRefused) {
+    EXPECT_THROW(apeiron::core::Graph(apeiron::core::Graph::kMaxNodes + 1), std::length_error);
+    EXPECT_THROW(apeiron::core::Graph(UINT32_MAX), std::length_error);
+    apeiron::core::Graph g(4);
+    EXPECT_THROW(g.ensure_nodes(apeiron::core::Graph::kMaxNodes + 1), std::length_error);
+    EXPECT_EQ(g.num_nodes(), 4u);
+    g.ensure_nodes(6);
+    EXPECT_EQ(g.add_node(), 6u);
+    EXPECT_THROW(g.set_entity_map(UINT32_MAX, 1), std::out_of_range);
+    EXPECT_THROW(g.set_entity_map(7, 1), std::out_of_range);
+    g.set_entity_map(6, 42);
+    EXPECT_EQ(g.node_entity(6), 42u);
+}

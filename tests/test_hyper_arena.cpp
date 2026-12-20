@@ -11,6 +11,8 @@
 
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <vector>
 #include <limits>
 #include <span>
 #include <string>
@@ -305,4 +307,200 @@ TEST(HyperArena, RefusesSizesWhoseArithmeticWouldWrap) {
     EXPECT_EQ(std::filesystem::file_size(tmp.path()), before);
     ok.resize(16ULL * 1024 * 1024);
     EXPECT_EQ(std::filesystem::file_size(tmp.path()), 16ULL * 1024 * 1024);
+}
+
+// ---- Hostile opens and calls (spec T17, wave 196) -------------------------
+
+namespace {
+ArenaOptions small_opts(const std::filesystem::path& p) {
+    return ArenaOptions{.path = p, .size_mb = 4, .entity_capacity = 64};
+}
+std::string file_text(const std::filesystem::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), {}};
+}
+}  // namespace
+
+TEST(HyperArena, AFileThatIsNotAnArenaIsRefusedAndLeftAsItIs) {
+    // With create_if_missing (the default), any file without the magic was
+    // formatted: HyperArena("notes.txt") extended the notes to the arena's
+    // size and laid a superblock over them.
+    TempFile notes(".txt");
+    { std::ofstream(notes.path(), std::ios::binary) << "my notes"; }
+    try {
+        HyperArena a(small_opts(notes.path()));
+        FAIL() << "a text file was opened as an arena";
+    } catch (const std::runtime_error& e) {
+        EXPECT_NE(std::string(e.what()).find("is not an Apeiron arena"), std::string::npos) << e.what();
+    }
+    EXPECT_EQ(file_text(notes.path()), "my notes");
+    EXPECT_EQ(std::filesystem::file_size(notes.path()), 8u);
+
+    // A whole page of other bytes, read-only: the same refusal, no fault.
+    { std::ofstream(notes.path(), std::ios::binary) << std::string(8192, 'x'); }
+    auto ro = small_opts(notes.path());
+    ro.read_only = true;
+    EXPECT_THROW(HyperArena{ro}, std::runtime_error);
+    EXPECT_EQ(std::filesystem::file_size(notes.path()), 8192u);
+
+    // A directory.
+    EXPECT_THROW(HyperArena{small_opts(std::filesystem::temp_directory_path())}, std::runtime_error);
+}
+
+TEST(HyperArena, AnEmptyFileIsCreatedOnlyByAWritableOpen) {
+    TempFile f;
+    { std::ofstream(f.path(), std::ios::binary); }
+    auto ro = small_opts(f.path());
+    ro.read_only = true;
+    EXPECT_ANY_THROW(HyperArena{ro});
+    EXPECT_EQ(std::filesystem::file_size(f.path()), 0u);
+    HyperArena a(small_opts(f.path()));  // mktemp, then create: still fine
+    EXPECT_EQ(a.superblock().entity_capacity, 64u);
+}
+
+TEST(HyperArena, APrimaryWithoutItsMagicStillRecoversFromTheBackup) {
+    TempFile f;
+    {
+        HyperArena a(small_opts(f.path()));
+        ASSERT_TRUE(a.entities().allocate().has_value());
+        a.flush();
+    }
+    const uint32_t zero = 0;
+    {
+        std::fstream io(f.path(), std::ios::binary | std::ios::in | std::ios::out);
+        io.write(reinterpret_cast<const char*>(&zero), sizeof zero);  // the primary's magic
+    }
+    HyperArena a(small_opts(f.path()));  // not refused as a foreign file
+    EXPECT_EQ(a.superblock().magic, kArenaMagic);
+    EXPECT_EQ(a.entities().count(), 1u);
+}
+
+TEST(HyperArena, CreationRefusesCapacityZeroAndAPathWithANul) {
+    TempFile f;
+    auto opts = small_opts(f.path());
+    opts.entity_capacity = 0;
+    EXPECT_THROW(HyperArena{opts}, std::invalid_argument);
+    EXPECT_FALSE(std::filesystem::exists(f.path()));  // checked before the open creates it
+
+    // "a\0b" opened "a", another file.
+    const std::string with_nul = f.string() + std::string(1, '\0') + "b";
+    EXPECT_THROW(HyperArena{small_opts(std::filesystem::path(with_nul))}, std::invalid_argument);
+    EXPECT_FALSE(std::filesystem::exists(f.path()));
+}
+
+TEST(HyperArena, ReadOnlyArenasRefuseEveryWriteInsteadOfFaulting) {
+    TempFile f;
+    {
+        HyperArena a(small_opts(f.path()));
+        ASSERT_TRUE(a.entities().allocate().has_value());
+        ASSERT_TRUE(a.components().register_component("Pos", 8, 4).has_value());
+        a.flush();
+    }
+    auto ro = small_opts(f.path());
+    ro.read_only = true;
+    HyperArena a(ro);
+    EXPECT_THROW((void)a.blob_append(std::string_view("xx")), std::runtime_error);
+    EXPECT_THROW((void)a.entities().allocate(), std::runtime_error);
+    EXPECT_THROW((void)a.entities().destroy(0), std::runtime_error);
+    EXPECT_THROW((void)a.components().register_component("New", 8, 4), std::runtime_error);
+    // What needs no write still answers.
+    EXPECT_FALSE(a.blob_append(std::string_view{}).has_value());
+    EXPECT_FALSE(a.entities().destroy(64));  // past the capacity: nothing to destroy
+    EXPECT_EQ(a.components().register_component("Pos", 8, 4), a.components().find("Pos"));
+    EXPECT_TRUE(a.entities().is_alive(0));
+}
+
+TEST(HyperArena, RegistrationRefusesOddAlignmentsAndArraysPastTheDenseRegion) {
+    TempFile f;
+    HyperArena a(small_opts(f.path()));
+    auto& reg = a.components();
+    EXPECT_FALSE(reg.register_component("Odd", 4, 3).has_value());
+    EXPECT_FALSE(reg.register_component("Zero", 4, 0).has_value());
+    EXPECT_FALSE(reg.register_component("Huge", UINT32_MAX, 8).has_value());
+    EXPECT_TRUE(reg.register_component("Fine", 4, 4).has_value());
+}
+
+TEST(HyperArena, VectorOffsetsRefuseIdsPastTheCapacityAndWrappingOffsets) {
+    TempFile f;
+    HyperArena a(small_opts(f.path()));
+    const auto base = a.superblock().vector_base_offset;
+    ASSERT_TRUE(a.vector_offset(3, 8).has_value());
+    EXPECT_EQ(*a.vector_offset(3, 8), base + 3 * 8 * sizeof(float));
+    EXPECT_TRUE(a.vector_offset(63, 8).has_value());
+    EXPECT_FALSE(a.vector_offset(64, 8).has_value());          // the capacity
+    EXPECT_FALSE(a.vector_offset(uint64_t{1} << 59, 8).has_value());  // wrapped to vector 0
+    EXPECT_FALSE(a.vector_offset(UINT64_MAX, 8).has_value());
+    EXPECT_EQ(a.vector_of(0, 0), nullptr);
+    EXPECT_EQ(a.vector_of(0, HyperArena::kMaxVectorDim + 1), nullptr);
+    EXPECT_EQ(a.vector_of(64, 8), nullptr);
+    EXPECT_EQ(a.vector_of(0, 8), nullptr);  // nothing written to the heap yet
+    std::vector<float> v(8, 0.5f);
+    ASSERT_TRUE(a.blob_append(std::as_bytes(std::span(v))).has_value());
+    ASSERT_NE(a.vector_of(0, 8), nullptr);
+    EXPECT_EQ(a.vector_of(0, 8)[7], 0.5f);
+    EXPECT_EQ(a.vector_of(1, 8), nullptr);  // past the used heap
+
+    EXPECT_NE(a.vector_dim_problem(0), "");
+    EXPECT_NE(a.vector_dim_problem(HyperArena::kMaxVectorDim + 1), "");
+    EXPECT_EQ(a.vector_dim_problem(HyperArena::kMaxVectorDim), "");  // no dimension recorded
+    a.superblock().embedding_dim = 8;
+    EXPECT_EQ(a.vector_dim_problem(8), "");
+    EXPECT_NE(a.vector_dim_problem(16).find("is not the arena's embedding dimension 8"), std::string::npos);
+}
+
+TEST(HyperArena, AnExistingArenaKeepsItsOwnSizeWhateverSizeMbSays) {
+    // Python's HyperArena(path) passes 256: an 8 MiB arena grew to 256 MiB,
+    // and size_mb=1 mapped a window short of the backup superblock.
+    TempFile f;
+    {
+        HyperArena a(small_opts(f.path()));
+        ASSERT_TRUE(a.entities().allocate().has_value());
+        a.flush();
+    }
+    const auto size = std::filesystem::file_size(f.path());
+    for (const std::size_t mb : {std::size_t{256}, std::size_t{1}, std::size_t{0}}) {
+        auto o = small_opts(f.path());
+        o.size_mb = mb;
+        HyperArena a(o);
+        EXPECT_EQ(a.mapped_size(), size) << mb;
+        EXPECT_EQ(a.entities().count(), 1u) << mb;
+    }
+    EXPECT_EQ(std::filesystem::file_size(f.path()), size);
+}
+
+TEST(HyperArena, OnlyAMissingOrEmptyFileIsEverLaidDown) {
+    // A page of other bytes, writable: refused and kept (not formatted).
+    TempFile f;
+    { std::ofstream(f.path(), std::ios::binary) << std::string(8192, 'x'); }
+    try {
+        HyperArena a(small_opts(f.path()));
+        FAIL() << "a page of other bytes was opened as an arena";
+    } catch (const std::runtime_error& e) {
+        // Refused before mapping, by the magic check.
+        EXPECT_NE(std::string(e.what()).find("is not an Apeiron arena"), std::string::npos) << e.what();
+    }
+    EXPECT_EQ(file_text(f.path()), std::string(8192, 'x'));
+
+    // The magic alone on the last page passes the first check, but the
+    // superblock cannot be recovered: refused writable (it was formatted)
+    // and read-only (it was written into).
+    std::string bytes(8192, 'x');
+    std::memcpy(bytes.data() + 4096, &kArenaMagic, sizeof kArenaMagic);
+    { std::ofstream(f.path(), std::ios::binary) << bytes; }
+    EXPECT_THROW(HyperArena{small_opts(f.path())}, std::runtime_error);
+    auto ro = small_opts(f.path());
+    ro.read_only = true;
+    EXPECT_THROW(HyperArena{ro}, std::runtime_error);
+    EXPECT_EQ(file_text(f.path()), bytes);
+}
+
+TEST(HyperArena, VectorReadsRefuseDimensionsWhoseByteCountWraps) {
+    TempFile f;
+    HyperArena a(small_opts(f.path()));
+    std::vector<float> v(8, 0.5f);
+    ASSERT_TRUE(a.blob_append(std::as_bytes(std::span(v))).has_value());
+    ASSERT_NE(a.vector_of(0, 2), nullptr);
+    // dim * 4 wraps in 32 bits: 2^30 + 2 floats read as 8 bytes.
+    EXPECT_EQ(a.vector_of(0, (uint32_t{1} << 30) + 2), nullptr);
+    EXPECT_EQ(a.vector_of(0, 0), nullptr);
 }
