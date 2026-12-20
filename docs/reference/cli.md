@@ -121,7 +121,7 @@ A mapping file is honored exactly: the named columns are used and nothing else. 
 aprn info PATH
 ```
 
-Check the file version, entity and component counts, allocated region sizes, blob usage, vector base and dimension. For an index, inspect node occupancy, highest layer, `M`, `M0`, search widths and metric. `HNSW index: none` is normal immediately after `init`. The file version is distinct from the executable version.
+Check the file version, entity and component counts, allocated region sizes, blob usage, vector base and dimension. For an index, inspect node occupancy, highest layer, `M`, `M0`, search widths and metric. `HNSW index: none` is normal immediately after `init`. The file version is distinct from the executable version. `--config FILE` may come before or after the path; any other extra argument is refused (exit 1).
 
 Two further sections summarize the persisted layout. `Component registry` lists every registered component column by name, element size and element count (`empty` when nothing is registered). `Edge store` reports the persisted [edge store](../design/storage.md#edge-store) record count and its byte usage, or `none` for arenas written before the store existed.
 
@@ -526,7 +526,7 @@ Reuses an executor until exit. Above 4,000 visible nodes the map shows groups wi
 aprn render [PATH] [-w N | --width N] [-h N | --height N] [--no-color] [--legend] [--describe]
 ```
 
-Supply the path positionally. Width and height are **dot** counts, default 160 × 80. Use multiples of 2 and 4 respectively. ANSI colors are on by default. This command opens a session with default settings, It skips `--config`. The graph comes from the arena's persisted [edge store](../design/storage.md#edge-store); only an arena without one falls back to an HNSW rebuild with the default `graph_k = 10`.
+Supply the path positionally. Width and height are **dot** counts from 1 to 4096, default 160 × 80. Use multiples of 2 and 4 respectively. An unknown option, a second path or `-w` without a value is refused (exit 1). ANSI colors are on by default. This command opens a session with default settings, It skips `--config`. The graph comes from the arena's persisted [edge store](../design/storage.md#edge-store); only an arena without one falls back to an HNSW rebuild with the default `graph_k = 10`.
 
 Edge types read without color: an HNSW proximity edge or a Physarum route is a solid line, a declared relation (`Original`, `Manual`) is drawn as paired marks, and a proposed link (`Hallucinated`) as dots. `--legend` prints these meanings under the canvas. Canvas distance comes from a force layout and is not a measured distance.
 
@@ -543,7 +543,7 @@ Edge types read without color: an HNSW proximity edge or a Physarum route is a s
 aprn resize PATH SIZE_MIB
 ```
 
-Grows or shrinks an existing arena to a whole number of MiB. Only the blob heap and the backup superblock page move; entity capacity, the bitmask, registry, dense columns and the graph region keep their offsets, so every persisted pointer stays valid. Shrinking is refused when it would clip used blob data, the backup page or any fixed region. Because fixed regions scale with the entity capacity fixed at creation, a dense arena cannot shrink as far as a sparse one. The backup page relocates to the new file tail through the copy-on-write protocol, so a crash mid-resize still leaves a consistent, openable arena. See [storage](../design/storage.md#superblock) for that protocol. Objects holding raw pointers into the arena must be re-created after a resize; the CLI opens a fresh session per command and is unaffected.
+Grows or shrinks an existing arena to a whole number of MiB, from 1 to 67108864 (2^26, the largest arena; a larger size is refused before the file changes). Only the blob heap and the backup superblock page move; entity capacity, the bitmask, registry, dense columns and the graph region keep their offsets, so every persisted pointer stays valid. Shrinking is refused when it would clip used blob data, the backup page or any fixed region. Because fixed regions scale with the entity capacity fixed at creation, a dense arena cannot shrink as far as a sparse one. The backup page relocates to the new file tail through the copy-on-write protocol, so a crash mid-resize still leaves a consistent, openable arena. See [storage](../design/storage.md#superblock) for that protocol. Objects holding raw pointers into the arena must be re-created after a resize; the CLI opens a fresh session per command and is unaffected.
 
 ## verify
 
@@ -761,7 +761,7 @@ It prints the spec's planning table, in decimal MB:
 - visitation arrays, 4NW;
 - the text, T.
 
-Then it checks the v1 arena regions with the arena's own layout: the entity bitmask (rows, not room), the dense component arrays, the HNSW node entries and upper pool, the edge-store reservation, and the blob heap. The blob heap holds the vectors, the text, the 16-byte offset rows and the metadata, one page short of the backup superblock. For a given size it reports the limiting region, and it finds the smallest viable size in MiB. When `--size-mb` does not fit, the exit code is 4.
+Then it checks the v1 arena regions with the arena's own layout: the entity bitmask (rows, not room), the dense component arrays, the HNSW node entries and upper pool, the edge-store reservation, and the blob heap. The blob heap holds the vectors, the text, the 16-byte offset rows and the metadata, one page short of the backup superblock. For a given size it reports the limiting region, and it finds the smallest viable size in MiB, up to the 67108864 MiB arena ceiling. When `--size-mb` does not fit, or no size up to the ceiling fits, the exit code is 4; the text output then says why (`No arena size fits: ...`), and `--json` gives the reason in `no_fit` (null when a size fits). More passages than the entity capacity has rows fit no size. Sizes, counts and products saturate at 2^64 − 1 instead of wrapping. `--size-mb` above the ceiling, `--entity-capacity` above 2^40 and `--M` outside 2 to 127 are refused (exit 1).
 
 The plan covers one ingest. A later append repacks vectors and texts into the heap, so leave headroom. The entity capacity advertised by the bitmask cannot promise vector room.
 
@@ -794,7 +794,7 @@ aprn exposure notes.aprn forget --task t-7
 aprn tag PATH ID [TAG...]
 ```
 
-With tags, replaces the entity's whole tag list. Without tags, prints one tag per line, or `(no tags)`. See the [provenance log](../guides/operations.md#curation-and-the-provenance-log).
+With tags, replaces the entity's whole tag list. A tag cannot start with `--`: such an argument is taken as a mistyped option and refused, and the list is unchanged. Without tags, prints one tag per line, or `(no tags)`. See the [provenance log](../guides/operations.md#curation-and-the-provenance-log).
 
 ## note
 
@@ -993,7 +993,28 @@ The viewer reads the `[viz]` section of the file given with `--config`, else `./
 
 ## Exit status and the demo graph
 
-The normal success status is 0. Missing arguments, many I/O failures and failed CQL results return 1. Some options are silently ignored. Check the printed provider, dimensions and counts.
+The normal success status is 0. Missing arguments, many I/O failures and failed CQL results return 1. Check the printed provider, dimensions and counts.
+
+A numeric option reads its whole argument, or the command stops before it opens anything. A whole number is decimal digits only: no sign, space, fraction, exponent or suffix. A real number is a decimal or exponent form, finite. Each must also lie in the option's range. The message names the option, the range and the text given, for example `Error: --dim takes a whole number from 1 to 1048576 (got '-1')`. Before this check, `-k 5x` read as 5, `--threads abc` as 0, and `render -w -1` wrapped to 4294967295 and crashed. The status is the command's own for a bad argument: 2 for `graph`, 1 for the others. An unknown option is refused the same way; a few commands used to warn and go on.
+
+| Option | Range |
+| --- | --- |
+| `-k` (`query`, `recall`, `graph-quality`), `--neighbors`, `--graph-k` (`graph-quality`) | 1 to 65535 (`--graph-k` from 0) |
+| `--ef` (`recall`, comma-separated), `--repair` | 1 to 65535 |
+| `--samples`, `--top`, `--compare-max`, `--retain` | 0 to 4294967295 |
+| `--seed` | any 64-bit value |
+| `--target`, `--repair-below` | above 0, up to 1 |
+| `--repair-sample` | 1 to 1000000 |
+| `ingest --dim` | 1 to 1048576 |
+| `ingest --chunk-size`, `--threads` | 1 to 2147483647 |
+| `ingest --chunk-overlap`, `--graph-k` | 0 to 2147483647 |
+| `render -w`, `-h` | 1 to 4096 |
+| `resize` SIZE_MIB | 1 to 67108864 |
+| `link --weight` | above 0, up to the largest float (3.40282347e+38) |
+| `plan --dim`, `--M`, `--workers` | 0 to 4294967295 on the command line; the plan then asks for `dim` and `workers` of at least 1 and `M` from 2 to 127 |
+| `plan`, other counts | any 64-bit value; `--size-mb` 1 to 67108864 and `--entity-capacity` at most 2^40 in the plan |
+
+The `ingest` ranges are those of the matching configuration keys ([configuration](configuration.md#value-types-and-ranges)).
 
 | Input | `cql` | `tui` | `render` | `shell` |
 | --- | --- | --- | --- | --- |
