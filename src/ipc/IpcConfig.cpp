@@ -4,6 +4,7 @@
 // ============================================================================
 
 #include "apeiron/ipc/IpcConfig.hpp"
+#include "apeiron/ConfigKeys.hpp"
 
 #include <confy/Config.hpp>
 
@@ -117,7 +118,8 @@ IpcConfig IpcConfig::load(const std::string& config_path)
         }
     }
 
-    const confy::Config cfg = confy::Config::load(opts);
+    confy::Config cfg = confy::Config::load(opts);
+    apeiron::apply_registry_environment(cfg);  // every APRN_IPC_ key, whatever the file holds
     IpcConfig ipc;
     ipc.enabled = conf_bool(cfg, "ipc.enabled", ipc.enabled);
     ipc.socket_path = conf_string(cfg, "ipc.socket_path", ipc.socket_path);

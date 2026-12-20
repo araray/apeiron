@@ -290,8 +290,14 @@ Summary run(ArenaSession& session, const std::vector<Task>& tasks, const Options
         for (const auto& r : runs) {
             const bool ranked = r.arm != "G" && r.arm != "H";
             Json m;
-            const auto nd = ranked ? ndcg_at(r.shown, t.relevant, o.k) : std::nullopt;
-            const auto rr = ranked ? reciprocal_rank(r.shown, t.relevant) : std::nullopt;
+            // Assigned, not built by a conditional: GCC's -Wmaybe-uninitialized
+            // misreads an optional<double> made by ?: once it is inlined.
+            std::optional<double> nd;
+            std::optional<double> rr;
+            if (ranked) {
+                nd = ndcg_at(r.shown, t.relevant, o.k);
+                rr = reciprocal_rank(r.shown, t.relevant);
+            }
             const Evidence ev = evidence_of(t, r.shown);
             m["ndcg_at_k"] = opt(nd);
             m["mrr"] = opt(rr);

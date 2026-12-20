@@ -68,6 +68,16 @@ bool superblock_usable(const Superblock &sb) noexcept {
 } // anonymous namespace
 
 HyperArena::HyperArena(const ArenaOptions &opts) {
+  // Refuse sizes whose byte arithmetic below would wrap: a wrapped
+  // capacity made the bitmask look tiny and the run spin on a huge range.
+  if (opts.size_mb > kMaxArenaSizeMiB) {
+    throw std::invalid_argument("Arena size too large: " + std::to_string(opts.size_mb) +
+                                " MiB (at most " + std::to_string(kMaxArenaSizeMiB) + ")");
+  }
+  if (opts.entity_capacity > kMaxEntityCapacity) {
+    throw std::invalid_argument("Entity capacity too large: " + std::to_string(opts.entity_capacity) +
+                                " (at most " + std::to_string(kMaxEntityCapacity) + ")");
+  }
   // Compute total file size in bytes
   std::size_t total_size = opts.size_mb * 1024ULL * 1024ULL;
 

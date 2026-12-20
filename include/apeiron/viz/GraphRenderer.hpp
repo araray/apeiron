@@ -254,6 +254,14 @@ public:
     // both route through them so the drawn and pickable geometry can
     // never disagree.
 
+    /// Whether a dash pattern can be drawn as dashes: a positive dash and a
+    /// stride (dash + gap) of at least one pixel. Anything else (zero,
+    /// negative, NaN, or a stride too small to advance a float position)
+    /// draws the edge solid instead of looping without end.
+    [[nodiscard]] static bool dash_pattern_usable(float dash, float gap) noexcept {
+        return dash > 0.0f && dash + gap >= 1.0f;
+    }
+
     /// The node's radius in world units: base + log2(1+degree)*scale
     /// (§4.1.1) — shared by the LOD math, render and pick.
     [[nodiscard]] static float node_radius(

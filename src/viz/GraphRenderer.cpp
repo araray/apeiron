@@ -253,9 +253,15 @@ void add_dashed_line(ImDrawList* dl, const ImVec2& a, const ImVec2& b,
         dl->AddLine(a, b, color, thickness);
         return;
     }
+    const float stride = dash + gap;
+    // A stride under a pixel (or zero, negative, NaN) would never finish the
+    // loop below, or draw millions of segments per edge: draw it solid.
+    if (!GraphRenderer::dash_pattern_usable(dash, gap)) {
+        dl->AddLine(a, b, color, thickness);
+        return;
+    }
     const float ux = dx / len;
     const float uy = dy / len;
-    const float stride = dash + gap;
     for (float t = 0.0f; t < len; t += stride) {
         const float seg_end = std::min(t + dash, len);
         dl->AddLine(ImVec2(a.x + ux * t, a.y + uy * t),

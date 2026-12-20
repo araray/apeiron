@@ -206,7 +206,10 @@ std::string conf_string(const confy::Config& cfg, const char* path,
     return v && v->is_string() ? v->get<std::string>() : fallback;
 }
 
-VizConfig load_viz_config(const std::string& config_path_arg) {
+/// The [viz] settings. `env_problem` receives the value check of the merged
+/// configuration (file values were checked before): a non-empty message
+/// names APRN_ overrides no key can use, and the viewer stops on it.
+VizConfig load_viz_config(const std::string& config_path_arg, std::string* env_problem = nullptr) {
     confy::LoadOptions opts;
     // Defaults mirror the seed behavior (see VizConfig); they also enable
     // APRN_VIZ_* env overrides when no file exists (§7.2).
@@ -252,7 +255,9 @@ VizConfig load_viz_config(const std::string& config_path_arg) {
         }
     }
 
-    const confy::Config cfg = confy::Config::load(opts);
+    confy::Config cfg = confy::Config::load(opts);
+    apeiron::apply_registry_environment(cfg);  // every APRN_VIZ_ key, whatever the file holds
+    if (env_problem) *env_problem = apeiron::check_config_environment(cfg.data());
     VizConfig v;
     v.backend = conf_string(cfg, "viz.backend", v.backend);
     v.window_width = conf_int(cfg, "viz.window_width", v.window_width);
@@ -1589,8 +1594,9 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    // T17: unknown keys in the config file stop the viewer before a window
-    // opens, as they stop aprn (one registry, apeiron/ConfigKeys.hpp).
+    // T17: unknown keys and unusable values in the config file stop the
+    // viewer before a window opens, as they stop aprn (one registry,
+    // apeiron/ConfigKeys.hpp).
     if (const std::string resolved = find_config_path(config_path_arg);
         !resolved.empty() && std::filesystem::exists(resolved)) {
         if (const auto problem = apeiron::check_config_file(resolved); !problem.empty()) {
@@ -1598,7 +1604,12 @@ int main(int argc, char* argv[]) {
             return 1;
         }
     }
-    VizConfig cfg = load_viz_config(config_path_arg);
+    std::string env_problem;
+    VizConfig cfg = load_viz_config(config_path_arg, &env_problem);
+    if (!env_problem.empty()) {
+        std::fprintf(stderr, "aprn-viz: %s\n", env_problem.c_str());
+        return 1;
+    }
     if (cli_reduce_motion) cfg.reduce_motion = true;
 
     AppState app;

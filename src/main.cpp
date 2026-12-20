@@ -162,6 +162,7 @@ confy::Config load_config(const std::string& config_path = {}) {
   cfg_opts.load_dotenv_file = false;
 
   confy::Config cfg = confy::Config::load(cfg_opts);
+  apeiron::apply_registry_environment(cfg);  // every APRN_ key, whatever the file holds
   arm_metrics_sink(cfg);
   return cfg;
 }
@@ -7887,6 +7888,19 @@ int main(int argc, char *argv[]) {  if (argc < 2) {
         std::cerr << problem << "\n";
         return 1;
       }
+    }
+    // The file's values passed; the merged configuration adds the APRN_
+    // environment overrides, whose values are checked the same way.
+    try {
+      if (const auto problem = apeiron::check_config_environment(
+              load_config(global_config_path).data());
+          !problem.empty()) {
+        std::cerr << problem << "\n";
+        return 1;
+      }
+    } catch (const std::exception &e) {
+      std::cerr << "Error: cannot load the configuration: " << e.what() << "\n";
+      return 1;
     }
   }
 

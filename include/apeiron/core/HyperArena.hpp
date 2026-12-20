@@ -38,6 +38,13 @@
 namespace apeiron::core {
 
 /// Configuration for creating/opening an arena.
+/// Largest arena a new file may ask for (64 TiB): size_mb * 2^20 then stays
+/// far from the top of size_t.
+inline constexpr std::size_t kMaxArenaSizeMiB = std::size_t{1} << 26;
+/// Largest entity capacity a new file may ask for: the bitmask, (n + 7) / 8
+/// bytes, and the typed arrays' n * element_size stay within size_t.
+inline constexpr uint64_t kMaxEntityCapacity = uint64_t{1} << 40;
+
 struct ArenaOptions {
     std::filesystem::path path;                          ///< File path
     std::size_t           size_mb = 256;                 ///< Total file size in MiB
@@ -53,6 +60,8 @@ public:
     /// Open or create an arena file.
     /// @throws std::system_error on mmap failure.
     /// @throws std::runtime_error if existing file has invalid superblock.
+    /// @throws std::invalid_argument if size_mb exceeds kMaxArenaSizeMiB or
+    ///         entity_capacity exceeds kMaxEntityCapacity.
     explicit HyperArena(const ArenaOptions& opts);
 
     /// Non-copyable, movable.
