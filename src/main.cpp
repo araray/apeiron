@@ -6317,9 +6317,10 @@ int cmd_shell(int argc, char *argv[], const std::string &config_path) {
               << demo_graph.num_nodes() << " nodes)\n";
   }
 
-  apeiron::core::Graph &graph =
+  // Used by :tui, which a TUI-off build leaves out.
+  [[maybe_unused]] apeiron::core::Graph &graph =
       session_opt ? session_opt->graph() : demo_graph;
-  std::vector<uint32_t> &communities =
+  [[maybe_unused]] std::vector<uint32_t> &communities =
       session_opt ? session_opt->communities() : demo_communities;
 
   // ONE executor for the whole session — the state-persistence point.

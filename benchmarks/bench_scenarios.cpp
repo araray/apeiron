@@ -579,22 +579,25 @@ std::vector<ScenarioReport> run_render(const RenderParams& p) {
 
 namespace {
 
+// The frame scenario that uses these needs the TUI; a TUI-off build keeps
+// them unused.
+
 /// Percentile by nearest rank over a copy.
-double percentile_ms(std::vector<double> v, double q) {
+[[maybe_unused]] double percentile_ms(std::vector<double> v, double q) {
     if (v.empty()) return 0.0;
     std::sort(v.begin(), v.end());
     const auto rank = static_cast<std::size_t>(std::ceil(q * static_cast<double>(v.size())));
     return v[std::min(v.size(), std::max<std::size_t>(rank, 1)) - 1];
 }
 
-double mean_ms(const std::vector<double>& v) {
+[[maybe_unused]] double mean_ms(const std::vector<double>& v) {
     if (v.empty()) return 0.0;
     double s = 0.0;
     for (const double x : v) s += x;
     return s / static_cast<double>(v.size());
 }
 
-std::string plain_ms(double ms) {
+[[maybe_unused]] std::string plain_ms(double ms) {
     char buf[32];
     std::snprintf(buf, sizeof(buf), "%.2f", ms);
     return buf;

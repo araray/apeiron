@@ -348,8 +348,9 @@ TEST(ArenaDamage, SeededByteDamageInEveryRegionNeverEndsTheProcessAbnormally) {
         const pid_t child = fork();
         ASSERT_GE(child, 0);
         if (child == 0) {
-            std::freopen("/dev/null", "w", stderr);
-            std::freopen("/dev/null", "w", stdout);
+            // Quiet the child; if /dev/null cannot be opened it stays noisy.
+            if (std::freopen("/dev/null", "w", stderr) == nullptr) {}
+            if (std::freopen("/dev/null", "w", stdout) == nullptr) {}
             std::string why;
             if (auto s = open_session(file, true, why)) exercise(*s);
             std::_Exit(0);
