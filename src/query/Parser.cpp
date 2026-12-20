@@ -373,6 +373,36 @@ bool Parser::at_end() const {
     return current().type == TokenType::End;
 }
 
+std::expected<int64_t, ParseError> Parser::integer_in(const Token& tok, int64_t lo, int64_t hi,
+                                                      const std::string& what, const std::string& below) const {
+    int64_t v = 0;
+    const char* const begin = tok.lexeme.data();
+    const char* const end = begin + tok.lexeme.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, v);
+    if (ec == std::errc::result_out_of_range) {
+        return std::unexpected(ParseError{.message = what + " is out of range (got " + tok.lexeme + ")", .offset = tok.offset});
+    }
+    if (ec != std::errc{} || ptr != end) {
+        return std::unexpected(ParseError{.message = "expected an integer for " + what + ", got '" + tok.lexeme + "'",
+                                          .offset = tok.offset});
+    }
+    if (v < lo) return std::unexpected(ParseError{.message = below, .offset = tok.offset});
+    if (v > hi) {
+        return std::unexpected(ParseError{.message = what + " must be at most " + std::to_string(hi) + " (got " + tok.lexeme + ")",
+                                          .offset = tok.offset});
+    }
+    return v;
+}
+
+std::expected<double, ParseError> Parser::finite_number(const Token& tok, const std::string& what) const {
+    char* end = nullptr;
+    const double v = std::strtod(tok.lexeme.c_str(), &end);
+    if (end == tok.lexeme.c_str() || *end != '\0' || !std::isfinite(v)) {
+        return std::unexpected(ParseError{.message = what + " is out of range (got " + tok.lexeme + ")", .offset = tok.offset});
+    }
+    return v;
+}
+
 ParseError Parser::error(const std::string& msg) const {
     return ParseError{.message = msg, .offset = current().offset,
                       .end = std::max(current().offset, current().end)};
@@ -545,23 +575,15 @@ ParseResult Parser::parse_select() {
     if (match(TokenType::Limit)) {
         auto n = expect(TokenType::Integer);
         if (!n) return std::unexpected(n.error());
-        int64_t limit = std::stoll(n->lexeme);
-        if (limit < 0) {
-            return std::unexpected(ParseError{
-                .message = "LIMIT must be non-negative",
-                .offset = n->offset});
-        }
-        stmt.limit = static_cast<uint32_t>(limit);
+        const auto limit = integer_in(*n, 0, UINT32_MAX, "LIMIT", "LIMIT must be non-negative");
+        if (!limit) return std::unexpected(limit.error());
+        stmt.limit = static_cast<uint32_t>(*limit);
         if (match(TokenType::Offset)) {
             auto m = expect(TokenType::Integer);
             if (!m) return std::unexpected(m.error());
-            int64_t off = std::stoll(m->lexeme);
-            if (off < 0) {
-                return std::unexpected(ParseError{
-                    .message = "OFFSET must be non-negative",
-                    .offset = m->offset});
-            }
-            stmt.offset = static_cast<uint32_t>(off);
+            const auto off = integer_in(*m, 0, UINT32_MAX, "OFFSET", "OFFSET must be non-negative");
+            if (!off) return std::unexpected(off.error());
+            stmt.offset = static_cast<uint32_t>(*off);
         }
     } else if (check(TokenType::Offset)) {
         return std::unexpected(error("OFFSET requires a LIMIT clause"));
@@ -683,7 +705,9 @@ ParseResult Parser::parse_pathfind() {
     // Source node
     auto src = expect(TokenType::Integer);
     if (!src) return std::unexpected(src.error());
-    stmt.source = static_cast<uint32_t>(std::stoul(src->lexeme));
+    const auto source = integer_in(*src, 0, UINT32_MAX, "a node id", "node/entity ids must be non-negative");
+    if (!source) return std::unexpected(source.error());
+    stmt.source = static_cast<uint32_t>(*source);
 
     // TO
     auto to = expect(TokenType::To);
@@ -692,7 +716,9 @@ ParseResult Parser::parse_pathfind() {
     // Target node
     auto dst = expect(TokenType::Integer);
     if (!dst) return std::unexpected(dst.error());
-    stmt.target = static_cast<uint32_t>(std::stoul(dst->lexeme));
+    const auto target = integer_in(*dst, 0, UINT32_MAX, "a node id", "node/entity ids must be non-negative");
+    if (!target) return std::unexpected(target.error());
+    stmt.target = static_cast<uint32_t>(*target);
 
     // Optional named args. decay= belonged to the retired fixed-pressure
     // model (spec PTH-02): name its replacement rather than "unknown".
@@ -836,7 +862,9 @@ ParseResult Parser::parse_nearest() {
     // Node ID
     auto node = expect(TokenType::Integer);
     if (!node) return std::unexpected(node.error());
-    stmt.node_id = static_cast<uint32_t>(std::stoul(node->lexeme));
+    const auto node_id = integer_in(*node, 0, UINT32_MAX, "a node id", "node/entity ids must be non-negative");
+    if (!node_id) return std::unexpected(node_id.error());
+    stmt.node_id = static_cast<uint32_t>(*node_id);
 
     // Optional k= parameter
     auto args = parse_named_args();
@@ -928,7 +956,10 @@ ParseResult Parser::parse_search() {
             auto rb = expect(TokenType::Rbracket);
             if (!rb) return std::unexpected(rb.error());
             stmt.has_community_filter = true;
-            stmt.community_label = static_cast<uint32_t>(std::stoll(label->lexeme));
+            const auto community = integer_in(*label, 0, UINT32_MAX, "a community label",
+                                              "a community label must be non-negative");
+            if (!community) return std::unexpected(community.error());
+            stmt.community_label = static_cast<uint32_t>(*community);
         } else {
             break;
         }
@@ -1064,13 +1095,9 @@ ParseResult Parser::parse_match() {
     if (match(TokenType::Limit)) {
         auto n = expect(TokenType::Integer);
         if (!n) return std::unexpected(n.error());
-        int64_t limit = std::stoll(n->lexeme);
-        if (limit < 0) {
-            return std::unexpected(ParseError{
-                .message = "LIMIT must be non-negative",
-                .offset = n->offset});
-        }
-        stmt.limit = static_cast<uint32_t>(limit);
+        const auto limit = integer_in(*n, 0, UINT32_MAX, "LIMIT", "LIMIT must be non-negative");
+        if (!limit) return std::unexpected(limit.error());
+        stmt.limit = static_cast<uint32_t>(*limit);
     }
 
     return Statement{std::move(stmt)};
@@ -1343,14 +1370,11 @@ ParseResult Parser::parse_load() {
     if (match(TokenType::Dim)) {
         auto d = expect(TokenType::Integer);
         if (!d) return std::unexpected(d.error());
-        int64_t dim = std::stoll(d->lexeme);
-        if (dim <= 0) {
-            return std::unexpected(ParseError{
-                .message = "DIM must be a positive integer",
-                .offset = d->offset});
-        }
+        // The embedding dimensions the engine takes (ingest.embedding_dim).
+        const auto dim = integer_in(*d, 1, int64_t{1} << 20, "DIM", "DIM must be a positive integer");
+        if (!dim) return std::unexpected(dim.error());
         stmt.has_dim = true;
-        stmt.dim = static_cast<uint32_t>(dim);
+        stmt.dim = static_cast<uint32_t>(*dim);
     }
 
     return Statement{std::move(stmt)};
@@ -1383,8 +1407,10 @@ ParseResult Parser::parse_link() {
                     "expected a number after WEIGHT, got '" +
                     current().lexeme + "'"));
             }
+            const auto weight = finite_number(current(), "WEIGHT");
+            if (!weight) return std::unexpected(weight.error());
             stmt.has_weight = true;
-            stmt.weight = std::stod(current().lexeme);
+            stmt.weight = *weight;
             advance();
         } else if (check(TokenType::Type)) {
             if (seen_type) {
@@ -1487,7 +1513,9 @@ ParseResult Parser::parse_insert() {
                     "expected a number in the VECTOR list, got '" +
                     current().lexeme + "'"));
             }
-            stmt.vector.push_back(std::stod(current().lexeme));
+            const auto x = finite_number(current(), "a VECTOR value");
+            if (!x) return std::unexpected(x.error());
+            stmt.vector.push_back(*x);
             advance();
             if (!match(TokenType::Comma)) break;
         }
@@ -1557,13 +1585,9 @@ std::expected<Token, ParseError> Parser::expect_var_name() {
 std::expected<uint32_t, ParseError> Parser::parse_node_id() {
     auto tok = expect(TokenType::Integer);
     if (!tok) return std::unexpected(tok.error());
-    const int64_t v = std::stoll(tok->lexeme);
-    if (v < 0) {
-        return std::unexpected(ParseError{
-            .message = "node/entity ids must be non-negative",
-            .offset = tok->offset});
-    }
-    return static_cast<uint32_t>(v);
+    const auto v = integer_in(*tok, 0, UINT32_MAX, "a node id", "node/entity ids must be non-negative");
+    if (!v) return std::unexpected(v.error());
+    return static_cast<uint32_t>(*v);
 }
 
 std::expected<uint32_t, ParseError> Parser::parse_dml_ref(
@@ -1573,13 +1597,9 @@ std::expected<uint32_t, ParseError> Parser::parse_dml_ref(
     if (match(TokenType::At)) {
         auto i = expect(TokenType::Integer);
         if (!i) return std::unexpected(i.error());
-        const int64_t v = std::stoll(i->lexeme);
-        if (v < 0 || v > static_cast<int64_t>(UINT32_MAX)) {
-            return std::unexpected(ParseError{
-                .message = "an incarnation must be a non-negative integer",
-                .offset = i->offset});
-        }
-        inc = static_cast<uint32_t>(v);
+        const auto v = integer_in(*i, 0, UINT32_MAX, "an incarnation", "an incarnation must be a non-negative integer");
+        if (!v) return std::unexpected(v.error());
+        inc = static_cast<uint32_t>(*v);
     }
     return id;
 }
@@ -1830,14 +1850,16 @@ std::expected<Value, ParseError> Parser::parse_value() {
 
     switch (tok.type) {
         case TokenType::Integer: {
-            int64_t v = std::stoll(tok.lexeme);
+            const auto v = integer_in(tok, INT64_MIN, INT64_MAX, "an integer", "");
+            if (!v) return std::unexpected(v.error());
             advance();
-            return Value{v};
+            return Value{*v};
         }
         case TokenType::Float: {
-            double v = std::stod(tok.lexeme);
+            const auto v = finite_number(tok, "a number");
+            if (!v) return std::unexpected(v.error());
             advance();
-            return Value{v};
+            return Value{*v};
         }
         case TokenType::String: {
             std::string s = tok.lexeme;

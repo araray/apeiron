@@ -88,6 +88,14 @@ using apeiron::util::whole_arg;
 /// at 65535, and a larger k only sizes allocations.
 constexpr uint64_t kMaxCliK = UINT16_MAX;
 
+/// Why the dashboard cannot start here, or "" when stdin and stdout are
+/// terminals: without one it waited for input that never came (spec T17).
+[[maybe_unused]] std::string no_terminal_reason() {  // the TUI-off build has no caller
+  if (isatty(STDIN_FILENO) && isatty(STDOUT_FILENO)) return {};
+  return "the dashboard needs a terminal on stdin and stdout; use `aprn render` or `aprn shell` "
+         "with redirected input";
+}
+
 /// a * b, or UINT64_MAX where the product would wrap (as the capacity plan
 /// itself saturates): a wrapped product read as a tiny size.
 uint64_t saturating_mul(uint64_t a, uint64_t b) {
@@ -5050,7 +5058,9 @@ int cmd_cql(int argc, char *argv[], const std::string &config_path) {
       // A named file never falls back to the demo graph.
       return refuse_unopened_arena(arena_path, why, json_out);
     } catch (const std::exception &e) {
-      std::cerr << "Error loading arena: " << e.what() << "\n";
+      // Opening or running: an exception from the statement was reported
+      // as a failed load.
+      std::cerr << "Error: " << e.what() << "\n";
       return 1;
     }
   }
@@ -5535,7 +5545,18 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
       write_mode = true;
     } else if (arg == "--config") {
       ++i; // Handled globally in main()
+    } else {
+      // `aprn tui A` opened the demo graph: the path was ignored.
+      std::cerr << "Error: unexpected argument: " << arg
+                << (arg.empty() || arg[0] == '-' ? "" : " (name the arena with -f)") << "\n"
+                << "Usage: aprn tui [-f PATH] [--embed-cmd COMMAND] [--emodel NAME] [--graph NAME] "
+                   "[--automata] [--write] [--config FILE]\n";
+      return 1;
     }
+  }
+  if (const auto why = no_terminal_reason(); !why.empty()) {
+    std::cerr << "Error: " << why << "\n";
+    return 1;
   }
 
   auto cfg = load_config(config_path);
@@ -5745,6 +5766,7 @@ int cmd_tui(int argc, char *argv[], const std::string &config_path) {
     // its own events and frames), so IPC is not shut out meanwhile.
     apeiron::core::OwnerLane::Access repl_access;
     repl_shell.set_tui_launcher([&]() -> std::string {
+      if (const auto why = no_terminal_reason(); !why.empty()) return "Error: " + why;
       repl_access.reset();
       const auto again = run_tui_dashboard(
           session_opt, graph, communities, executor, history_lines,
@@ -6314,9 +6336,12 @@ int cmd_shell(int argc, char *argv[], const std::string &config_path) {
       write_mode = true;
     } else if (arg == "--config") {
       ++i; // Handled globally in main()
-    } else if (!arg.empty() && arg[0] == '-') {
-      std::cerr << "Error: unknown option: " << arg << "\n";
-      return 1;  // spec T17: unknown options are refused, not ignored
+    } else {
+      // spec T17: unknown options are refused, not ignored; so is a path
+      // without -f, which opened the demo graph.
+      std::cerr << "Error: " << (!arg.empty() && arg[0] == '-' ? "unknown option: " : "unexpected argument: ") << arg
+                << (!arg.empty() && arg[0] != '-' ? " (name the arena with -f)" : "") << "\n";
+      return 1;
     }
   }
 
@@ -6405,6 +6430,7 @@ int cmd_shell(int argc, char *argv[], const std::string &config_path) {
   const auto refresh_ms = static_cast<uint32_t>(
       cfg.get<int>("tui.refresh_rate_ms", 16));
   shell.set_tui_launcher([&]() -> std::string {
+    if (const auto why = no_terminal_reason(); !why.empty()) return "Error: " + why;
     const auto mode = run_tui_dashboard(
         session_opt, graph, communities, executor, history_lines, nullptr,
         refresh_ms, 0, nullptr, cql2_session ? &*cql2_session : nullptr);

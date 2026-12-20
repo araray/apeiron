@@ -233,8 +233,15 @@ ShellResponse Shell::handle_line(std::string line) {
         return ShellResponse{.action = ShellResponse::Action::Exit,
                             .output = {}};
     }
-    if (line[0] == ':') return handle_escape(line);
-    return handle_statement(line);
+    // Spec T17: an exception from one line (a host callback, a parser bug)
+    // is that line's error; the shell died of one with SIGABRT. Executor::run
+    // lets them through on purpose, so bindings can raise their own.
+    try {
+        if (line[0] == ':') return handle_escape(line);
+        return handle_statement(line);
+    } catch (const std::exception& e) {
+        return reply(std::string("Error: internal error: ") + e.what());
+    }
 }
 
 ShellResponse Shell::handle_statement(const std::string& line) {

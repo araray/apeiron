@@ -192,6 +192,18 @@ private:
     /// Create a parse error at the current position.
     [[nodiscard]] ParseError error(const std::string& msg) const;
 
+    /// The integer token `tok` in [lo, hi]. Below lo: `below` (each site's
+    /// own message); above hi: "<what> must be at most <hi>"; past int64:
+    /// "<what> is out of range". std::stoll threw std::out_of_range out of
+    /// the parser for such literals, and narrowing casts wrapped the rest.
+    [[nodiscard]] std::expected<int64_t, ParseError> integer_in(const Token& tok, int64_t lo, int64_t hi,
+                                                                const std::string& what,
+                                                                const std::string& below) const;
+    /// The number token `tok` as a finite double (an underflow reads as
+    /// the nearest representable value), or "<what> is out of range".
+    [[nodiscard]] std::expected<double, ParseError> finite_number(const Token& tok,
+                                                                  const std::string& what) const;
+
     // -- Statement parsers ---------------------------------------------------
 
     [[nodiscard]] ParseResult parse_select();
