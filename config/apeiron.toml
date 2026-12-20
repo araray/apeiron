@@ -55,7 +55,7 @@ deadline_ms = 0               # Per-statement deadline for PREDICT/PATHFIND/HOMO
 max_rows = 10000              # Rows a statement may ask for or return (CQL-02); 0 = none
 max_statement_bytes = 65536   # Statement text size (CQL-02); 0 = none
 max_tokens = 100000           # Lexical tokens per statement (CQL-02); 0 = none
-max_ast_depth = 64            # Parenthesized WHERE nesting (CQL-02); 0 = the 1024 ceiling
+max_ast_depth = 64            # Parenthesized WHERE nesting (CQL-02); 0, or above 128, = the 128 ceiling
 max_plan_work = 4000000000    # Estimated work a SELECT/MATCH/LAYOUT may plan (CQL-02); 0 = none
 max_results = 1000             # Named results a dialect 2 session retains (CQL-02); 0 = none
 

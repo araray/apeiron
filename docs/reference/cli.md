@@ -956,7 +956,7 @@ The fit shortcuts:
 
 ### Configuration
 
-The viewer reads the `[viz]` section of the file given with `--config`, else `./apeiron.toml`, else `./config/apeiron.toml`; with none of them it runs on the defaults below. Each key falls back to its default on its own when absent or of the wrong type, and `APRN_VIZ_*` environment variables override the file (for example `APRN_VIZ_THEME=light`). A theme picked with `T` is remembered in a sidecar file next to the config (or under `~/.config/aprn`) and wins over `theme`.
+The viewer reads the `[viz]` section of the file given with `--config`, else `./apeiron.toml`, else `./config/apeiron.toml`; with none of them it runs on the defaults below. An absent key takes its default. A value of the wrong type or outside its [range](configuration.md#value-types-and-ranges) stops the viewer before a window opens, as it stops `aprn`; `APRN_VIZ_*` environment variables override the file (for example `APRN_VIZ_THEME=light`) and are checked the same way. A dash pattern whose `edge_dash_length` plus `edge_dash_gap` is under one pixel draws those edges solid. A theme picked with `T` is remembered in a sidecar file next to the config (or under `~/.config/aprn`) and wins over `theme`.
 
 | Key | Default | Meaning |
 | --- | --- | --- |

@@ -22,13 +22,123 @@ Error: apeiron.toml sets 2 keys no command reads:
   physarum.decay_rate (retired with fixed-pressure Physarum; use physarum.eta)
 ```
 
-A file that does not parse is refused the same way. Environment overrides are not checked: `APRN_` also names settings of the bindings, such as `APRN_LIB`.
+A file that does not parse is refused the same way.
+
+Once the keys are known, their values are checked against the [types and ranges](#value-types-and-ranges) below. A value of another type, outside its range or not finite stops the command with exit status 1. Each such value is listed with what the key takes:
+
+```text
+Error: apeiron.toml sets 2 values no command can use:
+  arena.entity_capacity = -1: takes an integer from 1 to 1099511627776
+  hnsw.selection = "fast": takes one of "diversified", "simple"
+```
+
+Unknown keys are reported first, on their own: a misspelled key is the likelier fault. Before this check, a wrong type aborted most commands. Out-of-range values were handled inconsistently:
+- a negative capacity wrapped to a huge one;
+- `hnsw.M = 65538` became 2 through a 16-bit cast;
+- the viewer and the `[ipc]` section quietly used the default.
+
+Each key's environment override is `APRN_` followed by the key in upper case, with its dot as an underscore: `APRN_ARENA_SIZE_MB` for `arena.size_mb`, `APRN_HNSW_M` for `hnsw.M`. It applies whatever the file holds. Before, an override was silently ignored when the file had the key's section but not the key: `APRN_ARENA_SIZE_MB=8` did nothing with a file whose `[arena]` set only `entity_capacity`.
+
+The values are parsed as `true` or `false`, an integer, a float, a JSON list, or else a string. They are checked like the file's, under the name "the APRN_ environment". Other `APRN_` names are not checked, since `APRN_` also names settings of the bindings, such as `APRN_LIB`.
 
 ```sh
 APRN_PHYSARUM_ITERATIONS=37 ./build/bin/aprn cql 'PATHFIND 0 TO 7'
 ```
 
 Look for `Iterations: 37`. Adding `iterations=12` to the statement should produce 12. In a shell, scope environment changes to the intended command.
+
+## Value types and ranges
+
+An integer is a TOML integer: `8.0` is a float and is refused where an integer is expected. A number is an integer or a float, and must be finite: `nan` and `inf` are refused. The ranges are what the readers can use:
+- a key read as a 32-bit integer stops at 2147483647;
+- the HNSW bounds are the index's own;
+- arena sizes stay where the file's byte arithmetic cannot overflow;
+- a key read as a single-precision float stops at FLT_MAX (about 3.4e38).
+
+0 is allowed where the tables below give it a meaning, such as "none", "off" or "follow vsync".
+
+| Key | Takes |
+| --- | --- |
+| `arena.size_mb` | integer, 1 to 2^26 (67108864) |
+| `arena.entity_capacity` | integer, 1 to 2^40 (1099511627776) |
+| `embedding.dimension` | integer, 1 to 2^20 (1048576) |
+| `hnsw.M` | integer, 2 to 127 |
+| `hnsw.ef_construction` | integer, 2 to 65535 |
+| `hnsw.ef_search` | integer, 1 to 65535 |
+| `hnsw.max_layers` | integer, 1 to 32 |
+| `hnsw.seed` | integer, any |
+| `hnsw.selection` | one of `"diversified"`, `"simple"` |
+| `physarum.iterations` | integer, 0 to 2147483647 |
+| `physarum.eta` | number, above 0 to 1 |
+| `automata.ch_threshold` | number, 0 to FLT_MAX |
+| `automata.scan_interval_ms` | integer, 1 to 2147483647 |
+| `automata.auto_insert` | true or false |
+| `community.algorithm` | one of `"louvain"` |
+| `community.max_iterations` | integer, 0 to 2147483647 |
+| `community.convergence_theta` | number, 0 to FLT_MAX |
+| `community.seed` | integer, any |
+| `tui.braille_enabled` | true or false |
+| `tui.color_mode` | string |
+| `tui.refresh_rate_ms` | integer, 1 to 2147483647 |
+| `tui.command_history_lines` | integer, 1 to 2147483647 |
+| `query.snippet_max_len` | integer, 0 to 2147483647 |
+| `query.homology_sample_cap` | integer, 0 to 2147483647 |
+| `query.graph_rerank_weight` | number, 0 to FLT_MAX |
+| `query.graph_rerank_predicted_bonus` | number, 0 to FLT_MAX |
+| `query.deadline_ms` | integer, 0 to INT64_MAX |
+| `query.max_rows` | integer, 0 to INT64_MAX |
+| `query.max_statement_bytes` | integer, 0 to INT64_MAX |
+| `query.max_tokens` | integer, 0 to INT64_MAX |
+| `query.max_ast_depth` | integer, 0 to INT64_MAX |
+| `query.max_plan_work` | integer, 0 to INT64_MAX |
+| `query.max_results` | integer, 0 to INT64_MAX |
+| `query.homology_max_edges` | integer, 0 to INT64_MAX |
+| `query.homology_max_triangles` | integer, 0 to INT64_MAX |
+| `ingest.chunk_size` | integer, 1 to 2147483647 |
+| `ingest.chunk_overlap` | integer, 0 to 2147483647 |
+| `ingest.min_chunk_len` | integer, 0 to 2147483647 |
+| `ingest.embedding_provider` | one of `"stub"`, `"file"`, `"external"` |
+| `ingest.embedding_file` | string |
+| `ingest.embedding_dim` | integer, 1 to 2^20 (1048576) |
+| `ingest.graph_k` | integer, 0 to 2147483647 |
+| `ingest.threads` | integer, 1 to 2147483647 |
+| `dbscan.auto_epsilon_k` | integer, 1 to 2147483647 |
+| `dbscan.auto_epsilon_percentile` | number, 0 to 1 |
+| `plugins.directory` | string |
+| `plugins.libraries` | list of strings |
+| `observability.metrics_path` | string |
+| `observability.trace_path` | string |
+| `observability.log_max_bytes` | integer, 0 to INT64_MAX |
+| `observability.log_retain` | integer, 0 to 1000 |
+| `ipc.enabled` | true or false |
+| `ipc.socket_path` | string |
+| `ipc.max_clients` | integer, 0 to 2147483647 |
+| `ipc.buffer_size_kb` | integer, 1 to 2^22 (4194304) |
+| `ipc.heartbeat_interval_ms` | integer, 1 to 2147483647 |
+| `viz.backend` | one of `"imgui_sdl3"` |
+| `viz.window_width` | integer, 1 to 65535 |
+| `viz.window_height` | integer, 1 to 65535 |
+| `viz.target_fps` | integer, 0 to 2147483647 |
+| `viz.theme` | one of `"dark"`, `"light"`, `"solarized"`, `"high-contrast"` |
+| `viz.msaa_samples` | integer, 0 to 16 |
+| `viz.default_layout` | one of `"fruchterman_reingold"`, `"barnes_hut"` |
+| `viz.layout_theta` | number, 0 to FLT_MAX |
+| `viz.layout_steps_per_frame` | integer, 1 to 2147483647 |
+| `viz.zoom_threshold_overview` | number, above 0 to FLT_MAX |
+| `viz.zoom_threshold_labels` | number, above 0 to FLT_MAX |
+| `viz.zoom_threshold_detail` | number, above 0 to FLT_MAX |
+| `viz.max_visible_nodes` | integer, 0 to 2147483647 |
+| `viz.max_visible_edges` | integer, 0 to 2147483647 |
+| `viz.edge_width_base` | number, 0 to FLT_MAX |
+| `viz.edge_width_physarum_scale` | number, 0 to FLT_MAX |
+| `viz.edge_dash_length` | number, above 0 to FLT_MAX |
+| `viz.edge_dash_gap` | number, 0 to FLT_MAX |
+| `viz.node_radius_base` | number, 0 to FLT_MAX |
+| `viz.node_radius_degree_scale` | number, 0 to FLT_MAX |
+| `viz.node_border_width` | number, 0 to FLT_MAX |
+| `viz.node_border_width_selected` | number, 0 to FLT_MAX |
+| `viz.export_format` | string |
+| `viz.reduce_motion` | true or false |
 
 ## Arena and ingestion
 
@@ -39,7 +149,7 @@ Look for `Iterations: 37`. Adding `iterations=12` to the statement should produc
 | `embedding.dimension` | 128 | Global runtime fallback for ingestion |
 | `ingest.embedding_dim` | 128 | Width before CLI options. When this value equals 128 and the global value differs, the global one wins. |
 | `ingest.embedding_provider` | `"stub"` | `"stub"`, `"file"` or `"external"` |
-| `ingest.embedding_file` | `""` | Matrix path for `file` or shell command for `external`. Empty or unrecognized provider configurations can select the stub. |
+| `ingest.embedding_file` | `""` | Matrix path for `file` or shell command for `external`. An empty path selects the stub; a provider outside `"stub"`, `"file"` and `"external"` is refused. |
 | `ingest.chunk_size` | 512 | Positive target width in bytes |
 | `ingest.chunk_overlap` | 64 | Prefer a value smaller than the shortest typical chunk |
 | `ingest.min_chunk_len` | 32 | Shortest chunk a whitespace break may produce. No chunk is ever dropped. |
