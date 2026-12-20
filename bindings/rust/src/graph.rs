@@ -23,9 +23,8 @@ impl Graph {
     /// `aprn_graph_create`, apeiron_c.h:194).
     pub fn create(num_nodes: u32) -> Result<Graph> {
         let ptr = unsafe { ffi::aprn_graph_create(num_nodes) };
-        // NOTE: aprn_graph_create is the one C entry point with no error
-        // handling at all — a C++ exception would escape the ABI. In
-        // practice it only fails on allocation failure.
+        // NULL with aprn_last_error set above 2^28 nodes or when the
+        // allocation fails (the C side catches every exception).
         if ptr.is_null() {
             Err(Error::last_api())
         } else {
@@ -37,11 +36,9 @@ impl Graph {
     /// `aprn_graph_add_edge`, apeiron_c.h:197-201); the C++ side stores
     /// both directions, so both endpoint degrees grow.
     ///
-    /// Node ids must be `< num_nodes`: the C++ implementation throws
-    /// `std::out_of_range` on out-of-range ids and the C wrapper does not
-    /// catch it, so this wrapper rejects them first with
-    /// [`Error::NodeOutOfRange`] rather than let the exception cross the
-    /// C ABI.
+    /// Node ids must be `< num_nodes`. The C side refuses others (adding
+    /// nothing and setting `aprn_last_error`), and this wrapper reports
+    /// them first, as [`Error::NodeOutOfRange`] with the offending id.
     pub fn add_edge(
         &mut self,
         source: u32,

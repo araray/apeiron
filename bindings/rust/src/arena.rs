@@ -41,11 +41,10 @@ impl Arena {
 
     /// Opens an existing arena file in read-only mode.
     ///
-    /// The header says `size_mb` is ignored for existing read-only files, but
-    /// the engine still uses it — reopening an 8 MiB arena with a
-    /// mismatched `size_mb` silently corrupts blob/vector reads (see
-    /// README.md "rough edges"). The wrapper therefore derives the size
-    /// from the file's actual length. Capacity is passed as 0 (ignored).
+    /// The engine maps an existing arena at its own size and ignores
+    /// `size_mb`; the wrapper still passes the file's length rounded up to
+    /// MiB, which is harmless. Capacity is passed as 0 (ignored). A file
+    /// that is not an arena is refused and left as it is.
     pub fn open_read_only(path: &Path) -> Result<Arena> {
         let len = std::fs::metadata(path)
             .map_err(|e| Error::Io(format!("{}: {e}", path.to_string_lossy())))?
@@ -110,11 +109,12 @@ impl Arena {
     /// Copies out the `dim`-float embedding of `entity_id`
     /// (`aprn_get_vector`, apeiron_c.h:133-136).
     ///
-    /// Returns `None` when the vector is not available. The C side performs
-    /// **no entity validation**: an id that never existed (or whose vector
-    /// block was never written) can read adjacent blob-heap data and still
-    /// "succeed". Use ids obtained from ingestion and the dim from
-    /// [`Arena::embedding_dim`].
+    /// Returns `None` when the vector is not available or the C side
+    /// refuses the arguments: an id at or past the entity capacity, an
+    /// offset that would wrap, a `dim` outside 1 to 2^20 or other than the
+    /// arena's recorded [`Arena::embedding_dim`], or bytes past the used
+    /// heap. Within those bounds the C side cannot tell a live entity from
+    /// a free slot whose vector bytes were written: use ids from ingestion.
     pub fn get_vector(&self, entity_id: u64, dim: u32) -> Option<Vec<f32>> {
         if dim == 0 {
             return None;

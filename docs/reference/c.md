@@ -49,7 +49,7 @@ When reopening an existing file (`create=0`), the supplied `size_mb` is ignored 
 | --- | --- |
 | `aprn_hnsw_create(a, dim, M, ef_con, ef_srch)` | Owned `aprn_hnsw_t*` or `NULL`. Zero tuning values select defaults on creation. Existing headers supply geometry. `dim` must equal the stored width, and be 1 to 2^20; another one, 0 included, is refused (`NULL`), as is a damaged header. |
 | `aprn_hnsw_node_count(idx)` | u32 count of indexed nodes |
-| `aprn_hnsw_insert(idx, eid)` | Internal u32 slot or `UINT32_MAX`. Requires writable storage and an existing vector: on an arena opened read-only it returns `UINT32_MAX` with `aprn_last_error` set. |
+| `aprn_hnsw_insert(idx, eid)` | Internal u32 slot or `UINT32_MAX` with `aprn_last_error` naming the reason: `entity N is past the arena's capacity of C`, `entity N has no vector`, `the index is full`, or a read-only arena. Every failure used to say the index was full. |
 | `aprn_hnsw_search(idx, query, k, results)` | u32 number written, up to k. Supply `dim` float inputs and storage for min(k, node count) result structures; a k past the node count is fine. |
 | `aprn_hnsw_destroy(idx)` | Destroy the index handle before its arena |
 

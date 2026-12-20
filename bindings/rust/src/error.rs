@@ -23,8 +23,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     /// An `aprn_*` call failed; the message was copied from
     /// `aprn_last_error()`. When the C side fails without setting the
-    /// buffer (e.g. `aprn_hnsw_insert` returning `u32::MAX`), the
-    /// message is a "no details" placeholder.
+    /// buffer (an allocation failure in `aprn_cql_execute`), the message
+    /// is a "no details" placeholder.
     LastApi(String),
     /// A string argument (path, command, query) contained an interior NUL
     /// byte, so it cannot be passed as a C string.

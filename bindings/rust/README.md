@@ -162,43 +162,16 @@ to `Err`.
 
 ## C API rough edges found while writing these bindings
 
-These are engine/header issues, not bindings issues; worth fixing on the
-C side (none of them are worked around silently — each is either
-guarded in the wrapper or documented on the method):
+These were engine and header issues, not binding issues. Most are fixed on the C side now; what remains is guarded in the wrapper or documented on the method:
 
-1. `aprn_graph_add_edge` can throw `std::out_of_range` across the C
-   ABI (no try/catch in `apeiron_c.cpp`); the wrapper bounds-checks first.
-   `aprn_graph_create` likewise has no error handling at all.
-2. `aprn_blob_read`'s header contract ("may be < length if near end")
-   does not match the implementation, which is all-or-nothing: any
-   `offset + length` past the used heap returns 0 bytes. The wrapper
-   maps that to `None`.
-3. *(Fixed in the engine.)* `aprn_arena_open` used to honour a stale
-   `size_mb` on reopen and serve garbage blob/vector data; it now derives
-   the mapping size from the existing file and ignores `size_mb`, as the
-   header says. `Arena::open_read_only` still derives `size_mb` from the
-   file's length, which is harmless.
-4. `aprn_hnsw_insert` signals failure with `UINT32_MAX` but never sets
-   `aprn_last_error`, so the wrapper's message is a placeholder.
-5. Through the pure C API, a *successful* `aprn_hnsw_insert` is
-   unreachable: insert requires the entity's vector to exist, and any
-   pipeline ingest persists a pre-populated HNSW index that later
-   `aprn_hnsw_create` calls attach to (the header says those nodes "must
-   not be inserted again"). The bindings cover insert via its failure
-   path and search via attach.
-6. There is no C accessor for an HNSW index's persisted dimension, so
-   when attaching, callers cannot verify the `dim` they pass. The wrapper
-   rejects a `dim` that conflicts with the arena's persisted
-   `embedding_dim` (which the pipeline keeps in sync) and enforces
-   query lengths against it.
-7. `aprn_get_vector` performs no entity validation: an id beyond the
-   stored vectors can read adjacent blob data (e.g. text bytes
-   reinterpreted as floats) and still "succeed". Use ids obtained from
-   ingestion.
-8. `aprn_cql_execute` can return NULL without setting
-   `aprn_last_error` (malloc failure), and `SEARCH` is documented to
-   fail with "No embedding provider available" until the ABI grows a
-   text→vector callback.
+1. *(Fixed in wave 194.)* `aprn_graph_add_edge` let `std::out_of_range` cross the C ABI, and `aprn_graph_create` had no error handling. Every C entry point now catches; an edge past the node count adds nothing and sets `aprn_last_error`, and `aprn_graph_create` returns NULL above 2^28 nodes. The wrapper still checks node ids first, to report the offending id.
+2. *(Fixed in the header.)* `aprn_blob_read` is all-or-nothing, and the header now says so: any range past the used heap, or one whose end would pass 2^64, returns 0 bytes. The wrapper maps that to `None`.
+3. *(Fixed in the engine.)* `aprn_arena_open` used to honour a stale `size_mb` on reopen and serve garbage. An existing arena now maps at its own size, and a file that is not an arena is refused and left as it was (wave 196; it used to be formatted). `Arena::open_read_only` still passes the file's length, which is harmless.
+4. *(Fixed in waves 194 and 197.)* `aprn_hnsw_insert` returned `UINT32_MAX` without setting `aprn_last_error`. It now names the reason: an id past the entity capacity, an entity without a vector, a full index, or a read-only arena.
+5. Through the pure C API, a *successful* `aprn_hnsw_insert` is unreachable: insert requires the entity's vector to exist, and any pipeline ingest persists a pre-populated HNSW index that later `aprn_hnsw_create` calls attach to (the header says those nodes "must not be inserted again"). The bindings cover insert via its failure paths and search via attach.
+6. There is no C accessor for an HNSW index's persisted dimension. `aprn_hnsw_create` refuses a `dim` other than the arena's recorded `embedding_dim` (wave 194), and the wrapper checks it first, reporting `DimensionMismatch`, and enforces query lengths against it.
+7. *(Fixed in wave 194.)* `aprn_get_vector` performed no validation, so an id near 2^59 wrapped to vector 0 and another `dim` read across vectors. It now takes the arena's dimension, an id below the capacity and an offset that cannot wrap. Within those bounds it cannot tell a live entity from a free slot: use ids from ingestion.
+8. `aprn_cql_execute` can return NULL without setting `aprn_last_error` (allocation failure), and `SEARCH` is documented to fail with "No embedding provider available" until the ABI grows a text→vector callback.
 
 ## Upgrading to bindgen
 
