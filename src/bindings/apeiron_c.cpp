@@ -66,6 +66,32 @@ uint64_t vector_block_base(const apeiron::core::HyperArena& arena) {
     return arena.superblock().vector_base_offset;
 }
 
+/// Largest embedding dimension the C API takes, as ingest.embedding_dim.
+constexpr uint32_t kMaxDim = uint32_t{1} << 20;
+
+/// Largest graph aprn_graph_create builds: each node costs an adjacency
+/// list, so 2^32 - 1 nodes ran for minutes before running out of memory.
+constexpr uint32_t kMaxGraphNodes = uint32_t{1} << 28;
+
+/// The blob offset of entity `id`'s vector of `dim` floats, or nullopt when
+/// the id is past the capacity or the offset would wrap.
+std::optional<uint64_t> vector_offset(const apeiron::core::HyperArena& arena, uint64_t id, uint32_t dim) {
+    const uint64_t vec_bytes = static_cast<uint64_t>(dim) * sizeof(float);
+    if (id >= arena.superblock().entity_capacity) return std::nullopt;
+    if (vec_bytes != 0 && id > (UINT64_MAX - vector_block_base(arena)) / vec_bytes) return std::nullopt;
+    return vector_block_base(arena) + id * vec_bytes;
+}
+
+/// "" when `dim` fits the arena: 1 to kMaxDim, and the arena's own
+/// dimension when it records one.
+std::string dim_problem(const apeiron::core::HyperArena& arena, uint32_t dim) {
+    if (dim == 0 || dim > kMaxDim) return "dim must be from 1 to " + std::to_string(kMaxDim) + " (got " + std::to_string(dim) + ")";
+    const uint32_t stored = arena.superblock().embedding_dim;
+    if (stored != 0 && stored != dim)
+        return "dim " + std::to_string(dim) + " is not the arena's embedding dimension " + std::to_string(stored);
+    return {};
+}
+
 } // anonymous namespace
 
 // ============================================================================
@@ -176,8 +202,13 @@ aprn_arena_t* aprn_arena_open(const char* path,
 }
 
 void aprn_arena_flush(aprn_arena_t* arena) {
+    clear_error();
     if (arena && arena->arena) {
-        arena->arena->flush();
+        try {
+            arena->arena->flush();
+        } catch (const std::exception& e) {
+            set_error(e.what());  // e.g. msync failed; never thrown across the C boundary
+        }
     }
 }
 
@@ -221,11 +252,19 @@ int aprn_get_vector(const aprn_arena_t* arena,
                     uint32_t dim,
                     const float** out) {
     clear_error();
-    if (!arena || !arena->arena || !out || dim == 0) return 0;
-    size_t vec_bytes = static_cast<size_t>(dim) * sizeof(float);
-    uint64_t base = vector_block_base(*arena->arena);
-    auto data = arena->arena->blob_read(base + entity_id * vec_bytes,
-                                        static_cast<uint32_t>(vec_bytes));
+    if (!arena || !arena->arena || !out) return 0;
+    // The arena's own dimension, an id within capacity and an offset that
+    // does not wrap: 2^59 * 32 wrapped to 0 and returned vector 0.
+    if (const auto why = dim_problem(*arena->arena, dim); !why.empty()) {
+        set_error(why);
+        return 0;
+    }
+    const auto offset = vector_offset(*arena->arena, entity_id, dim);
+    if (!offset) {
+        set_error("entity id " + std::to_string(entity_id) + " is past the arena's capacity");
+        return 0;
+    }
+    auto data = arena->arena->blob_read(*offset, static_cast<uint32_t>(dim * sizeof(float)));
     if (data.empty()) return 0;
     *out = reinterpret_cast<const float*>(data.data());
     return 1;
@@ -245,20 +284,24 @@ aprn_hnsw_t* aprn_hnsw_create(aprn_arena_t* arena,
         set_error("NULL arena handle");
         return nullptr;
     }
+    // dim 0 attached to a stored index and read every vector as empty.
+    if (const auto why = dim_problem(*arena->arena, dim); !why.empty()) {
+        set_error(why);
+        return nullptr;
+    }
     try {
         auto handle = std::make_unique<aprn_hnsw_t>();
         handle->dim = dim;
 
-        size_t vec_bytes = static_cast<size_t>(dim) * sizeof(float);
+        const auto vec_bytes = static_cast<uint32_t>(dim * sizeof(float));
         auto* arena_raw = arena->arena.get();
         handle->arena = arena_raw;
-        handle->get_vec = [arena_raw, vec_bytes](apeiron::EntityId eid) -> const float* {
+        handle->get_vec = [arena_raw, dim, vec_bytes](apeiron::EntityId eid) -> const float* {
             // Base is read live: ingestion may publish vector_base_offset
             // after this handle was created.
-            uint64_t base = vector_block_base(*arena_raw);
-            auto data = arena_raw->blob_read(
-                base + static_cast<uint64_t>(eid) * vec_bytes,
-                static_cast<uint32_t>(vec_bytes));
+            const auto offset = vector_offset(*arena_raw, eid, dim);
+            if (!offset) return nullptr;
+            auto data = arena_raw->blob_read(*offset, vec_bytes);
             if (data.empty()) return nullptr;
             return reinterpret_cast<const float*>(data.data());
         };
@@ -282,8 +325,15 @@ aprn_hnsw_t* aprn_hnsw_create(aprn_arena_t* arena,
 uint32_t aprn_hnsw_insert(aprn_hnsw_t* idx, uint64_t entity_id) {
     clear_error();
     if (!idx || !idx->index) return UINT32_MAX;
-    auto result = idx->index->insert(static_cast<apeiron::EntityId>(entity_id));
-    return result.value_or(UINT32_MAX);
+    try {
+        // Refused on a read-only arena (it faulted on the write).
+        auto result = idx->index->insert(static_cast<apeiron::EntityId>(entity_id));
+        if (!result) set_error("the index is full");
+        return result.value_or(UINT32_MAX);
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return UINT32_MAX;
+    }
 }
 
 uint32_t aprn_hnsw_search(const aprn_hnsw_t* idx,
@@ -292,13 +342,18 @@ uint32_t aprn_hnsw_search(const aprn_hnsw_t* idx,
                           aprn_search_result_t* results) {
     clear_error();
     if (!idx || !idx->index || !query || !results) return 0;
-    auto hits = idx->index->search(query, k);
-    auto n = static_cast<uint32_t>(hits.size());
-    for (uint32_t i = 0; i < n; ++i) {
-        results[i].entity_id = hits[i].entity_id;
-        results[i].distance = hits[i].distance;
+    try {
+        auto hits = idx->index->search(query, k);
+        auto n = static_cast<uint32_t>(hits.size());  // search returns at most k
+        for (uint32_t i = 0; i < n; ++i) {
+            results[i].entity_id = hits[i].entity_id;
+            results[i].distance = hits[i].distance;
+        }
+        return n;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return 0;
     }
-    return n;
 }
 
 uint32_t aprn_hnsw_node_count(const aprn_hnsw_t* idx) {
@@ -315,9 +370,19 @@ void aprn_hnsw_destroy(aprn_hnsw_t* idx) {
 // ============================================================================
 
 aprn_graph_t* aprn_graph_create(uint32_t num_nodes) {
-    auto handle = std::make_unique<aprn_graph_t>();
-    handle->graph = std::make_unique<apeiron::core::Graph>(num_nodes);
-    return handle.release();
+    clear_error();
+    if (num_nodes > kMaxGraphNodes) {
+        set_error("a graph holds at most " + std::to_string(kMaxGraphNodes) + " nodes");
+        return nullptr;
+    }
+    try {
+        auto handle = std::make_unique<aprn_graph_t>();
+        handle->graph = std::make_unique<apeiron::core::Graph>(num_nodes);
+        return handle.release();
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return nullptr;
+    }
 }
 
 void aprn_graph_add_edge(aprn_graph_t* g,
@@ -325,9 +390,7 @@ void aprn_graph_add_edge(aprn_graph_t* g,
                          uint32_t target,
                          float weight,
                          float length) {
-    if (g && g->graph) {
-        g->graph->add_edge(source, target, weight, length);
-    }
+    aprn_graph_add_edge_full(g, source, target, weight, length, 1.0f, 0);
 }
 
 void aprn_graph_add_edge_full(aprn_graph_t* g,
@@ -337,15 +400,26 @@ void aprn_graph_add_edge_full(aprn_graph_t* g,
                              float length,
                              float conductivity,
                              uint8_t type) {
-    if (g && g->graph && type <= 4) {
+    clear_error();
+    if (!g || !g->graph) return;
+    // Both ends must be nodes: an edge past them aborted the process.
+    const uint32_t n = g->graph->num_nodes();
+    if (source >= n || target >= n || type > 4) {
+        set_error("edge " + std::to_string(source) + " -> " + std::to_string(target) + " of type " +
+                  std::to_string(type) + " is outside a graph of " + std::to_string(n) + " nodes and types 0 to 4");
+        return;
+    }
+    try {
         g->graph->add_edge(source, target, weight, length,
                            static_cast<apeiron::core::EdgeType>(type),
                            conductivity);
+    } catch (const std::exception& e) {
+        set_error(e.what());
     }
 }
 
 uint32_t aprn_graph_degree(const aprn_graph_t* g, uint32_t node) {
-    if (!g || !g->graph) return 0;
+    if (!g || !g->graph) return 0;  // Graph::degree answers 0 past the nodes
     return g->graph->degree(node);
 }
 
@@ -376,6 +450,10 @@ aprn_pipeline_t* aprn_pipeline_create_stub(aprn_arena_t* arena,
         set_error("NULL arena handle");
         return nullptr;
     }
+    if (const auto why = dim_problem(*arena->arena, embed_dim); !why.empty()) {
+        set_error(why);  // dim 0 and 2^32 - 1 built pipelines
+        return nullptr;
+    }
     try {
         auto embedder = std::make_unique<apeiron::systems::StubEmbeddingProvider>(embed_dim);
         apeiron::systems::IngestConfig cfg;
@@ -401,6 +479,10 @@ aprn_pipeline_t* aprn_pipeline_create_external(aprn_arena_t* arena,
     clear_error();
     if (!arena || !arena->arena || !command) {
         set_error("NULL arena or command");
+        return nullptr;
+    }
+    if (const auto why = dim_problem(*arena->arena, embed_dim); !why.empty()) {
+        set_error(why);
         return nullptr;
     }
     try {
@@ -439,6 +521,10 @@ aprn_pipeline_t* aprn_pipeline_create_file(aprn_arena_t* arena,
                       ", embeddings file declares " + std::to_string(embedder->dim()));
             return nullptr;
         }
+        if (const auto why = dim_problem(*arena->arena, embedder->dim()); !why.empty()) {
+            set_error("embeddings file: " + why);
+            return nullptr;
+        }
         apeiron::systems::IngestConfig cfg;
         cfg.chunk.chunk_size = chunk_size;
         cfg.graph_k = graph_k;
@@ -463,14 +549,19 @@ int aprn_pipeline_ingest_file(aprn_pipeline_t* pipeline,
         set_error("NULL pipeline or path");
         return 1;
     }
-    auto result = pipeline->pipeline->ingest_file(path);
-    if (!result) {
-        set_error(result.error());
+    try {
+        auto result = pipeline->pipeline->ingest_file(path);
+        if (!result) {
+            set_error(result.error());
+            return 1;
+        }
+        if (out_chunks) *out_chunks = result->chunks_created;
+        if (out_nodes)  *out_nodes = result->hnsw_nodes;
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());  // e.g. a directory, which aborted the process
         return 1;
     }
-    if (out_chunks) *out_chunks = result->chunks_created;
-    if (out_nodes)  *out_nodes = result->hnsw_nodes;
-    return 0;
 }
 
 void aprn_pipeline_destroy(aprn_pipeline_t* pipeline) {
@@ -933,19 +1024,24 @@ int aprn_cql2_set_limit(aprn_cql2_t* cql2, const char* name, uint64_t value) {
         set_error("NULL cql2 session or name");
         return APRN_E_INVALID_INPUT;
     }
-    std::lock_guard run_lock(cql2->run_mutex);
-    const std::string_view n(name);
-    if (n == "deadline_ms") {
-        cql2->cql->set_deadline_ms(value);
+    try {
+        std::lock_guard run_lock(cql2->run_mutex);
+        const std::string_view n(name);
+        if (n == "deadline_ms") {
+            cql2->cql->set_deadline_ms(value);
+            return APRN_OK;
+        }
+        auto l = cql2->cql->limits();
+        if (const auto why = apeiron::query::cql2::apply_named_limit(l, n, value)) {
+            set_error(*why);
+            return APRN_E_INVALID_INPUT;
+        }
+        cql2->cql->set_limits(l);
         return APRN_OK;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return APRN_E_INTERNAL;
     }
-    auto l = cql2->cql->limits();
-    if (const auto why = apeiron::query::cql2::apply_named_limit(l, n, value)) {
-        set_error(*why);
-        return APRN_E_INVALID_INPUT;
-    }
-    cql2->cql->set_limits(l);
-    return APRN_OK;
 }
 
 void aprn_cql2_cancel(aprn_cql2_t* cql2) {
@@ -960,13 +1056,18 @@ char* aprn_cql2_result(aprn_cql2_t* cql2, const char* name) {
         set_error("NULL cql2 session or name");
         return nullptr;
     }
-    std::lock_guard run_lock(cql2->run_mutex);
-    const std::string j = cql2->cql->result_json(name);
-    if (j.empty()) {
-        set_error(std::string("no named result ") + name);
+    try {
+        std::lock_guard run_lock(cql2->run_mutex);
+        const std::string j = cql2->cql->result_json(name);
+        if (j.empty()) {
+            set_error(std::string("no named result ") + name);
+            return nullptr;
+        }
+        return dup_c_string(j);
+    } catch (const std::exception& e) {
+        set_error(e.what());
         return nullptr;
     }
-    return dup_c_string(j);
 }
 
 char* aprn_cql2_environment(aprn_cql2_t* cql2) {

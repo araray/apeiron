@@ -13,6 +13,11 @@
 //   - All functions use C linkage (extern "C") and C-compatible types.
 //   - Opaque handle types for internal C++ objects (arena, index, pipeline).
 //   - Error handling via return codes + aprn_last_error() string retrieval.
+//     No call lets a C++ exception or a bad argument end the process: a
+//     NULL handle, an id or node past what the handle holds, a dimension
+//     other than the arena's, or a size past the engine's limits returns
+//     the call's error value (NULL, 0, UINT32_MAX or 1) with the reason in
+//     aprn_last_error().
 //   - Zero-copy access to arena memory via raw pointers + sizes.
 //   - All strings are null-terminated UTF-8.
 //
@@ -126,8 +131,8 @@ uint32_t aprn_arena_embedding_dim(const aprn_arena_t* arena);
 /// @param offset  Byte offset into the blob heap.
 /// @param length  Number of bytes to read.
 /// @param out     Output pointer (set to point into mmap'd memory).
-/// @returns       Number of bytes available (may be < length if near end),
-///                or 0 on error.
+/// @returns       length when [offset, offset + length) lies inside the used
+///                heap, else 0 (also when the sum would pass 2^64).
 size_t aprn_blob_read(const aprn_arena_t* arena,
                       uint64_t offset,
                       uint32_t length,
@@ -141,10 +146,13 @@ size_t aprn_blob_read(const aprn_arena_t* arena,
 /// `vector_base_offset + entity_id * dim * sizeof(float)` in the blob heap.
 ///
 /// @param arena      Arena handle.
-/// @param entity_id  Entity index.
-/// @param dim        Embedding dimension (for offset calculation).
+/// @param entity_id  Entity index, below the arena's entity capacity.
+/// @param dim        Embedding dimension, 1 to 2^20; the arena's own when it
+///                   records one (aprn_arena_embedding_dim), since another
+///                   would read across vector boundaries.
 /// @param out        Output pointer to dim floats.
-/// @returns          1 on success, 0 if vector not available.
+/// @returns          1 on success, 0 if the vector is not available or an
+///                   argument is refused (aprn_last_error says which).
 int aprn_get_vector(const aprn_arena_t* arena,
                     uint64_t entity_id,
                     uint32_t dim,
@@ -162,7 +170,8 @@ int aprn_get_vector(const aprn_arena_t* arena,
 /// not be inserted again.
 ///
 /// @param arena   Arena handle (must outlive the index).
-/// @param dim     Embedding dimension.
+/// @param dim     Embedding dimension, 1 to 2^20; the arena's own when it
+///                records one.
 /// @param M       Max connections per upper layer (0 = use default 16).
 /// @param ef_con  Build-time beam width (0 = use default 200).
 /// @param ef_srch Query-time beam width (0 = use default 50).
@@ -174,7 +183,8 @@ aprn_hnsw_t* aprn_hnsw_create(aprn_arena_t* arena,
                               uint16_t ef_srch);
 
 /// Insert an entity into the HNSW index.
-/// @returns The internal node ID, or UINT32_MAX on failure.
+/// @returns The internal node ID, or UINT32_MAX on failure (the index is
+///          full, or the arena is open read-only).
 uint32_t aprn_hnsw_insert(aprn_hnsw_t* idx, uint64_t entity_id);
 
 /// Search result entry.
@@ -188,7 +198,8 @@ typedef struct {
 /// @param idx      HNSW handle.
 /// @param query    Pointer to dim floats (query vector).
 /// @param k        Number of neighbors to find.
-/// @param results  Output array (must have room for k entries).
+/// @param results  Output array (must have room for min(k, node count)
+///                 entries; a k past the node count is fine).
 /// @returns        Number of results found (may be < k).
 uint32_t aprn_hnsw_search(const aprn_hnsw_t* idx,
                           const float* query,
@@ -205,10 +216,13 @@ void aprn_hnsw_destroy(aprn_hnsw_t* idx);
 // Graph
 // ============================================================================
 
-/// Create a graph with the given node count.
+/// Create a graph with the given node count, at most 2^28 (each node holds
+/// an adjacency list); NULL with aprn_last_error set above that.
 aprn_graph_t* aprn_graph_create(uint32_t num_nodes);
 
-/// Add an edge to the graph.
+/// Add an edge to the graph (type 0, conductivity 1). Both ends must be
+/// below the node count; otherwise nothing is added and aprn_last_error
+/// says why.
 void aprn_graph_add_edge(aprn_graph_t* g,
                          uint32_t source,
                          uint32_t target,
@@ -218,7 +232,8 @@ void aprn_graph_add_edge(aprn_graph_t* g,
 /// Add an edge with explicit type and conductivity.
 ///
 /// `type` uses the persisted EdgeType codes: 0 Original, 1 HNSW,
-/// 2 Hallucinated, 3 Physarum, 4 Manual. Values above 4 are ignored.
+/// 2 Hallucinated, 3 Physarum, 4 Manual. An edge of a type above 4, or with
+/// an end past the node count, is not added (aprn_last_error set).
 void aprn_graph_add_edge_full(aprn_graph_t* g,
                              uint32_t source,
                              uint32_t target,
@@ -227,7 +242,7 @@ void aprn_graph_add_edge_full(aprn_graph_t* g,
                              float conductivity,
                              uint8_t type);
 
-/// Get the degree (number of edges) of a node.
+/// Get the degree (number of edges) of a node; 0 for a node past the count.
 uint32_t aprn_graph_degree(const aprn_graph_t* g, uint32_t node);
 
 /// Get the number of nodes in the graph.
@@ -246,7 +261,8 @@ void aprn_graph_destroy(aprn_graph_t* g);
 /// Create an ingestion pipeline with a stub embedding provider.
 ///
 /// @param arena      Arena handle (must outlive the pipeline).
-/// @param embed_dim  Embedding dimension for the stub provider.
+/// @param embed_dim  Embedding dimension for the stub provider: 1 to 2^20,
+///                   and the arena's own when it records one.
 /// @param chunk_size Target chunk size in characters.
 /// @param graph_k    k for building kNN graph.
 /// @returns          Pipeline handle, or NULL on error.
@@ -259,7 +275,7 @@ aprn_pipeline_t* aprn_pipeline_create_stub(aprn_arena_t* arena,
 ///
 /// @param arena      Arena handle.
 /// @param command    Shell command for embedding (stdin→stdout protocol).
-/// @param embed_dim  Expected embedding dimension.
+/// @param embed_dim  Expected embedding dimension (as for the stub).
 /// @param chunk_size Target chunk size.
 /// @param graph_k    k for kNN graph.
 /// @returns          Pipeline handle, or NULL on error.
@@ -280,7 +296,9 @@ aprn_pipeline_t* aprn_pipeline_create_external(aprn_arena_t* arena,
 /// @param embeddings_path Path to the binary embeddings file (UTF-8).
 /// @param embed_dim       Expected embedding dimension; 0 accepts whatever
 ///                        the file declares. A non-zero value that disagrees
-///                        with the file header is an error.
+///                        with the file header is an error, and so is a
+///                        file dimension outside 1 to 2^20 or other than
+///                        the arena's own.
 /// @param chunk_size      Target chunk size in characters.
 /// @param graph_k         k for building kNN graph.
 /// @returns               Pipeline handle, or NULL on error.

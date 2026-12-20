@@ -789,6 +789,10 @@ void HNSWIndex::connect(uint32_t from, uint32_t to, float dist, uint8_t layer) {
 // ============================================================================
 
 std::optional<uint32_t> HNSWIndex::insert(EntityId eid) {
+  // A read-only mapping faults on the first write.
+  if (arena_ != nullptr && arena_->read_only()) {
+    throw std::runtime_error("HNSWIndex::insert: the arena is open read-only");
+  }
   if (header_->node_count >= header_->max_nodes) {
     return std::nullopt; // Index full
   }

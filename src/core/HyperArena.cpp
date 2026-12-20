@@ -275,7 +275,9 @@ std::optional<uint64_t> HyperArena::blob_append(std::string_view text) {
 
 std::span<const std::byte> HyperArena::blob_read(uint64_t offset,
                                                  uint32_t length) const {
-  if (offset + length > sb_->blob_heap_used) {
+  // Written so it cannot wrap: offset + length did for offsets near 2^64,
+  // and a damaged offset row then read far outside the mapping.
+  if (offset > sb_->blob_heap_used || length > sb_->blob_heap_used - offset) {
     return {}; // Out of bounds
   }
   return {blob_base_ + offset, length};
@@ -283,7 +285,7 @@ std::span<const std::byte> HyperArena::blob_read(uint64_t offset,
 
 std::string_view HyperArena::blob_read_string(uint64_t offset,
                                               uint32_t length) const {
-  if (offset + length > sb_->blob_heap_used) {
+  if (offset > sb_->blob_heap_used || length > sb_->blob_heap_used - offset) {
     return {};
   }
   return {reinterpret_cast<const char *>(blob_base_ + offset), length};
