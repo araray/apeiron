@@ -123,6 +123,24 @@ public:
     /// Read a string from the blob heap.
     [[nodiscard]] std::string_view blob_read_string(uint64_t offset, uint32_t length) const;
 
+    /// Largest embedding dimension an arena's vectors take (ingest.embedding_dim).
+    static constexpr uint32_t kMaxVectorDim = uint32_t{1} << 20;
+
+    /// "" when `dim` can address this arena's vectors: 1 to kMaxVectorDim,
+    /// and the arena's own dimension when it records one. Otherwise why not.
+    [[nodiscard]] std::string vector_dim_problem(uint32_t dim) const;
+
+    /// The blob offset of entity `id`'s vector of `dim` floats (the
+    /// entity-indexed layout at vector_base_offset), or nullopt when the
+    /// id is past the capacity or the offset would wrap: base + id * dim * 4
+    /// wrapped for ids near 2^59 and read vector 0.
+    [[nodiscard]] std::optional<uint64_t> vector_offset(EntityId id, uint32_t dim) const noexcept;
+
+    /// Entity `id`'s vector of `dim` floats inside the heap, or nullptr
+    /// (offset refused, or the bytes past the used heap). Does not check
+    /// `dim` against the arena: use vector_dim_problem first.
+    [[nodiscard]] const float* vector_of(EntityId id, uint32_t dim) const noexcept;
+
     // -- Graph region -------------------------------------------------------
 
     /// The whole mapping (spec T16 write journal: saved and restored by

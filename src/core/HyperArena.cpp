@@ -8,7 +8,9 @@
 
 #include <array>
 #include <cstring>
+#include <cstddef>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 
@@ -67,7 +69,46 @@ bool superblock_usable(const Superblock &sb) noexcept {
 
 } // anonymous namespace
 
+namespace {
+
+/// "" when `path` may be opened or laid down as an arena: missing, empty,
+/// or carrying the arena magic where recover_superblock looks for one (the
+/// primary, the backup page it names, the file's last page). Otherwise why
+/// not. Checked before mapping: a writable map first extends the file to
+/// the requested size, and a file without the magic was then formatted as
+/// a fresh arena (HyperArena("notes.txt") overwrote the notes).
+std::string foreign_file_problem(const std::filesystem::path &path) {
+  std::error_code ec;
+  if (!std::filesystem::exists(path, ec)) return {};
+  if (std::filesystem::is_directory(path, ec)) return path.string() + " is a directory";
+  const auto size = std::filesystem::file_size(path, ec);
+  if (ec || size == 0) return {};
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return {};  // the open below reports the reason
+  const auto magic_at = [&](uint64_t offset) {
+    if (offset > size || size - offset < sizeof(Superblock)) return false;
+    Superblock sb{};
+    in.clear();
+    in.seekg(static_cast<std::streamoff>(offset));
+    in.read(reinterpret_cast<char *>(&sb), sizeof sb);
+    return static_cast<std::size_t>(in.gcount()) == sizeof sb && sb.magic == kArenaMagic;
+  };
+  Superblock primary{};
+  in.read(reinterpret_cast<char *>(&primary), sizeof primary);
+  const bool whole = static_cast<std::size_t>(in.gcount()) == sizeof primary;
+  if (whole && primary.magic == kArenaMagic) return {};
+  if (whole && primary.backup_sb_offset != 0 && magic_at(primary.backup_sb_offset)) return {};
+  if (size >= sizeof(Superblock) && magic_at(size - sizeof(Superblock))) return {};
+  return path.string() + " is not an Apeiron arena (no superblock magic); it is left as it is";
+}
+
+}  // namespace
+
 HyperArena::HyperArena(const ArenaOptions &opts) {
+  // A path with a NUL opened the name before it (another file).
+  if (opts.path.native().find('\0') != std::filesystem::path::string_type::npos) {
+    throw std::invalid_argument("Arena path contains a NUL byte");
+  }
   // Refuse sizes whose byte arithmetic below would wrap: a wrapped
   // capacity made the bitmask look tiny and the run spin on a huge range.
   if (opts.size_mb > kMaxArenaSizeMiB) {
@@ -81,6 +122,13 @@ HyperArena::HyperArena(const ArenaOptions &opts) {
   // Compute total file size in bytes
   std::size_t total_size = opts.size_mb * 1024ULL * 1024ULL;
 
+  // Missing or empty: this open lays the arena down. An existing arena
+  // keeps its own size (below), so size_mb only matters here.
+  const bool blank = [&] {
+    std::error_code ec;
+    return !std::filesystem::exists(opts.path, ec) || std::filesystem::file_size(opts.path, ec) == 0;
+  }();
+
   // Minimum viable size: superblock + bitmask + registry + some dense + some
   // blob
   std::size_t min_size =
@@ -88,7 +136,7 @@ HyperArena::HyperArena(const ArenaOptions &opts) {
       align_up((opts.entity_capacity + 7) / 8, kCacheLineSize) +
       static_cast<std::size_t>(kMaxComponentTypes) * 64 +
       kCacheLineSize * 2; // At least a little dense + blob space
-  if (total_size < min_size) {
+  if (blank && total_size < min_size) {
     throw std::invalid_argument(
         "Arena size too small: need at least " +
         std::to_string(min_size / (1024 * 1024) + 1) + " MiB for " +
@@ -117,6 +165,23 @@ HyperArena::HyperArena(const ArenaOptions &opts) {
     }
   }
 
+  if (const std::string why = foreign_file_problem(opts.path); !why.empty()) {
+    throw std::runtime_error("Invalid arena file: " + why);
+  }
+  // Checked before the open creates the file, so a refusal leaves none.
+  if (blank && opts.create_if_missing && !opts.read_only && opts.entity_capacity == 0) {
+    throw std::invalid_argument("Entity capacity must be at least 1 for a new arena");
+  }
+  // An existing arena maps at its own size: a larger size_mb extended the
+  // file (Python's default of 256 grew an 8 MiB arena to 256 MiB), and a
+  // smaller one mapped a window short of the backup superblock. Grow an
+  // arena with resize().
+  {
+    std::error_code ec;
+    const auto existing = std::filesystem::file_size(opts.path, ec);
+    if (!ec && existing > 0) total_size = static_cast<std::size_t>(existing);
+  }
+
   // Open or create the memory-mapped file
   platform::MapOptions map_opts{
       .path = opts.path,
@@ -143,6 +208,14 @@ HyperArena::HyperArena(const ArenaOptions &opts) {
     // File exists but has no valid superblock, and we were told not to create.
     throw std::runtime_error(
         "Invalid arena file: missing or corrupt superblock");
+  }
+  if (is_new && !blank) {
+    // Only a missing or empty file is laid down. A file that passed the
+    // magic check but whose superblock cannot be recovered was formatted
+    // over (or, read-only, written into: SIGSEGV).
+    throw std::runtime_error(std::string("Invalid arena file: missing or corrupt superblock") +
+                             (recovery_err ? std::string(" (") + recovery_err + ")" : std::string()) +
+                             "; it is left as it is");
   }
 
   if (is_new) {
@@ -203,6 +276,8 @@ HyperArena::HyperArena(const ArenaOptions &opts) {
   components_ = std::make_unique<ComponentRegistry>(
       registry_ptr, dense_ptr, static_cast<std::size_t>(sb_->dense_arrays_size),
       sb_->entity_capacity);
+  entities_->set_read_only(opts.read_only);
+  components_->set_read_only(opts.read_only);
   if (!is_new) {
     if (const std::string why = components_->problem(); !why.empty()) {
       throw std::runtime_error("Invalid arena file: damaged component registry: " + why);
@@ -222,6 +297,9 @@ std::optional<uint64_t>
 HyperArena::blob_append(std::span<const std::byte> data) {
   if (data.empty()) {
     return std::nullopt;
+  }
+  if (read_only()) {
+    throw std::runtime_error("HyperArena::blob_append: arena is read-only");
   }
 
   // T2-02: when a backup superblock page is carved out of the heap's tail,
@@ -266,6 +344,33 @@ bool HyperArena::blob_align() {
   if (rem == 0) return true;
   const std::array<std::byte, kBlobBlockAlignment> zeros{};
   return blob_append(std::span<const std::byte>(zeros.data(), kBlobBlockAlignment - rem)).has_value();
+}
+
+std::string HyperArena::vector_dim_problem(uint32_t dim) const {
+  if (dim == 0 || dim > kMaxVectorDim) {
+    return "dim must be from 1 to " + std::to_string(kMaxVectorDim) + " (got " + std::to_string(dim) + ")";
+  }
+  const uint32_t stored = sb_->embedding_dim;
+  if (stored != 0 && stored != dim) {
+    return "dim " + std::to_string(dim) + " is not the arena's embedding dimension " + std::to_string(stored);
+  }
+  return {};
+}
+
+std::optional<uint64_t> HyperArena::vector_offset(EntityId id, uint32_t dim) const noexcept {
+  const uint64_t base = sb_->vector_base_offset;
+  const uint64_t vec_bytes = static_cast<uint64_t>(dim) * sizeof(float);
+  if (id >= sb_->entity_capacity) return std::nullopt;
+  if (vec_bytes != 0 && id > (UINT64_MAX - base) / vec_bytes) return std::nullopt;
+  return base + id * vec_bytes;
+}
+
+const float* HyperArena::vector_of(EntityId id, uint32_t dim) const noexcept {
+  if (dim == 0 || dim > kMaxVectorDim) return nullptr;
+  const auto offset = vector_offset(id, dim);
+  if (!offset) return nullptr;
+  const auto bytes = blob_read(*offset, dim * static_cast<uint32_t>(sizeof(float)));
+  return bytes.empty() ? nullptr : reinterpret_cast<const float*>(bytes.data());
 }
 
 std::optional<uint64_t> HyperArena::blob_append(std::string_view text) {
@@ -489,6 +594,8 @@ void HyperArena::rebase_pointers() {
   components_ = std::make_unique<ComponentRegistry>(
       registry_ptr, dense_ptr, static_cast<std::size_t>(sb_->dense_arrays_size),
       sb_->entity_capacity);
+  entities_->set_read_only(read_only());
+  components_->set_read_only(read_only());
 
   blob_base_ = base + sb_->blob_heap_offset;
   graph_base_ = base + sb_->graph_offset;

@@ -162,7 +162,12 @@ public:
         return { base, static_cast<std::size_t>(entity_capacity_) };
     }
 
+    /// Set by HyperArena on a read-only mapping: a registration that would
+    /// write throws std::runtime_error (finding an existing one still works).
+    void set_read_only(bool ro) noexcept { read_only_ = ro; }
+
 private:
+    bool read_only_ = false;
     ComponentMeta* registry_;         ///< Array of kMaxComponentTypes entries
     std::byte*     dense_base_;       ///< Start of dense arrays region
     std::size_t    dense_capacity_;   ///< Total bytes in dense arrays region

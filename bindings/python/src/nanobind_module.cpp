@@ -172,6 +172,18 @@ void fill_span_from_sequence(nb::handle seq, std::span<float> out,
 
 /// Bound wrapper around a HyperArena. Owns the arena when constructed
 /// directly; borrows it (session-pinned via keep_alive) from ArenaSession.
+/// The vector dimension a call reads: `hint`, or the arena's own when 0,
+/// checked by HyperArena::vector_dim_problem. Another dimension read
+/// neighbouring vectors as one; 2^32 - 1 sized a view far past the heap.
+[[nodiscard]] uint32_t resolve_vector_dim(const ac::HyperArena& a, uint32_t hint) {
+    const uint32_t d = hint > 0 ? hint : a.superblock().embedding_dim;
+    if (d == 0) {
+        throw std::runtime_error("arena has no embedding dimension — pass dim= explicitly");
+    }
+    if (const auto why = a.vector_dim_problem(d); !why.empty()) throw std::invalid_argument(why);
+    return d;
+}
+
 struct PyArena {
     std::unique_ptr<ac::HyperArena> owned;
     ac::HyperArena* ptr = nullptr;
@@ -230,6 +242,18 @@ struct PyHnsw {
     std::shared_ptr<EmbedBridge> bridge;
     std::unique_ptr<ac::HNSWIndex> owned;
     ac::HNSWIndex* ptr = nullptr;
+    /// The arena's entity capacity: insert refuses ids at or past it.
+    uint64_t entity_capacity = UINT64_MAX;
+
+    /// `node` when it is one of the index's nodes; IndexError otherwise
+    /// (the accessors read node metadata unchecked: SIGSEGV past the end).
+    [[nodiscard]] uint32_t node(uint32_t n) const {
+        if (n >= get().node_count()) {
+            throw std::out_of_range("node " + std::to_string(n) + " is past the index's " +
+                                    std::to_string(get().node_count()) + " nodes");
+        }
+        return n;
+    }
 
     PyHnsw() = default;
     PyHnsw(PyHnsw&&) noexcept = default;
@@ -314,7 +338,10 @@ struct PySession {
             static_cast<uint64_t>(dim) * sizeof(float);
         const uint64_t base = s.arena().superblock().vector_base_offset;
         if (layout == 0) {
-            return base + eid * vb;
+            // Checked: base + eid * vb wrapped for ids near 2^59.
+            const auto off = s.arena().vector_offset(eid, dim);
+            if (!off) throw std::runtime_error("no vector for entity " + std::to_string(eid));
+            return *off;
         }
         // Slot-indexed: only last-ingest entities have a vector in the
         // current block; anything else is an error, never a misread.
@@ -330,11 +357,12 @@ struct PySession {
 
     /// Resolve an embedding dimension for view purposes.
     [[nodiscard]] uint32_t resolve_dim(uint32_t hint) const {
-        if (hint > 0) return hint;
-        const uint32_t d = get().embed_dim();
-        if (d > 0) return d;
-        throw std::runtime_error(
-            "arena has no embedding dimension — pass dim= explicitly");
+        const uint32_t d = hint > 0 ? hint : get().embed_dim();
+        if (d == 0) {
+            throw std::runtime_error(
+                "arena has no embedding dimension — pass dim= explicitly");
+        }
+        return resolve_vector_dim(get().arena(), d);
     }
 };
 
@@ -380,6 +408,13 @@ struct PySession {
 [[nodiscard]] nb::object block_view(ac::HyperArena& a, uint64_t offset,
                                  std::size_t rows, uint32_t dim,
                                  nb::object owner) {
+    // rows * dim * 4 was cast to uint32_t: a large count truncated to a
+    // small read that passed, and the view then spanned rows * dim floats
+    // past the mapping (SIGSEGV).
+    if (dim == 0 || rows > UINT32_MAX / (static_cast<uint64_t>(dim) * sizeof(float))) {
+        throw std::invalid_argument("vector block of " + std::to_string(rows) + " rows of " + std::to_string(dim) +
+                                    " floats is larger than a blob read (4 GiB)");
+    }
     auto data = a.blob_read(offset,
                            static_cast<uint32_t>(rows * dim * sizeof(float)));
     if (data.empty()) {
@@ -429,13 +464,11 @@ struct PySession {
 // ---------------------------------------------------------------------------
 
 [[nodiscard]] const float* arena_entity_vector(ac::HyperArena* a,
-                                                   uint64_t base,
                                                    std::size_t vb,
                                                    EntityId eid) {
-    auto data = a->blob_read(
-        base + eid * vb, static_cast<uint32_t>(vb));
-    if (data.empty()) return nullptr;
-    return reinterpret_cast<const float*>(data.data());
+    // Checked offset: the vector block base read live, ids past the
+    // capacity and wrapping offsets refused (they read vector 0).
+    return a->vector_of(eid, static_cast<uint32_t>(vb / sizeof(float)));
 }
 
 [[nodiscard]] nb::dict half_edge_dict(const ac::HalfEdge& e) {
@@ -584,28 +617,13 @@ NB_MODULE(_native, m) {
             nb::keep_alive<0, 1>())
         .def("vector_view", [](PyArena& s, EntityId eid, uint32_t dim) {
             auto& a = s.get();
-            const uint32_t d = dim > 0
-                ? dim
-                : [&] {
-                      const uint32_t dd = a.superblock().embedding_dim;
-                      if (dd == 0) {
-                          throw std::runtime_error(
-                              "arena has no embedding dimension — "
-                              "pass dim= explicitly");
-                      }
-                      return dd;
-                  }();
-            const std::size_t vb =
-                static_cast<std::size_t>(d) * sizeof(float);
-            auto data = a.blob_read(
-                a.superblock().vector_base_offset + eid * vb,
-                static_cast<uint32_t>(vb));
-            if (data.empty()) {
+            const uint32_t d = resolve_vector_dim(a, dim);
+            const float* v = a.vector_of(eid, d);
+            if (!v) {
                 throw std::runtime_error(
                     "no vector for entity " + std::to_string(eid));
             }
-            return floats_view(a, reinterpret_cast<const float*>(data.data()),
-                               d, nb::find(s));
+            return floats_view(a, v, d, nb::find(s));
         }, "eid"_a, "dim"_a = 0,
             "Zero-copy float32 view of one entity's vector "
             "(entity-indexed formula, the `aprn index` convention)",
@@ -614,12 +632,7 @@ NB_MODULE(_native, m) {
                                      uint32_t dim) {
             auto& a = s.get();
             const auto& sb = a.superblock();
-            uint32_t d = dim;
-            if (d == 0) d = sb.embedding_dim;
-            if (d == 0) {
-                throw std::runtime_error(
-                    "arena has no embedding dimension — pass dim= explicitly");
-            }
+            const uint32_t d = resolve_vector_dim(a, dim);
             std::size_t rows = count;
             if (rows == 0) {
                 if (sb.text_offset_count == 0) {
@@ -890,6 +903,10 @@ NB_MODULE(_native, m) {
                           "dimension — pass dim= explicitly");
                   }
 
+                  if (resolved > ac::HyperArena::kMaxVectorDim) {
+                      throw std::invalid_argument("HNSWIndex: dim must be from 1 to " +
+                                                  std::to_string(ac::HyperArena::kMaxVectorDim));
+                  }
                   ac::HNSWConfig cfg{};
                   cfg.dim = resolved;
                   if (M != 0)              cfg.M = M;
@@ -897,8 +914,13 @@ NB_MODULE(_native, m) {
                   if (ef_search != 0)      cfg.ef_search = ef_search;
                   cfg.max_layers = max_layers;
                   cfg.seed = seed;
+                  // Checked even when an index is already stored (whose own
+                  // parameters then apply): M=1 or 0 layers were ignored
+                  // silently there and corrupted a new one.
+                  if (const auto why = cfg.error(); !why.empty()) throw std::invalid_argument(why);
 
                   PyHnsw h;
+                  h.entity_capacity = a.superblock().entity_capacity;
                   if (!get_vector.is_none() && nb::callable::check_(get_vector)) {
                       h.bridge = std::make_shared<EmbedBridge>();
                       h.bridge->fn = get_vector;
@@ -914,14 +936,12 @@ NB_MODULE(_native, m) {
                               "get_vector must be callable or None");
                       }
                       auto* ap = &a;
-                      const uint64_t base =
-                          a.superblock().vector_base_offset;
                       const std::size_t vb =
-                          static_cast<std::size_t>(resolved) * sizeof(float);
+                          static_cast<std::size_t>(resolve_vector_dim(a, resolved)) * sizeof(float);
                       h.owned = std::make_unique<ac::HNSWIndex>(
                           a, cfg,
-                          [ap, base, vb](EntityId eid) -> const float* {
-                              return arena_entity_vector(ap, base, vb, eid);
+                          [ap, vb](EntityId eid) -> const float* {
+                              return arena_entity_vector(ap, vb, eid);
                           });
                   }
                   if (seed != 0) h.owned->seed(seed);
@@ -934,8 +954,13 @@ NB_MODULE(_native, m) {
               "get_vector"_a = nb::none(),
               nb::keep_alive<1, 2>())
         .def("insert", [](PyHnsw& h, EntityId eid) {
+            if (eid >= h.entity_capacity) {
+                throw std::out_of_range("entity " + std::to_string(eid) + " is past the arena's capacity of " +
+                                        std::to_string(h.entity_capacity));
+            }
             return h.get().insert(eid);
-        }, "eid"_a, "Insert an entity → node id, or None when full")
+        }, "eid"_a, "Insert an entity → node id, or None when the index is full or the entity has no vector; "
+                    "IndexError for an id past the arena's capacity")
         .def("search", [](PyHnsw& h, const std::vector<float>& query,
                                 uint32_t k, std::size_t ef) {
             auto& idx = h.get();
@@ -961,13 +986,13 @@ NB_MODULE(_native, m) {
             "even after the id is recycled; call before destroying the "
             "entity. Returns the number of nodes newly retired")
         .def("node_retired", [](PyHnsw& h, uint32_t node) {
-            return h.get().node_retired(node);
+            return h.get().node_retired(h.node(node));
         }, "node"_a)
         .def("node_entity", [](PyHnsw& h, uint32_t node) {
-            return h.get().node_entity(node);
+            return h.get().node_entity(h.node(node));
         }, "node"_a)
         .def("node_level", [](PyHnsw& h, uint32_t node) {
-            return h.get().node_level(node);
+            return h.get().node_level(h.node(node));
         }, "node"_a)
         .def("set_ef_search", [](PyHnsw& h, uint16_t ef) {
             h.get().set_ef_search(ef);
@@ -1096,15 +1121,11 @@ NB_MODULE(_native, m) {
 
                   ac::HyperArena* ap = nullptr;
                   std::size_t vb = 0;
-                  uint64_t vbase = 0;
                   if (arena) {
                       ap = &arena->get();
                       const auto& sb = ap->superblock();
-                      vbase = sb.vector_base_offset;
-                      const uint32_t d = embed_dim > 0
-                          ? embed_dim : sb.embedding_dim;
-                      if (d > 0) {
-                          vb = static_cast<std::size_t>(d) * sizeof(float);
+                      if (embed_dim > 0 || sb.embedding_dim > 0) {
+                          vb = static_cast<std::size_t>(resolve_vector_dim(*ap, embed_dim)) * sizeof(float);
                       }
                       ctx.arena = ap;
                       ctx.registry = &ap->components();
@@ -1117,9 +1138,9 @@ NB_MODULE(_native, m) {
                       };
                       if (vb > 0) {
                           ctx.get_vector =
-                              [ap, vbase, vb](uint32_t node) -> const float* {
+                              [ap, vb](uint32_t node) -> const float* {
                                   return arena_entity_vector(
-                                      ap, vbase, vb, node);
+                                      ap, vb, node);
                               };
                       }
                   }
@@ -1135,12 +1156,12 @@ NB_MODULE(_native, m) {
                       };
                       if (hp && ap && vb > 0) {
                           ctx.nn_search =
-                              [hp, ap, vbase, vb](
+                              [hp, ap, vb](
                                   uint32_t node, uint32_t k)
                                   -> std::vector<std::pair<uint32_t, float>> {
                               std::vector<std::pair<uint32_t, float>> out;
                               const float* vec = arena_entity_vector(
-                                  ap, vbase, vb, node);
+                                  ap, vb, node);
                               if (!vec) return out;
                               auto results = hp->search(
                                   vec, static_cast<std::size_t>(k) + 1);
@@ -1670,6 +1691,7 @@ NB_MODULE(_native, m) {
         .def("hnsw", [](PySession& s) -> PyHnsw* {
             auto* ph = new PyHnsw();
             ph->ptr = &s.get().hnsw();
+            ph->entity_capacity = s.get().arena().superblock().entity_capacity;
             return ph;
         }, "The session's HNSW index (kept alive by this wrapper)",
             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())

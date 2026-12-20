@@ -69,6 +69,10 @@ std::optional<ComponentTypeId> ComponentRegistry::register_component(
   if (element_size == 0) {
     return std::nullopt;
   }
+  // align_up assumes a power of two; another alignment placed arrays wrongly.
+  if (element_align == 0 || (element_align & (element_align - 1)) != 0) {
+    return std::nullopt;
+  }
 
   // Check for existing registration with the same name.
   for (uint32_t i = 0; i < kMaxComponentTypes; ++i) {
@@ -94,6 +98,11 @@ std::optional<ComponentTypeId> ComponentRegistry::register_component(
   }
   if (slot == kInvalidComponentType) {
     return std::nullopt; // Registry full
+  }
+  if (read_only_) throw std::runtime_error("ComponentRegistry::register_component: arena is read-only");
+  // element_size * entity_capacity could pass 2^64 and wrap below the room.
+  if (entity_capacity_ != 0 && element_size > dense_capacity_ / entity_capacity_) {
+    return std::nullopt;
   }
 
   // Compute the array allocation within the dense region.

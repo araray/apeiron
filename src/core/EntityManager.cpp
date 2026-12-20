@@ -17,6 +17,7 @@
 #include <algorithm> // std::reverse
 #include <bit>       // std::countr_zero (C++20), std::popcount
 #include <cstring>
+#include <stdexcept>
 
 namespace apeiron::core {
 
@@ -152,6 +153,7 @@ EntityId EntityManager::find_first_free(EntityId hint) const noexcept {
 // ---- Allocation -----------------------------------------------------------
 
 std::optional<EntityId> EntityManager::allocate() {
+  if (read_only_) throw std::runtime_error("EntityManager::allocate: arena is read-only");
   const auto count_ref = std::atomic_ref<uint64_t>(sb_->entity_count);
   if (count_ref.load() >= capacity_) {
     return std::nullopt;
@@ -208,6 +210,7 @@ bool EntityManager::destroy(EntityId id) {
   if (id >= capacity_) {
     return false;
   }
+  if (read_only_) throw std::runtime_error("EntityManager::destroy: arena is read-only");
 
   // Release the bit first, atomically: only the caller that observes the
   // bit set continues, so a slot never enters the free stack twice. The

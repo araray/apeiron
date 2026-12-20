@@ -112,7 +112,12 @@ public:
     /// Construct an empty graph.
     Graph() = default;
 
+    /// Most nodes a graph holds. Each costs an adjacency list, so 2^32 - 1
+    /// ran for minutes before running out of memory (spec T17).
+    static constexpr uint32_t kMaxNodes = uint32_t{1} << 28;
+
     /// Construct a graph with the given number of nodes (no edges).
+    /// @throws std::length_error above kMaxNodes.
     explicit Graph(uint32_t num_nodes);
 
     // A copy or move keeps the source's revision. Assigning INTO a graph
@@ -133,9 +138,11 @@ public:
     }
 
     /// Add a new node and return its ID.
+    /// @throws std::length_error when the graph holds kMaxNodes already.
     uint32_t add_node();
 
     /// Ensure the graph has at least `n` nodes (expands if needed).
+    /// @throws std::length_error above kMaxNodes.
     void ensure_nodes(uint32_t n);
 
     // -- Edge management ------------------------------------------------------
@@ -259,6 +266,8 @@ public:
 
     /// Optional: store EntityId→node mapping for integration with ECS.
     /// These are stored here for convenience but are not used by graph algorithms.
+    /// @throws std::out_of_range for a node past num_nodes() (node + 1
+    /// wrapped to 0 for 2^32 - 1 and the write landed past the map).
     void set_entity_map(uint32_t node, EntityId eid);
     [[nodiscard]] EntityId node_entity(uint32_t node) const;
 

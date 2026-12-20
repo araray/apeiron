@@ -66,30 +66,20 @@ uint64_t vector_block_base(const apeiron::core::HyperArena& arena) {
     return arena.superblock().vector_base_offset;
 }
 
-/// Largest embedding dimension the C API takes, as ingest.embedding_dim.
-constexpr uint32_t kMaxDim = uint32_t{1} << 20;
 
-/// Largest graph aprn_graph_create builds: each node costs an adjacency
-/// list, so 2^32 - 1 nodes ran for minutes before running out of memory.
-constexpr uint32_t kMaxGraphNodes = uint32_t{1} << 28;
+/// Largest graph aprn_graph_create builds (the core's ceiling).
+constexpr uint32_t kMaxGraphNodes = apeiron::core::Graph::kMaxNodes;
 
 /// The blob offset of entity `id`'s vector of `dim` floats, or nullopt when
-/// the id is past the capacity or the offset would wrap.
+/// the id is past the capacity or the offset would wrap (HyperArena's rule).
 std::optional<uint64_t> vector_offset(const apeiron::core::HyperArena& arena, uint64_t id, uint32_t dim) {
-    const uint64_t vec_bytes = static_cast<uint64_t>(dim) * sizeof(float);
-    if (id >= arena.superblock().entity_capacity) return std::nullopt;
-    if (vec_bytes != 0 && id > (UINT64_MAX - vector_block_base(arena)) / vec_bytes) return std::nullopt;
-    return vector_block_base(arena) + id * vec_bytes;
+    return arena.vector_offset(id, dim);
 }
 
-/// "" when `dim` fits the arena: 1 to kMaxDim, and the arena's own
+/// "" when `dim` fits the arena: 1 to HyperArena::kMaxVectorDim, and the arena's own
 /// dimension when it records one.
 std::string dim_problem(const apeiron::core::HyperArena& arena, uint32_t dim) {
-    if (dim == 0 || dim > kMaxDim) return "dim must be from 1 to " + std::to_string(kMaxDim) + " (got " + std::to_string(dim) + ")";
-    const uint32_t stored = arena.superblock().embedding_dim;
-    if (stored != 0 && stored != dim)
-        return "dim " + std::to_string(dim) + " is not the arena's embedding dimension " + std::to_string(stored);
-    return {};
+    return arena.vector_dim_problem(dim);
 }
 
 } // anonymous namespace

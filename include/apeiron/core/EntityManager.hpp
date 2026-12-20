@@ -135,7 +135,12 @@ public:
         }
     }
 
+    /// Set by HyperArena on a read-only mapping: allocate() and destroy()
+    /// then throw std::runtime_error instead of writing into it (SIGSEGV).
+    void set_read_only(bool ro) noexcept { read_only_ = ro; }
+
 private:
+    bool read_only_ = false;
     Superblock* sb_;
     uint8_t*    bitmask_;
     uint64_t    capacity_;

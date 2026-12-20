@@ -7,12 +7,23 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <string>
 
 namespace apeiron::core {
 
 // ---- Construction -----------------------------------------------------------
 
-Graph::Graph(uint32_t num_nodes) : adj_(num_nodes) {}
+namespace {
+uint32_t checked_node_count(uint32_t n) {
+  if (n > Graph::kMaxNodes) {
+    throw std::length_error("a graph holds at most " + std::to_string(Graph::kMaxNodes) + " nodes (asked for " +
+                            std::to_string(n) + ")");
+  }
+  return n;
+}
+}  // namespace
+
+Graph::Graph(uint32_t num_nodes) : adj_(checked_node_count(num_nodes)) {}
 
 Graph &Graph::operator=(const Graph &other) {
   if (this != &other) {
@@ -54,6 +65,7 @@ Graph &Graph::operator=(Graph &&other) noexcept {
 // ---- Node management --------------------------------------------------------
 
 uint32_t Graph::add_node() {
+  checked_node_count(static_cast<uint32_t>(adj_.size()) + 1);
   auto id = static_cast<uint32_t>(adj_.size());
   adj_.emplace_back();
   ++revision_;
@@ -62,6 +74,7 @@ uint32_t Graph::add_node() {
 
 void Graph::ensure_nodes(uint32_t n) {
   if (n > adj_.size()) {
+    checked_node_count(n);
     adj_.resize(n);
     ++revision_;
   }
@@ -352,6 +365,10 @@ void Graph::clear() {
 // ---- Entity mapping ---------------------------------------------------------
 
 void Graph::set_entity_map(uint32_t node, EntityId eid) {
+  if (node >= adj_.size()) {
+    throw std::out_of_range("set_entity_map: node " + std::to_string(node) + " is past the graph's " +
+                            std::to_string(adj_.size()) + " nodes");
+  }
   ++revision_;
   if (node >= entity_map_.size()) {
     entity_map_.resize(node + 1, kInvalidEntity);
