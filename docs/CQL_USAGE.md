@@ -44,6 +44,20 @@ These use a demo graph. To work with your own index, use `aprn cql -f FILE 'STAT
 | [INSERT](#insert) | A text passage | New node and a provenance line |
 | [UPDATE](#update) | One entity | New field value and a provenance line |
 
+### Numbers
+
+A numeric literal must fit the field it fills, or the statement is a parse error at that literal; nothing is cut down to fit.
+
+| Literal | Range |
+| --- | --- |
+| node and entity ids, incarnations (`@n`), community labels | 0 to 4294967295 |
+| `LIMIT`, `OFFSET` | 0 to 4294967295 |
+| `DIM` | 1 to 1048576 |
+| other integers (`WHERE` values, named arguments) | 64-bit signed |
+| decimals (`WEIGHT`, `VECTOR` values, `WHERE` values) | finite doubles; a value too small to represent reads as the nearest one |
+
+The messages are `LIMIT must be at most 4294967295 (got 5000000000)` and `LIMIT is out of range (got 18446744073709551616)`. Before this check, a literal past 64 bits ended the process that parsed it: `aprn shell` aborted, and `aprn cql` reported it as an arena that failed to load. A literal past 32 bits wrapped instead, so `PATHFIND 0 TO 4294967296` searched to node 0. In `aprn shell`, a line that raises any other exception (from a host callback, say) answers `Error: internal error: ...`, and the shell goes on. The library's `Executor::run` still lets such exceptions through, so a binding can raise its own (Python's `ValueError` for an embedding callback of the wrong length).
+
 ### Writable sessions
 
 `aprn cql -f FILE` and `aprn shell -f FILE` open the arena read-only by default; pass `--write` on the command line to enable mutation. `LOAD`, `LINK`, `UNLINK`, `DELETE`, `INSERT` and `UPDATE` then run through the Curation system, which appends a JSON provenance line for every operation to the arena's `.log` file. Without `--write` each of them fails with `arena opened read-only: use --write to enable DML`. Reading statements — including `MATCH`, `EXPORT` and `EXPORT SNAPSHOT`, which write only their target files — never need `--write`. Deletion is a rewrite in place: destroying an entity that is not the highest live id leaves a gap in the id range. `LOAD` into such an arena is refused before anything is written: the message names the first free id, and the arena is unchanged. `INSERT` adds exactly one row, so it may fill a single gap; with more than one gap it is refused the same way. Deleting from the top of the range leaves no gap, whatever the order: new rows take the lowest free id. To add to an arena with gaps, compact it into a new arena first with [`aprn compact`](reference/cli.md#compact): the rows become dense and an old-to-new map is written beside the copy. `LOAD` and `INSERT` are all or nothing: they run under the arena's [write journal](design/storage.md#write-journal), so a failure midway reports that the arena was rolled back, and a session killed midway leaves a journal that the next writable open applies. Until then, read-only opens refuse the arena.
@@ -81,7 +95,7 @@ Edge rows carry eight columns: `source`, `target`, `weight`, `conductivity`, `ty
 
 Relations of different types on one pair coexist. The analytic view, and every operator that walks the graph, sees one relation per arc, chosen by precedence: `Manual`, then `Original`, `Physarum`, `HNSW` and `Hallucinated`. A `LINK` over a derived kNN edge therefore keeps that edge underneath, and it persists with the store. A repeated `LINK` of a relation already present adds an assertion, not an arc: the relation's weight is the largest weight among its active assertions.
 
-`LIMIT n` caps the rows returned and `OFFSET m` skips the first `m` of them; `OFFSET` requires a `LIMIT`, `LIMIT 0` means unlimited, and both counts must be non-negative. `LIMIT` applies to plain rows and to aggregate groups alike.
+`LIMIT n` caps the rows returned and `OFFSET m` skips the first `m` of them; `OFFSET` requires a `LIMIT`, `LIMIT 0` means unlimited, and both counts are 0 to 4294967295 ([numbers](#numbers)). `LIMIT` applies to plain rows and to aggregate groups alike.
 
 #### Aggregates
 
