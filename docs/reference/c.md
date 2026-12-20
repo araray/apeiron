@@ -32,7 +32,7 @@ No call lets a C++ exception or a bad argument end the process. A `NULL` handle,
 
 | Call | Return and lifetime |
 | --- | --- |
-| `aprn_arena_open(path, size_mb, entity_cap, create, read_only)` | Owned `aprn_arena_t*` or `NULL`. Flags are integers. Creation is conditional on absence. |
+| `aprn_arena_open(path, size_mb, entity_cap, create, read_only)` | Owned `aprn_arena_t*` or `NULL`. Flags are integers. Creation is conditional on absence: only a missing or empty file is laid down, writable and with `entity_cap` of at least 1. Any other file that is not an arena gives `NULL` with `aprn_last_error` set, and is left as it was (it used to be formatted). |
 | `aprn_arena_entity_count(a)` | u64 live count |
 | `aprn_arena_entity_capacity(a)` | u64 slot capacity |
 | `aprn_arena_embedding_dim(a)` | u32 published width, possibly zero before indexing |

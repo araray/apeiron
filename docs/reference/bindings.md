@@ -140,6 +140,17 @@ Python has two adapters over the same symbols: `abi2.Abi2Session` calls them thr
 - For dialect 1, both bindings return formatted CQL strings. A query error can arrive inside that string. `SEARCH` needs an encoder callback. Embed the query externally and pass the vector to the index instead.
 - Each CQL call uses a new executor. For retained Mapper results or writable topology fields use the [C++ API](cpp.md).
 
+## Arguments the bindings refuse
+
+The nanobind classes raise a Python exception for an argument that would miss its target, and leave the arena or file as it was:
+
+- A vector read (`vector_view`, `get_vector`, `vector_block`, on `HyperArena` or `ArenaSession`) takes an entity ID below the arena's capacity and the arena's own dimension (1 to 1,048,576 when none is recorded). A block is at most 4 GiB. Before, an ID near 2^59 wrapped to vector 0, and an oversized block mapped past the file.
+- Writes on a read-only arena raise `RuntimeError` with `read-only`: `blob_append`, `entities().allocate()` and `destroy()`, a new `register_component`, and `HNSWIndex.insert`. They used to fault in the mapping. Looking up an existing component still works.
+- `HyperArena(path)` opens or creates only an arena, a missing file or an empty one. Any other file raises `RuntimeError` (`not an Apeiron arena`) and is left as it was. With `create=True`, the default, it used to be extended and formatted. A read-only open never creates. A new arena needs `entity_capacity` of at least 1, and a path may not hold a NUL. An existing arena keeps its own size: `size_mb` applies only to creation. The default of 256 used to grow a smaller arena's file to 256 MiB.
+- `HNSWIndex` checks its configuration (M from 2 to 127, `max_layers` from 1 to 32) even when an index is already stored. `node_entity`, `node_level` and `node_retired` raise `IndexError` past the node count. `insert` raises `IndexError` for an ID at or past the arena's capacity, and returns `None` when the index is full or the entity has no vector.
+- `Graph(n)` and `ensure_nodes(n)` raise `ValueError` above 2^28 nodes, and `set_entity_map` raises `IndexError` for a node the graph lacks.
+- An exception raised by a callback (`embed=` or `get_vector=`) reaches the caller as itself, and the session stays usable.
+
 ## Verify the installation
 
 ```sh

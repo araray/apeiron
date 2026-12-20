@@ -71,6 +71,8 @@ Long operators can be stopped. Set `ExecutorContext::stop` to a `std::stop_token
 
 ## Create an arena and a custom column
 
+`HyperArena` opens an arena, or creates one at a missing or empty path. Any other file throws `std::runtime_error` before anything is mapped, so it is never extended or formatted. An existing arena maps at its own size: `size_mb` applies only to creation, and `resize()` grows a file. On a read-only arena, `blob_append`, `EntityManager::allocate` and `destroy`, and a `register_component` that would add a type all throw `std::runtime_error`. `register_component` refuses an alignment that is not a power of two, and an array the dense region cannot hold. Vectors are entity-indexed: `vector_offset(id, dim)` and `vector_of(id, dim)` refuse IDs past the capacity and offsets that would wrap, and `vector_dim_problem(dim)` says why a dimension cannot address them. `Graph` holds at most `Graph::kMaxNodes` (2^28) nodes; past that it throws `std::length_error`.
+
 This standalone example stores a numeric source key alongside a text blob. It demonstrates storage only. No HNSW index is created. Supply a fresh filename to the program.
 
 ```cpp
