@@ -24,7 +24,9 @@ Expect two zero-distance hits because rows 0 and 1 are identical. A raw index se
 | `aprn_last_error()` | Borrowed thread-local diagnostic or `NULL`. Copy it immediately after a failed call. |
 | `aprn_abi_version()` | `(major << 16) \| minor` of this library's C ABI. The header's `APRN_ABI_MAJOR` and `APRN_ABI_MINOR` are what a client was built against; a different major must not be used, and a newer minor only adds symbols. This edition is 1.1, which adds `aprn_session_open_ex` and the `aprn_cql2_*` calls. |
 
-Many operations clear the thread-local string on entry. Some sentinel returns have no diagnostic. Check the documented return value first. Validate non-null paths, IDs, dimensions and buffer lengths in the caller. Some functions, including graph mutation, do not catch all C++ exceptions.
+Many operations clear the thread-local string on entry. Some sentinel returns have no diagnostic. Check the documented return value first.
+
+No call lets a C++ exception or a bad argument end the process. A `NULL` handle, an ID or node past what the handle holds, a dimension other than the arena's, or a size past the engine's limits returns the call's error value (`NULL`, 0, `UINT32_MAX` or 1), with the reason in `aprn_last_error()` where the call names one below. A fuzz of 73 hostile calls checks this. Buffers the caller passes (`results`, query vectors, `source` arrays) must still hold the sizes stated; the library cannot check those.
 
 ## Arena and data access
 
@@ -34,8 +36,8 @@ Many operations clear the thread-local string on entry. Some sentinel returns ha
 | `aprn_arena_entity_count(a)` | u64 live count |
 | `aprn_arena_entity_capacity(a)` | u64 slot capacity |
 | `aprn_arena_embedding_dim(a)` | u32 published width, possibly zero before indexing |
-| `aprn_blob_read(a, offset, length, &ptr)` | Byte count. The offset is blob-relative. Out-of-range requests return zero. Read `ptr` only on success. |
-| `aprn_get_vector(a, entity_id, dim, &row)` | 1 on success, 0 otherwise. Borrowed `const float*` with `dim` elements. |
+| `aprn_blob_read(a, offset, length, &ptr)` | `length` when the whole range lies inside the used heap, else zero; an offset near 2^64 does not wrap into range. The offset is blob-relative. Read `ptr` only on success. |
+| `aprn_get_vector(a, entity_id, dim, &row)` | 1 on success, 0 otherwise. Borrowed `const float*` with `dim` elements. `dim` must be the arena's published width (1 to 2^20 when none is published yet) and `entity_id` below the capacity; another width read across vector boundaries, and an ID such as 2^59 wrapped to vector 0. |
 | `aprn_arena_flush(a)` | Request synchronous writeback after mutations |
 | `aprn_arena_destroy(a)` | Release mapping and owner |
 
@@ -45,10 +47,10 @@ When reopening an existing file (`create=0`), the supplied `size_mb` is ignored 
 
 | Call | Contract |
 | --- | --- |
-| `aprn_hnsw_create(a, dim, M, ef_con, ef_srch)` | Owned `aprn_hnsw_t*` or `NULL`. Zero tuning values select defaults on creation. Existing headers supply geometry. `dim` must equal the stored width; a different one is refused (`NULL`), as is a damaged header. |
+| `aprn_hnsw_create(a, dim, M, ef_con, ef_srch)` | Owned `aprn_hnsw_t*` or `NULL`. Zero tuning values select defaults on creation. Existing headers supply geometry. `dim` must equal the stored width, and be 1 to 2^20; another one, 0 included, is refused (`NULL`), as is a damaged header. |
 | `aprn_hnsw_node_count(idx)` | u32 count of indexed nodes |
-| `aprn_hnsw_insert(idx, eid)` | Internal u32 slot or `UINT32_MAX`. Requires writable storage and an existing vector. |
-| `aprn_hnsw_search(idx, query, k, results)` | u32 number written, up to k. Supply `dim` float inputs and storage for k result structures. |
+| `aprn_hnsw_insert(idx, eid)` | Internal u32 slot or `UINT32_MAX`. Requires writable storage and an existing vector: on an arena opened read-only it returns `UINT32_MAX` with `aprn_last_error` set. |
+| `aprn_hnsw_search(idx, query, k, results)` | u32 number written, up to k. Supply `dim` float inputs and storage for min(k, node count) result structures; a k past the node count is fine. |
 | `aprn_hnsw_destroy(idx)` | Destroy the index handle before its arena |
 
 Each `aprn_search_result_t` contains `uint64_t entity_id` and `float distance`. Respect native struct alignment in other languages. For a read-only attach, first confirm an initialized index with `aprn info`. The C surface provides no standalone blob append. Ingestion indexes the rows it creates, so normal callers attach and search without reinserting them.
@@ -57,10 +59,10 @@ Each `aprn_search_result_t` contains `uint64_t entity_id` and `float distance`. 
 
 | Call | Contract |
 | --- | --- |
-| `aprn_graph_create(n)` | Owned `aprn_graph_t*` with n nodes and no edges |
-| `aprn_graph_add_edge(g, u, v, weight, length)` | Add an undirected `Original` link, per direction: a repeat of a relation already present (same endpoints and type) is skipped. A relation of a different type on the same pair coexists with it: the higher precedence (Manual, Original, Physarum, HNSW, Hallucinated) is the visible half-edge and the other is kept suppressed. Require both endpoints below n. The function has no status return. |
-| `aprn_graph_add_edge_full(g, u, v, weight, length, conductivity, type)` | Add an undirected link with the same repeat and coexistence rule, carrying explicit conductivity and a persisted edge type code: 0 Original, 1 HNSW, 2 Hallucinated, 3 Physarum, 4 Manual. Any other type value is ignored. |
-| `aprn_graph_degree(g, node)` | u32 outgoing adjacency count |
+| `aprn_graph_create(n)` | Owned `aprn_graph_t*` with n nodes and no edges, n at most 2^28; `NULL` with `aprn_last_error` set above that |
+| `aprn_graph_add_edge(g, u, v, weight, length)` | Add an undirected `Original` link, per direction: a repeat of a relation already present (same endpoints and type) is skipped. A relation of a different type on the same pair coexists with it: the higher precedence (Manual, Original, Physarum, HNSW, Hallucinated) is the visible half-edge and the other is kept suppressed. Both endpoints must be below n: otherwise nothing is added and `aprn_last_error` says why (an edge past the nodes used to end the process). The function has no status return. |
+| `aprn_graph_add_edge_full(g, u, v, weight, length, conductivity, type)` | Add an undirected link with the same repeat and coexistence rule, carrying explicit conductivity and a persisted edge type code: 0 Original, 1 HNSW, 2 Hallucinated, 3 Physarum, 4 Manual. Any other type value, or an endpoint at or past n, adds nothing and sets `aprn_last_error`. |
+| `aprn_graph_degree(g, node)` | u32 outgoing adjacency count; 0 for a node at or past n |
 | `aprn_graph_num_nodes(g)` | u32 node count |
 | `aprn_graph_num_edges(g)` | `size_t` half-edge count. An ordinary undirected pair contributes two. |
 | `aprn_graph_destroy(g)` | Release this graph |
@@ -71,10 +73,10 @@ When combining a graph with HNSW, use one graph node per live entity in ascendin
 
 | Call | Contract |
 | --- | --- |
-| `aprn_pipeline_create_stub(a, dim, chunk_size, graph_k)` | Owned pipeline with deterministic test vectors |
-| `aprn_pipeline_create_external(a, command, dim, chunk_size, graph_k)` | Owned pipeline running the [embedding protocol](../guides/ingestion.md#keep-a-model-loaded) |
-| `aprn_pipeline_create_file(a, path, dim, chunk_size, graph_k)` | Owned pipeline consuming a matrix. Width zero accepts the file width. A nonzero mismatch fails. |
-| `aprn_pipeline_ingest_file(p, path, &chunks, &nodes)` | **0 on success**, 1 on failure. Both optional output pointers receive u32 counts on success. |
+| `aprn_pipeline_create_stub(a, dim, chunk_size, graph_k)` | Owned pipeline with deterministic test vectors. `dim` is 1 to 2^20 and the arena's published width when it has one; otherwise `NULL`. |
+| `aprn_pipeline_create_external(a, command, dim, chunk_size, graph_k)` | Owned pipeline running the [embedding protocol](../guides/ingestion.md#keep-a-model-loaded); `dim` as for the stub |
+| `aprn_pipeline_create_file(a, path, dim, chunk_size, graph_k)` | Owned pipeline consuming a matrix. Width zero accepts the file width. A nonzero mismatch fails, and so does a file width outside 1 to 2^20 or other than the arena's. |
+| `aprn_pipeline_ingest_file(p, path, &chunks, &nodes)` | **0 on success**, 1 on failure (a directory or unreadable path included) with `aprn_last_error` set. Both optional output pointers receive u32 counts on success. |
 | `aprn_pipeline_destroy(p)` | Release provider and pipeline before the arena |
 
 Constructors can return `NULL`. Use a writable arena. Chunk sizes use bytes. Compare the two counts and flush the arena explicitly. The graph built inside the pipeline is not returned by these calls.
