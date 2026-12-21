@@ -40,6 +40,9 @@
 #include <utility>
 #include <vector>
 
+#include <sys/wait.h>
+#include <unistd.h>
+
 using namespace apeiron;
 using apeiron::test::TempFile;
 
@@ -477,12 +480,13 @@ TEST_F(EdgeStoreTest, SymmetricRecordsGateTheVersion) {
     core::Graph one_sided(3);
     ASSERT_TRUE(one_sided.add_directed_edge(0, 1, 0.5f, 1.0f, core::EdgeType::Manual, 1.0f));
     ASSERT_TRUE(core::EdgeStore::save_graph(*arena_, one_sided).ok);
-    EXPECT_EQ(sb().version, kArenaVersion);  // nothing an old reader misreads
+    // Any save stamps the image version, which every older reader refuses.
+    EXPECT_EQ(sb().version, kArenaVersionEdgeImage);
 
     core::Graph pair(3);
     ASSERT_TRUE(pair.add_edge(0, 1, 0.5f, 1.0f, core::EdgeType::HNSW, 1.0f));
     ASSERT_TRUE(core::EdgeStore::save_graph(*arena_, pair).ok);
-    EXPECT_EQ(sb().version, kArenaVersionSymmetricEdges);
+    EXPECT_EQ(sb().version, kArenaVersionEdgeImage);
     EXPECT_EQ(core::validate_superblock(sb()), nullptr);
 
     // The version survives reopening and this build reads it.
@@ -495,7 +499,7 @@ TEST_F(EdgeStoreTest, SymmetricRecordsGateTheVersion) {
         ro.create_if_missing = false;
         ro.read_only = true;
         core::HyperArena reopened(ro);
-        EXPECT_EQ(reopened.superblock().version, kArenaVersionSymmetricEdges);
+        EXPECT_EQ(reopened.superblock().version, kArenaVersionEdgeImage);
         core::Graph g(3);
         EXPECT_EQ(core::EdgeStore::attach(reopened)->load_into(g).applied, 1u);
         EXPECT_TRUE(g.has_edge(1, 0));
@@ -509,10 +513,11 @@ TEST_F(EdgeStoreTest, SymmetricRecordsGateTheVersion) {
     copy.version = 0;
     EXPECT_NE(core::validate_superblock(copy), nullptr);
 
-    // A later save without symmetric records returns the file to version 1.
+    // Every save since the image offset and digest stamps version 3
+    // (review 6ae6cee, finding 2.4), with or without symmetric records.
     ASSERT_TRUE(core::EdgeStore::save_graph(*arena_, pair).ok);
     ASSERT_TRUE(core::EdgeStore::save_graph(*arena_, one_sided).ok);
-    EXPECT_EQ(sb().version, kArenaVersion);
+    EXPECT_EQ(sb().version, kArenaVersionEdgeImage);
 }
 
 TEST_F(EdgeStoreTest, SymmetricPairIsOneLogicalRecord) {
@@ -1083,4 +1088,187 @@ TEST(GraphDuplicateEdgeGuard, ExactTripleSkippedAndReported) {
     EXPECT_EQ(g.num_edges(), 4u);
     EXPECT_FALSE(g.add_edge(4, 4, 0.5f, 1.0f, core::EdgeType::Physarum));
     EXPECT_EQ(g.num_edges(), 4u);
+}
+
+// ---- Edge store images (review 6ae6cee, finding 2.4) ------------------------
+//
+// A save writes the new records beside the live image and then moves the
+// superblock's image offset, counters and digest, so an interrupted save
+// leaves the previous graph whole; without room for two images it saves in
+// place under a write journal. The digest tells a mix of two saves from
+// either one, which structural checks cannot.
+
+namespace {
+
+std::vector<core::EdgeStore::Record> records_of(const core::HyperArena& arena) {
+    auto store = core::EdgeStore::attach(const_cast<core::HyperArena&>(arena));
+    if (!store) return {};
+    const auto r = store->records();
+    return {r.begin(), r.end()};
+}
+
+bool same_records(const std::vector<core::EdgeStore::Record>& a,
+                  const std::vector<core::EdgeStore::Record>& b) {
+    return a.size() == b.size() &&
+           std::memcmp(a.data(), b.data(), a.size() * sizeof(core::EdgeStore::Record)) == 0;
+}
+
+core::Graph ring(uint32_t n, uint32_t extra = 0) {
+    core::Graph g(n);
+    for (uint32_t i = 0; i < n; ++i) g.add_edge(i, (i + 1) % n, 0.5f, 1.0f, core::EdgeType::HNSW, 1.0f);
+    for (uint32_t i = 0; i < extra; ++i) g.add_edge(i, (i + 2) % n, 0.25f, 1.0f, core::EdgeType::Manual, 1.0f);
+    return g;
+}
+
+uint64_t g_crash_at = 0;
+void crash_at_record(uint64_t written) {
+    if (written == g_crash_at) ::_exit(42);
+}
+
+}  // namespace
+
+TEST_F(EdgeStoreTest, ASaveWritesBesideTheLiveImageAndCommitsItLast) {
+    ASSERT_TRUE(core::EdgeStore::save_graph(*arena_, ring(6)).ok);
+    EXPECT_EQ(sb().edge_store_image, 0u);
+    EXPECT_EQ(sb().version, kArenaVersionEdgeImage);
+    const auto first = records_of(*arena_);
+    ASSERT_EQ(first.size(), 6u);
+    EXPECT_EQ(sb().edge_store_digest, core::EdgeStore::image_digest(first));
+    auto* base = static_cast<const std::byte*>(arena_->mapped_data()) + sb().edge_store_offset;
+    const std::vector<std::byte> live(base, base + first.size() * 24);
+
+    // A larger graph does not fit before the live image: it goes after it,
+    // and the live image's bytes are left as they were.
+    ASSERT_TRUE(core::EdgeStore::save_graph(*arena_, ring(6, 3)).ok);
+    EXPECT_EQ(sb().edge_store_image, 6u * 24u);
+    EXPECT_EQ(std::memcmp(base, live.data(), live.size()), 0);
+    const auto second = records_of(*arena_);
+    EXPECT_EQ(second.size(), 9u);
+    EXPECT_EQ(sb().edge_store_digest, core::EdgeStore::image_digest(second));
+    EXPECT_TRUE(core::EdgeStore::attach(*arena_)->verify(6).ok);
+
+    // One that fits before it goes to the start of the store.
+    ASSERT_TRUE(core::EdgeStore::save_graph(*arena_, ring(6)).ok);
+    EXPECT_EQ(sb().edge_store_image, 0u);
+    EXPECT_TRUE(same_records(records_of(*arena_), first));
+    core::Graph g(6);
+    EXPECT_EQ(core::EdgeStore::attach(*arena_)->load_into(g).applied, 6u);
+    EXPECT_EQ(g.num_edges(), 12u);
+}
+
+TEST_F(EdgeStoreTest, AnInterruptedSaveLeavesThePreviousImageWhole) {
+    ASSERT_TRUE(core::EdgeStore::save_graph(*arena_, ring(6)).ok);
+    const auto before = records_of(*arena_);
+    arena_->flush();
+    arena_.reset();
+    for (const uint64_t at : {0u, 4u, 8u}) {
+        SCOPED_TRACE("crash after record " + std::to_string(at));
+        const pid_t pid = ::fork();
+        if (pid == 0) {
+            core::ArenaOptions o;
+            o.path = arena_file_.path();
+            o.size_mb = 8;
+            o.create_if_missing = false;
+            core::HyperArena a(o);
+            g_crash_at = at;
+            core::EdgeStore::crash_hook = &crash_at_record;
+            (void)core::EdgeStore::save_graph(a, ring(6, 3));
+            ::_exit(5);
+        }
+        int status = 0;
+        ::waitpid(pid, &status, 0);
+        ASSERT_TRUE(WIFEXITED(status));
+        ASSERT_EQ(WEXITSTATUS(status), 42);
+        // Beside the live image: no journal was needed, none is left.
+        EXPECT_FALSE(core::write_journal_pending(arena_file_.path()));
+        core::ArenaOptions ro;
+        ro.path = arena_file_.path();
+        ro.size_mb = 8;
+        ro.create_if_missing = false;
+        ro.read_only = true;
+        core::HyperArena a(ro);
+        EXPECT_TRUE(same_records(records_of(a), before));
+        EXPECT_TRUE(core::EdgeStore::attach(a)->verify(6).ok);
+    }
+}
+
+TEST_F(EdgeStoreTest, WithoutRoomForTwoImagesTheSaveRunsUnderAJournal) {
+    hand_carve(24 * 12);  // room for twelve records: not six and nine
+    ASSERT_TRUE(core::EdgeStore::save_graph(*arena_, ring(6)).ok);
+    const auto before = records_of(*arena_);
+    ASSERT_EQ(before.size(), 6u);
+    arena_->flush();
+    arena_.reset();
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        core::ArenaOptions o;
+        o.path = arena_file_.path();
+        o.size_mb = 8;
+        o.create_if_missing = false;
+        core::HyperArena a(o);
+        g_crash_at = 3;
+        core::EdgeStore::crash_hook = &crash_at_record;
+        (void)core::EdgeStore::save_graph(a, ring(6, 3));
+        ::_exit(5);
+    }
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    ASSERT_TRUE(WIFEXITED(status));
+    ASSERT_EQ(WEXITSTATUS(status), 42);
+    // The in-place save left its journal; a reader refuses it, and the
+    // next writable open rolls it back to the previous image.
+    ASSERT_TRUE(core::write_journal_pending(arena_file_.path()));
+    core::ArenaOptions o;
+    o.path = arena_file_.path();
+    o.size_mb = 8;
+    o.create_if_missing = false;
+    {
+        core::ArenaOptions ro = o;
+        ro.read_only = true;
+        EXPECT_THROW(core::HyperArena{ro}, std::runtime_error);
+    }
+    arena_ = std::make_unique<core::HyperArena>(o);
+    EXPECT_FALSE(core::write_journal_pending(arena_file_.path()));
+    EXPECT_TRUE(same_records(records_of(*arena_), before));
+    EXPECT_TRUE(core::EdgeStore::attach(*arena_)->verify(6).ok);
+    // Uninterrupted, the same save commits in place and removes its journal.
+    ASSERT_TRUE(core::EdgeStore::save_graph(*arena_, ring(6, 3)).ok);
+    EXPECT_EQ(sb().edge_store_image, 0u);
+    EXPECT_EQ(records_of(*arena_).size(), 9u);
+    EXPECT_FALSE(core::write_journal_pending(arena_file_.path()));
+    EXPECT_TRUE(core::EdgeStore::attach(*arena_)->verify(6).ok);
+}
+
+TEST_F(EdgeStoreTest, TheDigestRefusesRecordsThatStillValidate) {
+    ASSERT_TRUE(core::EdgeStore::save_graph(*arena_, ring(6)).ok);
+    auto store = core::EdgeStore::attach(*arena_);
+    ASSERT_TRUE(store->verify(6).ok);
+    // A finite weight from another save: every structural check passes.
+    auto* rec = reinterpret_cast<core::EdgeStore::Record*>(
+        static_cast<std::byte*>(arena_->mapped_data()) + sb().edge_store_offset + sb().edge_store_image);
+    rec[2].weight = 0.75f;
+    const auto check = store->verify(6);
+    EXPECT_FALSE(check.ok);
+    EXPECT_NE(check.reason.find("digest"), std::string::npos) << check.reason;
+    EXPECT_EQ(check.bad_records, 0u);  // no one record is at fault
+    // A file from before the digest (0) is checked structurally only.
+    sb().edge_store_digest = 0;
+    EXPECT_TRUE(store->verify(6).ok);
+}
+
+TEST_F(EdgeStoreTest, AnImageAwayFromTheStartNeedsItsVersion) {
+    ASSERT_TRUE(core::EdgeStore::save_graph(*arena_, ring(6)).ok);
+    ASSERT_TRUE(core::EdgeStore::save_graph(*arena_, ring(6, 3)).ok);
+    ASSERT_NE(sb().edge_store_image, 0u);
+    EXPECT_EQ(core::EdgeStore::classify(sb()), core::EdgeStore::State::Populated);
+    // An older build's version with the image away from the start is not
+    // a store this build can trust.
+    sb().version = kArenaVersionSymmetricEdges;
+    EXPECT_EQ(core::EdgeStore::classify(sb()), core::EdgeStore::State::Invalid);
+    sb().version = kArenaVersionEdgeImage;
+    // Misaligned, or past the capacity: inconsistent.
+    sb().edge_store_image += 1;
+    EXPECT_EQ(core::EdgeStore::classify(sb()), core::EdgeStore::State::Invalid);
+    sb().edge_store_image = sb().edge_store_capacity;
+    EXPECT_EQ(core::EdgeStore::classify(sb()), core::EdgeStore::State::Invalid);
 }

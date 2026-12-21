@@ -29,6 +29,8 @@ SHARED = ("dialect", "read_only", "graph_source", "graph_source_detail",
 # Superblock tail: edge_store_offset is the first u64 at byte 160; a
 # record is <IIfffB3x> (src, dst, weight, conductivity, length, type).
 _EDGE_STORE_OFFSET_AT = 160
+# The live records start edge_store_image bytes into the store (byte 248).
+_EDGE_STORE_IMAGE_AT = 248
 
 
 def _save_store(path):
@@ -61,21 +63,24 @@ def _variant(kind, path, aprn_cli):
             fh.seek(_EDGE_STORE_OFFSET_AT)
             (store,) = struct.unpack("<Q", fh.read(8))
             assert store
-            fh.seek(store + 4)              # record 0's dst ...
+            fh.seek(_EDGE_STORE_IMAGE_AT)   # the live image's offset in it
+            (image,) = struct.unpack("<Q", fh.read(8))
+            fh.seek(store + image + 4)      # record 0's dst ...
             fh.write(struct.pack("<I", 900))  # ... beyond the live count
         return
     raise AssertionError(kind)
 
 
-def _views(path, aprn_cli):
-    """(introspection, STATS json, edge rows json) per client."""
+def _views(path, aprn_cli, refused=False):
+    """(introspection, STATS json, edge rows json) per client. A withheld
+    graph refuses both statements, so the CLI exits non-zero then."""
     views = {}
 
     out = _cli(aprn_cli, path, "--introspect", "--json", "STATS")
-    assert out.returncode == 0, out.stderr
+    assert (out.returncode != 0) == refused, out.stderr
     lines = out.stdout.strip().splitlines()
     edges = _cli(aprn_cli, path, "--json", "SELECT * FROM edges")
-    assert edges.returncode == 0, edges.stderr
+    assert (edges.returncode != 0) == refused, edges.stderr
     views["cli"] = (json.loads(lines[0]), json.loads(lines[1]),
                     json.loads(edges.stdout))
 
@@ -103,7 +108,7 @@ def test_every_client_resolves_the_same_session(ingested_path, aprn_cli, kind):
         pytest.skip("aprn CLI not built")
     path, chunks = ingested_path
     _variant(kind, path, aprn_cli)
-    views = _views(path, aprn_cli)
+    views = _views(path, aprn_cli, refused=kind == "withheld")
 
     reference = views["cli"]
     assert reference[0]["backend"] == "cli"
@@ -112,6 +117,10 @@ def test_every_client_resolves_the_same_session(ingested_path, aprn_cli, kind):
         "withheld": "withheld"}[kind]
     if kind == "withheld":
         assert reference[0]["edges"] == 0     # never replayed
+        # ... and nothing is answered from it (review 6ae6cee, 2.4).
+        assert not reference[1]["success"]
+        assert "withheld" in reference[1]["message"]
+        assert not reference[2]["success"] and reference[2]["rows"] == []
     else:
         assert reference[0]["edges"] > 0
     expected_nodes = chunks - 1 if kind == "curated" else chunks

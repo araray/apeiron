@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <string>
 #include <fcntl.h>
 #include <sys/file.h>
@@ -576,4 +577,179 @@ TEST_F(PublicationBoundary, AnInPlaceWriteWaitsForNoReaderAndIsRefused) {
     EXPECT_EQ(texts(a).size(), 7u);
     // The admission sidecar sits beside the canonical path and is reused.
     EXPECT_TRUE(fs::exists(fs::canonical(a).string() + ".readers"));
+}
+
+// ---- Graph images (finding 2.4) ----------------------------------------------
+
+namespace {
+
+/// The relation pairs (lower node first) a reader sees.
+std::set<std::pair<uint32_t, uint32_t>> pairs_of(const fs::path& arena) {
+    ArenaSession::Options o;
+    o.read_only = true;
+    std::set<std::pair<uint32_t, uint32_t>> out;
+    auto s = ArenaSession::open(arena.string(), o);
+    if (!s) return {{UINT32_MAX, UINT32_MAX}};
+    s->graph().for_each_edge([&](uint32_t a, const core::HalfEdge& e) {
+        out.emplace(std::min(a, e.target), std::max(a, e.target));
+    });
+    return out;
+}
+
+core::Superblock superblock_of(const fs::path& arena) {
+    core::Superblock sb{};
+    std::ifstream in(arena, std::ios::binary);
+    in.read(reinterpret_cast<char*>(&sb), sizeof sb);
+    return sb;
+}
+
+/// The first pair of nodes below `n` that `pairs` does not hold.
+std::pair<uint32_t, uint32_t> unlinked(const std::set<std::pair<uint32_t, uint32_t>>& pairs, uint32_t n,
+                                       std::pair<uint32_t, uint32_t> skip = {UINT32_MAX, UINT32_MAX}) {
+    for (uint32_t i = 0; i < n; ++i)
+        for (uint32_t j = i + 1; j < n; ++j)
+            if (!pairs.contains({i, j}) && std::pair{i, j} != skip) return {i, j};
+    return {0, 0};
+}
+
+uint64_t g_die_at_record = 0;
+void die_at_record(uint64_t written) {
+    if (written == g_die_at_record) ::_exit(42);
+}
+
+}  // namespace
+
+// The review's model: the live image of one valid save is partly
+// overwritten with records of the next while the header still names the
+// first. Every record is well formed, so only the committed digest tells;
+// the reader then answers nothing from the graph, in either dialect, and
+// says why, instead of showing a graph that is neither save.
+TEST_F(PublicationBoundary, AMixedGraphImageIsRefusedNotShown) {
+    write_notes(first, 0, 12);
+    const fs::path a = make("mixed-a", first);
+    const fs::path b = dir.p / "mixed-b.aprn";
+    fs::copy_file(a, b);
+    fs::copy_file(a.string() + ".lineage.jsonl", b.string() + ".lineage.jsonl");
+    const auto before = pairs_of(a);
+    ASSERT_GT(before.size(), 6u);
+    const auto [x, y] = unlinked(before, 12);
+    ASSERT_NE(x, y);
+    // A fresh ingest's entity ids are its node ids.
+    auto [lrc, lout] = aprn("cql -f \"" + b.string() + "\" --write --json 'LINK " + std::to_string(x) + " " +
+                            std::to_string(y) + "'");
+    ASSERT_EQ(lrc, 0) << lout;
+    const auto after = pairs_of(b);
+    ASSERT_EQ(after.size(), before.size() + 1);
+    const core::Superblock sa = superblock_of(a), sbb = superblock_of(b);
+    ASSERT_EQ(sa.version, kArenaVersionEdgeImage);
+    ASSERT_NE(sa.edge_store_digest, 0u);
+    // The save after the LINK went beside the live image.
+    EXPECT_NE(sbb.edge_store_image, sa.edge_store_image);
+    const std::string bbytes = slurp(b);
+    for (const uint64_t n : {uint64_t{4}, sa.edge_count}) {
+        SCOPED_TRACE("first " + std::to_string(n) + " records");
+        const fs::path d = dir.p / ("mixed-" + std::to_string(n) + ".aprn");
+        fs::copy_file(a, d);
+        {
+            std::fstream io(d, std::ios::in | std::ios::out | std::ios::binary);
+            io.seekp(static_cast<std::streamoff>(sa.edge_store_offset + sa.edge_store_image));
+            io.write(bbytes.data() + sbb.edge_store_offset + sbb.edge_store_image,
+                     static_cast<std::streamsize>(n * 24));
+        }
+        ArenaSession::Options ro;
+        ro.read_only = true;
+        std::string why;
+        auto s = ArenaSession::open(d.string(), ro, why);
+        ASSERT_TRUE(s.has_value()) << why;
+        EXPECT_EQ(s->graph_source(), ArenaSession::GraphSource::Withheld);
+        EXPECT_TRUE(has(s->graph_source_detail(), "digest")) << s->graph_source_detail();
+        auto [rc1, out1] = aprn("cql -f \"" + d.string() + "\" --json STATS");
+        EXPECT_NE(rc1, 0) << out1;
+        EXPECT_TRUE(has(out1, "withheld")) << out1;
+        auto [rc2, out2] = aprn("cql -f \"" + d.string() + "\" --dialect 2 --json STATS");
+        EXPECT_EQ(rc2, 4) << out2;
+        EXPECT_TRUE(has(out2, "UNAVAILABLE")) << out2;
+        EXPECT_TRUE(has(out2, "withheld")) << out2;
+        auto [rc3, out3] = aprn("cql -f \"" + d.string() + "\" --json HELP");
+        EXPECT_EQ(rc3, 0) << out3;
+        // Nothing overwrites it either.
+        auto [rc4, out4] = aprn("cql -f \"" + d.string() + "\" --write --json 'LINK " + std::to_string(x) + " " +
+                                std::to_string(y) + "'");
+        EXPECT_NE(rc4, 0) << out4;
+    }
+}
+
+// A relation op changes the edge store and the assertion history, and the
+// two publish together: a LINK that dies inside the store's record loop
+// leaves a journal, and the next writable open restores both.
+TEST_F(PublicationBoundary, AnInterruptedLinkRestoresRelationsAndAssertionsTogether) {
+    write_notes(first, 0, 12);
+    const fs::path a = make("link", first);
+    const fs::path assertions = a.string() + ".assertions.jsonl";
+    ArenaSession::Options w;
+    w.read_only = false;
+    w.graph_k = 3;
+    std::string why;
+    // One committed manual link first, so the history exists.
+    const auto first_pair = unlinked(pairs_of(a), 12);
+    {
+        auto s = ArenaSession::open(a.string(), w, why);
+        ASSERT_TRUE(s.has_value()) << why;
+        const auto& live = s->live_entities();
+        ASSERT_TRUE(systems::link(*s, live[first_pair.first], live[first_pair.second], 0.5f).has_value());
+    }
+    ASSERT_TRUE(fs::exists(assertions));
+    const auto before = pairs_of(a);
+    const auto [x, y] = unlinked(before, 12);
+    ASSERT_NE(x, y);
+    const std::string history = slurp(assertions);
+    for (const uint64_t at : {uint64_t{0}, uint64_t{2}}) {
+        SCOPED_TRACE("dies after record " + std::to_string(at));
+        const pid_t pid = ::fork();
+        if (pid == 0) {
+            auto s = ArenaSession::open(a.string(), w, why);
+            if (!s) ::_exit(3);
+            const auto& live = s->live_entities();
+            g_die_at_record = at;
+            core::EdgeStore::crash_hook = &die_at_record;
+            (void)systems::link(*s, live[x], live[y], 0.5f);
+            ::_exit(5);
+        }
+        int status = 0;
+        ::waitpid(pid, &status, 0);
+        ASSERT_TRUE(WIFEXITED(status));
+        ASSERT_EQ(WEXITSTATUS(status), 42);
+        ASSERT_TRUE(core::write_journal_pending(a));
+        EXPECT_GT(slurp(assertions).size(), history.size());  // the history was written first
+        {
+            auto s = ArenaSession::open(a.string(), w, why);
+            ASSERT_TRUE(s.has_value()) << why;
+        }
+        EXPECT_FALSE(core::write_journal_pending(a));
+        EXPECT_EQ(slurp(assertions), history);
+        EXPECT_EQ(pairs_of(a), before);
+    }
+    // Uninterrupted, both change; a reader holds it off.
+    {
+        ArenaSession::Options ro;
+        ro.read_only = true;
+        auto reader = ArenaSession::open(a.string(), ro, why);
+        ASSERT_TRUE(reader.has_value()) << why;
+        auto s = ArenaSession::open(a.string(), w, why);
+        ASSERT_TRUE(s.has_value()) << why;
+        const auto& live = s->live_entities();
+        auto refused = systems::link(*s, live[x], live[y], 0.5f);
+        ASSERT_FALSE(refused.has_value());
+        EXPECT_TRUE(has(refused.error(), "open read-only elsewhere")) << refused.error();
+    }
+    EXPECT_EQ(slurp(assertions), history);
+    {
+        auto s = ArenaSession::open(a.string(), w, why);
+        ASSERT_TRUE(s.has_value()) << why;
+        const auto& live = s->live_entities();
+        ASSERT_TRUE(systems::link(*s, live[x], live[y], 0.5f).has_value());
+    }
+    EXPECT_GT(slurp(assertions).size(), history.size());
+    EXPECT_EQ(pairs_of(a).size(), before.size() + 1);
+    EXPECT_FALSE(core::write_journal_pending(a));
 }

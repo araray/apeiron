@@ -884,52 +884,56 @@ TEST_F(RingBranches, ARecordThatDoesNotReplayIsRefusedWithItsReason) {
         auto file = read_experiment(f.path());
         return file;
     };
-    auto s = open();
-    Experiment y(*s);
-    const auto code_of = [&](const std::expected<ExperimentFile, BranchError>& f) -> std::string {
-        if (!f) return f.error().code;
-        auto r = y.restore("probe", *f);
-        if (r) {
-            (void)y.discard("probe");
-            return "restored";
-        }
-        return r.error().code + ": " + r.error().message;
-    };
-    // An operation whose recorded digest no longer matches what it rebuilds to.
-    auto v = confy::Value::parse(text);
-    const std::string op_digest = v["operations"][1]["digest"].get<std::string>();
-    std::string flipped = op_digest;
-    flipped[0] = flipped[0] == '0' ? '1' : '0';
-    EXPECT_NE(code_of(tampered(op_digest, flipped)).find("record_mismatch: operation 1 rebuilds to digest"),
-              std::string::npos);
-    // A head that does not follow from the operations.
-    const std::string head = v["head"].get<std::string>();
-    std::string other = head;
-    other[5] = other[5] == 'a' ? 'b' : 'a';
-    EXPECT_NE(code_of(tampered("\"head\":\"" + head + "\",\"complete\"", "\"head\":\"" + other + "\",\"complete\""))
-                  .find("record_mismatch: the rebuilt head is"),
-              std::string::npos);
-    // A masked row this baseline does not hold.
-    const std::string masked = "\"rows_masked\":[" + std::to_string(ent_[7]) + "]";
-    EXPECT_NE(code_of(tampered(masked, "\"rows_masked\":[99999]")).find("masked row 99999 is not in this baseline"),
-              std::string::npos);
-    // A link to another incarnation of its row: named, not just a digest that differs.
-    const auto inc_at = text.find("\"a_inc\":");
-    ASSERT_NE(inc_at, std::string::npos);
-    const std::string inc_field = text.substr(inc_at, text.find(',', inc_at) - inc_at);
-    EXPECT_NE(code_of(tampered(inc_field, "\"a_inc\":77")).find("record_mismatch: an applied link names row"),
-              std::string::npos);
-    // A record from before the replay fields: readable, not replayable.
-    auto legacy = tampered("\"replay\":\"aprn/experiment-replay/1\",", "");
-    ASSERT_TRUE(legacy.has_value());
-    EXPECT_FALSE(legacy->replayable);
-    EXPECT_NE(code_of(legacy).find("replay_unavailable: the record predates the replay fields"), std::string::npos);
-    // Not a record.
-    EXPECT_EQ(code_of(tampered("aprn/experiment/1", "aprn/other/1")), "invalid_record");
-    TempFile none(".json");
-    EXPECT_EQ(read_experiment(none.path().string() + ".none").error().code, "io");
-    // The untouched record restores.
-    EXPECT_EQ(code_of(read_experiment(out.path())), "restored");
+    {
+        // A reader of its own; closed before the in-place link below,
+        // which no write begins under (review 6ae6cee, finding 2.2).
+        auto s = open();
+        Experiment y(*s);
+        const auto code_of = [&](const std::expected<ExperimentFile, BranchError>& f) -> std::string {
+            if (!f) return f.error().code;
+            auto r = y.restore("probe", *f);
+            if (r) {
+                (void)y.discard("probe");
+                return "restored";
+            }
+            return r.error().code + ": " + r.error().message;
+        };
+        // An operation whose recorded digest no longer matches what it rebuilds to.
+        auto v = confy::Value::parse(text);
+        const std::string op_digest = v["operations"][1]["digest"].get<std::string>();
+        std::string flipped = op_digest;
+        flipped[0] = flipped[0] == '0' ? '1' : '0';
+        EXPECT_NE(code_of(tampered(op_digest, flipped)).find("record_mismatch: operation 1 rebuilds to digest"),
+                  std::string::npos);
+        // A head that does not follow from the operations.
+        const std::string head = v["head"].get<std::string>();
+        std::string other = head;
+        other[5] = other[5] == 'a' ? 'b' : 'a';
+        EXPECT_NE(code_of(tampered("\"head\":\"" + head + "\",\"complete\"", "\"head\":\"" + other + "\",\"complete\""))
+                      .find("record_mismatch: the rebuilt head is"),
+                  std::string::npos);
+        // A masked row this baseline does not hold.
+        const std::string masked = "\"rows_masked\":[" + std::to_string(ent_[7]) + "]";
+        EXPECT_NE(code_of(tampered(masked, "\"rows_masked\":[99999]")).find("masked row 99999 is not in this baseline"),
+                  std::string::npos);
+        // A link to another incarnation of its row: named, not just a digest that differs.
+        const auto inc_at = text.find("\"a_inc\":");
+        ASSERT_NE(inc_at, std::string::npos);
+        const std::string inc_field = text.substr(inc_at, text.find(',', inc_at) - inc_at);
+        EXPECT_NE(code_of(tampered(inc_field, "\"a_inc\":77")).find("record_mismatch: an applied link names row"),
+                  std::string::npos);
+        // A record from before the replay fields: readable, not replayable.
+        auto legacy = tampered("\"replay\":\"aprn/experiment-replay/1\",", "");
+        ASSERT_TRUE(legacy.has_value());
+        EXPECT_FALSE(legacy->replayable);
+        EXPECT_NE(code_of(legacy).find("replay_unavailable: the record predates the replay fields"), std::string::npos);
+        // Not a record.
+        EXPECT_EQ(code_of(tampered("aprn/experiment/1", "aprn/other/1")), "invalid_record");
+        TempFile none(".json");
+        EXPECT_EQ(read_experiment(none.path().string() + ".none").error().code, "io");
+        // The untouched record restores.
+        EXPECT_EQ(code_of(read_experiment(out.path())), "restored");
+    }
 
     // Another baseline: inspection only, with the prerequisites named.
     {
