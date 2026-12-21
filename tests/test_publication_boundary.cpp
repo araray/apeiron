@@ -94,6 +94,17 @@ void die_here(std::string_view where) {
     if (where == g_pause_at) ::_exit(42);
 }
 
+// A writer that pauses at a journal boundary: it reports through `ready`
+// and waits for one byte on `go`: 'c' carries on to the commit, anything
+// else dies there.
+int g_ready = -1, g_go = -1;
+void pause_here(std::string_view where) {
+    if (where != g_pause_at) return;
+    char c = 'r';
+    (void)!::write(g_ready, &c, 1);
+    if (::read(g_go, &c, 1) != 1 || c != 'c') ::_exit(42);
+}
+
 /// Texts a reader sees, sorted.
 std::vector<std::string> texts(const fs::path& arena) {
     ArenaSession::Options o;
@@ -114,6 +125,15 @@ bool holds(const std::vector<std::string>& rows, const std::string& needle) {
 std::string slurp(const fs::path& p) {
     std::ifstream in(p, std::ios::binary);
     return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+/// Equal bytes, or the first offset where they differ (no dump of the file).
+::testing::AssertionResult same_bytes(const std::string& now, const std::string& before) {
+    if (now == before) return ::testing::AssertionSuccess();
+    std::size_t i = 0;
+    while (i < now.size() && i < before.size() && now[i] == before[i]) ++i;
+    return ::testing::AssertionFailure() << "sizes " << now.size() << " and " << before.size()
+                                         << ", first difference at byte " << i;
 }
 
 class PublicationBoundary : public ::testing::Test {
@@ -165,6 +185,48 @@ protected:
         ASSERT_TRUE(WIFEXITED(status));
         ASSERT_EQ(WEXITSTATUS(status), 42) << "the child did not reach " << boundary;
         ASSERT_TRUE(core::write_journal_pending(arena));
+    }
+
+    /// A LOAD of `doc` into `arena` in a child paused at `boundary`.
+    struct Paused {
+        pid_t pid = -1;
+        int ready = -1, go = -1;
+    };
+    Paused pause_load(const fs::path& arena, const fs::path& doc, const std::string& boundary) {
+        int r[2], g[2];
+        EXPECT_EQ(::pipe(r), 0);
+        EXPECT_EQ(::pipe(g), 0);
+        const pid_t pid = ::fork();
+        if (pid == 0) {
+            ::close(r[0]);
+            ::close(g[1]);
+            g_ready = r[1];
+            g_go = g[0];
+            ArenaSession::Options o;
+            o.read_only = false;
+            o.graph_k = 3;
+            o.embed_cmd = "python3 " + enc.string();
+            std::string why;
+            auto s = ArenaSession::open(arena.string(), o, why);
+            if (!s) ::_exit(3);
+            g_pause_at = boundary;
+            core::WriteJournal::crash_hook = &pause_here;
+            auto done = s->load_file(doc.string(), "", "", false, 0, {});
+            ::_exit(done ? 0 : 4);
+        }
+        ::close(r[1]);
+        ::close(g[0]);
+        char c = 0;
+        EXPECT_EQ(::read(r[0], &c, 1), 1) << "the writer did not reach " << boundary;
+        return Paused{pid, r[0], g[1]};
+    }
+    static int finish(Paused& p, char how) {
+        (void)!::write(p.go, &how, 1);
+        int status = 0;
+        ::waitpid(p.pid, &status, 0);
+        ::close(p.ready);
+        ::close(p.go);
+        return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     }
 };
 
@@ -415,4 +477,103 @@ TEST_F(PublicationBoundary, AnUnverifiedLedgerNeverChoosesTheQueryEncoder) {
         EXPECT_FALSE(has(dout, "\"status\":\"OK\"")) << dout;
         std::ofstream(ledger, std::ios::binary | std::ios::trunc) << own;
     }
+}
+
+// Finding 2.2: a reader in another process never sees a write between its
+// journal and its commit. While the writer is paused at each boundary, a
+// session, `aprn cql` and `aprn export` are refused; a second writer is
+// refused; after a crash the reader is refused until recovery, after a
+// commit it sees the committed rows.
+TEST_F(PublicationBoundary, AReaderNeverSeesAWriteInProgress) {
+    const fs::path pending = dir.p / "pending.txt";
+    std::ofstream(pending) << "A deliberately temporary passage awaiting a decision about this transaction.";
+    for (const std::string boundary : {"journal", "pipeline", "adopted", "flushed"}) {
+        for (const char how : {'x', 'c'}) {
+            SCOPED_TRACE(boundary + (how == 'c' ? " then commit" : " then die"));
+            const fs::path a = make(std::string("r-") + boundary + how, first);
+            auto paused = pause_load(a, pending, boundary);
+            ArenaSession::Options ro;
+            ro.read_only = true;
+            std::string why;
+            EXPECT_FALSE(ArenaSession::open(a.string(), ro, why).has_value());
+            EXPECT_TRUE(has(why, "is being written in place")) << why;
+            auto [qrc, qout] = aprn("cql -f \"" + a.string() + "\" --json STATS");
+            EXPECT_NE(qrc, 0) << qout;
+            auto [erc, eout] = aprn("export \"" + a.string() + "\" --format json");
+            EXPECT_NE(erc, 0) << eout;
+            EXPECT_FALSE(has(eout, "deliberately temporary passage")) << eout;
+            auto [wrc, wout] = aprn("cql -f \"" + a.string() + "\" --write --json STATS");
+            EXPECT_NE(wrc, 0) << wout;
+            const int code = finish(paused, how);
+            if (how == 'c') {
+                ASSERT_EQ(code, 0);
+                const auto rows = texts(a);
+                EXPECT_EQ(rows.size(), 7u);
+                EXPECT_TRUE(holds(rows, "deliberately temporary passage"));
+            } else {
+                ASSERT_EQ(code, 42);
+                EXPECT_FALSE(ArenaSession::open(a.string(), ro, why).has_value());
+                EXPECT_TRUE(has(why, "unfinished write")) << why;
+                {
+                    ArenaSession::Options w;
+                    w.read_only = false;
+                    w.graph_k = 3;
+                    ASSERT_TRUE(ArenaSession::open(a.string(), w, why).has_value()) << why;
+                }
+                const auto rows = texts(a);
+                EXPECT_EQ(rows.size(), 6u);
+                EXPECT_FALSE(holds(rows, "deliberately temporary passage"));
+            }
+        }
+    }
+}
+
+// The other direction: a write does not begin under an open reader, in
+// another process or this one, and leaves the arena as it was.
+TEST_F(PublicationBoundary, AnInPlaceWriteWaitsForNoReaderAndIsRefused) {
+    const fs::path a = make("held", first);
+    const fs::path more = dir.p / "more.txt";
+    std::ofstream(more) << "Another passage about the river survey, read at dusk.";
+    ArenaSession::Options ro;
+    ro.read_only = true;
+    ArenaSession::Options w;
+    w.read_only = false;
+    w.graph_k = 3;
+    w.embed_cmd = "python3 " + enc.string();
+    std::string why;
+    // A first writable session registers its component types; the bytes
+    // compared below are the arena after that, so only a refused write
+    // could change them.
+    ASSERT_TRUE(ArenaSession::open(a.string(), w, why).has_value()) << why;
+    const std::string bytes = slurp(a);
+    {
+        auto reader = ArenaSession::open(a.string(), ro, why);
+        ASSERT_TRUE(reader.has_value()) << why;
+        // Another process.
+        auto [rc, out] = aprn("cql -f \"" + a.string() + "\" --write --embed-cmd \"python3 " + enc.string() +
+                              "\" --json 'LOAD \"" + more.string() + "\"'");
+        EXPECT_NE(rc, 0) << out;
+        EXPECT_TRUE(has(out, "open read-only elsewhere")) << out;
+        EXPECT_TRUE(same_bytes(slurp(a), bytes)) << "after the refused LOAD in another process";
+        // This process.
+        auto writer = ArenaSession::open(a.string(), w, why);
+        ASSERT_TRUE(writer.has_value()) << why;
+        auto r = writer->load_file(more.string(), "", "", false, 0, {});
+        ASSERT_FALSE(r.has_value());
+        EXPECT_TRUE(has(r.error(), "open read-only elsewhere")) << r.error();
+        EXPECT_FALSE(core::write_journal_pending(a));
+        EXPECT_TRUE(same_bytes(slurp(a), bytes)) << "after the refused LOAD in this process";
+        // A read-only HyperArena counts the same as a session.
+        EXPECT_EQ(reader->live_entities().size(), 6u);
+    }
+    EXPECT_TRUE(same_bytes(slurp(a), bytes)) << "after the writer closed";
+    {
+        auto writer = ArenaSession::open(a.string(), w, why);
+        ASSERT_TRUE(writer.has_value()) << why;
+        auto r = writer->load_file(more.string(), "", "", false, 0, {});
+        ASSERT_TRUE(r.has_value()) << r.error();
+    }
+    EXPECT_EQ(texts(a).size(), 7u);
+    // The admission sidecar sits beside the canonical path and is reused.
+    EXPECT_TRUE(fs::exists(fs::canonical(a).string() + ".readers"));
 }

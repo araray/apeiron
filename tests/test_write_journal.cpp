@@ -5,8 +5,8 @@
 // boundary leaves the arena, on the next writable open, exactly as it was
 // before the write; the same write then gives the same result as on an
 // untouched copy. In-process failures roll back too. Incomplete journals
-// are discarded, corrupt ones refused, and readers refuse a pending journal
-// unless a writer holds the lock.
+// are discarded, corrupt ones refused, and readers refuse a write in
+// progress and any pending journal.
 // ============================================================================
 
 #include "apeiron/Apeiron.hpp"
@@ -338,18 +338,43 @@ TEST_F(WriteJournalTest, AnIncompleteJournalIsDiscardedAndACorruptOneRefused) {
     EXPECT_EQ(fingerprint(work), fingerprint(arena));
 }
 
-TEST_F(WriteJournalTest, AReaderMayOpenWhileTheWriterHoldsTheLock) {
-    auto lock = core::WriterLock::acquire(arena.string());
-    ASSERT_TRUE(lock.has_value());
-    EXPECT_FALSE(core::writer_lock_held(dir.p / "nothing.aprn"));
-    EXPECT_TRUE(core::writer_lock_held(arena));
-    std::ofstream(core::WriteJournal::path_for(arena)) << "APRNJRN1";  // a live writer's journal
-    EXPECT_TRUE(open_session(arena, false).has_value());
-    lock = std::unexpected(std::string("released"));
-    EXPECT_FALSE(core::writer_lock_held(arena));
+// Review 6ae6cee, finding 2.2: a reader is never admitted to bytes that
+// are not committed. A live writer's in-place write holds the readers'
+// sidecar exclusively, so a reader is refused for that; a journal on disk
+// is refused whether or not a writer holds the writer lock (it is either
+// a write in progress or a write that died).
+TEST_F(WriteJournalTest, AReaderRefusesAWriteInProgressAndAnyPendingJournal) {
     std::string why;
+    {
+        auto lock = core::WriterLock::acquire(arena.string());
+        ASSERT_TRUE(lock.has_value());
+        EXPECT_FALSE(core::writer_lock_held(dir.p / "nothing.aprn"));
+        EXPECT_TRUE(core::writer_lock_held(arena));
+        EXPECT_TRUE(open_session(arena, false).has_value());  // no write in progress
+        auto writing = core::ReaderLock::exclude_readers(arena.string());
+        ASSERT_TRUE(writing.has_value()) << writing.error();
+        EXPECT_FALSE(open_session(arena, false, &why).has_value());
+        EXPECT_NE(why.find("is being written in place"), std::string::npos) << why;
+        writing = std::unexpected(std::string("released"));
+        std::ofstream(core::WriteJournal::path_for(arena)) << "APRNJRN1";
+        EXPECT_FALSE(open_session(arena, false, &why).has_value());
+        EXPECT_NE(why.find("unfinished write"), std::string::npos) << why;
+    }
+    EXPECT_FALSE(core::writer_lock_held(arena));
     EXPECT_FALSE(open_session(arena, false, &why).has_value());
     fs::remove(core::WriteJournal::path_for(arena));
+    EXPECT_TRUE(open_session(arena, false).has_value());
+    // And the other way round: a journal does not begin under a reader.
+    auto reader = open_session(arena, false);
+    ASSERT_TRUE(reader.has_value());
+    core::ArenaOptions o;
+    o.path = arena;
+    o.create_if_missing = false;
+    core::HyperArena a(o);
+    auto j = core::WriteJournal::begin(a, arena, "probe");
+    ASSERT_FALSE(j.has_value());
+    EXPECT_NE(j.error().find("open read-only elsewhere"), std::string::npos) << j.error();
+    EXPECT_FALSE(core::write_journal_pending(arena));
 }
 
 TEST_F(WriteJournalTest, AWriteRefusesToBeginOverAPendingJournal) {
