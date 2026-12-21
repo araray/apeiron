@@ -347,6 +347,9 @@ Contracts: ING-04, STO-01.
   - `IngestCheckpoints.AFailedCheckpointKeepsTheEarlierOnesAndResumeFinishes`
   - `PublicationBoundary.AnIngestAfterAnInterruptedWriteKeepsItsOwnRowsThroughRecovery`
   - `PublicationBoundary.AResumeAfterAnInterruptedWriteIngestsWhatNeverCommitted`
+  - `PublicationBoundary.AReaderNeverSeesAWriteInProgress`
+  - `PublicationBoundary.AnInPlaceWriteWaitsForNoReaderAndIsRefused`
+  - `WriteJournalTest.AReaderRefusesAWriteInProgressAndAnyPendingJournal`
 
 ## T17
 

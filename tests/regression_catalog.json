@@ -754,7 +754,10 @@
             "AppendGate.AnInterruptedCompactionLeavesNoArenaAtTheDestination",
             "IngestCheckpoints.AFailedCheckpointKeepsTheEarlierOnesAndResumeFinishes",
             "PublicationBoundary.AnIngestAfterAnInterruptedWriteKeepsItsOwnRowsThroughRecovery",
-            "PublicationBoundary.AResumeAfterAnInterruptedWriteIngestsWhatNeverCommitted"
+            "PublicationBoundary.AResumeAfterAnInterruptedWriteIngestsWhatNeverCommitted",
+            "PublicationBoundary.AReaderNeverSeesAWriteInProgress",
+            "PublicationBoundary.AnInPlaceWriteWaitsForNoReaderAndIsRefused",
+            "WriteJournalTest.AReaderRefusesAWriteInProgressAndAnyPendingJournal"
           ],
           "gap": null,
           "limit": null
