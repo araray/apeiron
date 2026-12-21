@@ -57,8 +57,15 @@ inline constexpr uint32_t kArenaVersion = 1;
 /// can honor the encoding; conformance review 7fea3c6, finding 04).
 inline constexpr uint32_t kArenaVersionSymmetricEdges = 2;
 
+/// Version stamped by every edge store save since the image offset and
+/// digest (Superblock::edge_store_image and edge_store_digest, review
+/// 6ae6cee finding 2.4). Builds before them read the records from the
+/// start of the store and would leave a stale digest after their own
+/// save, so they refuse such a file instead.
+inline constexpr uint32_t kArenaVersionEdgeImage = 3;
+
 /// Highest arena version this build reads.
-inline constexpr uint32_t kArenaVersionMax = kArenaVersionSymmetricEdges;
+inline constexpr uint32_t kArenaVersionMax = kArenaVersionEdgeImage;
 
 /// Typical CPU cache-line size used for alignment hints.
 inline constexpr std::size_t kCacheLineSize = 64;

@@ -182,6 +182,11 @@ public:
     /// and read-only mappings keep the plain msync.
     void flush(bool async = false);
 
+    /// Synchronize one byte range of the mapping to disk (no superblock
+    /// flip): the edge store makes a new image durable before the
+    /// superblock names it.
+    void flush_range(std::size_t offset, std::size_t length) { mmap_.flush(offset, length, false); }
+
     /// Path of the arena file.
     [[nodiscard]] const std::filesystem::path& path() const { return mmap_.path(); }
 

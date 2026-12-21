@@ -5682,6 +5682,15 @@ Outcome Session::Impl::execute(const Checked& c, std::size_t index) {
         // A stop that arrived before this statement began: it does not run.
         if (x.control.stop.stop_requested())
             r = std::unexpected(fail("INTERRUPTED", "cancelled before the statement started"));
+        else if (s.graph_source() == ArenaSession::GraphSource::Withheld &&
+                 !(query && x.o->op == Op::Help))
+            // Review 6ae6cee, finding 2.4: nothing is answered from a graph
+            // whose store failed verification.
+            r = std::unexpected(fail("UNAVAILABLE", "the relation graph is withheld: " +
+                                                        s.graph_source_detail() +
+                                                        ". Nothing is answered from it; inspect it with "
+                                                        "`aprn verify` or `aprn graph info`, and restore "
+                                                        "the arena from a copy"));
         else
             r = query ? run_query(x) : run_branch_op(x);
     } catch (const std::exception& e) {

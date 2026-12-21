@@ -2306,9 +2306,11 @@ std::expected<IngestResult, std::string> IngestPipeline::ingest_structured_trace
                                 false, 0, 0, "store cannot be attached"};
                 if (!check.ok) {
                     return std::unexpected(
-                        "edge store failed verification (record #" +
-                        std::to_string(check.first_bad) + ": " +
-                        check.reason + ") — refusing to merge over it");
+                        "edge store failed verification (" +
+                        (check.bad_records == 0
+                             ? check.reason
+                             : "record #" + std::to_string(check.first_bad) + ": " + check.reason) +
+                        ") — refusing to merge over it");
                 }
             }
             const bool committed_empty =

@@ -554,6 +554,13 @@ struct ExecutorContext {
     /// never sees it half built. Optional.
     std::function<void(const Statement&)> prepare{};
 
+    /// Non-empty when the session's edge store failed verification (a
+    /// withheld graph): every statement but HELP and the field edits (SET
+    /// METADATA, TAG, NOTE) is refused with this reason instead of
+    /// answering from zero relations (review 6ae6cee, finding 2.4; spec
+    /// STO-02 "validate accessed data before use").
+    std::string graph_withheld{};
+
     // -- Mutation hooks (--write sessions) ----------------------------------
     //
     // DML and LOAD statements dispatch through these hooks so the query

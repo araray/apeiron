@@ -11,7 +11,8 @@ the layouts with ``static_assert``s — nothing is guessed:
     byte off   field
     =========  ===============================================
         0      u32 magic            (0x4E525041, "APRN")
-        4      u32 version          (1, or 2 with symmetric edge records)
+        4      u32 version          (1; 2 with symmetric edge records; 3 once
+                                      the edge store has an image offset and digest)
         8      u64 creation_timestamp
        16      u64 entity_capacity
        24      u64 entity_count
@@ -138,9 +139,9 @@ def parse_superblock(data) -> Superblock:
         raise ApeironError(
             f"bad arena magic 0x{sb.magic:08X} (expected "
             f"0x{ARENA_MAGIC:08X})")
-    # Version 2 differs only in the edge store, which this reader does not
-    # touch (vectors and text are laid out the same).
-    if sb.version not in (1, 2):
+    # Versions 2 and 3 differ only in the edge store, which this reader
+    # does not touch (vectors and text are laid out the same).
+    if sb.version not in (1, 2, 3):
         raise ApeironError(f"unsupported arena version {sb.version}")
     return sb
 

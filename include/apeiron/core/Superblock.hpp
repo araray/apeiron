@@ -118,9 +118,20 @@ struct alignas(64) Superblock {
     // entity ids and incarnations coincide. Copies of the file share it.
     uint8_t arena_id[16];
 
+    // ---- Edge store image (review 6ae6cee, finding 2.4) ---------------------
+    // A save writes the new records beside the live ones and then moves
+    // these fields, so an interrupted save leaves the previous image
+    // whole. edge_store_image is the byte offset of the live records within
+    // the store (0 on older files); edge_store_digest the first 8 bytes of
+    // the SHA-256 of the record count and the live records (0 = none: older
+    // files), checked before a graph built from them is shown. Every save
+    // stamps version 3, which older builds refuse.
+    uint64_t edge_store_image;
+    uint64_t edge_store_digest;
+
     // ---- Reserved (padding to fill 4096 bytes) ----------------------------
-    // 16 + 24 + 96 + 16 + 8 + 32 + 24 + 8 + 8 + 16 = 248
-    uint8_t reserved[4096 - 248];
+    // 16 + 24 + 96 + 16 + 8 + 32 + 24 + 8 + 8 + 16 + 16 = 264
+    uint8_t reserved[4096 - 264];
 };
 
 static_assert(sizeof(Superblock) == 4096,
@@ -143,6 +154,10 @@ static_assert(offsetof(Superblock, lineage_digest) == 224,
               "lineage_digest must live at byte offset 224 (former reserved space)");
 static_assert(offsetof(Superblock, arena_id) == 232,
               "arena_id must live at byte offset 232 (former reserved space)");
+static_assert(offsetof(Superblock, edge_store_image) == 248,
+              "edge_store_image must live at byte offset 248 (former reserved space)");
+static_assert(offsetof(Superblock, edge_store_digest) == 256,
+              "edge_store_digest must live at byte offset 256 (former reserved space)");
 
 /// Draw a fresh nonzero arena identity into sb.arena_id.
 void assign_arena_id(Superblock& sb);

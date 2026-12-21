@@ -1636,6 +1636,22 @@ QueryResult Executor::run(std::string_view query) {
 }
 
 QueryResult Executor::execute(const Statement& stmt) {
+    // A withheld graph answers nothing but HELP (review 6ae6cee, 2.4).
+    // Field edits (SET METADATA, TAG, NOTE) never read or write relations
+    // and stay allowed, as their curation calls do.
+    if (!ctx_.graph_withheld.empty() && !std::holds_alternative<HelpStmt>(stmt) &&
+        !std::holds_alternative<UpdateStmt>(stmt)) {
+        QueryResult refused{.success = false,
+                            .message = "the relation graph is withheld: " + ctx_.graph_withheld +
+                                       ". Nothing is answered from it; inspect it with `aprn verify` "
+                                       "or `aprn graph info`, and restore the arena from a copy",
+                            .data = {},
+                            .status = Status::Unavailable};
+        refused.generation = ctx_.generation ? ctx_.generation() : 0;  // the state it refused
+        refused.arena = ctx_.arena_id;
+        classify(refused, ++operations_);
+        return refused;
+    }
     // ARC-01: the generation is read at admission, before the statement
     // runs, so a result names the state it read even if it then changed it.
     if (ctx_.prepare) ctx_.prepare(stmt);

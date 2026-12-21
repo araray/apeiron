@@ -5,6 +5,9 @@
 
 #include "apeiron/core/EdgeStore.hpp"
 
+#include "apeiron/core/Digest.hpp"
+#include "apeiron/core/WriteJournal.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -12,6 +15,20 @@
 #include <vector>
 
 namespace apeiron::core {
+
+void (*EdgeStore::crash_hook)(uint64_t) = nullptr;
+
+uint64_t EdgeStore::image_digest(std::span<const Record> records) noexcept {
+    Sha256 h;
+    const uint64_t n = records.size();
+    h.update(std::span<const std::byte>(reinterpret_cast<const std::byte*>(&n), sizeof n));
+    h.update(std::span<const std::byte>(reinterpret_cast<const std::byte*>(records.data()),
+                                        records.size_bytes()));
+    const auto d = h.finish();
+    uint64_t v = 0;
+    for (std::size_t i = 0; i < 8; ++i) v = (v << 8) | static_cast<uint8_t>(d[i]);
+    return v == 0 ? 1 : v;
+}
 
 // ---- Superblock-level operations --------------------------------------------
 
@@ -35,6 +52,8 @@ bool EdgeStore::carve(Superblock& sb) noexcept {
         sb.graph_offset + static_cast<uint64_t>(graph_size - capacity);
     sb.edge_store_used = 0;
     sb.edge_count = 0;
+    sb.edge_store_image = 0;
+    sb.edge_store_digest = 0;
     sb.edge_record_size = static_cast<uint32_t>(kRecordSize);
     return true;
 }
@@ -51,9 +70,12 @@ EdgeStore::State EdgeStore::classify(const Superblock& sb) noexcept {
         sb.edge_store_capacity <= sb.graph_size &&
         sb.edge_store_offset - sb.graph_offset <=
             sb.graph_size - sb.edge_store_capacity &&
-        sb.edge_store_used <= sb.edge_store_capacity &&
+        sb.edge_store_image % kRecordSize == 0 &&
+        sb.edge_store_image <= sb.edge_store_capacity &&
+        sb.edge_store_used <= sb.edge_store_capacity - sb.edge_store_image &&
         sb.edge_count <= sb.edge_store_capacity / kRecordSize &&
-        sb.edge_store_used == sb.edge_count * kRecordSize;
+        sb.edge_store_used == sb.edge_count * kRecordSize &&
+        (sb.edge_store_image == 0 || sb.version >= kArenaVersionEdgeImage);
     if (!bounds_ok) {
         return State::Invalid;
     }
@@ -79,6 +101,16 @@ const char* EdgeStore::state_name(State s) noexcept {
 EdgeStore::Verification EdgeStore::verify(uint32_t num_nodes) const {
     Verification v;
     const auto recs = records();
+    // The committed digest first (review 6ae6cee, finding 2.4): records
+    // that are each well formed can still mix two saves.
+    if (arena_ != nullptr && arena_->superblock().edge_store_digest != 0 &&
+        image_digest(recs) != arena_->superblock().edge_store_digest) {
+        // No one record is at fault: bad_records stays 0.
+        v.ok = false;
+        v.reason = "the records do not match the digest the last save committed (a save "
+                   "that never finished, or bytes changed since)";
+        return v;
+    }
     for (std::size_t i = 0; i < recs.size(); ++i) {
         const Record& r = recs[i];
         const char* why = nullptr;
@@ -141,14 +173,18 @@ bool EdgeStore::append(const Record& rec) noexcept {
         return false;
     }
     Superblock& sb = arena_->superblock();
+    const auto image = static_cast<std::size_t>(sb.edge_store_image);
     const auto used = static_cast<std::size_t>(sb.edge_store_used);
     const auto capacity = static_cast<std::size_t>(sb.edge_store_capacity);
-    if (used + kRecordSize > capacity) {
+    if (image + used + kRecordSize > capacity) {
         return false; // Store full — state unchanged
     }
-    std::memcpy(base_ + used, &rec, kRecordSize);
+    // Past the live records, so the committed image is untouched until
+    // the counters move.
+    std::memcpy(base_ + image + used, &rec, kRecordSize);
     sb.edge_store_used = static_cast<uint64_t>(used + kRecordSize);
     ++sb.edge_count;
+    sb.edge_store_digest = image_digest(records());
     return true;
 }
 
@@ -159,6 +195,7 @@ void EdgeStore::clear() noexcept {
     Superblock& sb = arena_->superblock();
     sb.edge_store_used = 0;
     sb.edge_count = 0;
+    sb.edge_store_digest = image_digest({});
 }
 
 std::span<const EdgeStore::Record> EdgeStore::records() const noexcept {
@@ -166,7 +203,8 @@ std::span<const EdgeStore::Record> EdgeStore::records() const noexcept {
         return {};
     }
     const auto n = static_cast<std::size_t>(count());
-    return {reinterpret_cast<const Record*>(base_), n};
+    const auto image = static_cast<std::size_t>(arena_->superblock().edge_store_image);
+    return {reinterpret_cast<const Record*>(base_ + image), n};
 }
 
 uint64_t EdgeStore::count() const noexcept {
@@ -185,7 +223,7 @@ bool EdgeStore::full() const noexcept {
         return true;
     }
     const Superblock& sb = arena_->superblock();
-    return sb.edge_store_used + static_cast<uint64_t>(kRecordSize) >
+    return sb.edge_store_image + sb.edge_store_used + static_cast<uint64_t>(kRecordSize) >
            sb.edge_store_capacity;
 }
 
@@ -357,9 +395,13 @@ EdgeStore::SaveResult EdgeStore::save_graph(HyperArena& arena,
         return res;
     }
 
-    // 4. Write record bytes first, flip the counters last: an interrupted
-    //    save leaves the previous store readable (reads are bounded by
-    //    edge_count, so never-written tail bytes are ignored).
+    // 4. The new image goes beside the live one (review 6ae6cee, finding
+    //    2.4): before it when it fits there, else after it. Its records are
+    //    made durable first; only then do the image offset, counters and
+    //    digest name them, so an interrupted save leaves the previous image
+    //    whole. With no room for two images the save runs in place under a
+    //    write journal: the operation's own when one is open (it saved the
+    //    live image), else one begun here.
     std::byte* base = region_base(arena);
     if (!base) {
         res.error = "edge store absent";
@@ -371,20 +413,56 @@ EdgeStore::SaveResult EdgeStore::save_graph(HyperArena& arena,
         // the store contents from scratch.
         std::memset(base, 0, capacity);
     }
-    for (std::size_t i = 0; i < recs.size(); ++i) {
-        std::memcpy(base + i * kRecordSize, &recs[i], kRecordSize);
+    const uint64_t live_at = freshly_carved ? 0 : sb.edge_store_image;
+    const uint64_t live_len = freshly_carved ? 0 : sb.edge_store_used;
+    std::optional<uint64_t> at;
+    if (live_len == 0 || needed <= live_at) {
+        at = 0;
+    } else if (live_at + live_len + needed <= capacity) {
+        at = live_at + live_len;
     }
+    std::optional<WriteJournal> own_journal;
+    if (!at) {
+        if (!write_journal_pending(arena.path())) {
+            auto j = WriteJournal::begin(arena, arena.path(), "EDGES");
+            if (!j) {
+                res.error = "the edge store has no room for a second image of " +
+                            std::to_string(recs.size()) +
+                            " records, and the write journal an in-place save needs could "
+                            "not begin: " + j.error();
+                return res;
+            }
+            own_journal.emplace(std::move(*j));
+        }
+        at = 0;
+    }
+    for (std::size_t i = 0; i < recs.size(); ++i) {
+        std::memcpy(base + *at + i * kRecordSize, &recs[i], kRecordSize);
+        if (crash_hook) crash_hook(i);
+    }
+    if (needed > 0) {
+        arena.flush_range(static_cast<std::size_t>(sb.edge_store_offset + *at), needed);
+    }
+    sb.edge_store_image = *at;
     sb.edge_store_used = static_cast<uint64_t>(needed);
     sb.edge_count = static_cast<uint64_t>(recs.size());
-    // Version gate (spec STO-04): symmetric records need a reader that
-    // knows them, so the file says so where every older build looks
-    // first. A store without them stays readable by those builds.
-    const bool any_symmetric = std::any_of(recs.begin(), recs.end(),
-                                           [](const Record& r) { return record_symmetric(r); });
-    sb.version = any_symmetric ? kArenaVersionSymmetricEdges : kArenaVersion;
+    sb.edge_store_digest = image_digest(recs);
+    // Version gate (spec STO-04): the image offset and digest are read
+    // where every older build looks first. An older build would read the
+    // records from the start of the store, and a write by it would keep
+    // this save's digest beside records it changed, so this build would
+    // then withhold them: every save stamps version 3, which those builds
+    // refuse (review 6ae6cee, finding 2.4).
+    sb.version = kArenaVersionEdgeImage;
     // Every save is a commitment: a zero count now means committed empty
     // (kSbFlagEdgeStoreCommitted, spec STO-04).
     sb.sb_flags |= kSbFlagEdgeStoreCommitted;
+    if (own_journal) {
+        if (auto c = own_journal->commit(arena); !c) {
+            res.error = "the edge store was saved in place, but its journal did not commit: " + c.error();
+            return res;
+        }
+    }
 
     res.ok = true;
     res.stored = static_cast<uint64_t>(recs.size());

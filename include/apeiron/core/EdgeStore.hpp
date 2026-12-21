@@ -127,7 +127,7 @@ public:
     /// whole store before making a partially loaded graph visible").
     struct Verification {
         bool        ok = true;
-        uint64_t    bad_records = 0;   ///< Records failing any check
+        uint64_t    bad_records = 0;   ///< Records failing any check (0 when the store as a whole fails: its digest)
         uint64_t    first_bad = 0;     ///< Index of the first failing record
         std::string reason;            ///< Why the first failing record failed
     };
@@ -191,10 +191,25 @@ public:
     /// conductivity is written as one symmetric record.
     /// Overflow: when the deduplicated edges do not fit the reservation,
     /// NOTHING is written and the previous store stays fully intact.
-    /// Write ordering: record bytes first, superblock counters last, so an
-    /// interrupted save leaves the previous store readable.
+    /// Publication (review 6ae6cee, finding 2.4): the new records are
+    /// written beside the live image (before it when they fit there, else
+    /// after it), made durable, and only then do the superblock's image
+    /// offset, counters and digest name them, so an interrupted save leaves
+    /// the previous image whole and a reader sees one image or the other.
+    /// When the store has no room for a second image, the save runs in
+    /// place under a write journal (its own, or the operation's that is
+    /// already open), which a crash leaves for the next writable open to
+    /// roll back.
     [[nodiscard]] static SaveResult
     save_graph(HyperArena& arena, const Graph& graph);
+
+    /// The digest of an image: the first 8 bytes of the SHA-256 of its
+    /// record count and records (never 0).
+    [[nodiscard]] static uint64_t image_digest(std::span<const Record> records) noexcept;
+
+    /// Test seam: called with the index of each record a save has written.
+    /// A test sets it to simulate a crash inside the record loop.
+    static void (*crash_hook)(uint64_t written);
 
     // -- Bounded record operations (on a bound store) ----------------------
 
@@ -225,7 +240,9 @@ public:
     /// and counted.
     [[nodiscard]] LoadResult load_into(Graph& graph) const;
 
-    /// Check every record against a graph of `num_nodes` nodes: endpoints
+    /// Check the image against its committed digest (when the file has one:
+    /// a mismatch is a save that never finished or bytes changed since),
+    /// then every record against a graph of `num_nodes` nodes: endpoints
     /// in range, finite weight / length / conductivity, a known EdgeType,
     /// zero reserved bytes, and a symmetric record with src < dst.
     /// load_into() stays tolerant (it skips bad records); a session must

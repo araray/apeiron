@@ -339,10 +339,12 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& requested_path
         if (!check.ok) {
             session.graph_source_ = GraphSource::Withheld;
             session.graph_source_detail_ =
-                "edge store failed verification: " +
-                std::to_string(check.bad_records) + " of " +
-                std::to_string(sb.edge_count) + " records invalid (first #" +
-                std::to_string(check.first_bad) + ": " + check.reason + ")";
+                check.bad_records == 0
+                    ? "edge store failed verification: " + check.reason
+                    : "edge store failed verification: " +
+                          std::to_string(check.bad_records) + " of " +
+                          std::to_string(sb.edge_count) + " records invalid (first #" +
+                          std::to_string(check.first_bad) + ": " + check.reason + ")";
         } else {
             (void)store->load_into(*session.graph_);
             session.graph_source_ = GraphSource::Loaded;
@@ -380,8 +382,8 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& requested_path
     }
     if (session.graph_source_ == GraphSource::Withheld) {
         std::cerr << "Warning: " << session.graph_source_detail_
-                  << "; the graph is withheld (zero edges shown) and writes "
-                     "that would overwrite the store are refused\n";
+                  << "; the graph is withheld: statements are refused, and "
+                     "writes that would overwrite the store too\n";
     }
 
     if (derive) {
@@ -827,6 +829,9 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& requested_path
         session.exec_ctx_.prepare = [d = session.deferred_.get()](const query::Statement& s) {
             if (!std::holds_alternative<query::HelpStmt>(s)) d->ensure();
         };
+    }
+    if (session.graph_source_ == GraphSource::Withheld) {
+        session.exec_ctx_.graph_withheld = session.graph_source_detail_;
     }
 
     open_span.status("ok");

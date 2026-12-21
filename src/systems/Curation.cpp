@@ -22,6 +22,7 @@
 #include "apeiron/systems/Lineage.hpp"
 #include "apeiron/systems/Proposals.hpp"
 #include "apeiron/core/EdgeStore.hpp"
+#include "apeiron/core/WriteJournal.hpp"
 #include "apeiron/systems/Ingest.hpp"
 #include "apeiron/util/Json.hpp"
 
@@ -559,12 +560,12 @@ relations_between(const ArenaSession& session, EntityId a, EntityId b) {
     return rep;
 }
 
-CurationResult link(ArenaSession& session, EntityId a, EntityId b, float weight,
+static CurationResult link_now(ArenaSession& session, EntityId a, EntityId b, float weight,
                     const AssertOptions& opts) {
     return assert_link(session, a, b, weight, core::EdgeType::Manual, opts, /*legacy_log=*/true);
 }
 
-CurationResult link_typed(ArenaSession& session, EntityId a, EntityId b,
+static CurationResult link_typed_now(ArenaSession& session, EntityId a, EntityId b,
                           float weight, uint8_t type, const AssertOptions& opts) {
     // Manual keeps the exact T2-11 provenance shape (no "type" field).
     if (type == static_cast<uint8_t>(core::EdgeType::Manual)) {
@@ -577,7 +578,7 @@ CurationResult link_typed(ArenaSession& session, EntityId a, EntityId b,
                        /*legacy_log=*/false);
 }
 
-CurationResult unlink_assertion(ArenaSession& session, uint64_t id, std::string_view reason,
+static CurationResult unlink_assertion_now(ArenaSession& session, uint64_t id, std::string_view reason,
                                 std::string_view actor) {
     if (auto ok = require_relations(session); !ok) {
         return std::unexpected(ok.error());
@@ -660,7 +661,7 @@ CurationResult unlink_assertion(ArenaSession& session, uint64_t id, std::string_
     return done;
 }
 
-CurationResult unlink(ArenaSession& session, EntityId a, EntityId b) {
+static CurationResult unlink_now(ArenaSession& session, EntityId a, EntityId b) {
     if (auto ok = require_relations(session); !ok) {
         return std::unexpected(ok.error());
     }
@@ -720,7 +721,7 @@ CurationResult unlink(ArenaSession& session, EntityId a, EntityId b) {
     return done;
 }
 
-CurationResult unlink_relation(ArenaSession& session, EntityId a, EntityId b,
+static CurationResult unlink_relation_now(ArenaSession& session, EntityId a, EntityId b,
                                uint8_t type) {
     if (type > static_cast<uint8_t>(core::EdgeType::Manual)) {
         return std::unexpected("unknown edge type");
@@ -779,7 +780,7 @@ CurationResult unlink_relation(ArenaSession& session, EntityId a, EntityId b,
     return done;
 }
 
-CurationResult set_relation_weight(ArenaSession& session, EntityId a, EntityId b,
+static CurationResult set_relation_weight_now(ArenaSession& session, EntityId a, EntityId b,
                                    uint8_t type, float weight) {
     if (type > static_cast<uint8_t>(core::EdgeType::Manual)) {
         return std::unexpected("unknown edge type");
@@ -849,7 +850,7 @@ CurationResult set_relation_weight(ArenaSession& session, EntityId a, EntityId b
 
 // ---- Entity deletion --------------------------------------------------------
 
-CurationResult delete_entity(ArenaSession& session, EntityId id) {
+static CurationResult delete_entity_now(ArenaSession& session, EntityId id) {
     auto& arena = session.arena();
     if (arena.read_only()) {
         return std::unexpected("arena is open read-only");
@@ -1035,7 +1036,7 @@ std::expected<SourceDependents, std::string> source_dependents(const ArenaSessio
     return out;
 }
 
-std::expected<SourceDependents, std::string> retract_source(ArenaSession& session, std::string_view source) {
+static std::expected<SourceDependents, std::string> retract_source_now(ArenaSession& session, std::string_view source) {
     auto deps = source_dependents(session, source);
     if (!deps) return deps;
     for (const auto e : deps->passages) {
@@ -1185,6 +1186,85 @@ std::optional<std::string> read_meta(const ArenaSession& session,
     }
     return std::string(
         session.arena().blob_read_string(ref->offset, ref->length));
+}
+
+// ---- Relation ops under the write journal ------------------------------------
+//
+// Review 6ae6cee, finding 2.4: a relation op changes the edge store and the
+// assertion history (`.assertions.jsonl`), and both must publish together.
+// The outermost relation op runs under a write journal, so an op that fails
+// rolls both back, and a process that dies mid-op leaves the journal for
+// the next writable open to roll back. Ops called inside one (link_typed's
+// link, retract_source's deletes) share it. A read-only session gets the
+// op's own refusal.
+namespace {
+
+thread_local int g_relation_depth = 0;
+
+template <class Result, class Body>
+Result journaled(ArenaSession& session, std::string_view op, Body&& body) {
+    if (g_relation_depth > 0 || session.arena().read_only()) return body();
+    auto journal = core::WriteJournal::begin(session.arena(), session.arena_path(), std::string(op));
+    if (!journal) {
+        return std::unexpected(std::string(op) + " refused before writing: " + journal.error());
+    }
+    struct Depth {
+        Depth() { ++g_relation_depth; }
+        ~Depth() { --g_relation_depth; }
+    };
+    Result r = [&] { Depth d; return body(); }();
+    if (!r) {
+        if (auto rb = journal->rollback(session.arena()); !rb) {
+            return std::unexpected(r.error() + " (and the rollback failed: " + rb.error() +
+                                   "; the write journal stays, so the next writable open retries it)");
+        }
+        return r;
+    }
+    if (auto c = journal->commit(session.arena()); !c) {
+        return std::unexpected(std::string(op) + " was written but its journal did not commit: " + c.error());
+    }
+    return r;
+}
+
+}  // namespace
+
+CurationResult unlink_assertion(ArenaSession& session, uint64_t id, std::string_view reason,
+                                std::string_view actor) {
+    return journaled<CurationResult>(session, "UNLINK",
+                                     [&] { return unlink_assertion_now(session, id, reason, actor); });
+}
+
+CurationResult link(ArenaSession& session, EntityId a, EntityId b, float weight, const AssertOptions& opts) {
+    return journaled<CurationResult>(session, "LINK", [&] { return link_now(session, a, b, weight, opts); });
+}
+
+CurationResult link_typed(ArenaSession& session, EntityId a, EntityId b, float weight, uint8_t type,
+                          const AssertOptions& opts) {
+    return journaled<CurationResult>(session, "LINK",
+                                     [&] { return link_typed_now(session, a, b, weight, type, opts); });
+}
+
+CurationResult unlink(ArenaSession& session, EntityId a, EntityId b) {
+    return journaled<CurationResult>(session, "UNLINK", [&] { return unlink_now(session, a, b); });
+}
+
+CurationResult unlink_relation(ArenaSession& session, EntityId a, EntityId b, uint8_t type) {
+    return journaled<CurationResult>(session, "UNLINK",
+                                     [&] { return unlink_relation_now(session, a, b, type); });
+}
+
+CurationResult set_relation_weight(ArenaSession& session, EntityId a, EntityId b, uint8_t type, float weight) {
+    return journaled<CurationResult>(session, "REWEIGHT",
+                                     [&] { return set_relation_weight_now(session, a, b, type, weight); });
+}
+
+CurationResult delete_entity(ArenaSession& session, EntityId id) {
+    return journaled<CurationResult>(session, "DELETE", [&] { return delete_entity_now(session, id); });
+}
+
+std::expected<SourceDependents, std::string> retract_source(ArenaSession& session, std::string_view source) {
+    return journaled<std::expected<SourceDependents, std::string>>(
+        session, "RETRACT", [&] { return retract_source_now(session, source); });
 }
 
 } // namespace apeiron::systems

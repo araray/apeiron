@@ -132,7 +132,7 @@ std::vector<Span> mutable_ranges(std::span<const std::byte> file) {
         }
     }
     // The edge store's used records.
-    if (sb.edge_store_offset != 0) add(sb.edge_store_offset, sb.edge_store_used);
+    if (sb.edge_store_offset != 0) add(sb.edge_store_offset + sb.edge_store_image, sb.edge_store_used);
     // The backup superblock page (recovery at open prefers a newer epoch).
     if (sb.backup_sb_offset != 0) add(sb.backup_sb_offset, sizeof(Superblock));
     return out;
