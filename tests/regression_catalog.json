@@ -249,7 +249,8 @@
           "tests": [
             "IngestCheckpoints.AFailedCheckpointKeepsTheEarlierOnesAndResumeFinishes",
             "LineageTest.PassageKeysIgnoreOrderAndMissingSources",
-            "IngestRejections.DefaultRunWritesNothingPartialRunRecordsTheLedger"
+            "IngestRejections.DefaultRunWritesNothingPartialRunRecordsTheLedger",
+            "PublicationBoundary.AForeignOrMissingLedgerNeverCertifiesAResume"
           ],
           "gap": null,
           "limit": null
@@ -731,7 +732,9 @@
           "tests": [
             "RepresentationProfile.AppendUnderAnotherEncoderIsRefusedBeforeAnyWrite",
             "AppendGate.IngestIntoAGappedArenaWritesNothing",
-            "AppendGate.InsertMayFillOneHoleButNotTwo"
+            "AppendGate.InsertMayFillOneHoleButNotTwo",
+            "PublicationBoundary.AForeignOrMissingLedgerNeverCertifiesAResume",
+            "PublicationBoundary.AnUnverifiedLedgerNeverChoosesTheQueryEncoder"
           ],
           "gap": null,
           "limit": null
@@ -749,7 +752,9 @@
           "tests": [
             "WriteJournalTest.ALoadInterruptedAtAnyBoundaryRollsBackAndThenReplaysTheSame",
             "AppendGate.AnInterruptedCompactionLeavesNoArenaAtTheDestination",
-            "IngestCheckpoints.AFailedCheckpointKeepsTheEarlierOnesAndResumeFinishes"
+            "IngestCheckpoints.AFailedCheckpointKeepsTheEarlierOnesAndResumeFinishes",
+            "PublicationBoundary.AnIngestAfterAnInterruptedWriteKeepsItsOwnRowsThroughRecovery",
+            "PublicationBoundary.AResumeAfterAnInterruptedWriteIngestsWhatNeverCommitted"
           ],
           "gap": null,
           "limit": null

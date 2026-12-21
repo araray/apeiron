@@ -135,6 +135,7 @@ Contracts: ID-01, ID-02, ING-01, ING-02, ING-03.
   - `IngestCheckpoints.AFailedCheckpointKeepsTheEarlierOnesAndResumeFinishes`
   - `LineageTest.PassageKeysIgnoreOrderAndMissingSources`
   - `IngestRejections.DefaultRunWritesNothingPartialRunRecordsTheLedger`
+  - `PublicationBoundary.AForeignOrMissingLedgerNeverCertifiesAResume`
 - **Reordered batches**
   - `LineageTest.PassageKeysIgnoreOrderAndMissingSources`
   - `CliIngest.ParallelThreadsByteIdenticalAndSameCql`
@@ -336,12 +337,16 @@ Contracts: ING-04, STO-01.
   - `RepresentationProfile.AppendUnderAnotherEncoderIsRefusedBeforeAnyWrite`
   - `AppendGate.IngestIntoAGappedArenaWritesNothing`
   - `AppendGate.InsertMayFillOneHoleButNotTwo`
+  - `PublicationBoundary.AForeignOrMissingLedgerNeverCertifiesAResume`
+  - `PublicationBoundary.AnUnverifiedLedgerNeverChoosesTheQueryEncoder`
 - **Explicit canonical rebuild**
   - `AppendGate.CompactionClosesGapsAndKeepsRowsFieldsAndCuratedRelations`
 - **Fail after each staging boundary**
   - `WriteJournalTest.ALoadInterruptedAtAnyBoundaryRollsBackAndThenReplaysTheSame`
   - `AppendGate.AnInterruptedCompactionLeavesNoArenaAtTheDestination`
   - `IngestCheckpoints.AFailedCheckpointKeepsTheEarlierOnesAndResumeFinishes`
+  - `PublicationBoundary.AnIngestAfterAnInterruptedWriteKeepsItsOwnRowsThroughRecovery`
+  - `PublicationBoundary.AResumeAfterAnInterruptedWriteIngestsWhatNeverCommitted`
 
 ## T17
 
