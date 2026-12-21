@@ -182,10 +182,25 @@ std::optional<std::string> profile_drift(const RepresentationProfile& recorded,
     return std::nullopt;
 }
 
-std::optional<RecordedRun> last_recorded_run(const std::filesystem::path& arena_path)
+namespace {
+
+std::optional<std::string> read_ledger_bytes(const std::filesystem::path& arena_path)
 {
     std::ifstream in(lineage_path(arena_path), std::ios::binary);
     if (!in) return std::nullopt;
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+uint64_t digest_of(std::string_view bytes)
+{
+    const auto digest = core::Sha256::of(bytes);
+    uint64_t v = 0;
+    for (std::size_t i = 0; i < 8; ++i) v = (v << 8) | static_cast<uint8_t>(digest[i]);
+    return v == 0 ? 1 : v;
+}
+
+std::optional<RecordedRun> last_run_in(std::istream& in)
+{
     std::optional<RecordedRun> last;
     std::string line;
     while (std::getline(in, line)) {
@@ -216,11 +231,9 @@ std::optional<RecordedRun> last_recorded_run(const std::filesystem::path& arena_
     return last;
 }
 
-std::vector<RecordedRunSources> recorded_runs(const std::filesystem::path& arena_path)
+std::vector<RecordedRunSources> runs_in(std::istream& in)
 {
     std::vector<RecordedRunSources> runs;
-    std::ifstream in(lineage_path(arena_path), std::ios::binary);
-    if (!in) return runs;
     std::unordered_map<std::string, std::size_t> at;
     std::string line;
     while (std::getline(in, line)) {
@@ -266,6 +279,69 @@ std::vector<RecordedRunSources> recorded_runs(const std::filesystem::path& arena
         }
     }
     return runs;
+}
+
+}  // namespace
+
+std::optional<RecordedRun> last_recorded_run(const std::filesystem::path& arena_path)
+{
+    std::ifstream in(lineage_path(arena_path), std::ios::binary);
+    if (!in) return std::nullopt;
+    return last_run_in(in);
+}
+
+std::vector<RecordedRunSources> recorded_runs(const std::filesystem::path& arena_path)
+{
+    std::ifstream in(lineage_path(arena_path), std::ios::binary);
+    if (!in) return {};
+    return runs_in(in);
+}
+
+LedgerRead read_ledger(const std::filesystem::path& arena_path, uint64_t bound_digest)
+{
+    LedgerRead r;
+    auto bytes = read_ledger_bytes(arena_path);
+    const std::string where = lineage_path(arena_path).string();
+    if (bound_digest == 0) {
+        r.trust = bytes ? LedgerTrust::Unbound : LedgerTrust::None;
+    } else if (!bytes) {
+        r.trust = LedgerTrust::Missing;
+        r.problem = where + " is missing, but this arena recorded one";
+    } else if (digest_of(*bytes) != bound_digest) {
+        r.trust = LedgerTrust::Mismatch;
+        r.problem = where + " does not match the ledger this arena last recorded (copied from "
+                            "another arena, edited, or stale)";
+    } else {
+        r.trust = LedgerTrust::Verified;
+    }
+    if (bytes) r.bytes = std::move(*bytes);
+    return r;
+}
+
+std::vector<RecordedRunSources> recorded_runs(const LedgerRead& ledger)
+{
+    if (!ledger.usable()) return {};
+    std::istringstream in(ledger.bytes);
+    return runs_in(in);
+}
+
+std::optional<RecordedRun> last_recorded_run(const LedgerRead& ledger)
+{
+    if (!ledger.usable()) return std::nullopt;
+    std::istringstream in(ledger.bytes);
+    return last_run_in(in);
+}
+
+std::string_view ledger_trust_name(LedgerTrust t)
+{
+    switch (t) {
+    case LedgerTrust::Verified: return "verified";
+    case LedgerTrust::Unbound:  return "unbound";
+    case LedgerTrust::None:     return "none";
+    case LedgerTrust::Missing:  return "missing";
+    case LedgerTrust::Mismatch: return "mismatch";
+    }
+    return "unknown";
 }
 
 ResumePlan plan_resume(const std::vector<RecordedRunSources>& runs, uint32_t chunk_size,
@@ -395,13 +471,8 @@ bool append_lineage(const std::filesystem::path& arena_path, const LineageRun& r
 
 uint64_t ledger_digest(const std::filesystem::path& arena_path)
 {
-    std::ifstream in(lineage_path(arena_path), std::ios::binary);
-    if (!in) return 0;
-    const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    const auto digest = core::Sha256::of(bytes);
-    uint64_t v = 0;
-    for (std::size_t i = 0; i < 8; ++i) v = (v << 8) | static_cast<uint8_t>(digest[i]);
-    return v == 0 ? 1 : v;
+    const auto bytes = read_ledger_bytes(arena_path);
+    return bytes ? digest_of(*bytes) : 0;
 }
 
 LineageIndex LineageIndex::load(const std::filesystem::path& arena_path)

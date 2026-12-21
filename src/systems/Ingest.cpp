@@ -2150,26 +2150,19 @@ std::expected<IngestResult, std::string> IngestPipeline::ingest_structured_trace
     // the caller accepts that (accept_unknown_lineage).
     const RepresentationProfile profile = representation_profile(*embedder_, config_);
     if (arena_.superblock().entity_count > 0) {
-        auto last = last_recorded_run(arena_.path());
         // The companion must be this arena's (review 7fea3c6 finding 06):
         // a ledger whose digest differs from the one the last recorded run
         // bound into the superblock was copied, edited or left stale, and
-        // says nothing about these vectors.
-        const uint64_t bound = arena_.superblock().lineage_digest;
-        if (bound != 0 && ledger_digest(arena_.path()) != bound) {
-            if (!config_.accept_unknown_lineage) {
-                return std::unexpected(
-                    "unknown lineage: " + lineage_path(arena_.path()).string() +
-                    (std::filesystem::exists(lineage_path(arena_.path()))
-                         ? " does not match the ledger this arena last recorded (copied from "
-                           "another arena, edited, or stale)"
-                         : " is missing, but this arena recorded one") +
-                    ", so the profile of its vectors is unknown (spec ING-04). Restore the "
-                    "arena's own companion, ingest into a new arena, or accept the unknown "
-                    "lineage explicitly (--accept-unknown-lineage); this run is then "
-                    "recorded and bound");
-            }
-            last.reset();  // accepted: the mismatched ledger is not evidence
+        // says nothing about these vectors (read_ledger then yields no run).
+        const LedgerRead ledger = read_ledger(arena_.path(), arena_.superblock().lineage_digest);
+        auto last = last_recorded_run(ledger);
+        if (!ledger.problem.empty() && !config_.accept_unknown_lineage) {
+            return std::unexpected(
+                "unknown lineage: " + ledger.problem +
+                ", so the profile of its vectors is unknown (spec ING-04). Restore the "
+                "arena's own companion, ingest into a new arena, or accept the unknown "
+                "lineage explicitly (--accept-unknown-lineage); this run is then "
+                "recorded and bound");
         }
         // Only stored vectors have a profile to conflict with: entities
         // allocated without an ingest (no embedding dimension recorded)

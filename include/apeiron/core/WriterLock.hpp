@@ -11,6 +11,13 @@
 // the arena being replaced by rename (a staged ingest). Readers take no
 // lock: they read published state through the copy-on-write superblock.
 // The lock is advisory (flock): tools that ignore it are not stopped.
+//
+// One identity per arena (review 6ae6cee, finding 2.3): the lock and the
+// companions follow the arena's canonical path, so a symlink, a relative
+// spelling or a symlinked directory reaches the same sidecar. Two hard
+// links share no canonical path, so a writer refuses a file with more than
+// one name; it also locks the file itself, which hard links and bind
+// mounts share. Platforms without flock refuse writable opens.
 #pragma once
 
 #include <expected>
@@ -20,7 +27,12 @@ namespace apeiron::core {
 
 class WriterLock {
 public:
-    /// The sidecar path for `arena_path`.
+    /// The arena's identity: `arena_path` with symlinks and relative parts
+    /// resolved (weakly canonical, so a file not yet created resolves
+    /// through its directory). Companions and the lock derive from it.
+    [[nodiscard]] static std::string canonical_path(const std::string& arena_path);
+
+    /// The sidecar path for `arena_path` (from its canonical path).
     [[nodiscard]] static std::string lock_path(const std::string& arena_path);
 
     /// Take the writer lock for `arena_path` without waiting; the error
@@ -35,8 +47,9 @@ public:
     ~WriterLock();
 
 private:
-    explicit WriterLock(int fd) noexcept : fd_(fd) {}
-    int fd_ = -1;
+    WriterLock(int fd, int file_fd) noexcept : fd_(fd), file_fd_(file_fd) {}
+    int fd_ = -1;       ///< The sidecar
+    int file_fd_ = -1;  ///< The arena file itself, when it existed
 };
 
 }  // namespace apeiron::core

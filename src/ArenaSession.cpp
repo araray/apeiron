@@ -75,15 +75,20 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
     return open(path, options, why);
 }
 
-std::optional<ArenaSession> ArenaSession::open(const std::string& path,
+std::optional<ArenaSession> ArenaSession::open(const std::string& requested_path,
                                                const Options& options,
                                                std::string& why) {
     why.clear();
-    if (!std::filesystem::exists(path)) {
-        why = "arena not found: " + path;
+    if (!std::filesystem::exists(requested_path)) {
+        why = "arena not found: " + requested_path;
         std::cerr << "Error: " << why << "\n";
         return std::nullopt;
     }
+    // One identity per arena (review 6ae6cee, finding 2.3): the session,
+    // its writer lock, its journal and its companions all follow the
+    // canonical path, so a symlink or another spelling reaches the same
+    // ones.
+    const std::string path = core::WriterLock::canonical_path(requested_path);
 
     // Trace (spec recovery guide, "Opening is slow"): the open is the root
     // of its mapping, verification and projection spans. Error until the
@@ -590,7 +595,11 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
             qc.embed_model = options.embed_model;
             query_profile = systems::representation_profile(*session.embedder_, qc);
         }
-        const auto recorded = systems::last_recorded_run(path);
+        // Read through the binding check (review 6ae6cee, finding 3.2): a
+        // missing or foreign ledger says nothing about the stored vectors.
+        const auto ledger =
+            systems::read_ledger(path, session.arena_->superblock().lineage_digest);
+        const auto recorded = systems::last_recorded_run(ledger);
         // The fixture badge: the stored vectors come from the deterministic
         // stub, whose rankings carry no meaning. With no recorded run the
         // stored vectors are unknown, and a stub query encoder decides.
@@ -614,6 +623,18 @@ std::optional<ArenaSession> ArenaSession::open(const std::string& path,
                 session.exec_ctx_.embed_unavailable =
                     "the stored vectors were produced under another profile (" + *drift + ")";
             }
+        }
+        // The arena bound a ledger that is gone or is not its own: the
+        // encoder of its vectors is unknown, so the implicit stub may not
+        // stand in for it. A query encoder the caller names is used as
+        // given; lexical search and raw-vector operations are unaffected.
+        if (!ledger.problem.empty() && !options.embed_fn && options.embed_cmd.empty()) {
+            session.exec_ctx_.embed_text = nullptr;
+            session.exec_ctx_.fixture_encoder.clear();
+            session.exec_ctx_.embed_unavailable =
+                "the encoder of the stored vectors is unknown: " + ledger.problem +
+                ". Name the query encoder (--embed-cmd, or an embedding callback), or restore "
+                "the arena's own ledger";
         }
     }
 

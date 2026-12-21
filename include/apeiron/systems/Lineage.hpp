@@ -234,6 +234,38 @@ bool append_lineage(const std::filesystem::path& arena_path, const LineageRun& r
 /// 0 when the file is absent or unreadable.
 [[nodiscard]] uint64_t ledger_digest(const std::filesystem::path& arena_path);
 
+/// Whether `<arena>.lineage.jsonl` is the arena's own (review 6ae6cee,
+/// findings 3.1 and 3.2). Every decision that trusts the ledger (a resume
+/// receipt, an append's profile check, the query encoder) reads it through
+/// read_ledger, which reads the bytes once and checks them against the
+/// digest the arena bound into its superblock:
+///   - Verified: the digest matches.
+///   - Unbound: the arena bound none (written before the binding); the
+///     ledger cannot be checked and is used as given.
+///   - None: no binding and no ledger; nothing was recorded.
+///   - Missing: the arena bound a ledger that is gone.
+///   - Mismatch: the ledger is another arena's, edited, or stale.
+/// A Missing or Mismatch ledger is no evidence: its runs read as none.
+enum class LedgerTrust : uint8_t { Verified, Unbound, None, Missing, Mismatch };
+
+struct LedgerRead {
+    LedgerTrust trust = LedgerTrust::None;
+    std::string bytes;    ///< What was read and checked
+    std::string problem;  ///< Set for Missing and Mismatch
+    [[nodiscard]] bool usable() const noexcept {
+        return trust == LedgerTrust::Verified || trust == LedgerTrust::Unbound;
+    }
+};
+
+[[nodiscard]] LedgerRead read_ledger(const std::filesystem::path& arena_path,
+                                     uint64_t bound_digest);
+[[nodiscard]] std::string_view ledger_trust_name(LedgerTrust trust);
+
+/// recorded_runs / last_recorded_run of a checked ledger; empty unless it
+/// is usable().
+[[nodiscard]] std::vector<RecordedRunSources> recorded_runs(const LedgerRead& ledger);
+[[nodiscard]] std::optional<RecordedRun> last_recorded_run(const LedgerRead& ledger);
+
 /// The latest lineage of each entity, loaded from the companion.
 class LineageIndex {
 public:

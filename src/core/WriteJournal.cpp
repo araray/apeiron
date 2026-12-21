@@ -6,6 +6,7 @@
 #include "apeiron/core/HNSWIndex.hpp"
 #include "apeiron/core/HyperArena.hpp"
 #include "apeiron/core/Superblock.hpp"
+#include "apeiron/core/WriterLock.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -345,7 +346,7 @@ bool writer_lock_held(const std::filesystem::path& arena_path) {
     (void)arena_path;
     return false;
 #else
-    const std::string lock = arena_path.string() + ".lock";
+    const std::string lock = WriterLock::lock_path(arena_path.string());
     const int fd = ::open(lock.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     const bool held = ::flock(fd, LOCK_SH | LOCK_NB) != 0 && errno == EWOULDBLOCK;

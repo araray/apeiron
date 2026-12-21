@@ -510,7 +510,8 @@ int cmd_info(const std::string &path_str) {
     // The representation profile of the last recorded run (spec v1.1,
     // Embedding profile), with the fixture flag: the first check when
     // search results suddenly look random.
-    if (const auto run = apeiron::systems::last_recorded_run(path)) {
+    const auto ledger = apeiron::systems::read_ledger(path, sb.lineage_digest);
+    if (const auto run = apeiron::systems::last_recorded_run(ledger)) {
       const std::string producer = run->profile ? run->profile->producer : run->provider;
       std::cout << "  Profile:\n"
                 << "    producer:        " << producer << "\n";
@@ -530,6 +531,10 @@ int cmd_info(const std::string &path_str) {
                         ? "yes (deterministic test encoder: rankings carry no meaning)"
                         : "no")
                 << "\n";
+    } else if (!ledger.problem.empty()) {
+      // Review 6ae6cee, finding 3.2: a ledger that is not the arena's own
+      // describes no profile.
+      std::cout << "  Profile:         unknown (" << ledger.problem << ")\n";
     } else {
       std::cout << "  Profile:         unknown (no lineage companion)\n";
     }
@@ -2909,6 +2914,40 @@ std::string json_escape(const std::string &s) {
   return out;
 }
 
+/// Ownership of an existing ingest target, taken before anything reads it
+/// (review 6ae6cee, finding 2.1). The target's canonical path is locked
+/// for writing and an unfinished in-place write on it is rolled back
+/// first: a staged copy taken of a file with a pending journal carried the
+/// unacknowledged rows, and the next recovery then applied the old undo
+/// image to the newer, published file and erased an acknowledged ingest.
+/// `path` becomes the canonical path. A refusal leaves everything as it
+/// was.
+std::optional<std::string> own_ingest_target(std::string &path,
+                                             std::optional<apeiron::core::WriterLock> &lock) {
+  path = apeiron::core::WriterLock::canonical_path(path);
+  auto held = apeiron::core::WriterLock::acquire(path);
+  if (!held) return held.error();
+  if (apeiron::core::write_journal_pending(path)) {
+    auto rec = apeiron::core::recover_write_journal(path);
+    if (!rec) {
+      return "arena " + path + " has an unfinished write that could not be rolled back (" +
+             rec.error() + "); nothing was ingested, and its files are left as they are";
+    }
+    using Action = apeiron::core::JournalRecovery::Action;
+    if (rec->action == Action::RolledBack) {
+      std::cerr << "Note: rolled back an unfinished " << rec->operation << " on " << path
+                << " (" << rec->bytes_restored << " bytes restored, "
+                << rec->companions_truncated
+                << " companion(s) truncated) before this ingest\n";
+    } else if (rec->action == Action::DiscardedIncomplete) {
+      std::cerr << "Note: discarded an incomplete write journal on " << path
+                << " (the write never started) before this ingest\n";
+    }
+  }
+  lock.emplace(std::move(*held));
+  return std::nullopt;
+}
+
 /// Staged append (review 7fea3c6 finding 01; spec STO-01, ING-04). An
 /// ingest into an existing arena writes to a sibling copy of the arena and
 /// its companions (`.lineage.jsonl`, `.log`), which is verified and then
@@ -3319,6 +3358,25 @@ int cmd_ingest(int argc, char *argv[]) {
   // open read-only (size derived from the file) and compare the recorded
   // embedding dimension.
   const bool arena_exists = std::filesystem::exists(output_path);
+  // Own the target before reading it (review 6ae6cee, finding 2.1): every
+  // check below, the resume receipt and the staged copy see the committed
+  // arena under this process's writer lock. A dry run writes nothing, so it
+  // refuses a target with an unfinished write instead of rolling it back.
+  std::optional<apeiron::core::WriterLock> target_lock;
+  if (arena_exists && dry_run) {
+    output_path = apeiron::core::WriterLock::canonical_path(output_path);
+    if (apeiron::core::write_journal_pending(output_path)) {
+      std::cerr << "Error: arena " << output_path
+                << " has an unfinished write; a dry run does not roll it back. Open it "
+                   "writable once (aprn cql -f ARENA --write STATS) or run the ingest\n";
+      return 1;
+    }
+  } else if (arena_exists) {
+    if (auto refusal = own_ingest_target(output_path, target_lock)) {
+      std::cerr << "Error: " << *refusal << "\n";
+      return 1;
+    }
+  }
   if (arena_exists) {
     try {
       auto file_size = std::filesystem::file_size(output_path);
@@ -3489,13 +3547,42 @@ int cmd_ingest(int argc, char *argv[]) {
     // representation profile refuses; an input already fully recorded is a
     // receipt and writes nothing. Decided before any write.
     if (resume && arena_exists) {
+      // The receipt is only as good as the ledger (review 6ae6cee, finding
+      // 3.1): a ledger copied from another arena listed sources this one
+      // never held, and the resume skipped them as "already recorded". It
+      // is read once, under the writer lock, and checked against the
+      // digest the arena bound.
+      uint64_t bound = 0;
+      try {
+        const auto bytes = std::filesystem::file_size(output_path);
+        apeiron::core::HyperArena existing(apeiron::core::ArenaOptions{
+            .path = output_path,
+            .size_mb = static_cast<std::size_t>((bytes + (1u << 20) - 1) >> 20),
+            .entity_capacity = 0,
+            .create_if_missing = false,
+            .read_only = true,
+        });
+        bound = existing.superblock().lineage_digest;
+      } catch (const std::exception &e) {
+        std::cerr << "Error: --resume cannot read " << output_path << ": "
+                  << e.what() << "\n";
+        return 1;
+      }
+      const auto ledger = apeiron::systems::read_ledger(output_path, bound);
+      if (!ledger.problem.empty() && !accept_unknown_lineage) {
+        std::cerr << "Error: --resume cannot trust the lineage ledger: " << ledger.problem
+                  << ". Its receipts would vouch for sources this arena may not hold, so "
+                     "nothing was skipped or written. Restore the arena's own companion, or "
+                     "pass --accept-unknown-lineage to ingest every source as new\n";
+        return 1;
+      }
       std::vector<std::string> digests;
       digests.reserve(documents.size());
       for (const auto &d : documents) {
         digests.push_back(apeiron::systems::source_revision(d.text, d.metadata_json, d.embedding));
       }
       const auto plan = apeiron::systems::plan_resume(
-          apeiron::systems::recorded_runs(output_path), chunk_size, chunk_overlap,
+          apeiron::systems::recorded_runs(ledger), chunk_size, chunk_overlap,
           min_chunk_len, apeiron::systems::representation_profile(*embedder, icfg), digests);
       if (!plan.refusal.empty()) {
         std::cerr << "Error: " << plan.refusal << "\n";
@@ -3555,17 +3642,9 @@ int cmd_ingest(int argc, char *argv[]) {
     // stop anywhere: the copy is discarded.
     icfg.stop_in_index_build = true;
     const std::string target_path = output_path;
-    // One writer per arena: the original stays locked from staging through
-    // the rename, so no session saves over it in between.
-    std::optional<apeiron::core::WriterLock> target_lock;
-    if (arena_exists) {
-      auto lock = apeiron::core::WriterLock::acquire(target_path);
-      if (!lock) {
-        std::cerr << "Error: " << lock.error() << "\n";
-        return 1;
-      }
-      target_lock.emplace(std::move(*lock));
-    }
+    // One writer per arena: the original stays locked (since
+    // own_ingest_target) from staging through the rename, so no session
+    // saves over it in between.
     StagedArena staged;
     if (arena_exists) {
       std::string err;
@@ -3976,7 +4055,15 @@ void pipeline_step_ingest(const confy::Value &t,
   // Existing-arena dimension check + populated-target probe, then
   // create/append. A populated target routes through the session merge
   // (§18 re-ingest); a refusal (dimension mismatch or non-contiguous
-  // live entity ids) fails the step.
+  // live entity ids) fails the step. The target is owned first (review
+  // 6ae6cee, finding 2.1): locked, and an unfinished write rolled back.
+  std::optional<apeiron::core::WriterLock> target_lock;
+  if (std::filesystem::exists(arena_path)) {
+    std::string owned = arena_path;
+    if (auto refusal = own_ingest_target(owned, target_lock)) {
+      throw std::runtime_error(*refusal);
+    }
+  }
   auto inspect = inspect_ingest_target(arena_path, embed_dim);
   if (inspect && !inspect->refusal.empty()) {
     throw std::runtime_error(inspect->refusal);
@@ -4069,6 +4156,7 @@ void pipeline_step_ingest(const confy::Value &t,
     // graph's edges itself, so there is no separate save_graph here.
     auto opts = session_options_from(cfg, "", true);
     opts.graph_k = graph_k;
+    target_lock.reset();  // the session takes the writer lock itself
     auto session = apeiron::ArenaSession::open(arena_path, opts);
     if (!session) {
       throw std::runtime_error("cannot open a writable session for: " +
