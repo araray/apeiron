@@ -328,7 +328,9 @@ std::expected<std::size_t, std::string> restore_companions(const std::filesystem
 // ============================================================================
 
 std::filesystem::path WriteJournal::path_for(const std::filesystem::path& arena) {
-    return std::filesystem::path(arena.string() + ".journal");
+    // Beside the canonical path, like the locks: every name of the arena
+    // finds the same journal.
+    return std::filesystem::path(WriterLock::canonical_path(arena.string()) + ".journal");
 }
 
 const std::vector<std::string>& WriteJournal::companion_suffixes() {
@@ -367,12 +369,16 @@ std::expected<WriteJournal, std::string> WriteJournal::begin(HyperArena& arena,
     if (write_journal_pending(arena_path))
         return std::unexpected("an earlier write left " + jpath.string() +
                                "; reopen the arena writable to roll it back first");
+    // No reader may watch the bytes change (review 6ae6cee, finding 2.2).
+    auto readers = ReaderLock::exclude_readers(arena_path.string());
+    if (!readers) return std::unexpected(readers.error());
     // The journal saves the committed state: make it the disk state first.
     arena.flush();
 
     WriteJournal j;
     j.arena_path_ = arena_path;
     j.journal_path_ = jpath;
+    j.readers_.emplace(std::move(*readers));
     const std::span<const std::byte> file(static_cast<const std::byte*>(arena.mapped_data()), arena.mapped_size());
     Superblock sb;
     std::memcpy(&sb, file.data(), sizeof sb);
@@ -441,7 +447,8 @@ WriteJournal::WriteJournal(WriteJournal&& o) noexcept
       ranges_(std::move(o.ranges_)),
       companions_(std::move(o.companions_)),
       saved_bytes_(o.saved_bytes_),
-      open_(std::exchange(o.open_, false)) {}
+      open_(std::exchange(o.open_, false)),
+      readers_(std::move(o.readers_)) {}
 
 WriteJournal& WriteJournal::operator=(WriteJournal&& o) noexcept {
     if (this != &o) {
@@ -451,6 +458,7 @@ WriteJournal& WriteJournal::operator=(WriteJournal&& o) noexcept {
         companions_ = std::move(o.companions_);
         saved_bytes_ = o.saved_bytes_;
         open_ = std::exchange(o.open_, false);
+        readers_ = std::move(o.readers_);
     }
     return *this;
 }
@@ -470,6 +478,7 @@ std::expected<void, std::string> WriteJournal::commit(HyperArena& arena) {
                                " may not be durable (directory sync failed)");
 #endif
     open_ = false;
+    readers_.reset();  // the commit is published: readers may open again
     return {};
 }
 
@@ -508,6 +517,7 @@ std::expected<void, std::string> WriteJournal::rollback(HyperArena& arena) {
     (void)fsync_dir(journal_path_);
 #endif
     open_ = false;
+    readers_.reset();
     return {};
 }
 

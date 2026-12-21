@@ -231,6 +231,9 @@ private:
     std::byte* blob_base_  = nullptr;
     std::byte* graph_base_ = nullptr;
     JournalRecovery journal_recovery_{};
+    /// A read-only open's shared admission (review 6ae6cee, finding 2.2):
+    /// held while the mapping lives, so no in-place write begins under it.
+    std::optional<ReaderLock> reader_lock_;
 
     // -- T2-02 crash-safe superblock internals -------------------------------
 

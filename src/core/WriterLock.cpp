@@ -97,4 +97,87 @@ WriterLock::~WriterLock() {
     file_fd_ = -1;
 }
 
+std::string ReaderLock::path_for(const std::string& arena_path) {
+    return WriterLock::canonical_path(arena_path) + ".readers";
+}
+
+namespace {
+#ifndef _WIN32
+/// The admission sidecar, created when the directory allows it. -1 with
+/// errno ENOENT when it neither exists nor can be created (a read-only
+/// directory: no writer can work there either).
+int open_admission(const std::string& path) {
+    int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0 && (errno == EACCES || errno == EROFS || errno == EPERM)) {
+        fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    }
+    return fd;
+}
+#endif
+}  // namespace
+
+std::expected<ReaderLock, std::string> ReaderLock::admit_reader(const std::string& arena_path) {
+#ifdef _WIN32
+    (void)arena_path;
+    return ReaderLock(-1);
+#else
+    const std::string path = path_for(arena_path);
+    const int fd = open_admission(path);
+    if (fd < 0) {
+        if (errno == ENOENT) return ReaderLock(-1);
+        return std::unexpected("cannot open " + path + ": " + std::strerror(errno));
+    }
+    if (::flock(fd, LOCK_SH | LOCK_NB) != 0) {
+        const int err = errno;
+        ::close(fd);
+        if (err == EWOULDBLOCK) {
+            return std::unexpected("arena " + arena_path +
+                                   " is being written in place (a LOAD, INSERT or checkpoint holds " +
+                                   path + " until its commit); open it again when the write ends");
+        }
+        return std::unexpected("cannot lock " + path + ": " + std::strerror(err));
+    }
+    return ReaderLock(fd);
+#endif
+}
+
+std::expected<ReaderLock, std::string> ReaderLock::exclude_readers(const std::string& arena_path) {
+#ifdef _WIN32
+    (void)arena_path;
+    return ReaderLock(-1);
+#else
+    const std::string path = path_for(arena_path);
+    const int fd = open_admission(path);
+    if (fd < 0) return std::unexpected("cannot open " + path + ": " + std::strerror(errno));
+    if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        const int err = errno;
+        ::close(fd);
+        if (err == EWOULDBLOCK) {
+            return std::unexpected("arena " + arena_path + " is open read-only elsewhere (" + path +
+                                   " is held by a reader), and an in-place write would be visible "
+                                   "to it before its commit; close the readers and try again");
+        }
+        return std::unexpected("cannot lock " + path + ": " + std::strerror(err));
+    }
+    return ReaderLock(fd);
+#endif
+}
+
+ReaderLock::ReaderLock(ReaderLock&& other) noexcept : fd_(std::exchange(other.fd_, -1)) {}
+
+ReaderLock& ReaderLock::operator=(ReaderLock&& other) noexcept {
+    if (this != &other) {
+        this->~ReaderLock();
+        fd_ = std::exchange(other.fd_, -1);
+    }
+    return *this;
+}
+
+ReaderLock::~ReaderLock() {
+#ifndef _WIN32
+    if (fd_ >= 0) ::close(fd_);
+#endif
+    fd_ = -1;
+}
+
 }  // namespace apeiron::core

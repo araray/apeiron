@@ -3005,6 +3005,8 @@ public:
     if (staged_.empty()) return;
     std::error_code ec;
     std::filesystem::remove(apeiron::core::WriterLock::lock_path(staged_), ec);
+    // The staged copy's reader admission (its verification opened it read-only).
+    std::filesystem::remove(apeiron::core::ReaderLock::path_for(staged_), ec);
     if (published_) return;
     std::filesystem::remove(staged_, ec);
     for (const char *suffix : kCompanions) std::filesystem::remove(staged_ + suffix, ec);

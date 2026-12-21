@@ -30,9 +30,12 @@
 
 #pragma once
 
+#include "apeiron/core/WriterLock.hpp"
+
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -61,7 +64,8 @@ public:
 
     /// Flush the arena, then save the ranges a write may change and the
     /// companions' lengths, durably. Refuses when a journal already exists
-    /// (it must be recovered first) or the arena is read-only.
+    /// (it must be recovered first), the arena is read-only, or a reader
+    /// has it open (ReaderLock): until the commit no reader is admitted.
     [[nodiscard]] static std::expected<WriteJournal, std::string> begin(
         HyperArena& arena, const std::filesystem::path& arena_path, std::string_view operation);
 
@@ -110,6 +114,10 @@ private:
     std::vector<Companion> companions_;
     uint64_t saved_bytes_ = 0;
     bool open_ = false;  ///< On disk and unresolved
+    /// Readers are excluded from begin() until the commit or the rollback
+    /// (review 6ae6cee, finding 2.2); a crash releases the lock and leaves
+    /// the journal, which readers refuse.
+    std::optional<ReaderLock> readers_;
 
     friend std::expected<JournalRecovery, std::string> recover_write_journal(
         const std::filesystem::path& arena_path);

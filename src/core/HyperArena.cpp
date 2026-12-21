@@ -145,10 +145,18 @@ HyperArena::HyperArena(const ArenaOptions &opts) {
 
   // T16 write journal: an unacknowledged in-place write is rolled back
   // before the file is mapped (writable opens hold the writer lock). A
-  // read-only open does not write; it refuses a pending journal unless a
-  // writer holds the lock, whose journal is then live.
+  // read-only open is first admitted (ReaderLock; review 6ae6cee, finding
+  // 2.2): refused while an in-place write is between its journal and its
+  // commit, and then holding off any write that would begin under it. A
+  // journal left by a writer that died is refused too: its bytes were
+  // never committed.
   {
     std::error_code ec;
+    if (opts.read_only && std::filesystem::exists(opts.path, ec)) {
+      auto admitted = ReaderLock::admit_reader(opts.path.string());
+      if (!admitted) throw std::runtime_error(admitted.error());
+      reader_lock_.emplace(std::move(*admitted));
+    }
     if (std::filesystem::exists(opts.path, ec) && write_journal_pending(opts.path)) {
       if (!opts.read_only) {
         auto rec = recover_write_journal(opts.path);
@@ -156,7 +164,7 @@ HyperArena::HyperArena(const ArenaOptions &opts) {
           throw std::runtime_error("Invalid arena file: " + rec.error());
         }
         journal_recovery_ = *rec;
-      } else if (!writer_lock_held(opts.path)) {
+      } else {
         throw std::runtime_error(
             "arena " + opts.path.string() + " has an unfinished write (" +
             WriteJournal::path_for(opts.path).string() +
