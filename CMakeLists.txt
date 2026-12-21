@@ -724,6 +724,7 @@ if(BUILD_TESTING)
         tests/test_trace.cpp
         tests/test_write_journal.cpp
         tests/test_ingest_checkpoints.cpp
+        tests/test_publication_boundary.cpp
         tests/test_lexical.cpp
         tests/test_explore.cpp
         tests/test_community_align.cpp

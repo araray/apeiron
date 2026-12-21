@@ -2532,14 +2532,40 @@ TEST(Cql2Cli, DialectOneSearchesNameTheFixtureEncoder) {
     ASSERT_EQ(code, 0) << out;
     EXPECT_TRUE(has(out, "    producer:        StubEmbeddingProvider\n")) << out;
     EXPECT_TRUE(has(out, "    fixture:         yes")) << out;
-    // Without the lineage companion the stored vectors are unknown: the
-    // stub query encoder decides, and info says the profile is unknown.
+    // Without the lineage companion the arena recorded, the stored vectors
+    // are unknown: the implicit stub may not stand in for their encoder
+    // (review 6ae6cee, finding 3.2), and info says the profile is unknown.
     std::filesystem::remove(arena + ".lineage.jsonl");
-    std::tie(code, out) = apeiron::test::run_aprn("cql -f " + arena + " 'SEARCH \"estuary\" k=2'");
+    std::tie(code, out) = apeiron::test::run_aprn("cql -f " + arena + " 'SEARCH \"estuary\" k=2'", "", true);
+    EXPECT_NE(code, 0) << out;
+    EXPECT_TRUE(has(out, "encoder of the stored vectors is unknown")) << out;
+    std::tie(code, out) = apeiron::test::run_aprn("info " + arena);
+    EXPECT_TRUE(has(out, "  Profile:         unknown (")) << out;
+    EXPECT_TRUE(has(out, "is missing, but this arena recorded one)")) << out;
+    // An arena that never recorded a ledger keeps the old reading: the
+    // stub query encoder decides, with the fixture badge.
+    const std::string bare = (dir.path() / "bare.aprn").string();
+    {
+        apeiron::core::ArenaOptions o;
+        o.path = bare;
+        o.size_mb = 8;
+        o.entity_capacity = 64;
+        apeiron::core::HyperArena a(o);
+        apeiron::systems::IngestConfig cfg;
+        cfg.hnsw.dim = 8;
+        cfg.build_graph = true;
+        cfg.graph_k = 2;
+        apeiron::systems::IngestPipeline p(a, std::make_unique<apeiron::systems::StubEmbeddingProvider>(8), cfg);
+        ASSERT_TRUE(p.ingest_file(text).has_value());
+        a.superblock().lineage_digest = 0;  // as written before the binding
+        a.flush();
+    }
+    std::filesystem::remove(bare + ".lineage.jsonl");
+    std::tie(code, out) = apeiron::test::run_aprn("info " + bare);
+    EXPECT_TRUE(has(out, "unknown (no lineage companion)")) << out;
+    std::tie(code, out) = apeiron::test::run_aprn("cql -f " + bare + " 'SEARCH \"estuary\" k=2'");
     ASSERT_EQ(code, 0) << out;
     EXPECT_TRUE(has(out, "[FIXTURE:")) << out;
-    std::tie(code, out) = apeiron::test::run_aprn("info " + arena);
-    EXPECT_TRUE(has(out, "  Profile:         unknown (no lineage companion)")) << out;
 }
 #endif
 
