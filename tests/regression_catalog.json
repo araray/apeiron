@@ -611,7 +611,10 @@
           "clause": "Invalid store",
           "tests": [
             "Corruptions/WithheldStoreTest.ViewIsWithheldAndNoWriterOverwritesTheStore/NonFiniteWeight",
-            "Corruptions/WithheldStoreTest.VerificationIsTracedAsWithheld/UnknownType"
+            "Corruptions/WithheldStoreTest.VerificationIsTracedAsWithheld/UnknownType",
+            "EdgeStoreTest.TheDigestRefusesRecordsThatStillValidate",
+            "EdgeStoreTest.AnImageAwayFromTheStartNeedsItsVersion",
+            "PublicationBoundary.AMixedGraphImageIsRefusedNotShown"
           ],
           "gap": null,
           "limit": null
@@ -629,7 +632,8 @@
           "tests": [
             "Corruptions/WithheldStoreTest.ViewIsWithheldAndNoWriterOverwritesTheStore/EndpointOutOfRange",
             "Corruptions/WithheldStoreTest.RawIngestMergeRefusesBeforeWriting/InconsistentHeader",
-            "StoreStatesTest.CommittedEmptyLoadsZeroArcsAndNeverDerives"
+            "StoreStatesTest.CommittedEmptyLoadsZeroArcsAndNeverDerives",
+            "PublicationBoundary.AMixedGraphImageIsRefusedNotShown"
           ],
           "gap": null,
           "limit": null
@@ -757,7 +761,10 @@
             "PublicationBoundary.AResumeAfterAnInterruptedWriteIngestsWhatNeverCommitted",
             "PublicationBoundary.AReaderNeverSeesAWriteInProgress",
             "PublicationBoundary.AnInPlaceWriteWaitsForNoReaderAndIsRefused",
-            "WriteJournalTest.AReaderRefusesAWriteInProgressAndAnyPendingJournal"
+            "WriteJournalTest.AReaderRefusesAWriteInProgressAndAnyPendingJournal",
+            "EdgeStoreTest.AnInterruptedSaveLeavesThePreviousImageWhole",
+            "EdgeStoreTest.WithoutRoomForTwoImagesTheSaveRunsUnderAJournal",
+            "PublicationBoundary.AnInterruptedLinkRestoresRelationsAndAssertionsTogether"
           ],
           "gap": null,
           "limit": null

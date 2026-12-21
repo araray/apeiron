@@ -108,7 +108,7 @@ A null graph supplies an empty graph for commands such as `HELP`. An attached in
 
 ## Sessions
 
-A session resolves an arena the same way `aprn cql -f`, the Python `ArenaSession` and the agent do. It reads the live rows and the verified edge store; a store that fails verification is withheld, not replayed. A legacy arena without a store gets the k-NN rebuild. Text and vector callbacks are attached. Use a session rather than a graph handle when results should match the CLI.
+A session resolves an arena the same way `aprn cql -f`, the Python `ArenaSession` and the agent do. It reads the live rows and the verified edge store; a store that fails verification is withheld, not replayed, and every statement but `HELP` and the field edits is then refused with the reason ([store states](../design/storage.md#store-states)). A legacy arena without a store gets the k-NN rebuild. Text and vector callbacks are attached. Use a session rather than a graph handle when results should match the CLI.
 
 `aprn_session_open(path, read_only, graph_k)` returns a handle or `NULL` with `aprn_last_error` set: a missing file, an empty arena or one without an index. `read_only != 0` maps the file read-only. `graph_k` is the k for a legacy rebuild; 0 means 10. `aprn_session_close(session)` releases it and accepts `NULL`.
 

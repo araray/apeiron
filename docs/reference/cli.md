@@ -200,7 +200,7 @@ aprn graph build PATH --name NAME [--projection union|mutual|directed|radius [--
                  [--repair EF [--repair-below R] [--repair-sample M]]
 ```
 
-`graph info` reports where the session graph comes from (`loaded`, `committed-empty`, `derived` or `withheld`), the store detail, the node count and the edge count. It never builds anything. For an arena without committed edges it says the k-NN graph is not built, and `--json` gives `"built":false,"edges":null`.
+`graph info` reports where the session graph comes from (`loaded`, `committed-empty`, `derived` or `withheld`; a withheld graph refuses every statement but `HELP` and the field edits), the store detail, the node count and the edge count. It never builds anything. For an arena without committed edges it says the k-NN graph is not built, and `--json` gives `"built":false,"edges":null`.
 
 It also reports the graph's **effective recipe** (spec "A stored graph also has an effective recipe"), as the `Recipe:` line or `--json`'s `"effective_recipe"`:
 

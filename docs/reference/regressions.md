@@ -286,12 +286,16 @@ Contracts: STO-04, GRA-04.
 - **Invalid store**
   - `Corruptions/WithheldStoreTest.ViewIsWithheldAndNoWriterOverwritesTheStore/NonFiniteWeight`
   - `Corruptions/WithheldStoreTest.VerificationIsTracedAsWithheld/UnknownType`
+  - `EdgeStoreTest.TheDigestRefusesRecordsThatStillValidate`
+  - `EdgeStoreTest.AnImageAwayFromTheStartNeedsItsVersion`
+  - `PublicationBoundary.AMixedGraphImageIsRefusedNotShown`
 - **Populated store**
   - `StoreStatesTest.PopulatedStoreLoadsVerified`
 - **Never silently reconstruct curated state**
   - `Corruptions/WithheldStoreTest.ViewIsWithheldAndNoWriterOverwritesTheStore/EndpointOutOfRange`
   - `Corruptions/WithheldStoreTest.RawIngestMergeRefusesBeforeWriting/InconsistentHeader`
   - `StoreStatesTest.CommittedEmptyLoadsZeroArcsAndNeverDerives`
+  - `PublicationBoundary.AMixedGraphImageIsRefusedNotShown`
 
 ## T15
 
@@ -350,6 +354,9 @@ Contracts: ING-04, STO-01.
   - `PublicationBoundary.AReaderNeverSeesAWriteInProgress`
   - `PublicationBoundary.AnInPlaceWriteWaitsForNoReaderAndIsRefused`
   - `WriteJournalTest.AReaderRefusesAWriteInProgressAndAnyPendingJournal`
+  - `EdgeStoreTest.AnInterruptedSaveLeavesThePreviousImageWhole`
+  - `EdgeStoreTest.WithoutRoomForTwoImagesTheSaveRunsUnderAJournal`
+  - `PublicationBoundary.AnInterruptedLinkRestoresRelationsAndAssertionsTogether`
 
 ## T17
 
