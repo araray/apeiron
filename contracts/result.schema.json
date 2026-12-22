@@ -1,6 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://apeiron.invalid/contracts/result.schema.json",
+  "$comment": "Revision 2 of aprn.result/2.0. Revision 1 is the illustrative schema of design edition 1.1, which this file supersedes; contracts/README.md maps the two.",
+  "x-aprn-revision": 2,
   "title": "Apeiron result envelope 2.0 — the five worked variants of design edition 1.1 and the variants of the other CQL 2 reports",
   "type": "object",
   "additionalProperties": false,

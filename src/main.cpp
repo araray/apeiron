@@ -229,7 +229,7 @@ void print_usage() {
       << "  aprn doctor [path] [--json]           Build, host, configuration and arena report\n"
       << "  aprn compact <src> <dst> [--json]     Copy live rows densely into a new arena (closes gaps)\n"
       << "  aprn verify <file> [--full] [--json]  Verify a format 2 snapshot (header, directory, sections)\n"
-      << "  aprn migrate <old> --out <new> [--dry-run] [--check-source] [--recover] [--json]\n"
+      << "  aprn migrate <old> --out <new> [--dry-run] [--check-source] [--recover] [--strict] [--json]\n"
       << "                                        Format 1 arena to format 2, compared row by row\n"
       << "  aprn collection <init|publish|status|verify|export|branch|gc> DIR ...\n"
       << "                                        Local collection of format 2 generations\n"
@@ -1375,13 +1375,14 @@ int cmd_migrate(int argc, char *argv[]) {
     else if (arg == "--dry-run") o.dry_run = true;
     else if (arg == "--check-source") o.check_source = true;
     else if (arg == "--recover") o.recover = true;
+    else if (arg == "--strict") o.strict = true;
     else if (arg == "--json") json_out = true;
     else if (arg == "--config" && i + 1 < argc) ++i;
     else if (!arg.empty() && arg[0] != '-' && old_path.empty()) old_path = arg;
     else bad = true;
   }
   if (bad || old_path.empty() || new_path.empty()) {
-    std::cerr << "Usage: aprn migrate OLD --out NEW [--dry-run] [--check-source] [--recover] [--json]\n";
+    std::cerr << "Usage: aprn migrate OLD --out NEW [--dry-run] [--check-source] [--recover] [--strict] [--json]\n";
     return 1;
   }
   if (!std::filesystem::exists(old_path)) {
@@ -1394,7 +1395,7 @@ int cmd_migrate(int argc, char *argv[]) {
     return 1;
   }
   if (json_out) {
-    std::cout << apeiron::systems::migrate_json(*r, old_path, new_path, o.dry_run) << "\n";
+    std::cout << apeiron::systems::migrate_json(*r, old_path, new_path, o.dry_run, o.strict) << "\n";
     return r->ok() ? 0 : 2;
   }
   const auto &x = r->exported;
@@ -1417,6 +1418,11 @@ int cmd_migrate(int argc, char *argv[]) {
   for (std::size_t i = 0; i < r->unavailable.size(); ++i)
     std::cout << (i ? ", " : " ") << r->unavailable[i];
   std::cout << "\n";
+  if (o.strict && !r->ok()) {
+    std::cout << "REFUSED (--strict); nothing written, " << old_path << " unchanged\n";
+    for (const auto &p : r->problems) std::cout << "  " << p << "\n";
+    return 2;
+  }
   if (o.dry_run) {
     std::cout << "  Image:     " << x.bytes << " bytes, verified in memory; nothing written\n";
     return 0;

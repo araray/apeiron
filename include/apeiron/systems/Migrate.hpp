@@ -42,6 +42,10 @@ struct MigrateOptions {
     bool dry_run = false;
     bool check_source = false;
     bool recover = false;
+    /// Full fidelity: refuse (no file, a problem per section) when the
+    /// source holds curated state that format 2 does not carry. Derived
+    /// relations are not curated: a rebuild derives them again.
+    bool strict = false;
     std::size_t top_k = 10;     ///< Neighbours compared per sampled row
     std::size_t queries = 64;   ///< Rows sampled for the top-k comparison (evenly spaced)
     /// Called between publishing and reopening (fault injection for tests:
@@ -77,8 +81,17 @@ struct MigrateReport {
 migrate_v2(const std::filesystem::path& source, const std::filesystem::path& destination,
            const MigrateOptions& options = {});
 
+/// What a format 2 file carries from a format 1 arena, what it omits, and
+/// which omissions --strict refuses. Each entry is a stable section name.
+struct MigrateCapabilities {
+    std::vector<std::string> carries;
+    std::vector<std::string> omits;
+    std::vector<std::string> strict_refuses;
+};
+[[nodiscard]] const MigrateCapabilities& migrate_capabilities();
+
 /// The report as one JSON object (aprn.migrate/1).
 [[nodiscard]] std::string migrate_json(const MigrateReport& r, const std::string& source,
-                                       const std::string& destination, bool dry_run);
+                                       const std::string& destination, bool dry_run, bool strict = false);
 
 } // namespace apeiron::systems

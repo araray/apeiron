@@ -99,6 +99,24 @@ std::expected<MigrateReport, std::string> migrate_v2(const std::filesystem::path
     unavailable("notes", x.notes);
     unavailable("assertions", x.assertions);
     unavailable("proposal sets", x.proposal_sets);
+    if (options.strict) {
+        // Full fidelity or nothing (review 6ae6cee S3): a sealed file that
+        // passes every comparison still loses what it cannot hold.
+        const auto refuse = [&](const char* section, uint64_t n) {
+            if (n > 0)
+                problem(report, "strict: the source holds " + std::to_string(n) + " " + section +
+                                    ", which format 2 does not carry");
+        };
+        refuse("curated relations", x.curated_relations);
+        refuse("tagged rows", x.tagged_rows);
+        refuse("notes", x.notes);
+        refuse("assertions", x.assertions);
+        refuse("proposal sets", x.proposal_sets);
+        if (!report.ok()) {
+            if (!options.dry_run) std::filesystem::remove(staged, ec);
+            return report;
+        }
+    }
     if (options.dry_run) return report;
 
     // ---- 3. Reopen alone and compare -----------------------------------------------------
@@ -195,14 +213,24 @@ std::expected<MigrateReport, std::string> migrate_v2(const std::filesystem::path
     return report;
 }
 
+const MigrateCapabilities& migrate_capabilities() {
+    static const MigrateCapabilities caps{
+        {"rows", "text", "vectors", "evidence", "metadata", "profile", "identity"},
+        {"curated_relations", "derived_relations", "tags", "notes", "assertions", "proposal_sets"},
+        {"curated_relations", "tags", "notes", "assertions", "proposal_sets"},
+    };
+    return caps;
+}
+
 std::string migrate_json(const MigrateReport& r, const std::string& source, const std::string& destination,
-                         bool dry_run) {
+                         bool dry_run, bool strict) {
     const auto& x = r.exported;
     util::JsonWriter w;
     w.begin_object();
     w.key("schema"); w.value("aprn.migrate/1");
     w.key("source"); w.value(source);
     w.key("destination"); w.value(destination);
+    w.key("strict"); w.value(strict);
     w.key("dry_run"); w.value(dry_run);
     w.key("ok"); w.value(r.ok());
     w.key("live_rows"); w.value(r.live_rows);
@@ -225,6 +253,19 @@ std::string migrate_json(const MigrateReport& r, const std::string& source, cons
     w.begin_array();
     for (const auto& u : r.unavailable) w.value(u);
     w.end_array();
+    const auto list = [&](const char* key, const std::vector<std::string>& v) {
+        w.key(key);
+        w.begin_array();
+        for (const auto& s : v) w.value(s);
+        w.end_array();
+    };
+    const auto& caps = migrate_capabilities();
+    w.key("capabilities");
+    w.begin_object();
+    list("carries", caps.carries);
+    list("omits", caps.omits);
+    list("strict_refuses", caps.strict_refuses);
+    w.end_object();
     w.key("compared"); w.value(r.compared);
     if (r.compared) {
         w.key("rows_compared"); w.value(r.rows_compared);

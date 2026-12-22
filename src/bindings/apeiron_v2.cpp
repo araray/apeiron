@@ -330,6 +330,9 @@ int32_t aprn_v2_capabilities(aprn_v2_session* session, aprn_v2_result** out) {
         w.key("minor"); w.value(static_cast<uint32_t>(APRN_V2_ABI_MINOR));
         w.end_object();
         w.key("result_schema"); w.value("aprn.result/2.0");
+        // The label is shared with the design draft (revision 1); the
+        // revision says which schema defines these results (contracts/README.md).
+        w.key("result_schema_revision"); w.value(static_cast<uint32_t>(2));
         w.key("dialect"); w.value(static_cast<uint32_t>(cql2::kDialect));
         w.key("flags");
         w.begin_object();
