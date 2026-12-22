@@ -38,4 +38,4 @@ Prefer a single file? [Build the offline handbook](guides/maintenance.md#offline
 
 Commands assume a POSIX shell in the repository root. Unless a page says otherwise, `build` is the CMake output directory. Use `./build/bin/aprn` wherever examples abbreviate it to `aprn`. CQL blocks contain separate statements to enter one at a time. Commands that reuse prior state explicitly call for a single session.
 
-The manuals describe the 0.9.0 source; their last full review against the tree was at `4c632ec`. Example measurements illustrate one build. For reproducible changes, keep the build revision, input order, configuration, model and commands together. [Maintenance notes](guides/maintenance.md) explain how to recheck the examples and figures.
+For 0.10.0, review the [edge store upgrade precautions](guides/operations.md) before changing an existing arena. Example measurements illustrate one build. For reproducible changes, keep the build revision, input order, configuration, model and commands together. [Maintenance notes](guides/maintenance.md) explain how to recheck the examples and figures.

@@ -20,7 +20,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(apeiron
-    VERSION 0.9.0
+    VERSION 0.10.0
     DESCRIPTION "Autopoietic engine for semantic data discovery"
     LANGUAGES CXX
 )

@@ -2,7 +2,7 @@
 
 ![Apeiron. Vector search, graph dynamics and topology in one engine.](docs/assets/apeiron.svg)
 
-**[User manual](USAGE.md) · [All documentation](docs/README.md) · [CQL](docs/CQL_USAGE.md) · [API reference](docs/reference/cpp.md) · [Cheat sheet](docs/cheat-sheet.md)**
+**[Interactive project tour](https://x-y.dev/projects/apeiron/) · [User manual](USAGE.md) · [All documentation](docs/README.md) · [CQL](docs/CQL_USAGE.md) · [API reference](docs/reference/cpp.md) · [Cheat sheet](docs/cheat-sheet.md)**
 
 Apeiron is a C++23 engine for exploring relationships between passages. Start with a similarity search, follow a path through neighboring passages, then look for communities, missing links or outliers. The same data is available from the `aprn` terminal application, C++, C, Python and Rust.
 
@@ -54,7 +54,7 @@ The two sea-ice notes share all three search terms. The measured route reached t
 - Use a fresh output path for each corpus build. Keep the original documents and embedding configuration. A failed write can leave a partial arena.
 - `aprn cql` runs one statement. Use `aprn shell`, `aprn tui` or a long-lived C++ executor to inspect changes across statements. The CLI opens query sessions read-only unless you pass `--write` to `cql`, `shell` or `tui`, which enables the DML statements and lets `COMMUNITY` save its labels.
 
-These documents cover the **0.9.0** implementation. [Design status](docs/design/architecture.md#implementation-boundary) distinguishes active behavior from proposed extensions.
+The **0.10.0** release writes edge-store version 3. Upgrade readers before writing existing arenas. See [storage and upgrades](https://x-y.dev/projects/apeiron/storage/). [Design status](docs/design/architecture.md#implementation-boundary) distinguishes active behavior from proposed extensions.
 
 ## License
 
