@@ -384,3 +384,42 @@ TEST(PinnedViewData, AccountingIsOncePerCopy)
     }
     EXPECT_EQ(PinnedView::pinned_bytes_in_use(), before);
 }
+
+// T05 (review 6ae6cee §6): pin a view, then cancel. Cancelled operations, the
+// owner's and the view's own, publish nothing: the view answers exactly as
+// before, its executor still answers after a cancelled call, and pin()
+// hands back the same view because the generation did not move.
+TEST_F(PinnedViewTest, PinnedReadsSurviveCancellation)
+{
+    auto view = session_->pin();
+    const uint64_t pinned_gen = view->generation();
+    const std::size_t edges = view->graph().num_edges();
+    const std::string edge_rows = run_pinned(*view, "SELECT * FROM edges");
+    const std::string paths = run_pinned(*view, "PATHFIND 0 TO 5");
+
+    std::stop_source stop;
+    stop.request_stop();
+    query::ExecutorContext owner_ctx = session_->executor_context();
+    owner_ctx.stop = stop.get_token();
+    query::Executor owner(owner_ctx);
+    EXPECT_FALSE(owner.run("PREDICT threshold=0").success);
+    EXPECT_FALSE(owner.run("COMMUNITY").success);
+    EXPECT_EQ(session_->identity().generation, pinned_gen);
+    EXPECT_EQ(session_->pin().get(), view.get()) << "nothing changed, so the same view";
+
+    query::ExecutorContext view_ctx = view->read_context();
+    view_ctx.stop = stop.get_token();
+    query::Executor cancelled(view_ctx);
+    EXPECT_FALSE(cancelled.run("PATHFIND 0 TO 5").success);
+
+    // The owner then changes the graph for real; the view still answers.
+    query::Executor live(session_->executor_context());
+    ASSERT_TRUE(live.run("PREDICT threshold=0 max=5").success);
+    ASSERT_GT(session_->identity().generation, pinned_gen);
+    EXPECT_EQ(view->generation(), pinned_gen);
+    EXPECT_EQ(view->graph().num_edges(), edges);
+    EXPECT_EQ(run_pinned(*view, "SELECT * FROM edges"), edge_rows);
+    EXPECT_EQ(run_pinned(*view, "PATHFIND 0 TO 5"), paths);
+    query::Executor after(view->read_context());
+    EXPECT_EQ(after.run("STATS").generation, pinned_gen);
+}

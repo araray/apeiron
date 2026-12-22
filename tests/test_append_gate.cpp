@@ -35,6 +35,7 @@
 
 #include <sys/wait.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -662,4 +663,90 @@ TEST(AppendGate, EveryVectorBlockIsAlignedAfterAppends)
         EXPECT_EQ(reinterpret_cast<std::uintptr_t>(v0) % core::HyperArena::kBlobBlockAlignment, 0u);
     }
     for (uint32_t id = 0; id < 20; ++id) EXPECT_EQ(session->get_text(id), odd(id - id % 5, 5)[id % 5].text);
+}
+
+// T16 (review 6ae6cee §6): one batch of 12 committed 22 pairs and 6 + 6
+// committed 25. The stored graph keeps its history: each ingest commits the
+// k-NN choices of the rows it read over the index as it stood, and an append
+// adds the new rows' choices to the relations already stored. The canonical
+// derivation (a named projection built from the live rows) does not: both
+// arenas derive the same pairs.
+TEST(AppendGate, TheStoredGraphKeepsItsHistoryAndTheCanonicalDerivationDoesNot)
+{
+    TempFile whole(".aprn");
+    create_arena(whole, docs(0, 12));
+    TempFile split(".aprn");
+    create_arena(split, docs(0, 6));
+    {
+        auto session = open(split, false);
+        ASSERT_TRUE(session.has_value());
+        ASSERT_TRUE(append(*session, docs(6, 6)).has_value());
+    }
+    using Pairs = std::set<std::pair<EntityId, EntityId>>;
+    const auto pairs_of = [](const ArenaSession& s) {
+        Pairs out;
+        const auto& g = s.graph();
+        g.for_each_edge([&](uint32_t u, const core::HalfEdge& e) {
+            const EntityId a = g.node_entity(u), b = g.node_entity(e.target);
+            if (a != b) out.insert(std::minmax(a, b));
+        });
+        return out;
+    };
+    Pairs stored_whole, stored_split;
+    {
+        auto a = open(whole, true);
+        auto b = open(split, true);
+        ASSERT_TRUE(a.has_value());
+        ASSERT_TRUE(b.has_value());
+        stored_whole = pairs_of(*a);
+        stored_split = pairs_of(*b);
+    }
+    ASSERT_FALSE(stored_whole.empty());
+    ASSERT_FALSE(stored_split.empty());
+    RecordProperty("stored_pairs_one_batch", static_cast<int>(stored_whole.size()));
+    RecordProperty("stored_pairs_six_plus_six", static_cast<int>(stored_split.size()));
+    // History: the append kept every relation the first six committed, and
+    // each new row added at most graph_k choices of its own: the run's
+    // width, not the session's (opened here with the default 10), recorded
+    // with both runs.
+    TempFile first(".aprn");
+    create_arena(first, docs(0, 6));
+    Pairs stored_first;
+    {
+        auto f = open(first, true);
+        ASSERT_TRUE(f.has_value());
+        stored_first = pairs_of(*f);
+    }
+    for (const auto& p : stored_first) EXPECT_TRUE(stored_split.count(p)) << p.first << "-" << p.second;
+    std::size_t added = 0;
+    for (const auto& [a, b] : stored_split) {
+        if (stored_first.count({a, b})) continue;
+        ++added;
+        EXPECT_GE(b, 6u) << a << "-" << b << ": only the new rows choose";
+    }
+    EXPECT_GT(added, 0u);
+    EXPECT_LE(added, 6u * config().graph_k);
+    EXPECT_LT(stored_split.size(), stored_first.size() + 6u * 10u) << "the session's width would allow this many";
+    const auto runs = systems::recorded_runs(split.path());
+    ASSERT_EQ(runs.size(), 2u);
+    for (const auto& r : runs) EXPECT_EQ(r.graph_k, std::optional<uint32_t>(config().graph_k)) << r.run;
+
+    const auto canonical = [&](const TempFile& file) {
+        ArenaSession::Options o;
+        o.read_only = true;
+        o.graph_k = config().graph_k;
+        o.projection_name = "canonical";
+        o.projection_build = core::ProjectionRecipe::Union;
+        o.projection_self = core::SelfPolicy::Exclude;
+        auto s = ArenaSession::open(file.string(), o);
+        EXPECT_TRUE(s.has_value());
+        Pairs p = s ? pairs_of(*s) : Pairs{};
+        s.reset();
+        std::filesystem::remove_all(file.string() + ".projections");
+        return p;
+    };
+    const Pairs derived_whole = canonical(whole);
+    const Pairs derived_split = canonical(split);
+    EXPECT_FALSE(derived_whole.empty());
+    EXPECT_EQ(derived_whole, derived_split);
 }

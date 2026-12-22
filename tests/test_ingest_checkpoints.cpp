@@ -17,6 +17,9 @@
 #include <gtest/gtest.h>
 
 #include <cstdio>
+#include <algorithm>
+#include <sstream>
+#include <vector>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -206,4 +209,62 @@ TEST_F(IngestCheckpoints, BadValuesAndAMatrixAreRefused) {
     EXPECT_EQ(rc, 1) << out;
     EXPECT_TRUE(has(out, "cannot be combined with --embeddings")) << out;
     EXPECT_FALSE(fs::exists(cp));
+}
+
+// T07 (review 6ae6cee §6): a reordered retry with one batch missing and a
+// foreign receipt. The first run publishes two batches and rolls back the
+// third; the retry reads the sources in reverse order. Resume skips by each
+// source's digest, not its position, so it ingests exactly the four missing
+// sources and the arena holds the ten rows of one run, each once. A ledger
+// copied from another arena (whose receipts cover all ten) is refused before
+// anything is skipped or written.
+TEST_F(IngestCheckpoints, AReorderedRetryFillsTheMissingBatchAndAForeignReceiptIsRefused) {
+    const fs::path one = dir.p / "one.aprn", cp = dir.p / "cp.aprn", other = dir.p / "other.aprn";
+    ASSERT_EQ(ingest(one, "").first, 0);
+    const auto sorted = [](const std::string& s) {
+        std::vector<std::string> v;
+        std::istringstream in(s);
+        for (std::string l; std::getline(in, l);) v.push_back(l);
+        std::sort(v.begin(), v.end());
+        return v;
+    };
+    { std::ofstream(flag) << "1"; }
+    ASSERT_EQ(ingest(cp, "--checkpoint-every 3").first, 1);
+    ASSERT_EQ(ingest(other, "--checkpoint-every 3").first, 1);
+    fs::remove(flag);
+    const auto partial = rows(cp);
+    ASSERT_EQ(std::count(partial.begin(), partial.end(), '\n'), 6);
+
+    // The sources again, last first.
+    const fs::path reversed = dir.p / "reversed.jsonl";
+    {
+        std::ifstream in(notes);
+        std::vector<std::string> lines;
+        for (std::string l; std::getline(in, l);) lines.push_back(l);
+        std::ofstream out(reversed);
+        for (auto it = lines.rbegin(); it != lines.rend(); ++it) out << *it << "\n";
+    }
+    const auto retry = [&](const fs::path& arena) {
+        return aprn("ingest \"" + reversed.string() + "\" -o \"" + arena.string() + "\" " + common +
+                    " --resume --checkpoint-every 3");
+    };
+    auto [rc, out] = retry(cp);
+    ASSERT_EQ(rc, 0) << out;
+    EXPECT_TRUE(has(out, "Resume:       6 of 10 source(s) already recorded")) << out;
+    EXPECT_TRUE(has(out, "Checkpoints:  2 batches of up to 3 source(s)")) << out;
+    const auto filled = rows(cp);
+    EXPECT_EQ(sorted(filled), sorted(rows(one)));
+    EXPECT_NE(filled, rows(one)) << "the four came last, in the retry's order";
+    EXPECT_FALSE(core::write_journal_pending(cp));
+    auto [again, again_out] = retry(cp);
+    EXPECT_EQ(again, 0) << again_out;
+    EXPECT_TRUE(has(again_out, "Nothing to ingest: all 10 source(s) are already recorded")) << again_out;
+
+    // The foreign receipt: other's own ledger replaced by one's.
+    const std::string before = rows(other);
+    fs::copy_file(systems::lineage_path(one), systems::lineage_path(other), fs::copy_options::overwrite_existing);
+    auto [frc, fout] = retry(other);
+    EXPECT_EQ(frc, 1) << fout;
+    EXPECT_TRUE(has(fout, "cannot trust the lineage ledger")) << fout;
+    EXPECT_EQ(rows(other), before);
 }
