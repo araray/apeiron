@@ -11,7 +11,7 @@ Names are cited as follows:
 - `rust:file::name` is a Rust test in `bindings/rust/tests/`;
 - `ctest:name` is a ctest registered in `CMakeLists.txt`.
 
-There are 92 clauses. 91 are covered, 11 of them with a stated limit; 1 is an open gap. A gap may still cite the nearest tests.
+There are 92 clauses. 91 are covered, 10 of them with a stated limit; 1 is an open gap. A gap may still cite the nearest tests.
 
 ## Open gaps
 
@@ -60,7 +60,7 @@ Contracts: EVO-01, EVO-02.
   - `RingBranches.OperationIdsMakeRetriesSafe`
 - **Expiry cannot inflate support**
   - `ProposalTest.ExpiryIsReadAtTheEvaluationTimeAndThenRecorded`
-  - Limit: The test shows that expired proposals and acceptances become Expired and cannot be reviewed; it does not assert a support count after expiry.
+  - `ProposalTest.AnAcceptanceAddsNoSupportBeforeOrAfterItsExpiry`
 - **Copy of evidence cannot inflate support**
   - `ProposalTest.ACopiedSourceRaisesTheScoreButAddsNoRoot`
   - `EvidenceFamilies.SourcesAndCopiesFormFamiliesNamedByTheirEarliestRow`
@@ -115,7 +115,10 @@ Contracts: STO-01, STO-02, STO-03.
   - `Migrate.AFileDamagedBetweenWritingAndCheckingFailsAndIsRemoved`
   - `FormatV2Writer.PublishingIsWholeAndNeverReplacesAFile`
   - `FormatV2Snapshot.EveryFlippedBitOutsideAlignmentPaddingAndEveryTruncationIsRefused`
-  - Limit: The checkpoints are those of the file-level migration (the old file stays byte-identical); the STO-03 objects, generations and CURRENT layout is not implemented.
+  - `Collection.EveryWriteBoundaryLeavesAReadableCollection`
+  - `Collection.AnInvalidRootOrObjectIsReportedAndTheRecoveryPointStaysReadable`
+  - `Migrate.StrictRefusesCurationFormatTwoCannotCarry`
+  - Limit: Two publication paths with different failure modes. Sealed collection publication (STO-03: objects, generations and CURRENT) is covered: a publication interrupted at each write boundary leaves the previous generation readable, and an invalid root or object leaves the recovery point readable. The mutable arena's append and recovery are covered under T16 (write journal, staged appends). A migration's checkpoints are those of the file-level migration: the old file stays byte-identical, and with --strict nothing is written when the source holds curation format 2 does not carry.
 
 ## T07
 
@@ -336,7 +339,9 @@ Contracts: ING-04, STO-01.
   - `AppendGate.SixPlusSixRecordsTheSameSpansAndTwoGenerations`
 - **Validate generation**
   - `AppendGate.SixPlusSixRecordsTheSameSpansAndTwoGenerations`
-  - Limit: Generation here is the superblock epoch and the lineage run: STO-03's objects, generations and CURRENT layout is not implemented.
+  - `Collection.GenerationsShareObjectsAndAssembleToTheirSealedFiles`
+  - `Collection.ParentsAndOperationIdsAreChecked`
+  - Limit: For the mutable arena the generation is the superblock epoch and the lineage run; for a sealed collection it is the STO-03 generation that CURRENT names, checked against its parent and operation id.
 - **Validate policy**
   - `RepresentationProfile.AppendUnderAnotherEncoderIsRefusedBeforeAnyWrite`
   - `AppendGate.IngestIntoAGappedArenaWritesNothing`

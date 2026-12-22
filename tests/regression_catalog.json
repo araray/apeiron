@@ -87,10 +87,11 @@
         {
           "clause": "Expiry cannot inflate support",
           "tests": [
-            "ProposalTest.ExpiryIsReadAtTheEvaluationTimeAndThenRecorded"
+            "ProposalTest.ExpiryIsReadAtTheEvaluationTimeAndThenRecorded",
+            "ProposalTest.AnAcceptanceAddsNoSupportBeforeOrAfterItsExpiry"
           ],
           "gap": null,
-          "limit": "The test shows that expired proposals and acceptances become Expired and cannot be reviewed; it does not assert a support count after expiry."
+          "limit": null
         },
         {
           "clause": "Copy of evidence cannot inflate support",
@@ -206,10 +207,13 @@
             "Migrate.EveryFailedCheckpointKeepsTheOldFileAndNamesNothing",
             "Migrate.AFileDamagedBetweenWritingAndCheckingFailsAndIsRemoved",
             "FormatV2Writer.PublishingIsWholeAndNeverReplacesAFile",
-            "FormatV2Snapshot.EveryFlippedBitOutsideAlignmentPaddingAndEveryTruncationIsRefused"
+            "FormatV2Snapshot.EveryFlippedBitOutsideAlignmentPaddingAndEveryTruncationIsRefused",
+            "Collection.EveryWriteBoundaryLeavesAReadableCollection",
+            "Collection.AnInvalidRootOrObjectIsReportedAndTheRecoveryPointStaysReadable",
+            "Migrate.StrictRefusesCurationFormatTwoCannotCarry"
           ],
           "gap": null,
-          "limit": "The checkpoints are those of the file-level migration (the old file stays byte-identical); the STO-03 objects, generations and CURRENT layout is not implemented."
+          "limit": "Two publication paths with different failure modes. Sealed collection publication (STO-03: objects, generations and CURRENT) is covered: a publication interrupted at each write boundary leaves the previous generation readable, and an invalid root or object leaves the recovery point readable. The mutable arena's append and recovery are covered under T16 (write journal, staged appends). A migration's checkpoints are those of the file-level migration: the old file stays byte-identical, and with --strict nothing is written when the source holds curation format 2 does not carry."
         }
       ]
     },
@@ -726,10 +730,12 @@
         {
           "clause": "Validate generation",
           "tests": [
-            "AppendGate.SixPlusSixRecordsTheSameSpansAndTwoGenerations"
+            "AppendGate.SixPlusSixRecordsTheSameSpansAndTwoGenerations",
+            "Collection.GenerationsShareObjectsAndAssembleToTheirSealedFiles",
+            "Collection.ParentsAndOperationIdsAreChecked"
           ],
           "gap": null,
-          "limit": "Generation here is the superblock epoch and the lineage run: STO-03's objects, generations and CURRENT layout is not implemented."
+          "limit": "For the mutable arena the generation is the superblock epoch and the lineage run; for a sealed collection it is the STO-03 generation that CURRENT names, checked against its parent and operation id."
         },
         {
           "clause": "Validate policy",

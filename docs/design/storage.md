@@ -263,7 +263,7 @@ The same snapshot always gives the same bytes. Publishing writes a temporary fil
 
 Every passage has an `aprn.evidence/1` record. It holds the source entity, the identity confidence and the lineage status. When the ledger has them, it also holds the source stream (label, format, digest, bytes, revision, record key) with the byte range, chunk and run. It holds the row's metadata when the row has any.
 
-The single profile takes the source's dimension and metric, and the recorded representation profile's id when there is one. Format 2 has no section yet for relations, tags, notes, assertions or proposal sets. Each is counted under the manifest's `omitted` member and in the command's report, never dropped silently. The source arena is not changed.
+The single profile takes the source's dimension and metric, and the recorded representation profile's id when there is one. Format 2 has no section yet for relations, tags, notes, assertions or proposal sets. Each is counted under the manifest's `omitted` member and in the command's report, never dropped silently. The source arena is not changed. So the sealed file is not a full backup of a curated arena: `aprn migrate --strict` refuses such a source rather than writing a file without its curation, and the migration report lists what the format carries, omits and refuses under strict (the [migrate command](../reference/cli.md#migrate)).
 
 #### Source truth
 

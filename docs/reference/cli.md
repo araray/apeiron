@@ -14,7 +14,7 @@ Use `./build/bin/aprn` from the project root or put `build/bin` on `PATH`. Run `
 | `resize PATH SIZE_MIB` | Write | Grown, or safely refused, blob heap in place |
 | `compact SRC DST` | Writes DST only | A new dense arena and an old-to-new map; SRC unchanged |
 | `verify FILE` | Read | A format 2 snapshot verified, lazily or in full |
-| `migrate OLD --out NEW` | Writes NEW only | A format 2 file compared row by row with OLD; OLD unchanged |
+| `migrate OLD --out NEW` | Writes NEW only | A format 2 file compared row by row with OLD; OLD unchanged; `--strict` refuses a source with curation format 2 omits |
 | `collection SUB DIR` | Writes DIR (`init`, `publish`, `branch`, `gc`) | A local collection of format 2 generations |
 | `query PATH MATRIX` | Read | IDs and distances per query row; `--json` for NDJSON |
 | `recall PATH` | Read | Index recall@k against exact search, per beam |
@@ -570,7 +570,7 @@ A format 1 arena is not a format 2 snapshot. It is reported as such (use [`docto
 ## migrate
 
 ```text
-aprn migrate OLD --out NEW [--dry-run] [--check-source] [--recover] [--json]
+aprn migrate OLD --out NEW [--dry-run] [--check-source] [--recover] [--strict] [--json]
 ```
 
 Migrates a format 1 arena to a format 2 sealed snapshot without guessing (spec Part 05). OLD is opened read-only and never changed, and an existing NEW is refused. The report covers:
@@ -589,7 +589,9 @@ Migrates a format 1 arena to a format 2 sealed snapshot without guessing (spec P
 - the vector bytes match;
 - the exact top-10 neighbours of up to 64 evenly sampled rows match under the profile's metric.
 
-Only a clean comparison gives the image the name NEW, and that step refuses to replace a NEW that appeared meanwhile. Any difference removes the staging file and lists the first problems. So a process that dies before the comparison finishes leaves `NEW.migrating` and never an unchecked NEW. The next run refuses until that file is removed. `--check-source` and `--recover` work [as in the export](#export). `--json` prints `aprn.migrate/1`. Exit status: 0 when clean, 2 when the comparison failed, 1 on usage errors or a failed export.
+Only a clean comparison gives the image the name NEW, and that step refuses to replace a NEW that appeared meanwhile. Any difference removes the staging file and lists the first problems. So a process that dies before the comparison finishes leaves `NEW.migrating` and never an unchecked NEW. The next run refuses until that file is removed. `--check-source` and `--recover` work [as in the export](#export). `--json` prints `aprn.migrate/1`. Exit status: 0 when clean, 2 when the comparison failed or `--strict` refused, 1 on usage errors or a failed export.
+
+A format 2 file holds rows, text, vectors, evidence, metadata, the profile and identity. It does not hold the curated relations, tags, notes, assertions or proposal sets, nor the derived relations, which a rebuild derives again. A clean comparison proves the rows, not the curation. `--strict` asks for full fidelity: it refuses, writing nothing (not even `NEW.migrating`), when the source holds any curated section that format 2 omits, with one `strict:` problem per section. A source whose only relations are derived passes. The JSON report lists what the format carries under `capabilities`: `carries`, `omits` and `strict_refuses`, each a list of stable section names. Keep OLD and its companion files as the backup of anything `omits` names.
 
 ## collection
 
