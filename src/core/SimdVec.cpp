@@ -97,60 +97,84 @@ struct Kernels {
 };
 
 // ============================================================================
+// One summation order for every x86 backend (conformance review 6ae6cee, P1
+// "AVX-512 changes a ranked explanation")
+// ============================================================================
+//
+// A distance must not depend on which clone the CPU selected: two hosts, or
+// one host forced to another backend, rank and explain the same arena the
+// same way. Every x86 kernel therefore computes the same IEEE-754 operations
+// in the same order, and the results are equal bit for bit:
+//
+//   1. Sixteen partial sums s[0..15], all +0.
+//   2. Each whole block of 16 elements i..i+15:  s[j] = s[j] + (x_j * y_j),
+//      the product rounded, then the sum rounded (no fused multiply-add).
+//   3. If 8 or more elements remain, one block of 8:  s[j] += x_j * y_j for
+//      j < 8; s[8..15] are left as they are.
+//   4. t[j] = s[j] + s[j+8] (j < 8);  u[j] = t[j] + t[j+4] (j < 4);
+//      r = (u[0] + u[1]) + (u[2] + u[3]).
+//   5. The remaining 0..7 elements, in order:  r = r + (x_k * y_k).
+//
+// For l2_sq, x_j = y_j = a_j - b_j (rounded); for norm_sq, x = y = a.
+// The AVX2 clone holds s[0..7] and s[8..15] in two registers, the AVX-512
+// clone all sixteen in one (step 3 is a masked add on the low eight
+// lanes), and the scalar baseline in an array. Contraction into FMA would
+// change the rounding, so this file is compiled with -ffp-contract=off.
+// NEON (ARM64) keeps its own fused order: results across architectures may
+// differ in the last bits.
+
+// ============================================================================
 // Scalar kernels (portable baseline, always compiled on non-NEON targets)
 // ============================================================================
 #if !defined(APEIRON_FMV_NEON)
 
+/// Steps 4 and 5 of the canonical order from the sixteen partial sums.
+static inline float fold16(const float s[16]) noexcept {
+  float t[8];
+  for (std::size_t j = 0; j < 8; ++j) t[j] = s[j] + s[j + 8];
+  float u[4];
+  for (std::size_t j = 0; j < 4; ++j) u[j] = t[j] + t[j + 4];
+  return (u[0] + u[1]) + (u[2] + u[3]);
+}
+
 float dot_scalar(const float *a, const float *b, std::size_t dim) noexcept {
-  float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
-
-  const std::size_t limit4 = (dim / 4) * 4;
+  float s[16] = {};
   std::size_t i = 0;
-  for (; i < limit4; i += 4) {
-    sum0 += ld(a, i) * ld(b, i);
-    sum1 += ld(a, i + 1) * ld(b, i + 1);
-    sum2 += ld(a, i + 2) * ld(b, i + 2);
-    sum3 += ld(a, i + 3) * ld(b, i + 3);
+  for (; i + 16 <= dim; i += 16)
+    for (std::size_t j = 0; j < 16; ++j) s[j] = s[j] + ld(a, i + j) * ld(b, i + j);
+  if (i + 8 <= dim) {
+    for (std::size_t j = 0; j < 8; ++j) s[j] = s[j] + ld(a, i + j) * ld(b, i + j);
+    i += 8;
   }
-  float result = (sum0 + sum1) + (sum2 + sum3);
-
-  for (; i < dim; ++i) {
-    result += ld(a, i) * ld(b, i);
-  }
-  return result;
+  float r = fold16(s);
+  for (; i < dim; ++i) r = r + ld(a, i) * ld(b, i);
+  return r;
 }
 
 float l2_sq_scalar(const float *a, const float *b, std::size_t dim) noexcept {
-  float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
-
-  const std::size_t limit4 = (dim / 4) * 4;
+  float s[16] = {};
   std::size_t i = 0;
-  for (; i < limit4; i += 4) {
-    float d0 = ld(a, i) - ld(b, i);
-    float d1 = ld(a, i + 1) - ld(b, i + 1);
-    float d2 = ld(a, i + 2) - ld(b, i + 2);
-    float d3 = ld(a, i + 3) - ld(b, i + 3);
-    sum0 += d0 * d0;
-    sum1 += d1 * d1;
-    sum2 += d2 * d2;
-    sum3 += d3 * d3;
+  for (; i + 16 <= dim; i += 16)
+    for (std::size_t j = 0; j < 16; ++j) {
+      const float d = ld(a, i + j) - ld(b, i + j);
+      s[j] = s[j] + d * d;
+    }
+  if (i + 8 <= dim) {
+    for (std::size_t j = 0; j < 8; ++j) {
+      const float d = ld(a, i + j) - ld(b, i + j);
+      s[j] = s[j] + d * d;
+    }
+    i += 8;
   }
-  float result = (sum0 + sum1) + (sum2 + sum3);
-
+  float r = fold16(s);
   for (; i < dim; ++i) {
-    float d = ld(a, i) - ld(b, i);
-    result += d * d;
+    const float d = ld(a, i) - ld(b, i);
+    r = r + d * d;
   }
-  return result;
+  return r;
 }
 
-float norm_sq_scalar(const float *a, std::size_t dim) noexcept {
-  float sum = 0.0f;
-  for (std::size_t i = 0; i < dim; ++i) {
-    sum += ld(a, i) * ld(a, i);
-  }
-  return sum;
-}
+float norm_sq_scalar(const float *a, std::size_t dim) noexcept { return dot_scalar(a, a, dim); }
 
 constexpr Kernels k_baseline{dot_scalar, l2_sq_scalar, norm_sq_scalar, "scalar"};
 
@@ -244,6 +268,18 @@ constexpr Kernels k_baseline{dot_neon, l2_sq_neon, norm_sq_neon, "neon"};
 
 #endif // NEON baseline
 
+#if defined(APEIRON_KERN_AVX2) || defined(APEIRON_KERN_AVX512)
+/// Steps 4 and 5 of the canonical order from s[0..7] (lo) and s[8..15] (hi).
+APEIRON_TARGET("avx2")
+static inline float fold16_avx(__m256 lo, __m256 hi) noexcept {
+  const __m256 t = _mm256_add_ps(lo, hi);  // t[j] = s[j] + s[j+8]
+  const __m128 u = _mm_add_ps(_mm256_castps256_ps128(t), _mm256_extractf128_ps(t, 1));  // u[j] = t[j] + t[j+4]
+  __m128 h = _mm_hadd_ps(u, u);  // u0+u1, u2+u3
+  h = _mm_hadd_ps(h, h);         // (u0+u1) + (u2+u3)
+  return _mm_cvtss_f32(h);
+}
+#endif
+
 // ============================================================================
 // AVX2 + FMA clone — 256-bit registers, 8 floats per instruction
 // ============================================================================
@@ -252,106 +288,47 @@ constexpr Kernels k_baseline{dot_neon, l2_sq_neon, norm_sq_neon, "neon"};
 APEIRON_TARGET("avx2,fma")
 float dot_avx2(const float *a, const float *b, std::size_t dim) noexcept {
   std::size_t i = 0;
-  __m256 sum0 = _mm256_setzero_ps();
-  __m256 sum1 = _mm256_setzero_ps();
-
-  // Main loop: 16 elements per iteration (2 x 8-wide FMA)
-  const std::size_t limit16 = (dim / 16) * 16;
-  for (; i < limit16; i += 16) {
-    __m256 va0 = _mm256_loadu_ps(a + i);
-    __m256 vb0 = _mm256_loadu_ps(b + i);
-    __m256 va1 = _mm256_loadu_ps(a + i + 8);
-    __m256 vb1 = _mm256_loadu_ps(b + i + 8);
-    sum0 = _mm256_fmadd_ps(va0, vb0, sum0);
-    sum1 = _mm256_fmadd_ps(va1, vb1, sum1);
+  __m256 s0 = _mm256_setzero_ps();  // s[0..7]
+  __m256 s1 = _mm256_setzero_ps();  // s[8..15]
+  for (; i + 16 <= dim; i += 16) {
+    s0 = _mm256_add_ps(s0, _mm256_mul_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
+    s1 = _mm256_add_ps(s1, _mm256_mul_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8)));
   }
-
-  // Handle remaining 8-element block
   if (i + 8 <= dim) {
-    __m256 va = _mm256_loadu_ps(a + i);
-    __m256 vb = _mm256_loadu_ps(b + i);
-    sum0 = _mm256_fmadd_ps(va, vb, sum0);
+    s0 = _mm256_add_ps(s0, _mm256_mul_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
     i += 8;
   }
-
-  // Merge accumulators
-  sum0 = _mm256_add_ps(sum0, sum1);
-
-  // Horizontal reduction: 8 → 4 → 2 → 1
-  __m128 hi = _mm256_extractf128_ps(sum0, 1);
-  __m128 lo = _mm256_castps256_ps128(sum0);
-  __m128 s = _mm_add_ps(lo, hi);
-  s = _mm_hadd_ps(s, s);
-  s = _mm_hadd_ps(s, s);
-  float result = _mm_cvtss_f32(s);
-
-  // Scalar tail
-  for (; i < dim; ++i) {
-    result += ld(a, i) * ld(b, i);
-  }
-  return result;
+  float r = fold16_avx(s0, s1);
+  for (; i < dim; ++i) r = r + ld(a, i) * ld(b, i);
+  return r;
 }
 
 APEIRON_TARGET("avx2,fma")
 float l2_sq_avx2(const float *a, const float *b, std::size_t dim) noexcept {
   std::size_t i = 0;
-  __m256 sum0 = _mm256_setzero_ps();
-  __m256 sum1 = _mm256_setzero_ps();
-
-  const std::size_t limit16 = (dim / 16) * 16;
-  for (; i < limit16; i += 16) {
-    __m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i));
-    __m256 d1 =
-        _mm256_sub_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8));
-    sum0 = _mm256_fmadd_ps(d0, d0, sum0);
-    sum1 = _mm256_fmadd_ps(d1, d1, sum1);
+  __m256 s0 = _mm256_setzero_ps();
+  __m256 s1 = _mm256_setzero_ps();
+  for (; i + 16 <= dim; i += 16) {
+    const __m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i));
+    const __m256 d1 = _mm256_sub_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8));
+    s0 = _mm256_add_ps(s0, _mm256_mul_ps(d0, d0));
+    s1 = _mm256_add_ps(s1, _mm256_mul_ps(d1, d1));
   }
-
   if (i + 8 <= dim) {
-    __m256 d = _mm256_sub_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i));
-    sum0 = _mm256_fmadd_ps(d, d, sum0);
+    const __m256 d = _mm256_sub_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i));
+    s0 = _mm256_add_ps(s0, _mm256_mul_ps(d, d));
     i += 8;
   }
-
-  sum0 = _mm256_add_ps(sum0, sum1);
-
-  __m128 hi = _mm256_extractf128_ps(sum0, 1);
-  __m128 lo = _mm256_castps256_ps128(sum0);
-  __m128 s = _mm_add_ps(lo, hi);
-  s = _mm_hadd_ps(s, s);
-  s = _mm_hadd_ps(s, s);
-  float result = _mm_cvtss_f32(s);
-
+  float r = fold16_avx(s0, s1);
   for (; i < dim; ++i) {
-    float d = ld(a, i) - ld(b, i);
-    result += d * d;
+    const float d = ld(a, i) - ld(b, i);
+    r = r + d * d;
   }
-  return result;
+  return r;
 }
 
 APEIRON_TARGET("avx2,fma")
-float norm_sq_avx2(const float *a, std::size_t dim) noexcept {
-  std::size_t i = 0;
-  __m256 sum = _mm256_setzero_ps();
-
-  const std::size_t limit8 = (dim / 8) * 8;
-  for (; i < limit8; i += 8) {
-    __m256 va = _mm256_loadu_ps(a + i);
-    sum = _mm256_fmadd_ps(va, va, sum);
-  }
-
-  __m128 hi = _mm256_extractf128_ps(sum, 1);
-  __m128 lo = _mm256_castps256_ps128(sum);
-  __m128 s = _mm_add_ps(lo, hi);
-  s = _mm_hadd_ps(s, s);
-  s = _mm_hadd_ps(s, s);
-  float result = _mm_cvtss_f32(s);
-
-  for (; i < dim; ++i) {
-    result += ld(a, i) * ld(a, i);
-  }
-  return result;
-}
+float norm_sq_avx2(const float *a, std::size_t dim) noexcept { return dot_avx2(a, a, dim); }
 
 constexpr Kernels k_avx2{dot_avx2, l2_sq_avx2, norm_sq_avx2, "avx2"};
 
@@ -366,88 +343,46 @@ constexpr Kernels k_avx2{dot_avx2, l2_sq_avx2, norm_sq_avx2, "avx2"};
 APEIRON_TARGET("avx512f,avx512dq")
 float dot_avx512(const float *a, const float *b, std::size_t dim) noexcept {
   std::size_t i = 0;
-  __m512 sum0 = _mm512_setzero_ps();
-  __m512 sum1 = _mm512_setzero_ps();
-
-  // Main loop: 32 elements per iteration (2 x 16-wide FMA)
-  const std::size_t limit32 = (dim / 32) * 32;
-  for (; i < limit32; i += 32) {
-    __m512 va0 = _mm512_loadu_ps(a + i);
-    __m512 vb0 = _mm512_loadu_ps(b + i);
-    __m512 va1 = _mm512_loadu_ps(a + i + 16);
-    __m512 vb1 = _mm512_loadu_ps(b + i + 16);
-    sum0 = _mm512_fmadd_ps(va0, vb0, sum0);
-    sum1 = _mm512_fmadd_ps(va1, vb1, sum1);
+  __m512 s = _mm512_setzero_ps();  // s[0..15]
+  for (; i + 16 <= dim; i += 16) {
+    s = _mm512_add_ps(s, _mm512_mul_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i)));
   }
-
-  // Handle remaining 16-element block
-  if (i + 16 <= dim) {
-    __m512 va = _mm512_loadu_ps(a + i);
-    __m512 vb = _mm512_loadu_ps(b + i);
-    sum0 = _mm512_fmadd_ps(va, vb, sum0);
-    i += 16;
+  if (i + 8 <= dim) {
+    // The low eight lanes only; the masked loads read nothing past them.
+    const __m512 p = _mm512_mul_ps(_mm512_maskz_loadu_ps(0x00FF, a + i),
+                                   _mm512_maskz_loadu_ps(0x00FF, b + i));
+    s = _mm512_mask_add_ps(s, 0x00FF, s, p);
+    i += 8;
   }
-
-  // Merge accumulators
-  sum0 = _mm512_add_ps(sum0, sum1);
-  float result = _mm512_reduce_add_ps(sum0);
-
-  // Scalar tail
-  for (; i < dim; ++i) {
-    result += ld(a, i) * ld(b, i);
-  }
-  return result;
+  float r = fold16_avx(_mm512_castps512_ps256(s), _mm512_extractf32x8_ps(s, 1));
+  for (; i < dim; ++i) r = r + ld(a, i) * ld(b, i);
+  return r;
 }
 
 APEIRON_TARGET("avx512f,avx512dq")
 float l2_sq_avx512(const float *a, const float *b, std::size_t dim) noexcept {
   std::size_t i = 0;
-  __m512 sum0 = _mm512_setzero_ps();
-  __m512 sum1 = _mm512_setzero_ps();
-
-  const std::size_t limit32 = (dim / 32) * 32;
-  for (; i < limit32; i += 32) {
-    __m512 d0 = _mm512_sub_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i));
-    __m512 d1 = _mm512_sub_ps(_mm512_loadu_ps(a + i + 16),
-                             _mm512_loadu_ps(b + i + 16));
-    sum0 = _mm512_fmadd_ps(d0, d0, sum0);
-    sum1 = _mm512_fmadd_ps(d1, d1, sum1);
+  __m512 s = _mm512_setzero_ps();
+  for (; i + 16 <= dim; i += 16) {
+    const __m512 d = _mm512_sub_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i));
+    s = _mm512_add_ps(s, _mm512_mul_ps(d, d));
   }
-
-  if (i + 16 <= dim) {
-    __m512 d = _mm512_sub_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i));
-    sum0 = _mm512_fmadd_ps(d, d, sum0);
-    i += 16;
+  if (i + 8 <= dim) {
+    const __m512 d = _mm512_sub_ps(_mm512_maskz_loadu_ps(0x00FF, a + i),
+                                   _mm512_maskz_loadu_ps(0x00FF, b + i));
+    s = _mm512_mask_add_ps(s, 0x00FF, s, _mm512_mul_ps(d, d));
+    i += 8;
   }
-
-  sum0 = _mm512_add_ps(sum0, sum1);
-  float result = _mm512_reduce_add_ps(sum0);
-
+  float r = fold16_avx(_mm512_castps512_ps256(s), _mm512_extractf32x8_ps(s, 1));
   for (; i < dim; ++i) {
-    float d = ld(a, i) - ld(b, i);
-    result += d * d;
+    const float d = ld(a, i) - ld(b, i);
+    r = r + d * d;
   }
-  return result;
+  return r;
 }
 
 APEIRON_TARGET("avx512f,avx512dq")
-float norm_sq_avx512(const float *a, std::size_t dim) noexcept {
-  std::size_t i = 0;
-  __m512 sum = _mm512_setzero_ps();
-
-  const std::size_t limit16 = (dim / 16) * 16;
-  for (; i < limit16; i += 16) {
-    __m512 va = _mm512_loadu_ps(a + i);
-    sum = _mm512_fmadd_ps(va, va, sum);
-  }
-
-  float result = _mm512_reduce_add_ps(sum);
-
-  for (; i < dim; ++i) {
-    result += ld(a, i) * ld(a, i);
-  }
-  return result;
-}
+float norm_sq_avx512(const float *a, std::size_t dim) noexcept { return dot_avx512(a, a, dim); }
 
 constexpr Kernels k_avx512{dot_avx512, l2_sq_avx512, norm_sq_avx512, "avx512"};
 

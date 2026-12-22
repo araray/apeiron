@@ -434,6 +434,13 @@ set_target_properties(apeiron_core_obj PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # in src/core/SimdVec.cpp (Function Multiversioning — see the probes
 # above).
 
+# One summation order for every x86 backend (conformance review 6ae6cee):
+# the kernels spell out each product and sum, and a contraction into a
+# fused multiply-add would round differently in one clone than in another.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set_source_files_properties(src/core/SimdVec.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+endif()
+
 target_include_directories(apeiron_core_obj PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>
