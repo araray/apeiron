@@ -7,6 +7,7 @@
 // and contracts/fixtures/<variant>.json from this run.
 
 #include "apeiron/bindings/apeiron_v2.h"
+#include "apeiron/core/SimdVec.hpp"
 #include "apeiron/util/Json.hpp"
 
 #include "test_helpers.hpp"
@@ -290,6 +291,32 @@ TEST(Golden, TheFieldNotesRequestsGiveTheExpectedRecords) {
     std::set<std::string> kinds;
     for (const auto& raw : run->raw) kinds.insert(kind_of(raw));
     for (const auto& v : schema_variants()) EXPECT_TRUE(kinds.count(v)) << "no request produces " << v;
+}
+
+// Review 6ae6cee §5 P1: with AVX-512 selected, three requests (homology, landmark
+// homology and CONSISTENCY's rank-one pair) differed from the file. Every x86 backend
+// now sums in one order, so each backend this host can run, forced for the session,
+// gives the expected records byte for byte: scores, keys, ranks and all.
+TEST(Golden, EveryBackendThisHostRunsGivesTheExpectedRecords) {
+    namespace simd = apeiron::core::simd;
+    std::ifstream in(kRoot / "contracts/golden/fieldnotes.expected");
+    std::vector<std::string> want;
+    for (std::string line; std::getline(in, line);) want.push_back(line);
+    std::size_t ran = 0;
+    for (const char* backend : {"scalar", "avx2", "avx512", "neon"}) {
+        if (!simd::detail::backend_compiled(backend) || !simd::detail::backend_supported(backend)) continue;
+        ASSERT_TRUE(simd::detail::force_backend_for_tests(backend)) << backend;
+        Scratch dir;
+        const auto run = golden_run(dir.p);
+        simd::detail::force_backend_for_tests("auto");
+        if (!run) GTEST_SKIP() << "the aprn CLI or python3 is missing";
+        const auto norm = normalized(run->raw);
+        ASSERT_EQ(norm.size(), want.size()) << backend;
+        for (std::size_t i = 0; i < norm.size(); ++i)
+            EXPECT_EQ(std::to_string(run->status[i]) + " " + norm[i], want[i]) << backend << ", request " << i + 1;
+        ++ran;
+    }
+    EXPECT_GE(ran, 1u);
 }
 
 TEST(Golden, EveryExportedVariantHasAValidSchemaFixture) {

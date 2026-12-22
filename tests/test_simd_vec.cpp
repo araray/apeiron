@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -381,6 +383,44 @@ TEST(SimdVec, ForcedScalar_MatchesNaive) {
 
 namespace {
 
+uint32_t bits(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, sizeof u);
+    return u;
+}
+
+/// The canonical order of SimdVec.cpp, written out independently: sixteen
+/// partial sums over whole blocks of 16, one block of 8 into the low eight,
+/// the fold (s[j] + s[j+8], then + 4 apart, then pairs), then the tail in
+/// order; every product and sum rounded on its own.
+float canonical_sum(const std::vector<float>& x, const std::vector<float>& y) {
+    volatile float s[16] = {};
+    std::size_t i = 0;
+    const std::size_t n = x.size();
+    for (; i + 16 <= n; i += 16)
+        for (std::size_t j = 0; j < 16; ++j) {
+            const volatile float p = x[i + j] * y[i + j];
+            s[j] = s[j] + p;
+        }
+    if (i + 8 <= n) {
+        for (std::size_t j = 0; j < 8; ++j) {
+            const volatile float p = x[i + j] * y[i + j];
+            s[j] = s[j] + p;
+        }
+        i += 8;
+    }
+    volatile float t[8], u[4];
+    for (std::size_t j = 0; j < 8; ++j) t[j] = s[j] + s[j + 8];
+    for (std::size_t j = 0; j < 4; ++j) u[j] = t[j] + t[j + 4];
+    const volatile float lo = u[0] + u[1], hi = u[2] + u[3];
+    volatile float r = lo + hi;
+    for (; i < n; ++i) {
+        const volatile float p = x[i] * y[i];
+        r = r + p;
+    }
+    return r;
+}
+
 /// Compare a vector clone with the scalar kernels on every tail shape.
 /// Runs whenever the host can execute the clone, whichever one the
 /// resolver selected.
@@ -413,17 +453,13 @@ void expect_clone_matches_scalar(const char* clone) {
         float v_norm = norm_sq(a.data(), dim);
         float v_cos = distance_cosine(a.data(), b.data(), dim);
 
-        // Same inputs, different summation shapes: measured agreement on
-        // this toolchain stays within a few ULP (rel < 5e-7); the bounds
-        // below leave an order of magnitude of headroom while still
-        // failing any real tail/lane bug.
-        EXPECT_NEAR(s_dot, v_dot, std::abs(s_dot) * 1e-5f + 1e-6f)
-            << clone << " dot dim=" << dim;
-        EXPECT_NEAR(s_l2, v_l2, std::abs(s_l2) * 1e-5f + 1e-6f)
-            << clone << " l2 dim=" << dim;
-        EXPECT_NEAR(s_norm, v_norm, std::abs(s_norm) * 1e-5f + 1e-6f)
-            << clone << " norm dim=" << dim;
-        EXPECT_NEAR(s_cos, v_cos, 1e-5f) << clone << " cosine dim=" << dim;
+        // One summation order for every x86 backend (review 6ae6cee): the
+        // clone computes the same rounded operations in the same order, so
+        // the results are equal bit for bit, not merely close.
+        EXPECT_EQ(bits(s_dot), bits(v_dot)) << clone << " dot dim=" << dim;
+        EXPECT_EQ(bits(s_l2), bits(v_l2)) << clone << " l2 dim=" << dim;
+        EXPECT_EQ(bits(s_norm), bits(v_norm)) << clone << " norm dim=" << dim;
+        EXPECT_EQ(bits(s_cos), bits(v_cos)) << clone << " cosine dim=" << dim;
     }
 }
 
@@ -465,4 +501,25 @@ TEST(SimdVec, Avx512Clone_PresentInDispatchTable_CompileOnly) {
     // Restoring auto re-detects from CPU capabilities.
     ASSERT_TRUE(detail::force_backend_for_tests("auto"));
     EXPECT_EQ(std::string(active_backend()), auto_name);
+}
+
+// The scalar baseline (which every clone matches bit for bit) follows the
+// documented canonical order exactly, so the order is pinned on any host,
+// including one without an AVX clone.
+TEST(SimdVec, TheScalarKernelsFollowTheCanonicalOrder) {
+    BackendGuard guard;
+    ASSERT_TRUE(detail::force_backend_for_tests("scalar"));
+    for (const std::size_t dim : std::initializer_list<std::size_t>{1, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32,
+                                                                    33, 40, 47, 48, 63, 64, 65, 129, 384, 1536}) {
+        const auto a = random_vec(dim, 1700 + dim);
+        const auto b = random_vec(dim, 1800 + dim);
+        std::vector<float> d(dim);
+        for (std::size_t i = 0; i < dim; ++i) {
+            const volatile float x = a[i] - b[i];
+            d[i] = x;
+        }
+        EXPECT_EQ(bits(dot_product(a.data(), b.data(), dim)), bits(canonical_sum(a, b))) << "dot dim=" << dim;
+        EXPECT_EQ(bits(distance_l2_sq(a.data(), b.data(), dim)), bits(canonical_sum(d, d))) << "l2 dim=" << dim;
+        EXPECT_EQ(bits(norm_sq(a.data(), dim)), bits(canonical_sum(a, a))) << "norm dim=" << dim;
+    }
 }
