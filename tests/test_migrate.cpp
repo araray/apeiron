@@ -15,6 +15,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <fstream>
 #include <functional>
 #include <iterator>
@@ -378,4 +379,90 @@ TEST(Migrate, EveryFailedCheckpointKeepsTheOldFileAndNamesNothing) {
     EXPECT_EQ(slurp(late.path()), "someone else");
     EXPECT_FALSE(std::filesystem::exists(late.string() + ".migrating"));
     EXPECT_EQ(slurp(src.path()), before);
+}
+
+// S3 (review 6ae6cee): a sealed export that passes every comparison still
+// omits curation. --strict refuses instead, naming each section the source
+// holds and format 2 does not carry; derived relations alone do not count,
+// since a rebuild derives them again.
+TEST(Migrate, StrictRefusesCurationFormatTwoCannotCarry) {
+    TempFile plain(".aprn");
+    create_arena(plain, 6);
+    TempFile curated(".aprn");
+    create_arena(curated, 6);
+    {
+        auto s = ArenaSession::open(curated.string(), ArenaSession::Options{});
+        ASSERT_TRUE(s.has_value());
+        const std::vector<std::string> tags{"t"};
+        ASSERT_TRUE(systems::set_tags(*s, 1, tags).has_value());
+        ASSERT_TRUE(systems::link(*s, 0, 5, 1.0f).has_value());
+    }
+    const std::string before = slurp(curated.path());
+    TempFile slot(".aprn");
+    std::filesystem::remove(slot.path());
+    const std::string staged = slot.string() + ".migrating";
+
+    for (const bool dry : {true, false}) {
+        auto r = systems::migrate_v2(curated.path(), slot.path(), {.dry_run = dry, .strict = true});
+        ASSERT_TRUE(r.has_value()) << r.error();
+        EXPECT_FALSE(r->ok()) << "dry=" << dry;
+        EXPECT_FALSE(r->compared);
+        bool rel = false, tag = false, derived = false;
+        for (const auto& p : r->problems) {
+            EXPECT_EQ(p.rfind("strict: ", 0), 0u) << p;
+            rel = rel || p.find("curated relations") != std::string::npos;
+            tag = tag || p.find("1 tagged rows") != std::string::npos;
+            derived = derived || p.find("derived") != std::string::npos;
+        }
+        EXPECT_TRUE(rel);
+        EXPECT_TRUE(tag);
+        EXPECT_FALSE(derived);
+        EXPECT_FALSE(std::filesystem::exists(slot.path()));
+        EXPECT_FALSE(std::filesystem::exists(staged));
+        EXPECT_EQ(slurp(curated.path()), before);
+        const auto json = systems::migrate_json(*r, curated.string(), slot.string(), dry, true);
+        EXPECT_NE(json.find("\"strict\":true"), std::string::npos) << json;
+        EXPECT_NE(json.find("\"ok\":false"), std::string::npos) << json;
+        EXPECT_NE(json.find("\"strict_refuses\":[\"curated_relations\",\"tags\",\"notes\",\"assertions\","
+                            "\"proposal_sets\"]"),
+                  std::string::npos)
+            << json;
+    }
+    // Without --strict the same source migrates, listing what it leaves.
+    auto loose = systems::migrate_v2(curated.path(), slot.path(), {.top_k = 3, .queries = 3});
+    ASSERT_TRUE(loose.has_value()) << loose.error();
+    EXPECT_TRUE(loose->ok());
+    EXPECT_TRUE(std::filesystem::exists(slot.path()));
+    std::filesystem::remove(slot.path());
+
+    // A source with derived relations only is carried in full.
+    auto full = systems::migrate_v2(plain.path(), slot.path(), {.strict = true, .top_k = 3, .queries = 3});
+    ASSERT_TRUE(full.has_value()) << full.error();
+    EXPECT_TRUE(full->ok()) << (full->problems.empty() ? "" : full->problems.front());
+    EXPECT_GT(full->exported.derived_relations, 0u);
+    EXPECT_TRUE(v2::verify_file(slot.path(), v2::Level::Full).ok);
+
+    // The capability list names every section once, in one of two lists.
+    const auto& caps = systems::migrate_capabilities();
+    for (const auto& s : caps.strict_refuses)
+        EXPECT_NE(std::find(caps.omits.begin(), caps.omits.end(), s), caps.omits.end()) << s;
+    for (const auto& s : caps.carries)
+        EXPECT_EQ(std::find(caps.omits.begin(), caps.omits.end(), s), caps.omits.end()) << s;
+
+#ifndef _WIN32
+    if (!apeiron::test::aprn_binary_path().empty()) {
+        TempFile other(".aprn");
+        std::filesystem::remove(other.path());
+        const std::string cmd = "migrate \"" + curated.string() + "\" --out \"" + other.string() + "\" --strict";
+        auto [code, out] = apeiron::test::run_aprn(cmd);
+        EXPECT_EQ(code, 2) << out;
+        EXPECT_NE(out.find("REFUSED (--strict)"), std::string::npos) << out;
+        EXPECT_FALSE(std::filesystem::exists(other.path()));
+        std::tie(code, out) = apeiron::test::run_aprn(cmd + " --json");
+        EXPECT_EQ(code, 2) << out;
+        EXPECT_NE(out.find("\"strict\":true"), std::string::npos) << out;
+        EXPECT_NE(out.find("\"capabilities\":{\"carries\":["), std::string::npos) << out;
+        EXPECT_FALSE(std::filesystem::exists(other.path()));
+    }
+#endif
 }

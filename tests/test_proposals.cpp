@@ -22,6 +22,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <optional>
 #include <regex>
 #include <set>
@@ -1284,4 +1285,51 @@ TEST_F(ProposalTest, RetractingASourceListsAndThenInvalidatesWhatDependsOnIt) {
         EXPECT_EQ(rc, 1) << out;
         EXPECT_NE(out.find("\"passages\":[]"), std::string::npos) << out;
     }
+}
+
+// T03 (review 6ae6cee, §T03): expiry cannot inflate support. An accepted
+// proposal is a decision, not evidence: the scores and roots of every other
+// pair, and the evidence projection they read, are the same before the
+// acceptance, while it is in force and after it has expired.
+TEST_F(ProposalTest, AnAcceptanceAddsNoSupportBeforeOrAfterItsExpiry) {
+    auto s = open(false);
+    const auto score_of = [&] {
+        auto set = score_proposal_set(*s, ch3());
+        EXPECT_TRUE(set.has_value());
+        std::map<std::pair<EntityId, EntityId>, std::pair<double, std::vector<std::string>>> out;
+        for (const auto& p : set->proposals) out[{p.a.entity, p.b.entity}] = {p.score, p.roots};
+        return out;
+    };
+    auto rep = propose(*s, ch3());
+    ASSERT_TRUE(rep.has_value());
+    const Proposal* q = about(*rep->set, ent_[4], ent_[6]);
+    ASSERT_NE(q, nullptr);
+    const std::string qid = q->id;
+    const auto before = score_of();
+    const std::string evidence = projection_digest(*s);
+
+    auto in = to(ProposalState::InReview);
+    in.now = "2025-06-01T00:00:00Z";
+    ASSERT_TRUE(review(*s, qid, in).has_value());
+    auto acc = to(ProposalState::Accepted, "temporary bridge");
+    acc.now = "2025-06-01T00:00:00Z";
+    acc.valid_until = "2025-07-01T00:00:00Z";
+    ASSERT_TRUE(review(*s, qid, acc).has_value());
+
+    const auto drop = [&](auto m) {
+        m.erase(std::minmax(ent_[4], ent_[6]));
+        return m;
+    };
+    // In force: the decided pair may leave the set; no other pair moves.
+    EXPECT_EQ(drop(score_of()), drop(before));
+    EXPECT_EQ(projection_digest(*s), evidence);
+    // Lapsed: still nothing.
+    auto lapsed = load_proposals(*s);
+    ASSERT_TRUE(lapsed.has_value());
+    EXPECT_EQ(lapsed->effective_state(*lapsed->find(qid), "2025-07-02T00:00:00Z"), ProposalState::Expired);
+    auto record = to(ProposalState::Expired);
+    record.now = "2025-07-02T00:00:00Z";
+    ASSERT_TRUE(review(*s, qid, record).has_value());
+    EXPECT_EQ(drop(score_of()), drop(before));
+    EXPECT_EQ(projection_digest(*s), evidence);
 }

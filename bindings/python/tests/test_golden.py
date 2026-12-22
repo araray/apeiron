@@ -8,6 +8,7 @@ the C++ test and the Rust test, which compare against the same file.
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import subprocess
@@ -131,6 +132,11 @@ def test_the_golden_requests_give_the_expected_records(backend, notes, tmp_path,
         assert g == w, f"request {i} ({requests()[i - 1]})"
     assert caps["schema"] == "aprn.capabilities/1" and caps["abi"]["major"] == abi2.ABI_MAJOR
     assert {r.result.kind for r in replies} <= set(caps["variants"])
+    # The label aprn.result/2.0 is shared with the design draft (revision 1): the
+    # expected file is revision 2, the schema in contracts/ (contracts/README.md).
+    schema = json.loads((REPO / "contracts" / "result.schema.json").read_text())
+    assert caps["result_schema"] == "aprn.result/2.0"
+    assert caps["result_schema_revision"] == schema["x-aprn-revision"] == 2
 
 
 def test_a_failed_open_raises_with_its_envelope(notes):

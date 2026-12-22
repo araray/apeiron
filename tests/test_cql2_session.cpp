@@ -2134,10 +2134,14 @@ TEST_F(Cql2Ring, InspectModeRefusesBranchStatementsAndCapabilitiesSaySo) {
     EXPECT_TRUE(sf.count("FORK") && sf.count("APPLY") && sf.count("RESTORE") && sf.count("SAVE"));
     const auto vf = names(cf["variants"]);
     EXPECT_TRUE(vf.count("saved") && vf.count("restored") && vf.count("branch"));
-    // Every variant the capabilities name is defined by the result schema.
+    // Every variant the capabilities name is defined by the result schema,
+    // and the revision they report is the schema's (review 6ae6cee P2: the
+    // design draft uses the same label).
     std::ifstream schema_in(std::string(APEIRON_SOURCE_DIR) + "/contracts/result.schema.json");
     const auto schema = confy::Value::parse(schema_in);
     for (const auto& v : vf) EXPECT_TRUE(schema["$defs"].contains(v)) << v;
+    EXPECT_EQ(cf["result_schema_revision"].get<int>(), schema["x-aprn-revision"].get<int>());
+    EXPECT_EQ(ci["result_schema_revision"].get<int>(), 2);
     // Saved and restored across two v2 sessions.
     EXPECT_EQ(full.run("FORK b FROM base").first, 0);
     EXPECT_EQ(full.run("SAVE b AS \"b.json\"").first, 0);

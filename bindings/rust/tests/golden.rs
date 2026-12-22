@@ -207,6 +207,10 @@ fn the_golden_requests_give_the_expected_records() {
     let caps = q.capabilities();
     assert_eq!(caps.status, 0);
     assert!(caps.envelope.contains("\"schema\":\"aprn.capabilities/1\""));
+    // The label is shared with the design draft (revision 1); these records are revision 2.
+    assert!(caps.envelope.contains("\"result_schema\":\"aprn.result/2.0\",\"result_schema_revision\":2"));
+    let schema = std::fs::read_to_string(root.join("contracts/result.schema.json")).expect("schema");
+    assert!(schema.contains("\"x-aprn-revision\": 2"));
 
     // Open errors, inspect mode and cancellation.
     let err = Abi2Session::open(&arena, false, "{\"colour\":\"red\"}").err().expect("refused");
