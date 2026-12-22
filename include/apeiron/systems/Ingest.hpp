@@ -569,6 +569,9 @@ struct IngestConfig {
     core::HNSWConfig hnsw = {};                ///< HNSW index parameters
     bool build_graph = true;                     ///< Build Graph from HNSW edges
     uint32_t graph_k = 10;                       ///< k for building kNN graph
+    /// With build_graph off: the width a session merge derives the new
+    /// rows' k-NN choices with, recorded as the run's graph_k.
+    std::optional<uint32_t> recorded_graph_k{};
     /// Worker threads for the internal parallel stages (T2-04). 1 (the
     /// default) runs the historical all-sequential path; N > 1 parallelizes
     /// chunking, embedding and graph-building searches over N threads with

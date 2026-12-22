@@ -2993,6 +2993,7 @@ std::expected<IngestResult, std::string> IngestPipeline::ingest_structured_trace
         run.chunk_overlap = config_.chunk.chunk_overlap;
         run.min_chunk_len = config_.chunk.min_chunk_len;
         if (config_.build_graph) run.graph_k = config_.graph_k;
+        else if (config_.recorded_graph_k) run.graph_k = *config_.recorded_graph_k;
         run.sources.reserve(documents.size());
         for (uint32_t d = 0; d < documents.size(); ++d) {
             run.sources.push_back(LineageSource{

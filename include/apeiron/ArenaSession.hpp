@@ -617,11 +617,14 @@ private:
     /// texts + table, rebuild the entity index / graph / labels / text
     /// map, persist edges, flush, append the provenance line. Returns the
     /// entity ids the run allocated.
+    /// The new rows' k-NN choices are searched with `knn_k`: the run's
+    /// own width for an ingest, the session's for LOAD and INSERT.
     [[nodiscard]] std::expected<std::vector<EntityId>, std::string>
     adopt_ingest(systems::IngestPipeline& pipeline,
                  const IngestSnapshot& snap,
                  std::string_view provenance_op,
-                 std::string_view provenance_args);
+                 std::string_view provenance_args,
+                 uint32_t knn_k);
 
     /// Fresh embedding provider mirroring the open() wiring (embed_fn
     /// callback wins, then embed_cmd, then the stub). A separate instance

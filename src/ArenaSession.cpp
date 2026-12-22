@@ -1851,7 +1851,7 @@ ArenaSession::load_file(const std::string& path,
         ",\"entities\":" + std::to_string(result->entities_stored) +
         "}";
 
-    auto adopted = adopt_ingest(pipeline, snap, "load", args);
+    auto adopted = adopt_ingest(pipeline, snap, "load", args, opts_.graph_k);
     if (!adopted) {
         return journal_fail(*journal, *arena_, adopted.error());
     }
@@ -1957,7 +1957,7 @@ ArenaSession::insert_node(const std::string& text,
         ",\"vector\":" + std::string(has_vector ? "true" : "false") +
         ",\"metadata\":" + std::string(has_metadata ? "true" : "false") +
         "}";
-    auto adopted = adopt_ingest(pipeline, snap, "insert", args);
+    auto adopted = adopt_ingest(pipeline, snap, "insert", args, opts_.graph_k);
     if (!adopted) {
         return journal_fail(*journal, *arena_, adopted.error());
     }
@@ -2016,6 +2016,7 @@ ArenaSession::ingest_documents(
 
     systems::IngestConfig icfg = config;
     icfg.build_graph = false;      // the session graph is rebuilt below
+    icfg.recorded_graph_k = config.graph_k;  // ... with this width, recorded in the run
     icfg.merge_populated = false;  // adopt_ingest merges after the run
     icfg.hnsw.dim = embed_dim_;
     systems::IngestPipeline pipeline(*arena_, std::move(embedder),
@@ -2030,7 +2031,7 @@ ArenaSession::ingest_documents(
     journal_boundary("pipeline");
 
     auto adopted = adopt_ingest(pipeline, snap, provenance_op,
-                              provenance_args);
+                              provenance_args, config.graph_k);
     if (!adopted) {
         return journal_fail(*journal, *arena_, adopted.error());
     }
@@ -2077,7 +2078,8 @@ std::expected<std::vector<EntityId>, std::string>
 ArenaSession::adopt_ingest(systems::IngestPipeline& pipeline,
                             const IngestSnapshot& snap,
                             std::string_view provenance_op,
-                            std::string_view provenance_args) {
+                            std::string_view provenance_args,
+                            uint32_t knn_k) {
     if (!arena_ || !graph_ || !communities_ || !entity_index_ ||
         !hnsw_ || !text_offsets_ || !text_entry_for_node_) {
         return std::unexpected(std::string{"session is not initialized"});
@@ -2239,8 +2241,10 @@ ArenaSession::adopt_ingest(systems::IngestPipeline& pipeline,
     text_offsets_->swap(merged);
 
     // 4. Entity index + graph rebuild: surviving COMMITTED edges keep
-    //    their entities; kNN edges are added for the NEW entities only
-    //    (accepted limitation: older nodes gain no new edges). The
+    //    their entities; kNN edges are added for the NEW entities only,
+    //    with knn_k choices each (the stored graph keeps its history:
+    //    older nodes gain no choices of their own, and a later canonical
+    //    derivation, a named projection, can differ; storage.md). The
     //    working graph's session-only changes are dropped here: their
     //    parent changed, so the analysis copy restarts from the new
     //    committed state (spec EVO-03 "invalidate when its parent
@@ -2266,7 +2270,7 @@ ArenaSession::adopt_ingest(systems::IngestPipeline& pipeline,
         const float* vec = get_vector(neid);  // reads the repacked base
         if (!vec) continue;
         const uint32_t src_node = ix->to_node.at(neid);
-        auto results = hnsw_->search(vec, opts_.graph_k);
+        auto results = hnsw_->search(vec, knn_k);
         for (const auto& r : results) {
             auto it = ix->to_node.find(r.entity_id);
             if (it == ix->to_node.end() || it->second == src_node) {
