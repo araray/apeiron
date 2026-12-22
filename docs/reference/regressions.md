@@ -11,11 +11,11 @@ Names are cited as follows:
 - `rust:file::name` is a Rust test in `bindings/rust/tests/`;
 - `ctest:name` is a ctest registered in `CMakeLists.txt`.
 
-There are 92 clauses. 91 are covered, 10 of them with a stated limit; 1 is an open gap. A gap may still cite the nearest tests.
+There are 92 clauses. 91 are covered, 9 of them with a stated limit; 1 is an open gap. A gap may still cite the nearest tests.
 
 ## Open gaps
 
-- **T14**, Partial store: The current format has no partial state: a save writes records before it flips the counters, so an interrupted save leaves the previous store, and a store whose records fail verification is withheld and reported as invalid ("N of M records invalid"). STO-04 places presence and validity in an upgraded descriptor, not yet specified; until then "partial" cannot be told apart from "invalid".
+- **T14**, Partial store: The format has no partial state to report. A save writes its image beside the live one and moves the image offset, the counters and the digest last; without room for two images it writes in place under a write journal. An interrupted save therefore leaves the previous store, and a store whose records do not match the committed digest (a mix of two saves) or fail verification is withheld as invalid. STO-04 places presence and validity in an upgraded descriptor, not yet specified; until then "partial" cannot be told apart from "invalid".
 
 ## T01
 
@@ -100,7 +100,7 @@ Contracts: ARC-01, ARC-02, ARC-03.
 - **Pinned reads survive cancellation**
   - `PinnedViewTest.ResultsCarryTheGenerationTheyWereAdmittedAt`
   - `Cql2Ring.AV2ResultOutlivesItsSessionAndACancelStopsOnlyItsCall`
-  - Limit: No test pins a view and then cancels: a cancelled operation leaves the generation unchanged, and a held result survives a cancelled call and the session closing.
+  - `PinnedViewTest.PinnedReadsSurviveCancellation`
 - **Pinned reads survive callbacks**
   - `PinnedViewTest.ContextOutlivesTheViewAndReadsStayConstantAcrossThreads`
 
@@ -143,7 +143,8 @@ Contracts: ID-01, ID-02, ING-01, ING-02, ING-03.
   - `LineageTest.PassageKeysIgnoreOrderAndMissingSources`
   - `CliIngest.ParallelThreadsByteIdenticalAndSameCql`
   - `IngestCheckpoints.ACheckpointedRunHoldsWhatOneRunHolds`
-  - Limit: Covered by thread-count determinism and stable passage keys under reordered sources; there is no explicit retry with batches completing out of order (ING-03).
+  - `IngestCheckpoints.AReorderedRetryFillsTheMissingBatchAndAForeignReceiptIsRefused`
+  - Limit: The retry reads its sources in another order after a rolled-back batch; the CLI publishes batches in sequence, so batches never complete concurrently.
 
 ## T08
 
@@ -285,7 +286,10 @@ Contracts: STO-04, GRA-04.
   - `StoreStatesTest.NoteOnCommittedEmptyKeepsItEmpty`
 - **Partial store**
   - `Corruptions/WithheldStoreTest.ViewIsWithheldAndNoWriterOverwritesTheStore/InconsistentHeader`
-  - Gap: The current format has no partial state: a save writes records before it flips the counters, so an interrupted save leaves the previous store, and a store whose records fail verification is withheld and reported as invalid ("N of M records invalid"). STO-04 places presence and validity in an upgraded descriptor, not yet specified; until then "partial" cannot be told apart from "invalid".
+  - `EdgeStoreTest.AnInterruptedSaveLeavesThePreviousImageWhole`
+  - `EdgeStoreTest.WithoutRoomForTwoImagesTheSaveRunsUnderAJournal`
+  - `PublicationBoundary.AMixedGraphImageIsRefusedNotShown`
+  - Gap: The format has no partial state to report. A save writes its image beside the live one and moves the image offset, the counters and the digest last; without room for two images it writes in place under a write journal. An interrupted save therefore leaves the previous store, and a store whose records do not match the committed digest (a mix of two saves) or fail verification is withheld as invalid. STO-04 places presence and validity in an upgraded descriptor, not yet specified; until then "partial" cannot be told apart from "invalid".
 - **Invalid store**
   - `Corruptions/WithheldStoreTest.ViewIsWithheldAndNoWriterOverwritesTheStore/NonFiniteWeight`
   - `Corruptions/WithheldStoreTest.VerificationIsTracedAsWithheld/UnknownType`
@@ -350,6 +354,8 @@ Contracts: ING-04, STO-01.
   - `PublicationBoundary.AnUnverifiedLedgerNeverChoosesTheQueryEncoder`
 - **Explicit canonical rebuild**
   - `AppendGate.CompactionClosesGapsAndKeepsRowsFieldsAndCuratedRelations`
+  - `AppendGate.TheStoredGraphKeepsItsHistoryAndTheCanonicalDerivationDoesNot`
+  - Limit: The stored graph keeps its history: an append adds the new rows' k-NN choices to the relations already stored, so one batch and 6 + 6 may commit different pairs. The canonical derivation is a named projection built from the live rows, which is the same for both.
 - **Fail after each staging boundary**
   - `WriteJournalTest.ALoadInterruptedAtAnyBoundaryRollsBackAndThenReplaysTheSame`
   - `AppendGate.AnInterruptedCompactionLeavesNoArenaAtTheDestination`
@@ -462,7 +468,7 @@ Contracts: API-03, INT-02.
   - `SessionResolverTest.CSessionMatchesTheCppSession`
   - `rust:session_identity.rs::session_reports_identity_and_stamps_results`
   - `rust:cql2_parity.rs::rust_and_the_cli_produce_the_same_records`
-  - Limit: Rust is compared with the CLI only through dialect-2 records; its graph source is not compared field by field with the other clients.
+  - `rust:session_identity.rs::rust_and_the_cli_resolve_the_same_graph_source_field_by_field`
 - **Test absent callbacks**
   - `py:test_session_parity.py::test_absent_callbacks_are_visible_before_use`
   - `ContextCapabilities.NameExactlyWhatIsWired`

@@ -177,10 +177,11 @@
           "clause": "Pinned reads survive cancellation",
           "tests": [
             "PinnedViewTest.ResultsCarryTheGenerationTheyWereAdmittedAt",
-            "Cql2Ring.AV2ResultOutlivesItsSessionAndACancelStopsOnlyItsCall"
+            "Cql2Ring.AV2ResultOutlivesItsSessionAndACancelStopsOnlyItsCall",
+            "PinnedViewTest.PinnedReadsSurviveCancellation"
           ],
           "gap": null,
-          "limit": "No test pins a view and then cancels: a cancelled operation leaves the generation unchanged, and a held result survives a cancelled call and the session closing."
+          "limit": null
         },
         {
           "clause": "Pinned reads survive callbacks",
@@ -264,10 +265,11 @@
           "tests": [
             "LineageTest.PassageKeysIgnoreOrderAndMissingSources",
             "CliIngest.ParallelThreadsByteIdenticalAndSameCql",
-            "IngestCheckpoints.ACheckpointedRunHoldsWhatOneRunHolds"
+            "IngestCheckpoints.ACheckpointedRunHoldsWhatOneRunHolds",
+            "IngestCheckpoints.AReorderedRetryFillsTheMissingBatchAndAForeignReceiptIsRefused"
           ],
           "gap": null,
-          "limit": "Covered by thread-count determinism and stable passage keys under reordered sources; there is no explicit retry with batches completing out of order (ING-03)."
+          "limit": "The retry reads its sources in another order after a rolled-back batch; the CLI publishes batches in sequence, so batches never complete concurrently."
         }
       ]
     },
@@ -606,9 +608,12 @@
         {
           "clause": "Partial store",
           "tests": [
-            "Corruptions/WithheldStoreTest.ViewIsWithheldAndNoWriterOverwritesTheStore/InconsistentHeader"
+            "Corruptions/WithheldStoreTest.ViewIsWithheldAndNoWriterOverwritesTheStore/InconsistentHeader",
+            "EdgeStoreTest.AnInterruptedSaveLeavesThePreviousImageWhole",
+            "EdgeStoreTest.WithoutRoomForTwoImagesTheSaveRunsUnderAJournal",
+            "PublicationBoundary.AMixedGraphImageIsRefusedNotShown"
           ],
-          "gap": "The current format has no partial state: a save writes records before it flips the counters, so an interrupted save leaves the previous store, and a store whose records fail verification is withheld and reported as invalid (\"N of M records invalid\"). STO-04 places presence and validity in an upgraded descriptor, not yet specified; until then \"partial\" cannot be told apart from \"invalid\".",
+          "gap": "The format has no partial state to report. A save writes its image beside the live one and moves the image offset, the counters and the digest last; without room for two images it writes in place under a write journal. An interrupted save therefore leaves the previous store, and a store whose records do not match the committed digest (a mix of two saves) or fail verification is withheld as invalid. STO-04 places presence and validity in an upgraded descriptor, not yet specified; until then \"partial\" cannot be told apart from \"invalid\".",
           "limit": null
         },
         {
@@ -752,10 +757,11 @@
         {
           "clause": "Explicit canonical rebuild",
           "tests": [
-            "AppendGate.CompactionClosesGapsAndKeepsRowsFieldsAndCuratedRelations"
+            "AppendGate.CompactionClosesGapsAndKeepsRowsFieldsAndCuratedRelations",
+            "AppendGate.TheStoredGraphKeepsItsHistoryAndTheCanonicalDerivationDoesNot"
           ],
           "gap": null,
-          "limit": null
+          "limit": "The stored graph keeps its history: an append adds the new rows' k-NN choices to the relations already stored, so one batch and 6 + 6 may commit different pairs. The canonical derivation is a named projection built from the live rows, which is the same for both."
         },
         {
           "clause": "Fail after each staging boundary",
@@ -1017,10 +1023,11 @@
             "py:test_session_parity.py::test_every_client_resolves_the_same_session",
             "SessionResolverTest.CSessionMatchesTheCppSession",
             "rust:session_identity.rs::session_reports_identity_and_stamps_results",
-            "rust:cql2_parity.rs::rust_and_the_cli_produce_the_same_records"
+            "rust:cql2_parity.rs::rust_and_the_cli_produce_the_same_records",
+            "rust:session_identity.rs::rust_and_the_cli_resolve_the_same_graph_source_field_by_field"
           ],
           "gap": null,
-          "limit": "Rust is compared with the CLI only through dialect-2 records; its graph source is not compared field by field with the other clients."
+          "limit": null
         },
         {
           "clause": "Test absent callbacks",
