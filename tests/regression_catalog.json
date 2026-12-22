@@ -1059,10 +1059,12 @@
             "SimdVec.BackendSupportFollowsTheCpuNotTheSelection",
             "SimdVec.ForcedBackend_ScalarVsAvx2_Equivalence",
             "SimdVec.ForcedBackend_ScalarVsAvx512_Equivalence",
+            "SimdVec.TheScalarKernelsFollowTheCanonicalOrder",
+            "Golden.EveryBackendThisHostRunsGivesTheExpectedRecords",
             "BuildInfo.DescribesThisBuild"
           ],
           "gap": null,
-          "limit": null
+          "limit": "The x86-64 clones are compared with the scalar baseline bit for bit only on a host that can run them: this host runs AVX2, not AVX-512. The scalar kernels are pinned to the canonical order on every host, and the golden run is replayed under each backend the host runs."
         },
         {
           "clause": "JSON output",

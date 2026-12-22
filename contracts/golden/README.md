@@ -31,6 +31,9 @@ way in every language:
    (the directory differs, and a saved record holds its creation time).
 
 Everything else is compared byte for byte: results, ranks, scores, keys, statuses and
-error codes. Regenerate after an intended change with `APRN_GOLDEN_WRITE=1
+error codes. The expected file holds on any x86-64 host whichever distance kernels it
+selects: the scalar, AVX2 and AVX-512 kernels sum in one canonical order and agree bit for
+bit (see [the build guide](../../docs/guides/build.md)). An ARM64 build keeps NEON's own
+fused order, and its scores may differ in the last bits. Regenerate after an intended change with `APRN_GOLDEN_WRITE=1
 ./build/apeiron_tests --gtest_filter='Golden.*'`, which also rewrites
 [the variant fixtures](../fixtures/).

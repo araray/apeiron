@@ -11,7 +11,7 @@ Names are cited as follows:
 - `rust:file::name` is a Rust test in `bindings/rust/tests/`;
 - `ctest:name` is a ctest registered in `CMakeLists.txt`.
 
-There are 92 clauses. 91 are covered, 10 of them with a stated limit; 1 is an open gap. A gap may still cite the nearest tests.
+There are 92 clauses. 91 are covered, 11 of them with a stated limit; 1 is an open gap. A gap may still cite the nearest tests.
 
 ## Open gaps
 
@@ -479,7 +479,10 @@ Contracts: OPS-02, UX-01.
   - `SimdVec.BackendSupportFollowsTheCpuNotTheSelection`
   - `SimdVec.ForcedBackend_ScalarVsAvx2_Equivalence`
   - `SimdVec.ForcedBackend_ScalarVsAvx512_Equivalence`
+  - `SimdVec.TheScalarKernelsFollowTheCanonicalOrder`
+  - `Golden.EveryBackendThisHostRunsGivesTheExpectedRecords`
   - `BuildInfo.DescribesThisBuild`
+  - Limit: The x86-64 clones are compared with the scalar baseline bit for bit only on a host that can run them: this host runs AVX2, not AVX-512. The scalar kernels are pinned to the canonical order on every host, and the golden run is replayed under each backend the host runs.
 - **JSON output**
   - `Doctor.ReportsBuildIpcAndConfigurationSources`
   - `Cql2Cli.TheFieldNotesScriptRunsAsJsonLines`
